@@ -345,15 +345,20 @@ class ContextualIntegratorTests(unittest.TestCase):
         emb[0] = 0.0
 
         # 1. Exact GPU vs CPU BPTT parity for Fast-Weight + Dual-Stream Chunk + 2L/3L
-        for n_lay, fw_d, c_voc in ((2, 16, 20), (3, 32, 0), (1, 24, 12)):
+        for n_lay, fw_d, c_voc, heads, slow_heads in (
+            (2, 16, 20, 1, 0), (3, 32, 0, 1, 0), (1, 24, 12, 1, 0), (2, 64, 20, 4, 2),
+        ):
+            decay = (0.98, 0.995) if slow_heads else (0.90, 0.995)
             m_cpu = LearnableStateSpacePolicy(
                 vocab_size=V, embed_dim=D, hidden_dim=H,
-                num_layers=n_lay, fw_dim=fw_d, chunk_vocab_size=c_voc,
+                num_layers=n_lay, fw_dim=fw_d, chunk_vocab_size=c_voc, fw_heads=heads, fw_slow_heads=slow_heads,
+                fw_slow_decay=decay,
                 bptt_len=T, batch_streams=B, lr=0.005, use_gpu=False, seed=23,
             )
             m_gpu = LearnableStateSpacePolicy(
                 vocab_size=V, embed_dim=D, hidden_dim=H,
-                num_layers=n_lay, fw_dim=fw_d, chunk_vocab_size=c_voc,
+                num_layers=n_lay, fw_dim=fw_d, chunk_vocab_size=c_voc, fw_heads=heads, fw_slow_heads=slow_heads,
+                fw_slow_decay=decay,
                 bptt_len=T, batch_streams=B, lr=0.005, use_gpu=True, seed=23,
             )
             m_cpu.init_params(init_embeddings=emb)
@@ -362,7 +367,7 @@ class ContextualIntegratorTests(unittest.TestCase):
                 s1 = np.zeros((B, H), dtype=np.float32)
                 s2 = np.zeros((B, H), dtype=np.float32) if n_lay >= 2 else None
                 s3 = np.zeros((B, H), dtype=np.float32) if n_lay >= 3 else None
-                M_c = np.zeros((B, fw_d, fw_d), dtype=np.float32)
+                M_c = np.zeros((B, *m_cpu.state.M.shape), dtype=np.float32)
                 for step in range(3):
                     t_in = rng.randint(0, V, size=(T, B), dtype=np.int32)
                     t_tg = rng.randint(0, V, size=(T, B), dtype=np.int32)
@@ -375,6 +380,8 @@ class ContextualIntegratorTests(unittest.TestCase):
                         t_in, t_tg, chk_in=c_in, reset_hidden=(step == 0), read_loss=True,
                     )
                     self.assertAlmostEqual(lc, lg, places=3, msg=f"Loss mismatch L={n_lay} fw={fw_d} C={c_voc}")
+                    M_gpu = m_gpu._gpu.read_buffer(m_gpu._gpu_bufs["M_cur"], np.empty_like(M_c))
+                    np.testing.assert_allclose(M_c, M_gpu, atol=5e-4)
                 m_gpu._sync_weights_from_gpu()
                 for pname in m_cpu._param_names:
                     attr = f"{pname}_"
@@ -430,6 +437,36 @@ class ContextualIntegratorTests(unittest.TestCase):
             if best_sym == vs[q_idx]:
                 hits += 1
         self.assertGreaterEqual(hits, 34, msg=f"One-shot associative recall too low: {hits}/40")
+
+    def test_fast_weight_slow_heads_retain_state_and_fork_independently(self):
+        model = LearnableStateSpacePolicy(
+            vocab_size=16, fw_dim=64, fw_heads=4, fw_slow_heads=2,
+            fw_anchor_blend=0.3, use_gpu=False,
+        )
+        model.init_params()
+        model.W_qvg_.fill(0)
+        model.b_qvg_.reshape(4, -1)[:, -3:] = (0.0, -100.0, 0.0)
+        model.b_k_.fill(0)
+        model.W_k_.fill(0)
+        model.b_qvg_.reshape(4, -1)[:, 0] = 1.0
+        st = model.state
+        matrices = st.M
+        matrices[:] = np.eye(16, dtype=np.float32)
+        child = model.fork_step(st, 1)
+        np.testing.assert_array_equal(matrices, np.broadcast_to(np.eye(16), matrices.shape))
+        self.assertFalse(np.shares_memory(child.M, matrices))
+        self.assertIs(model.observe(1), st)
+        self.assertIs(st.M, matrices)
+        np.testing.assert_array_equal(st.M, child.M)
+        np.testing.assert_allclose(st.M[:, 0, 0], [0.5, 0.5, 0.9475, 0.9475], atol=1e-6)
+        model.pin_macro_anchor()
+        self.assertTrue(np.isfinite(model._effective_readout_vec(st, self_mode=True)).all())
+        for _ in range(47):
+            model.observe(1)
+        self.assertLess(float(st.M[0, 0, 0]), 1e-12)
+        self.assertGreater(float(st.M[-1, 0, 0]), 0.07)
+        model.reset_state()
+        self.assertFalse(model.state.M.any())
 
     def test_dual_stream_chunk_matching_exact_equivalence(self):
         # Verify HierarchicalChunkMemory.match_stream_chunks matches match_suffix_units at every step

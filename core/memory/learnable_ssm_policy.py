@@ -11,7 +11,9 @@ with optional:
            ``v_old = k_t^T M_{t-1}``
            ``M_t   = lam_t * M_{t-1} + eta_t * (k_t (x) (v_t - lam_t * v_old))``
            ``m_t   = RMSNorm(q_t^T M_t) @ W_fw_out``
-       Trained end-to-end with exact OpenCL GPU-BPTT (single workgroup/stream LDS scan).
+       ``fw_dim`` is the total width across ``fw_heads`` independent matrices. Each head
+       learns a scalar decay, and the last ``fw_slow_heads`` use ``fw_slow_decay`` bounds.
+       OpenCL GPU-BPTT scans one stream and head per workgroup.
   2. **Dual-Stream Multi-Granularity Input** (``chunk_vocab_size > 0``, P0-2 Path A):
        Fuses atomic symbol embeddings ``E[sym]`` with self-discovered ``HierarchicalChunkMemory``
        embeddings ``E_chunk[chunk_idx]`` additively at the input layer (zero external tokenizer).
@@ -34,6 +36,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from opencl_gpu import OpenCLAccelerator
+
+_FW_SLOW_DECAY = (0.90, 0.995)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -94,6 +98,9 @@ class LearnableStateSpacePolicy:
         *,
         num_layers: int = 1,
         fw_dim: int = 0,
+        fw_heads: int = 1,
+        fw_slow_heads: int = 0,
+        fw_slow_decay: tuple[float, float] = _FW_SLOW_DECAY,
         chunk_vocab_size: int = 0,
         bptt_len: int = 48,
         batch_streams: int = 256,
@@ -111,8 +118,17 @@ class LearnableStateSpacePolicy:
         self.hidden_dim = max(int(hidden_dim), 32)
         self.num_layers = int(min(max(int(num_layers), 1), 3))
         fw_d = max(int(fw_dim), 0)
-        if fw_d > 64:
-            raise ValueError(f"fw_dim must be <= 64 (OpenCL LDS limit), got {fw_d}")
+        self.fw_heads = int(fw_heads)
+        self.fw_slow_heads = int(fw_slow_heads)
+        if (self.fw_heads < 1 or fw_d % self.fw_heads or fw_d // self.fw_heads > 64
+                or (fw_d == 0 and self.fw_heads != 1)):
+            raise ValueError("fw_dim must divide into fw_heads with at most 64 channels per head")
+        if not 0 <= self.fw_slow_heads <= (self.fw_heads if fw_d else 0):
+            raise ValueError("fw_slow_heads must be within the number of active heads")
+        slow_min, slow_max = map(float, fw_slow_decay)
+        if not 0.0 <= slow_min < slow_max <= 1.0:
+            raise ValueError("fw_slow_decay must satisfy 0 <= min < max <= 1")
+        self.fw_slow_decay = (slow_min, slow_max)
         self.fw_dim = fw_d
         self.chunk_vocab_size = max(int(chunk_vocab_size), 0)
         self.bptt_len = max(int(bptt_len), 8)
@@ -201,6 +217,9 @@ class LearnableStateSpacePolicy:
             self.num_layers = 1
         if not hasattr(self, "fw_dim"):
             self.fw_dim = 0
+        self.__dict__.setdefault("fw_heads", 1)
+        self.__dict__.setdefault("fw_slow_heads", 0)
+        self.__dict__.setdefault("fw_slow_decay", _FW_SLOW_DECAY)
         if not hasattr(self, "chunk_vocab_size"):
             self.chunk_vocab_size = 0
         if not hasattr(self, "min_lr_ratio"):
@@ -235,12 +254,54 @@ class LearnableStateSpacePolicy:
         self._gpu_bt = (0, 0)
         self.vram_allocated_mb = 0.0
 
+    @property
+    def fw_head_dim(self) -> int:
+        return self.fw_dim // self.fw_heads
+
+    @property
+    def _fw_qvg_dim(self) -> int:
+        return 2 * self.fw_dim + 3 * self.fw_heads
+
+    @property
+    def _fw_matrix_shape(self) -> tuple[int, ...]:
+        dims = (self.fw_head_dim, self.fw_head_dim)
+        return dims if self.fw_heads == 1 else (self.fw_heads, *dims)
+
+    def _fw_gate_params(self) -> tuple[np.ndarray, np.ndarray]:
+        floor = np.zeros(self.fw_heads, dtype=np.float32)
+        span = np.ones(self.fw_heads, dtype=np.float32)
+        # The last heads retain associations across longer gaps.
+        if self.fw_slow_heads:
+            slow_min, slow_max = self.fw_slow_decay
+            floor[-self.fw_slow_heads:] = slow_min
+            span[-self.fw_slow_heads:] = slow_max - slow_min
+        return floor, span
+
+    def _step_fast_weight_heads(self, st: LearnableSSMState, kr: np.ndarray, qvg: np.ndarray) -> None:
+        heads, d = self.fw_heads, self.fw_head_dim
+        matrix = st.M.reshape(heads, d, d)
+        k = kr.reshape(heads, d)
+        qvg = qvg.reshape(heads, 2 * d + 3)
+        q = qvg[:, :d]
+        k = k / np.sqrt(np.sum(k * k, axis=1, keepdims=True) + np.float32(1e-5))
+        q = q / np.sqrt(np.sum(q * q, axis=1, keepdims=True) + np.float32(1e-5))
+        v = np.tanh(qvg[:, d:2 * d])
+        decay, write, read = _sigmoid(qvg[:, -3:]).T
+        floor, span = self._fw_gate_params()
+        lam = (floor + span * decay)[:, None]
+        old_value = (k[:, None, :] @ matrix)[:, 0, :]
+        matrix *= lam[:, :, None]
+        matrix += (write[:, None] * k)[:, :, None] * (v - lam * old_value)[:, None, :]
+        r = (q[:, None, :] @ matrix)[:, 0, :]
+        st.r_hat[:] = (read[:, None] * r / np.sqrt(np.mean(r * r, axis=1, keepdims=True) + 1.0)).ravel()
+        st.q_last[:] = (read[:, None] * q).ravel()
+
     def _make_zero_state(self) -> LearnableSSMState:
         return LearnableSSMState(
             s=np.zeros(self.hidden_dim, dtype=np.float32),
             s2=(np.zeros(self.hidden_dim, dtype=np.float32) if self.num_layers >= 2 else None),
             s3=(np.zeros(self.hidden_dim, dtype=np.float32) if self.num_layers >= 3 else None),
-            M=(np.zeros((self.fw_dim, self.fw_dim), dtype=np.float32) if self.fw_dim > 0 else None),
+            M=(np.zeros(self._fw_matrix_shape, dtype=np.float32) if self.fw_dim > 0 else None),
             M_anchor=None,
             r_hat=(np.zeros(self.fw_dim, dtype=np.float32) if self.fw_dim > 0 else None),
             q_last=(np.zeros(self.fw_dim, dtype=np.float32) if self.fw_dim > 0 else None),
@@ -316,13 +377,9 @@ class LearnableStateSpacePolicy:
             dm = self.fw_dim
             self.W_k_ = (rng.randn(h, dm) * np.sqrt(0.5 / max(h, 1))).astype(np.float32)
             self.b_k_ = np.zeros(dm, dtype=np.float32)
-            self.W_qvg_ = (rng.randn(h, 2 * dm + 3) * np.sqrt(0.5 / max(h, 1))).astype(np.float32)
-            self.b_qvg_ = np.zeros(2 * dm + 3, dtype=np.float32)
-            # Isotropic slow retention (lam ~ 0.953), selective sparse writing (eta ~ 0.12),
-            # and closed-by-default read gate (o ~ 0.10) — preserves exact key geometry & topic flushes!
-            self.b_qvg_[2 * dm] = np.float32(3.0)
-            self.b_qvg_[2 * dm + 1] = np.float32(-2.0)
-            self.b_qvg_[2 * dm + 2] = np.float32(-2.2)
+            self.W_qvg_ = (rng.randn(h, self._fw_qvg_dim) * np.sqrt(0.5 / max(h, 1))).astype(np.float32)
+            self.b_qvg_ = np.zeros(self._fw_qvg_dim, dtype=np.float32)
+            self.b_qvg_.reshape(self.fw_heads, -1)[:, -3:] = (3.0, -2.0, -2.2)
             self.W_fw_out_ = (rng.randn(dm, h) * np.sqrt(0.15 / max(dm, 1))).astype(np.float32)
         else:
             self.W_k_ = self.b_k_ = self.W_qvg_ = self.b_qvg_ = self.W_fw_out_ = None
@@ -456,14 +513,14 @@ class LearnableStateSpacePolicy:
 
         if self.fw_dim > 0:
             dm = self.fw_dim
-            qvg_d = 2 * dm + 3
-            cache_d = 5 * dm + 6
+            qvg_d = self._fw_qvg_dim
+            cache_d = 5 * dm + 6 * self.fw_heads
             _alloc_empty("K_raw", bt * dm * 4)
             _alloc_empty("dK_raw", bt * dm * 4)
             _alloc_empty("QVG_raw", bt * qvg_d * 4)
             _alloc_empty("dQVG_raw", bt * qvg_d * 4)
-            _alloc_arr("M_cur", np.zeros((B, dm, dm), dtype=np.float32))
-            _alloc_empty("M_prev_all", bt * dm * dm * 4)
+            _alloc_arr("M_cur", np.zeros((B, *self._fw_matrix_shape), dtype=np.float32))
+            _alloc_empty("M_prev_all", bt * dm * self.fw_head_dim * 4)
             _alloc_empty("R_hat_all", bt * dm * 4)
             _alloc_empty("dR_hat_all", bt * dm * 4)
             _alloc_empty("fw_cache", bt * cache_d * 4)
@@ -529,7 +586,7 @@ class LearnableStateSpacePolicy:
             if self.num_layers >= 3:
                 g.launch_zero_buf(B * h, bufs["s3_cur"])
             if self.fw_dim > 0:
-                g.launch_zero_buf(B * self.fw_dim * self.fw_dim, bufs["M_cur"])
+                g.launch_zero_buf(B * self.fw_dim * self.fw_head_dim, bufs["M_cur"])
 
         # 1. Fused embedding gather (+ optional dual-stream chunk embedding) & Layer-1 input projection
         g.launch_embed_gather_1(bt, d, bufs["tok_in"], bufs["p_E"], bufs["X_all"])
@@ -600,13 +657,15 @@ class LearnableStateSpacePolicy:
         # 2d. Optional Fast-Weight Gated Delta-Rule Associative Scan (1 launch for all T steps!)
         if self.fw_dim > 0:
             dm = self.fw_dim
-            qvg_d = 2 * dm + 3
+            qvg_d = self._fw_qvg_dim
             g.launch_sgemm(bt, dm, h, bufs["S_prev_all"], bufs["p_W_k"], bufs["K_raw"], beta=0.0)
             g.launch_sgemm(bt, qvg_d, h, bufs["S_all"], bufs["p_W_qvg"], bufs["QVG_raw"], beta=0.0)
             g.launch_fast_weight_scan_fwd(
-                B, T, dm,
+                B, T, self.fw_head_dim,
                 bufs["K_raw"], bufs["QVG_raw"], bufs["p_b_k"], bufs["p_b_qvg"],
                 bufs["M_cur"], bufs["M_prev_all"], bufs["R_hat_all"], bufs["fw_cache"],
+                heads=self.fw_heads, slow_heads=self.fw_slow_heads,
+                slow_min=self.fw_slow_decay[0], slow_max=self.fw_slow_decay[1],
             )
             g.launch_sgemm(bt, h, dm, bufs["R_hat_all"], bufs["p_W_fw_out"], bufs["M_out_all"], beta=0.0)
 
@@ -682,13 +741,15 @@ class LearnableStateSpacePolicy:
         # 4c. Optional Fast-Weight exact BPTT (1 launch for all T steps!)
         if self.fw_dim > 0:
             dm = self.fw_dim
-            qvg_d = 2 * dm + 3
+            qvg_d = self._fw_qvg_dim
             g.launch_sgemm(dm, h, bt, bufs["R_hat_all"], bufs["dS_out_all"], bufs["g_W_fw_out"], transA=True, beta=0.0)
             g.launch_sgemm(bt, dm, h, bufs["dS_out_all"], bufs["p_W_fw_out"], bufs["dR_hat_all"], transB=True, beta=0.0)
             g.launch_fast_weight_scan_bwd(
-                B, T, dm,
+                B, T, self.fw_head_dim,
                 bufs["dR_hat_all"], bufs["M_prev_all"], bufs["fw_cache"],
                 bufs["dK_raw"], bufs["dQVG_raw"],
+                heads=self.fw_heads, slow_heads=self.fw_slow_heads,
+                slow_min=self.fw_slow_decay[0], slow_max=self.fw_slow_decay[1],
             )
             g.launch_sgemm(h, qvg_d, bt, bufs["S_all"], bufs["dQVG_raw"], bufs["g_W_qvg"], transA=True, beta=0.0)
             g.launch_col_sum(bt, qvg_d, bufs["dQVG_raw"], bufs["g_b_qvg"])
@@ -855,8 +916,8 @@ class LearnableStateSpacePolicy:
         dX_in = (dXg_flat @ W_x.T).reshape(T, B, Din)
         return dX_in, dW_x, db_x, dU_s, db_s
 
-    @staticmethod
     def _cpu_fast_weight_fwd(
+        self,
         S1_prev: np.ndarray,    # [T, B, H]
         S1_all: np.ndarray,     # [T, B, H]
         W_k: np.ndarray,
@@ -864,13 +925,17 @@ class LearnableStateSpacePolicy:
         W_qvg: np.ndarray,
         b_qvg: np.ndarray,
         W_fw_out: np.ndarray,
-        M_init: np.ndarray,     # [B, dm, dm]
+        M_init: np.ndarray,
     ):
-        T, B, h = S1_all.shape
-        dm = W_k.shape[1]
-        bt = T * B
-        K_raw = (S1_prev.reshape(bt, h) @ W_k).reshape(T, B, dm) + b_k[None, None, :]
-        QVG_raw = (S1_all.reshape(bt, h) @ W_qvg).reshape(T, B, 2 * dm + 3) + b_qvg[None, None, :]
+        T, streams, h = S1_all.shape
+        B = streams * self.fw_heads  # Independent head scans within each stream.
+        dm = self.fw_head_dim
+        bt = T * streams
+        floor, span = self._fw_gate_params()
+        floor = np.tile(floor, streams)[:, None]
+        span = np.tile(span, streams)[:, None]
+        K_raw = (S1_prev.reshape(bt, h) @ W_k + b_k).reshape(T, B, dm)
+        QVG_raw = (S1_all.reshape(bt, h) @ W_qvg + b_qvg).reshape(T, B, 2 * dm + 3)
         M_prev_all = np.zeros((T, B, dm, dm), dtype=np.float32)
         R_hat_all = np.zeros((T, B, dm), dtype=np.float32)
         R_raw_hat_all = np.zeros((T, B, dm), dtype=np.float32)
@@ -885,7 +950,7 @@ class LearnableStateSpacePolicy:
         og_all = np.zeros((T, B, 1), dtype=np.float32)
         inv_rms_all = np.zeros((T, B, 1), dtype=np.float32)
 
-        M_cur = M_init.astype(np.float32).copy()
+        M_cur = M_init.reshape(B, dm, dm).astype(np.float32, copy=True)
         eps = np.float32(1e-5)
         for t in range(T):
             kr = K_raw[t]
@@ -899,7 +964,7 @@ class LearnableStateSpacePolicy:
             k = (kr * inv_nk).astype(np.float32)
             q = (qr * inv_nq).astype(np.float32)
             v = np.tanh(vr).astype(np.float32)
-            lam = (1.0 / (1.0 + np.exp(-gl))).astype(np.float32)
+            lam = floor + span * _sigmoid(gl)
             eta = (1.0 / (1.0 + np.exp(-ge))).astype(np.float32)
             og = (1.0 / (1.0 + np.exp(-go))).astype(np.float32)
 
@@ -917,12 +982,12 @@ class LearnableStateSpacePolicy:
             inv_nk_all[t], inv_nq_all[t] = inv_nk, inv_nq
             lam_all[t], eta_all[t], og_all[t], inv_rms_all[t] = lam, eta, og, inv_rms
 
-        M_out = (R_hat_all.reshape(bt, dm) @ W_fw_out).reshape(T, B, h)
+        M_out = (R_hat_all.reshape(bt, self.fw_dim) @ W_fw_out).reshape(T, streams, h)
         cache = (M_prev_all, R_hat_all, R_raw_hat_all, K_all, Q_all, V_all, Vold_all, inv_nk_all, inv_nq_all, lam_all, eta_all, og_all, inv_rms_all)
-        return M_out, M_cur, cache
+        return M_out, M_cur.reshape(M_init.shape), cache
 
-    @staticmethod
     def _cpu_fast_weight_bwd(
+        self,
         S1_prev: np.ndarray,
         S1_all: np.ndarray,
         dS_out: np.ndarray,
@@ -932,10 +997,14 @@ class LearnableStateSpacePolicy:
         cache,
     ):
         M_prev_all, R_hat_all, R_raw_hat_all, K_all, Q_all, V_all, Vold_all, inv_nk_all, inv_nq_all, lam_all, eta_all, og_all, inv_rms_all = cache
-        T, B, h = dS_out.shape
-        dm = W_k.shape[1]
-        bt = T * B
-        dW_fw_out = R_hat_all.reshape(bt, dm).T @ dS_out.reshape(bt, h)
+        T, streams, h = dS_out.shape
+        B = streams * self.fw_heads
+        dm = self.fw_head_dim
+        bt = T * streams
+        floor, span = self._fw_gate_params()
+        floor = np.tile(floor, streams)[:, None]
+        span = np.tile(span, streams)[:, None]
+        dW_fw_out = R_hat_all.reshape(bt, self.fw_dim).T @ dS_out.reshape(bt, h)
         dR_hat_all = (dS_out.reshape(bt, h) @ W_fw_out.T).reshape(T, B, dm)
 
         dK_raw = np.zeros((T, B, dm), dtype=np.float32)
@@ -977,18 +1046,18 @@ class LearnableStateSpacePolicy:
             dK_raw[t] = (dk - k * dk_dot) * inv_nk
             dQVG_raw[t, :, :dm] = (dq - q * dq_dot) * inv_nq
             dQVG_raw[t, :, dm : 2 * dm] = dv * (1.0 - v * v)
-            dQVG_raw[t, :, 2 * dm : 2 * dm + 1] = dlam * lam * (1.0 - lam)
+            dQVG_raw[t, :, 2 * dm : 2 * dm + 1] = dlam * (lam - floor) * (1.0 - (lam - floor) / span)
             dQVG_raw[t, :, 2 * dm + 1 : 2 * dm + 2] = deta * eta * (1.0 - eta)
             dQVG_raw[t, :, 2 * dm + 2 : 2 * dm + 3] = do_tot * og * (1.0 - og)
 
-        dK_flat = dK_raw.reshape(bt, dm)
-        dQVG_flat = dQVG_raw.reshape(bt, 2 * dm + 3)
+        dK_flat = dK_raw.reshape(bt, self.fw_dim)
+        dQVG_flat = dQVG_raw.reshape(bt, self._fw_qvg_dim)
         dW_qvg = S1_all.reshape(bt, h).T @ dQVG_flat
         db_qvg = dQVG_flat.sum(axis=0)
         dW_k = S1_prev.reshape(bt, h).T @ dK_flat
         db_k = dK_flat.sum(axis=0)
-        dS1_from_fw = (dQVG_flat @ W_qvg.T).reshape(T, B, h)
-        dS1_prev_from_fw = (dK_flat @ W_k.T).reshape(T, B, h)
+        dS1_from_fw = (dQVG_flat @ W_qvg.T).reshape(T, streams, h)
+        dS1_prev_from_fw = (dK_flat @ W_k.T).reshape(T, streams, h)
         return dS1_from_fw, dS1_prev_from_fw, dW_k, db_k, dW_qvg, db_qvg, dW_fw_out
 
     def _cpu_bptt_step(
@@ -1033,7 +1102,7 @@ class LearnableStateSpacePolicy:
             s3_cur, cache3 = None, None
 
         if self.fw_dim > 0:
-            M_0 = np.zeros((B, self.fw_dim, self.fw_dim), dtype=np.float32) if M_init is None else M_init
+            M_0 = np.zeros((B, *self._fw_matrix_shape), dtype=np.float32) if M_init is None else M_init
             M_out, M_cur, cache_fw = self._cpu_fast_weight_fwd(
                 cache1[0], S1_all, self.W_k_, self.b_k_, self.W_qvg_, self.b_qvg_, self.W_fw_out_, M_0,
             )
@@ -1225,7 +1294,7 @@ class LearnableStateSpacePolicy:
                 s1_cpu = np.zeros((B, self.hidden_dim), dtype=np.float32)
                 s2_cpu = np.zeros((B, self.hidden_dim), dtype=np.float32) if self.num_layers >= 2 else None
                 s3_cpu = np.zeros((B, self.hidden_dim), dtype=np.float32) if self.num_layers >= 3 else None
-                M_cpu = np.zeros((B, self.fw_dim, self.fw_dim), dtype=np.float32) if self.fw_dim > 0 else None
+                M_cpu = np.zeros((B, *self._fw_matrix_shape), dtype=np.float32) if self.fw_dim > 0 else None
                 for k_step in range(n_steps):
                     s0 = k_step * T
                     step_i += 1
@@ -1386,38 +1455,17 @@ class LearnableStateSpacePolicy:
 
         # Optional Fast-Weight Gated Delta-Rule Associative State in-place update
         if self.fw_dim > 0 and self.W_k_ is not None and self.W_qvg_ is not None and s1_prev is not None:
-            dm = self.fw_dim
             if st.M is None:
-                st.M = np.zeros((dm, dm), dtype=np.float32)
+                st.M = np.zeros(self._fw_matrix_shape, dtype=np.float32)
+            if st.r_hat is None or st.q_last is None:
+                st.r_hat = np.zeros(self.fw_dim, dtype=np.float32)
+                st.q_last = np.zeros(self.fw_dim, dtype=np.float32)
             kr = s1_prev @ self.W_k_ + self.b_k_
             qvg = st.s @ self.W_qvg_ + self.b_qvg_
-            qr = qvg[:dm]
-            vr = qvg[dm : 2 * dm]
-            k_vec = (kr / np.float32(math.sqrt(float(np.dot(kr, kr)) + 1e-5))).astype(np.float32, copy=False)
-            q_vec = (qr / np.float32(math.sqrt(float(np.dot(qr, qr)) + 1e-5))).astype(np.float32, copy=False)
-            v_vec = np.tanh(vr).astype(np.float32, copy=False)
-            if qvg.shape[0] == 3 * dm + 2:
-                # Multi-timescale per-row decay bank (supports fast & slow rows + topic flushes)
-                lam_vec = _sigmoid(qvg[2 * dm : 3 * dm])
-                eta = np.float32(_sigmoid_scalar(float(qvg[3 * dm])))
-                og = np.float32(_sigmoid_scalar(float(qvg[3 * dm + 1])))
-                v_old = (lam_vec * k_vec) @ st.M
-                delta = v_vec - v_old
-                st.M *= lam_vec[:, None]
-                st.M += np.outer(eta * k_vec, delta)
+            if self.fw_heads == 1 and not self.fw_slow_heads:
+                self._step_fast_weight_legacy(st, kr, qvg)
             else:
-                # Backward compatibility with scalar-lambda checkpoints
-                lam = np.float32(_sigmoid_scalar(float(qvg[2 * dm])))
-                eta = np.float32(_sigmoid_scalar(float(qvg[2 * dm + 1])))
-                og = np.float32(_sigmoid_scalar(float(qvg[2 * dm + 2]))) if qvg.shape[0] >= 2 * dm + 3 else np.float32(1.0)
-                v_old = k_vec @ st.M
-                delta = v_vec - lam * v_old
-                st.M *= lam
-                st.M += np.outer(eta * k_vec, delta)
-            r_vec = q_vec @ st.M
-            inv_rms = np.float32(1.0 / math.sqrt(float(np.mean(r_vec * r_vec)) + 1.0))
-            st.r_hat = (og * r_vec * inv_rms).astype(np.float32, copy=False)
-            st.q_last = (og * q_vec).astype(np.float32, copy=False)
+                self._step_fast_weight_heads(st, kr, qvg)
 
         if not is_self:
             if st.z_ema_top is None:
@@ -1427,6 +1475,36 @@ class LearnableStateSpacePolicy:
 
         st.steps += 1
         return st
+
+    def _step_fast_weight_legacy(self, st: LearnableSSMState, kr: np.ndarray, qvg: np.ndarray) -> None:
+        dm = self.fw_dim
+        qr = qvg[:dm]
+        vr = qvg[dm : 2 * dm]
+        k_vec = (kr / np.float32(math.sqrt(float(np.dot(kr, kr)) + 1e-5))).astype(np.float32, copy=False)
+        q_vec = (qr / np.float32(math.sqrt(float(np.dot(qr, qr)) + 1e-5))).astype(np.float32, copy=False)
+        v_vec = np.tanh(vr).astype(np.float32, copy=False)
+        if qvg.shape[0] == 3 * dm + 2:
+            # Compatibility with earlier per-row decay checkpoints.
+            lam_vec = _sigmoid(qvg[2 * dm : 3 * dm])
+            eta = np.float32(_sigmoid_scalar(float(qvg[3 * dm])))
+            og = np.float32(_sigmoid_scalar(float(qvg[3 * dm + 1])))
+            v_old = (lam_vec * k_vec) @ st.M
+            delta = v_vec - v_old
+            st.M *= lam_vec[:, None]
+            st.M += np.outer(eta * k_vec, delta)
+        else:
+            # Backward compatibility with scalar-lambda checkpoints
+            lam = np.float32(_sigmoid_scalar(float(qvg[2 * dm])))
+            eta = np.float32(_sigmoid_scalar(float(qvg[2 * dm + 1])))
+            og = np.float32(_sigmoid_scalar(float(qvg[2 * dm + 2]))) if qvg.shape[0] >= 2 * dm + 3 else np.float32(1.0)
+            v_old = k_vec @ st.M
+            delta = v_vec - lam * v_old
+            st.M *= lam
+            st.M += np.outer(eta * k_vec, delta)
+        r_vec = q_vec @ st.M
+        inv_rms = np.float32(1.0 / math.sqrt(float(np.mean(r_vec * r_vec)) + 1.0))
+        st.r_hat[:] = og * r_vec * inv_rms
+        st.q_last[:] = og * q_vec
 
     def observe(self, symbol: int, *, chunk_id: int = 0, source: str = "external") -> LearnableSSMState:
         return self._step_state_inplace(self.state, symbol, chunk_id=chunk_id, is_self=(source == "self"))
@@ -1472,11 +1550,12 @@ class LearnableStateSpacePolicy:
                 and st.q_last is not None
             ):
                 wb = np.float32(self.fw_anchor_blend)
-                r_cur = st.q_last @ st.M
-                r_anc = st.q_last @ st.M_anchor
+                heads, d = self.fw_heads, self.fw_head_dim
+                q = st.q_last.reshape(heads, 1, d)
+                r_cur = q @ st.M.reshape(heads, d, d)
+                r_anc = q @ st.M_anchor.reshape(heads, d, d)
                 r_mix = (np.float32(1.0) - wb) * r_cur + wb * r_anc
-                inv_rms = np.float32(1.0 / math.sqrt(float(np.mean(r_mix * r_mix)) + 1.0))
-                r_use = (r_mix * inv_rms).astype(np.float32, copy=False)
+                r_use = (r_mix / np.sqrt(np.mean(r_mix * r_mix, axis=-1, keepdims=True) + 1.0)).ravel()
             out = (out + r_use @ self.W_fw_out_).astype(np.float32, copy=False)
         return out
 

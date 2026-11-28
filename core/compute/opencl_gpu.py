@@ -814,12 +814,28 @@ __kernel void embed_add_1_kernel(
     }
 }
 
-// Fast-Weight Isotropic Gated Delta-Rule Associative Scan Forward (1 workgroup of 64 threads per stream b, D <= 64).
+// One workgroup per (stream, head); a scalar decay preserves the geometry within each head.
+inline float fw_reduce_sum(__local float* scratch, int tid, float value) {
+    scratch[tid] = value;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = get_local_size(0) / 2; stride > 0; stride /= 2) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float sum = scratch[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return sum;
+}
+
 // Isotropic scalar decay lam_t preserves exact key-query geometry across arbitrary delays and allows topic flushes!
 __kernel void fast_weight_scan_fwd_kernel(
     const int B,
     const int T,
     const int D,
+    const int heads,
+    const int slow_heads,
+    const float slow_min,
+    const float slow_max,
     __global const float* K_raw,
     __global const float* QVG_raw,
     __global const float* b_k,
@@ -827,15 +843,19 @@ __kernel void fast_weight_scan_fwd_kernel(
     __global float* M_cur,
     __global float* M_prev_all,
     __global float* R_hat_all,
-    __global float* fw_cache
+    __global float* fw_cache,
+    __local float* sm_M
 ) {
     int b = get_group_id(0);
-    if (b >= B) return;
+    int head = b % heads;
+    int streams = B * heads;
+    int slow = head >= heads - slow_heads;
+    float floor = slow ? slow_min : 0.0f;
+    float span = slow ? slow_max - slow_min : 1.0f;
     int tid = get_local_id(0);
     int QVG_D = 2 * D + 3;
     int CACHE_D = 5 * D + 6;
 
-    __local float sm_M[64 * 65];
     __local float sm_k[64];
     __local float sm_q[64];
     __local float sm_v[64];
@@ -845,55 +865,29 @@ __kernel void fast_weight_scan_fwd_kernel(
     if (tid < D) {
         int mb = b * D * D;
         for (int i = 0; i < D; ++i) {
-            sm_M[i * 65 + tid] = M_cur[mb + i * D + tid];
+            sm_M[i * (D + 1) + tid] = M_cur[mb + i * D + tid];
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     for (int t = 0; t < T; ++t) {
-        int tb = t * B + b;
+        int tb = t * streams + b;
         int qvg_base = tb * QVG_D;
 
-        float kr = (tid < D) ? (K_raw[tb * D + tid] + b_k[tid]) : 0.0f;
-        float qr = (tid < D) ? (QVG_raw[qvg_base + tid] + b_qvg[tid]) : 0.0f;
-        float vr = (tid < D) ? (QVG_raw[qvg_base + D + tid] + b_qvg[D + tid]) : 0.0f;
+        int k_bias = head * D;
+        int qvg_bias = head * QVG_D;
+        float kr = (tid < D) ? (K_raw[tb * D + tid] + b_k[k_bias + tid]) : 0.0f;
+        float qr = (tid < D) ? (QVG_raw[qvg_base + tid] + b_qvg[qvg_bias + tid]) : 0.0f;
+        float vr = (tid < D) ? (QVG_raw[qvg_base + D + tid] + b_qvg[qvg_bias + D + tid]) : 0.0f;
 
-        sm_red[tid] = kr * kr;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_nk = 1.0f / sqrt(sm_red[0] + 1e-5f);
+        float inv_nk = 1.0f / sqrt(fw_reduce_sum(sm_red, tid, kr * kr) + 1e-5f);
 
-        sm_red[tid] = qr * qr;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_nq = 1.0f / sqrt(sm_red[0] + 1e-5f);
+        float inv_nq = 1.0f / sqrt(fw_reduce_sum(sm_red, tid, qr * qr) + 1e-5f);
 
-        float gl = clamp(QVG_raw[qvg_base + 2 * D] + b_qvg[2 * D], -16.0f, 16.0f);
-        float ge = clamp(QVG_raw[qvg_base + 2 * D + 1] + b_qvg[2 * D + 1], -16.0f, 16.0f);
-        float go = clamp(QVG_raw[qvg_base + 2 * D + 2] + b_qvg[2 * D + 2], -16.0f, 16.0f);
-        float lam = 1.0f / (1.0f + exp(-gl));
+        float gl = clamp(QVG_raw[qvg_base + 2 * D] + b_qvg[qvg_bias + 2 * D], -16.0f, 16.0f);
+        float ge = clamp(QVG_raw[qvg_base + 2 * D + 1] + b_qvg[qvg_bias + 2 * D + 1], -16.0f, 16.0f);
+        float go = clamp(QVG_raw[qvg_base + 2 * D + 2] + b_qvg[qvg_bias + 2 * D + 2], -16.0f, 16.0f);
+        float lam = floor + span / (1.0f + exp(-gl));
         float eta = 1.0f / (1.0f + exp(-ge));
         float og = 1.0f / (1.0f + exp(-go));
 
@@ -909,33 +903,19 @@ __kernel void fast_weight_scan_fwd_kernel(
         if (tid < D) {
             int m_base = tb * D * D;
             for (int i = 0; i < D; ++i) {
-                float mij = sm_M[i * 65 + tid];
+                float mij = sm_M[i * (D + 1) + tid];
                 M_prev_all[m_base + i * D + tid] = mij;
                 v_old += sm_k[i] * mij;
             }
             float delta = sm_v[tid] - lam * v_old;
             for (int i = 0; i < D; ++i) {
-                float mij_new = lam * sm_M[i * 65 + tid] + eta * sm_k[i] * delta;
-                sm_M[i * 65 + tid] = mij_new;
+                float mij_new = lam * sm_M[i * (D + 1) + tid] + eta * sm_k[i] * delta;
+                sm_M[i * (D + 1) + tid] = mij_new;
                 r_j += sm_q[i] * mij_new;
             }
             sm_r[tid] = r_j;
         }
-        sm_red[tid] = (tid < D) ? (r_j * r_j) : 0.0f;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_rms = 1.0f / sqrt(sm_red[0] / (float)D + 1.0f);
+        float inv_rms = 1.0f / sqrt(fw_reduce_sum(sm_red, tid, (tid < D) ? (r_j * r_j) : 0.0f) / (float)D + 1.0f);
 
         if (tid < D) {
             float r_hat = sm_r[tid] * inv_rms;
@@ -961,29 +941,37 @@ __kernel void fast_weight_scan_fwd_kernel(
     if (tid < D) {
         int mb = b * D * D;
         for (int i = 0; i < D; ++i) {
-            M_cur[mb + i * D + tid] = sm_M[i * 65 + tid];
+            M_cur[mb + i * D + tid] = sm_M[i * (D + 1) + tid];
         }
     }
 }
 
-// Fast-Weight Isotropic Gated Delta-Rule Associative Scan Backward (1 workgroup of 64 threads/stream, ~19.7 KB LDS).
+// Backward scan follows the same stream/head layout as the forward scan.
 __kernel void fast_weight_scan_bwd_kernel(
     const int B,
     const int T,
     const int D,
+    const int heads,
+    const int slow_heads,
+    const float slow_min,
+    const float slow_max,
     __global const float* dR_hat_all,
     __global const float* M_prev_all,
     __global const float* fw_cache,
     __global float* dK_raw,
-    __global float* dQVG_raw
+    __global float* dQVG_raw,
+    __local float* sm_dM
 ) {
     int b = get_group_id(0);
-    if (b >= B) return;
+    int head = b % heads;
+    int streams = B * heads;
+    int slow = head >= heads - slow_heads;
+    float floor = slow ? slow_min : 0.0f;
+    float span = slow ? slow_max - slow_min : 1.0f;
     int tid = get_local_id(0);
     int QVG_D = 2 * D + 3;
     int CACHE_D = 5 * D + 6;
 
-    __local float sm_dM[64 * 65];
     __local float sm_k[64];
     __local float sm_q[64];
     __local float sm_v[64];
@@ -999,13 +987,13 @@ __kernel void fast_weight_scan_bwd_kernel(
 
     if (tid < D) {
         for (int i = 0; i < D; ++i) {
-            sm_dM[i * 65 + tid] = 0.0f;
+            sm_dM[i * (D + 1) + tid] = 0.0f;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     for (int t = T - 1; t >= 0; --t) {
-        int tb = t * B + b;
+        int tb = t * streams + b;
         int cb = tb * CACHE_D;
         int m_base = tb * D * D;
 
@@ -1025,21 +1013,7 @@ __kernel void fast_weight_scan_bwd_kernel(
         float inv_rms = fw_cache[cb + 5 * D + 4];
         float og = fw_cache[cb + 5 * D + 5];
 
-        sm_red[tid] = (tid < D) ? (drh_j * sm_rhat[tid]) : 0.0f;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float do_tot = sm_red[0];
+        float do_tot = fw_reduce_sum(sm_red, tid, (tid < D) ? (drh_j * sm_rhat[tid]) : 0.0f);
         float r_dot = (do_tot * og) / (float)D;
 
         if (tid < D) {
@@ -1067,8 +1041,8 @@ __kernel void fast_weight_scan_bwd_kernel(
             float u_j = 0.0f;
             float dlam2_j = 0.0f;
             for (int i = 0; i < D; ++i) {
-                float dm_ij = sm_dM[i * 65 + tid] + sm_q[i] * dr_j;
-                sm_dM[i * 65 + tid] = dm_ij;
+                float dm_ij = sm_dM[i * (D + 1) + tid] + sm_q[i] * dr_j;
+                sm_dM[i * (D + 1) + tid] = dm_ij;
                 u_j += sm_k[i] * dm_ij;
                 dlam2_j += M_prev_all[m_base + i * D + tid] * dm_ij;
             }
@@ -1083,7 +1057,7 @@ __kernel void fast_weight_scan_bwd_kernel(
         if (tid < D) {
             float dk_i = 0.0f;
             int row_off = m_base + tid * D;
-            int dm_row = tid * 65;
+            int dm_row = tid * (D + 1);
             for (int j = 0; j < D; ++j) {
                 dk_i += eta * sm_dM[dm_row + j] * sm_delta[j] + M_prev_all[row_off + j] * sm_dvold[j];
             }
@@ -1091,74 +1065,18 @@ __kernel void fast_weight_scan_bwd_kernel(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        sm_red[tid] = deta_part;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float deta_tot = sm_red[0];
+        float deta_tot = fw_reduce_sum(sm_red, tid, deta_part);
 
-        sm_red[tid] = dlam_part;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float dlam_tot = sm_red[0];
+        float dlam_tot = fw_reduce_sum(sm_red, tid, dlam_part);
 
-        sm_red[tid] = (tid < D) ? (sm_dq[tid] * sm_q[tid]) : 0.0f;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float dq_dot = sm_red[0];
+        float dq_dot = fw_reduce_sum(sm_red, tid, (tid < D) ? (sm_dq[tid] * sm_q[tid]) : 0.0f);
 
-        sm_red[tid] = (tid < D) ? (sm_dk[tid] * sm_k[tid]) : 0.0f;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 32) sm_red[tid] += sm_red[tid + 32];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 16) sm_red[tid] += sm_red[tid + 16];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 8) sm_red[tid] += sm_red[tid + 8];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 4) sm_red[tid] += sm_red[tid + 4];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 2) sm_red[tid] += sm_red[tid + 2];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < 1) sm_red[tid] += sm_red[tid + 1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float dk_dot = sm_red[0];
+        float dk_dot = fw_reduce_sum(sm_red, tid, (tid < D) ? (sm_dk[tid] * sm_k[tid]) : 0.0f);
 
         if (tid < D) {
             float dvold_j = sm_dvold[tid];
             for (int i = 0; i < D; ++i) {
-                sm_dM[i * 65 + tid] = lam * sm_dM[i * 65 + tid] + sm_k[i] * dvold_j;
+                sm_dM[i * (D + 1) + tid] = lam * sm_dM[i * (D + 1) + tid] + sm_k[i] * dvold_j;
             }
             dK_raw[tb * D + tid] = (sm_dk[tid] - sm_k[tid] * dk_dot) * inv_nk;
             int qvg_base = tb * QVG_D;
@@ -1166,7 +1084,7 @@ __kernel void fast_weight_scan_bwd_kernel(
             float vj = sm_v[tid];
             dQVG_raw[qvg_base + D + tid] = sm_dv[tid] * (1.0f - vj * vj);
             if (tid == 0) {
-                dQVG_raw[qvg_base + 2 * D] = dlam_tot * lam * (1.0f - lam);
+                dQVG_raw[qvg_base + 2 * D] = dlam_tot * (lam - floor) * (1.0f - (lam - floor) / span);
                 dQVG_raw[qvg_base + 2 * D + 1] = deta_tot * eta * (1.0f - eta);
                 dQVG_raw[qvg_base + 2 * D + 2] = do_tot * og * (1.0f - og);
             }
@@ -1580,7 +1498,7 @@ class OpenCLAccelerator:
     def _set_args(self, kernel: ctypes.c_void_p, args: list) -> None:
         ocl = self._ocl
         for idx, (val, sz) in enumerate(args):
-            rc = ocl.clSetKernelArg(kernel, idx, sz, ctypes.byref(val))
+            rc = ocl.clSetKernelArg(kernel, idx, sz, None if val is None else ctypes.byref(val))
             if rc != 0:
                 raise RuntimeError(f"clSetKernelArg({idx}) failed: {rc}")
 
@@ -2215,12 +2133,21 @@ class OpenCLAccelerator:
         b_M_prev_all: ctypes.c_void_p,
         b_R_hat_all: ctypes.c_void_p,
         b_fw_cache: ctypes.c_void_p,
+        *,
+        heads: int = 1,
+        slow_heads: int = 0,
+        slow_min: float = 0.90,
+        slow_max: float = 0.995,
     ) -> None:
         vp = ctypes.sizeof(ctypes.c_void_p)
         self._set_args(self._k_fw_fwd, [
             (ctypes.c_int32(B), 4),
             (ctypes.c_int32(T), 4),
             (ctypes.c_int32(D), 4),
+            (ctypes.c_int32(heads), 4),
+            (ctypes.c_int32(slow_heads), 4),
+            (ctypes.c_float(slow_min), 4),
+            (ctypes.c_float(slow_max), 4),
             (ctypes.c_void_p(b_K_raw), vp),
             (ctypes.c_void_p(b_QVG_raw), vp),
             (ctypes.c_void_p(b_bk), vp),
@@ -2229,9 +2156,11 @@ class OpenCLAccelerator:
             (ctypes.c_void_p(b_M_prev_all), vp),
             (ctypes.c_void_p(b_R_hat_all), vp),
             (ctypes.c_void_p(b_fw_cache), vp),
+            (None, D * (D + 1) * 4),  # Padded head matrix in local memory.
         ])
-        gs = ctypes.c_size_t(int(B) * 64)
-        ls = ctypes.c_size_t(64)
+        workgroup = 1 << (D - 1).bit_length()
+        gs = ctypes.c_size_t(int(B) * heads * workgroup)
+        ls = ctypes.c_size_t(workgroup)
         rc = self._ocl.clEnqueueNDRangeKernel(self._queue, self._k_fw_fwd, 1, None, ctypes.byref(gs), ctypes.byref(ls), 0, None, None)
         if rc != 0:
             raise RuntimeError(f"clEnqueueNDRangeKernel(fast_weight_scan_fwd) failed: {rc}")
@@ -2246,20 +2175,31 @@ class OpenCLAccelerator:
         b_fw_cache: ctypes.c_void_p,
         b_dK_raw: ctypes.c_void_p,
         b_dQVG_raw: ctypes.c_void_p,
+        *,
+        heads: int = 1,
+        slow_heads: int = 0,
+        slow_min: float = 0.90,
+        slow_max: float = 0.995,
     ) -> None:
         vp = ctypes.sizeof(ctypes.c_void_p)
         self._set_args(self._k_fw_bwd, [
             (ctypes.c_int32(B), 4),
             (ctypes.c_int32(T), 4),
             (ctypes.c_int32(D), 4),
+            (ctypes.c_int32(heads), 4),
+            (ctypes.c_int32(slow_heads), 4),
+            (ctypes.c_float(slow_min), 4),
+            (ctypes.c_float(slow_max), 4),
             (ctypes.c_void_p(b_dR_hat_all), vp),
             (ctypes.c_void_p(b_M_prev_all), vp),
             (ctypes.c_void_p(b_fw_cache), vp),
             (ctypes.c_void_p(b_dK_raw), vp),
             (ctypes.c_void_p(b_dQVG_raw), vp),
+            (None, D * (D + 1) * 4),  # Padded head matrix in local memory.
         ])
-        gs = ctypes.c_size_t(int(B) * 64)
-        ls = ctypes.c_size_t(64)
+        workgroup = 1 << (D - 1).bit_length()
+        gs = ctypes.c_size_t(int(B) * heads * workgroup)
+        ls = ctypes.c_size_t(workgroup)
         rc = self._ocl.clEnqueueNDRangeKernel(self._queue, self._k_fw_bwd, 1, None, ctypes.byref(gs), ctypes.byref(ls), 0, None, None)
         if rc != 0:
             raise RuntimeError(f"clEnqueueNDRangeKernel(fast_weight_scan_bwd) failed: {rc}")
