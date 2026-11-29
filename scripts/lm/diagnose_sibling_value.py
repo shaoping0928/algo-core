@@ -4,6 +4,7 @@ Training and retention stay inside the first 16M characters. The two development
 windows are reported after the field is frozen and are not used to choose a variant.
 """
 
+import argparse
 import gzip
 import json
 import pickle
@@ -62,10 +63,10 @@ def _block_windows(blocks, embeddings, tables):
     cumulative = np.pad(np.cumsum(feedback, axis=1), ((0, 0), (1, 0)))
     start = np.maximum(ends - 31, 0)
     reward = (cumulative[:, ends] - cumulative[:, start]) / np.maximum(ends - start, 1)
-    return descriptors, reward
+    return ends, descriptors, reward, cumulative
 
 
-def collect(ids, embeddings, encoder, tables, horizon, rng, outcome="mean"):
+def collect(ids, embeddings, encoder, tables, horizon, rng, outcome="mean", *, window="overlap"):
     """Reservoir of arrivals. Outcome is the later reward, as a mean or a bottleneck."""
     ids = ids[:len(ids) // WIDTH * WIDTH]
     blocks = ids.reshape(-1, WIDTH)
@@ -75,25 +76,32 @@ def collect(ids, embeddings, encoder, tables, horizon, rng, outcome="mean"):
     leaf_count = np.zeros(encoder.centers.shape[0], dtype=np.int64)
     hops = horizon
     for start in range(0, len(blocks), 512):
-        descriptors, reward = _block_windows(blocks[start:start + 512], embeddings, tables)
+        ends, descriptors, reward, cumulative = _block_windows(blocks[start:start + 512], embeddings, tables)
         leaves = encoder.encode(descriptors)
+        last = max(leaves.shape[1] - 2 * hops, 0)
+        later = None
+        if window == "post_endpoint":
+            if outcome != "mean":
+                raise ValueError("the post-endpoint audit measures mean log probability")
+            arrivals = ends[hops:hops + last]
+            stops = ends[2 * hops:2 * hops + last]
+            later = (cumulative[:, stops] - cumulative[:, arrivals]) / (stops - arrivals)
         for block in range(leaves.shape[0]):
             leaf = leaves[block]
             feat = descriptors[block]
-            score = reward[block]
             for index, state in enumerate(leaf):
                 leaf_sum[state] += feat[index]
                 leaf_count[state] += 1
-            last = len(leaf) - 2 * hops
-            for index in range(max(last, 0)):
-                future = score[index + hops:index + 2 * hops]
-                if len(future) < hops:
-                    continue
+            for index in range(last):
                 key = (int(leaf[index]), int(leaf[index + hops]))
                 slot = bins.get(key)
                 if slot is None:
                     slot = bins[key] = _Bin(dim, LIMIT, rng)
-                value = float(future.min() if outcome == "min" else future.mean())
+                if later is None:
+                    future = reward[block, index + hops:index + 2 * hops]
+                    value = future.min() if outcome == "min" else future.mean()
+                else:
+                    value = later[block, index]
                 slot.add(feat[index + hops], value)
     centroid = leaf_sum / np.maximum(leaf_count[:, None], 1)
     return bins, centroid, leaf_count
@@ -188,7 +196,40 @@ def audit(field, reference, outcomes):
             "positive_changes": int(sum(delta > 0 for delta in deltas))}
 
 
+def fit_window(raw, embeddings, encoder, tables, window, *, min_count=32):
+    groups = []
+    for first, last in (TRAIN, HELD, DECIDE):
+        bins, centroid, _ = collect(raw[first:last], embeddings, encoder, tables, 4,
+                                    np.random.default_rng(first), window=window)
+        groups.append(records(bins, centroid, min_count, False))
+    train, held, decide = groups
+    field = SiblingValueField(min_count=min_count).fit(
+        [row for rows in train.values() for row in rows],
+        [row for rows in held.values() for row in rows],
+        decisions_from(train, index_children(decide), min_count),
+    )
+    return field, train, held, decide
+
+
+def compare_windows(raw, embeddings, encoder, tables, dev_ids):
+    result = {}
+    for window in ("overlap", "post_endpoint"):
+        field, train, held, decide = fit_window(raw, embeddings, encoder, tables, window)
+        development = {}
+        for offset, ids in dev_ids.items():
+            bins, centroid, _ = collect(ids, embeddings, encoder, tables, 4, np.random.default_rng(offset),
+                                        window=window)
+            development[str(offset)] = audit(field, train, index_children(records(bins, centroid, 32, False)))
+        result[window] = {"retained_sources": len(field._parents), "precheck": precheck(train, held, 32),
+                          "retention": audit(field, train, index_children(decide)), "development": development}
+        print("WINDOW", window, json.dumps(result[window]), flush=True)
+    return result
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-post-endpoint", action="store_true")
+    args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     print("LOAD", flush=True)
     bundle = StructuralSubstrateBundle.load(str(CHECKPOINT))
@@ -204,6 +245,12 @@ def main():
     report = {"horizons": {}}
     dev_ids = {offset: encode(bundle, read_slice(CORPUS, offset, EVAL_CHARS)) for offset in DEVELOPMENT}
     dev_ids = {key: value[:len(value) // WIDTH * WIDTH] for key, value in dev_ids.items()}
+    if args.compare_post_endpoint:
+        comparison = compare_windows(raw, embeddings, encoder, tables, dev_ids)
+        path = OUT / "post_endpoint_report.json"
+        path.write_text(json.dumps(comparison, indent=2), encoding="utf-8")
+        print("WROTE", path, flush=True)
+        return
     for horizon in HORIZONS:
         print("COLLECT", horizon, flush=True)
         train_bins, centroid, _ = collect(raw[TRAIN[0]:TRAIN[1]], embeddings, encoder, tables, horizon, rng)
