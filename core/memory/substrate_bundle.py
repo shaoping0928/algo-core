@@ -356,6 +356,11 @@ class StructuralSubstrateBundle:
         stage_tree: Optional[HierarchicalStageTree] = None,
         lookahead_depth: int = 1,
         lookahead_beam: int = 6,
+        stage_guidance: Optional[object] = None,
+        continuation_value: Optional[object] = None,
+        continuation_prune_weight: float = 0.0,
+        continuation_final_weight: float = 0.0,
+        stage_transition_shadow: Optional[object] = None,
     ) -> ContextDrivenDecisionController:
         """Instantiate a unified ``ContextDrivenDecisionController`` wired to all reserves."""
         return ContextDrivenDecisionController(
@@ -364,6 +369,11 @@ class StructuralSubstrateBundle:
             self.temp_memory,
             stage_tree=stage_tree,
             drill_policy=self.drill_policy,
+            stage_guidance=stage_guidance,
+            continuation_value=continuation_value,
+            continuation_prune_weight=continuation_prune_weight,
+            continuation_final_weight=continuation_final_weight,
+            stage_transition_shadow=stage_transition_shadow,
             active_inject_weight=0.35,
             bridge_weight=0.20,
             content_class_gate=True,

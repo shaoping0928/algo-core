@@ -338,6 +338,43 @@ class ContextualIntegratorTests(unittest.TestCase):
             best_sym = max(pred_map.items(), key=lambda kv: kv[1])[0]
             self.assertEqual(best_sym, expected_tgt, msg=f"Failed 16-step memory for cue={cue}: {pred_map}")
 
+    def test_future_observation_targets_and_training_parity(self):
+        B, T, V = 8, 8, 24
+        rng = np.random.default_rng(15)
+        stream = rng.integers(1, V, size=(B, T + 4), dtype=np.int32)
+        features = rng.normal(size=(V, 5)).astype(np.float32)
+        baseline = LearnableStateSpacePolicy(V, embed_dim=8, hidden_dim=32, num_layers=2, use_gpu=False)
+        probe = LearnableStateSpacePolicy(V, embed_dim=8, hidden_dim=32, num_layers=2, use_gpu=False)
+        coupled = LearnableStateSpacePolicy(V, embed_dim=8, hidden_dim=32, num_layers=2, use_gpu=False)
+        gpu = LearnableStateSpacePolicy(V, embed_dim=8, hidden_dim=32, num_layers=2, use_gpu=True)
+        for model in (baseline, probe, coupled, gpu):
+            model.init_params()
+        for model in (probe, coupled, gpu):
+            model.configure_future_observation_loss(features, positions_per_window=3, update_state=model is not probe)
+        first, targets = coupled._future_targets(stream, 0, T, 2)
+        self.assertEqual(first, 2 * B)
+        expected = np.concatenate((features[stream[:, 4:7].T], features[stream[:, 6:9].T]), axis=-1)
+        np.testing.assert_array_equal(targets, expected.reshape(-1, 10))
+        self.assertIsNone(coupled._future_targets(stream, T, T, 0))
+        tokens, next_tokens = stream[:, :T].T.copy(), stream[:, 1:T + 1].T.copy()
+        gpu_available = gpu._ensure_gpu_trainer(B, T)
+        try:
+            for _ in range(4):
+                baseline._cpu_bptt_step(tokens, next_tokens)
+                probe._cpu_bptt_step(tokens, next_tokens, future=(first, targets))
+                coupled._cpu_bptt_step(tokens, next_tokens, future=(first, targets))
+                if gpu_available:
+                    gpu._gpu_bptt_step(tokens, next_tokens, reset_hidden=True, future=(first, targets))
+            for name in baseline._param_names:
+                np.testing.assert_array_equal(getattr(baseline, f"{name}_"), getattr(probe, f"{name}_"))
+            self.assertFalse(np.array_equal(coupled.W_x_, probe.W_x_))
+            if gpu_available:
+                gpu._sync_weights_from_gpu()
+                for name in coupled._param_names:
+                    np.testing.assert_allclose(getattr(coupled, f"{name}_"), getattr(gpu, f"{name}_"), atol=5e-4)
+        finally:
+            gpu.close_gpu()
+
     def test_fast_weight_gpu_cpu_parity_and_oneshot_associative_recall(self):
         rng = np.random.RandomState(29)
         V, D, H, B, T = 40, 16, 32, 16, 10

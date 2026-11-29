@@ -374,23 +374,13 @@ class TemporaryContextMemory:
         source: str = "external",
         self_spread_weight: float = 0.25,
     ) -> None:
-        """Ingest one observed symbol into temporary working memory.
+        """Advance episode state using a confirmed symbol.
 
-        Args:
-            symbol: Observed discrete symbol ID.
-            source: ``"external"`` for real input/ground-truth observations
-                (updates episodic cache + full spreading activation), or
-                ``"self"`` for self-generated rollouts/continuations (auto-pins
-                the external root summary on transition, skips episodic-cache
-                self-echo reinforcement, and spreads damped activation).
-            self_spread_weight: Damping multiplier for spreading activation
-                when ``source == "self"``.
+        Source is kept as metadata. Both external input and committed model
+        output advance the same state. Learning from outcomes is explicit.
+        The legacy self_spread_weight argument is accepted for compatibility.
         """
-        is_self = (source == "self")
-        if is_self and self._last_source != "self" and float(self._root_field.max()) <= 1e-6:
-            # Automatically preserve the external prompt's working-memory summary
-            self.pin_root_context()
-        self._last_source = "self" if is_self else "external"
+        self._last_source = source
 
         sym = int(symbol)
         if sym <= 0 or sym >= self.vocab_size:
@@ -411,55 +401,37 @@ class TemporaryContextMemory:
                     del self._anchors[k]
         self._field_dirty = True
 
-        # 2. Decay episodic cache on EVERY step (including self-rollout so external
-        #    prompt n-grams naturally fade instead of locking in verbatim loops),
-        #    while writing new episodic entries ONLY from verified external observations.
-        prev1 = self._recent[-1] if len(self._recent) >= 1 else 0
-        if is_self:
-            # Gently decay the entire external prompt episodic cache on each open-loop
-            # self-generation step (half-life ~8 steps) so verbatim prompt n-grams
-            # naturally yield to structural progression without artificial bans.
-            ep_decay = 0.92
-            for store in (self._ep_bigram, self._ep_trigram):
-                for ek in list(store.keys()):
-                    inner = store[ek]
-                    for s_k in list(inner.keys()):
-                        inner[s_k] *= ep_decay
-                        if inner[s_k] < 0.02:
-                            del inner[s_k]
-                    if not inner:
-                        del store[ek]
-        else:
-            if prev1 > 0:
-                bmap = self._ep_bigram[prev1]
-                for k in list(bmap.keys()):
-                    bmap[k] *= cd
-                bmap[sym] = bmap.get(sym, 0.0) + 1.0
-            if len(self._recent) >= 2 and prev1 > 0 and self._recent[-2] > 0:
-                key2 = (self._recent[-2], prev1)
-                tmap = self._ep_trigram[key2]
-                for k in list(tmap.keys()):
-                    tmap[k] *= cd
-                tmap[sym] = tmap.get(sym, 0.0) + 1.0
-            self._ep_unigram[sym] = self._ep_unigram.get(sym, 0.0) * cd + 1.0
+        # Record the committed prefix in the episode cache.
+        prev1 = self._recent[-1] if self._recent else 0
+        if prev1 > 0:
+            bmap = self._ep_bigram[prev1]
+            for k in list(bmap.keys()):
+                bmap[k] *= cd
+            bmap[sym] = bmap.get(sym, 0.0) + 1.0
+        if len(self._recent) >= 2 and prev1 > 0 and self._recent[-2] > 0:
+            key2 = (self._recent[-2], prev1)
+            tmap = self._ep_trigram[key2]
+            for k in list(tmap.keys()):
+                tmap[k] *= cd
+            tmap[sym] = tmap.get(sym, 0.0) + 1.0
+        self._ep_unigram[sym] = self._ep_unigram.get(sym, 0.0) * cd + 1.0
 
         # 3. Register salient content anchor (prefer discovered high-PMI 2-symbol compound!)
         is_c = getattr(self, "_is_content", None)
         sal = float(self.salience_[sym]) if self.salience_ is not None else 1.0
-        spread_mul = float(np.clip(self_spread_weight, 0.0, 1.0)) if is_self else 1.0
         is_content_sym = (is_c is None or bool(is_c[sym]))
         cf = getattr(self, "circuit_field", None)
-        if is_content_sym and spread_mul > 0.0:
-            self._direct_field[sym] += 0.55 * spread_mul * sal
+        if is_content_sym:
+            self._direct_field[sym] += 0.55 * sal
             pair_k = (prev1, sym) if prev1 > 0 else None
             if pair_k is not None and pair_k in self.assoc_graph_compound_:
                 # Replace/upgrade isolated prev1 cue with its tight compound chunk (prev1, sym)
                 prev_sal = float(self.salience_[prev1]) if self.salience_ is not None else 1.0
                 comp_sal = 0.5 * (prev_sal + sal) * 1.25
                 self._anchors.pop((prev1,), None)
-                self._anchors[pair_k] = min(self._anchors.get(pair_k, 0.0) + spread_mul * comp_sal, 6.0)
+                self._anchors[pair_k] = min(self._anchors.get(pair_k, 0.0) + comp_sal, 6.0)
             else:
-                self._anchors[(sym,)] = min(self._anchors.get((sym,), 0.0) + spread_mul * sal, 5.0)
+                self._anchors[(sym,)] = min(self._anchors.get((sym,), 0.0) + sal, 5.0)
             # Prune anchors to bounded capacity
             if len(self._anchors) > self.max_anchors:
                 keep = sorted(self._anchors.items(), key=lambda kv: kv[1], reverse=True)[: self.max_anchors]
@@ -472,11 +444,7 @@ class TemporaryContextMemory:
                     if (pair_k is not None and pair_k in self.assoc_graph_compound_)
                     else self.assoc_graph_.get(sym, ())
                 )
-                cf.step_single_event(sym, sal, is_self=is_self, assoc_neighbors=edges)
-        elif cf is not None and is_self:
-            # Non-content self-emitted nodes also enter RC integrator adaptation (V_int)
-            # with zero associative spreading, preventing open-loop filler/whitespace stalls.
-            cf.step_single_event(sym, 0.45, is_self=True, assoc_neighbors=())
+                cf.step_single_event(sym, sal, assoc_neighbors=edges)
 
         self._recent.append(sym)
         if len(self._recent) > self.max_recent:
@@ -500,11 +468,9 @@ class TemporaryContextMemory:
             else:
                 matched_u = [sym]
             if ci is not None and matched_u:
-                if hasattr(ci, "update_chunk_commitment"):
-                    ci.update_chunk_commitment(sym, is_self=is_self)
-                ci.observe_units(matched_u, source=source, replaced_atoms=replaced)
+                ci.observe_units(matched_u, replaced_atoms=replaced)
             if sp is not None:
-                sp.observe(sym, chunk_id=top_chunk_id, source=source)
+                sp.observe(sym, chunk_id=top_chunk_id)
         self._rebuild_corroborated_field()
 
     def episodic_cache_probs(self, ctx_tokens: Sequence[int]) -> Dict[int, float]:

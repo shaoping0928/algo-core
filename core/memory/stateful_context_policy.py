@@ -929,8 +929,9 @@ class StatefulContextPolicy:
         chunk_id: int = 0,
         source: str = "external",
     ) -> PersistentContextState:
+        """Advance the live state for a committed symbol, regardless of its source."""
         return self._step_state_inplace(
-            self.state, symbol, chunk_id=chunk_id, is_self=(source == "self"),
+            self.state, symbol, chunk_id=chunk_id,
         )
 
     def fork_step(
@@ -939,7 +940,7 @@ class StatefulContextPolicy:
         symbol: int,
         *,
         chunk_id: int = 0,
-        is_self: bool = True,
+        is_self: bool = False,
     ) -> PersistentContextState:
         child = parent_state.copy()
         return self._step_state_inplace(child, symbol, chunk_id=chunk_id, is_self=is_self)
@@ -1073,7 +1074,7 @@ class StatefulContextPolicy:
         states: Sequence[PersistentContextState],
         *,
         k: int = 16,
-        self_mode: bool = True,
+        self_mode: bool = False,
         need_pmi: bool = True,
         context_band_gain: float = 1.0,
     ) -> Tuple[List[Dict[int, float]], Optional[np.ndarray]]:
@@ -1201,7 +1202,7 @@ class StatefulContextPolicy:
         *,
         state: Optional[PersistentContextState] = None,
         k: int = 16,
-        self_mode: bool = True,
+        self_mode: bool = False,
         need_pmi: bool = True,
     ) -> Tuple[Dict[int, float], Optional[np.ndarray]]:
         st = state if state is not None else self.state

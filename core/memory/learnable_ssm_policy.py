@@ -55,6 +55,18 @@ def _log_softmax_1d(logits: np.ndarray) -> np.ndarray:
     return (logits - lse).astype(np.float32, copy=False)
 
 
+def future_origin_interval(available: int, limit: int, index: int) -> tuple[int, int]:
+    """Choose a content-independent contiguous sample of forecast origins."""
+    count = min(available, limit)
+    return index % (available - count + 1), count
+
+
+def future_readout_gradient(origin, weights, target, loss_weight, *, update_state):
+    """Differentiate half-mean squared error for a fixed-origin linear forecast."""
+    residual = (origin @ weights - target) * np.float32(loss_weight / target.size)
+    return origin.T @ residual, residual @ weights.T if update_state else None
+
+
 @dataclass
 class LearnableSSMState:
     """Live persistent 1/2/3-layer gated RC + optional fast-weight state modified strictly in-place."""
@@ -170,6 +182,8 @@ class LearnableStateSpacePolicy:
         # Shared residual readout
         self.W_out_: Optional[np.ndarray] = None   # [H, V]
         self.b_out_: Optional[np.ndarray] = None   # [V]
+        self.W_future_: Optional[np.ndarray] = None
+        self._future_features: Optional[np.ndarray] = None
 
         # Transient runtime & optimizer state (stripped on pickle)
         self._adam_m: Dict[str, np.ndarray] = {}
@@ -200,6 +214,8 @@ class LearnableStateSpacePolicy:
         if self.fw_dim > 0:
             names.extend(["W_k", "b_k", "W_qvg", "b_qvg", "W_fw_out"])
         names.extend(["W_out", "b_out"])
+        if self.W_future_ is not None:
+            names.append("W_future")
         return tuple(names)
 
     def __getstate__(self) -> dict:
@@ -220,6 +236,8 @@ class LearnableStateSpacePolicy:
         self.__dict__.setdefault("fw_heads", 1)
         self.__dict__.setdefault("fw_slow_heads", 0)
         self.__dict__.setdefault("fw_slow_decay", _FW_SLOW_DECAY)
+        self.__dict__.setdefault("W_future_", None)
+        self.__dict__.setdefault("_future_features", None)
         if not hasattr(self, "chunk_vocab_size"):
             self.chunk_vocab_size = 0
         if not hasattr(self, "min_lr_ratio"):
@@ -387,6 +405,8 @@ class LearnableStateSpacePolicy:
         out_scale = np.sqrt(0.35 / max(h, 1)) if self.num_layers >= 2 else np.sqrt(0.5 / max(h, 1))
         self.W_out_ = (rng.randn(h, v) * out_scale).astype(np.float32)
         self.b_out_ = np.zeros(v, dtype=np.float32)
+        if self.W_future_ is not None:
+            self.W_future_.fill(0.0)
         self._adam_m.clear()
         self._adam_v.clear()
         self._adam_t = 0
@@ -399,6 +419,54 @@ class LearnableStateSpacePolicy:
             if arr is not None:
                 tot += int(arr.nbytes)
         return tot
+
+    def configure_future_observation_loss(
+        self,
+        features: np.ndarray,
+        *,
+        horizons: tuple[int, ...] = (2, 4),
+        weight: float = 0.2,
+        positions_per_window: int = 8,
+        update_state: bool = True,
+    ) -> None:
+        """Fit an auxiliary linear readout of fixed future observation features.
+
+        Each forecast uses the state at its origin. Intermediate observations
+        supply neither readout inputs nor rollout steps. The ordinary readout
+        and all inference paths continue to use the original parameters.
+        """
+        table = np.asarray(features, dtype=np.float32)
+        horizons = tuple(horizons)
+        if table.ndim != 2 or table.shape[0] != self.vocab_size or table.shape[1] < 1:
+            raise ValueError("features must contain one nonempty row per observation ID")
+        if not np.isfinite(table).all() or not np.isfinite(weight) or weight <= 0:
+            raise ValueError("features must be finite and weight must be positive")
+        if not horizons or len(set(horizons)) != len(horizons) or any(
+            not isinstance(h, (int, np.integer)) or h < 2 for h in horizons
+        ):
+            raise ValueError("horizons must be distinct integers of at least two")
+        if not isinstance(positions_per_window, (int, np.integer)) or positions_per_window < 1:
+            raise ValueError("positions_per_window must be a positive integer")
+        self.close_gpu()
+        self._future_features = np.array(table, order="C", copy=True)
+        self._future_horizons = horizons
+        self._future_weight = float(weight)
+        self._future_positions = int(positions_per_window)
+        self._future_update_state = bool(update_state)
+        self.W_future_ = np.zeros((self.hidden_dim, table.shape[1] * len(horizons)), dtype=np.float32)
+        self._adam_m.pop("W_future", None)
+        self._adam_v.pop("W_future", None)
+
+    def _future_targets(self, streams: np.ndarray, start: int, steps: int, index: int):
+        if self._future_features is None:
+            return None
+        available = min(steps, streams.shape[1] - start - max(self._future_horizons))
+        if available <= 0:
+            return None
+        first, count = future_origin_interval(available, self._future_positions, index)
+        positions = start + first + np.arange(count)
+        pieces = [self._future_features[streams[:, positions + h].T] for h in self._future_horizons]
+        return first * len(streams), np.concatenate(pieces, axis=-1).reshape(count * len(streams), -1)
 
     def _lr_for_step(self, step_t: int, total_steps: int = 0) -> float:
         if total_steps > 0:
@@ -536,6 +604,8 @@ class LearnableStateSpacePolicy:
         _alloc_empty("dS_carry", B * h * 4)
         _alloc_empty("logits", bt * v * 4)
         _alloc_empty("losses", bt * 4)
+        if self.W_future_ is not None:
+            _alloc_empty("future_residual", min(T, self._future_positions) * B * self.W_future_.shape[1] * 4)
 
         self._gpu_bufs = bufs
         self._gpu_bt = (B, T)
@@ -563,10 +633,14 @@ class LearnableStateSpacePolicy:
         reset_hidden: bool = False,
         read_loss: bool = False,
         total_steps: int = 0,
+        future=None,
     ) -> float:
         g = self._gpu
         assert g is not None
         bufs = self._gpu_bufs
+        if future is not None:
+            # Upload before enqueuing the recurrent scan to avoid blocking mid-step.
+            g.write_buffer(bufs["future_residual"], future[1])
         if tok_in is not None:
             T, B = tok_in.shape
             g.write_buffer(bufs["tok_in"], np.ascontiguousarray(tok_in, dtype=np.int32))
@@ -689,6 +763,23 @@ class LearnableStateSpacePolicy:
         g.launch_sgemm(h, v, bt, s_out_buf, bufs["logits"], bufs["g_W_out"], transA=True, beta=0.0)
         g.launch_col_sum(bt, v, bufs["logits"], bufs["g_b_out"])
         g.launch_sgemm(bt, h, v, bufs["logits"], bufs["p_W_out"], bufs["dS_out_all"], transB=True, beta=0.0)
+        if self.W_future_ is not None:
+            if future is None:
+                g.launch_zero_buf(self.W_future_.size, bufs["g_W_future"])
+            else:
+                first, target = future
+                rows, width = target.shape
+                residual = bufs["future_residual"]
+                params = bufs["p_W_future"]
+                scale = self._future_weight / (rows * width)
+                # Derivative of half the mean squared forecast error.
+                g.launch_sgemm(rows, width, h, s_out_buf, params, residual,
+                               alpha=scale, beta=-scale, a_offset=first * h)
+                g.launch_sgemm(h, width, rows, s_out_buf, residual, bufs["g_W_future"],
+                               transA=True, a_offset=first * h)
+                if self._future_update_state:
+                    g.launch_sgemm(rows, h, width, residual, params, bufs["dS_out_all"],
+                                   transB=True, beta=1.0, c_offset=first * h)
 
         # 4a. Optional Layer-3 exact BPTT
         if self.num_layers >= 3:
@@ -1070,6 +1161,7 @@ class LearnableStateSpacePolicy:
         M_init: Optional[np.ndarray] = None,
         chk_in: Optional[np.ndarray] = None,
         total_steps: int = 0,
+        future=None,
     ) -> Tuple[float, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
         T, B = tok_in.shape
         bt = B * T
@@ -1135,6 +1227,17 @@ class LearnableStateSpacePolicy:
         dW_out = S_flat.T @ dL
         db_out = dL.sum(axis=0)
         dS_out = (dL @ self.W_out_.T).reshape(T, B, h)
+        if self.W_future_ is not None:
+            if future is None:
+                dW_future = np.zeros_like(self.W_future_)
+            else:
+                first, target = future
+                origin = S_flat[first:first + len(target)]
+                dW_future, d_origin = future_readout_gradient(
+                    origin, self.W_future_, target, self._future_weight, update_state=self._future_update_state,
+                )
+                if d_origin is not None:
+                    dS_out.reshape(bt, h)[first:first + len(target)] += d_origin
 
         if self.num_layers >= 3:
             dS2_from_l3, dW_x3, db_x3, dU_s3, db_s3 = self._cpu_gru_layer_bwd(
@@ -1205,6 +1308,8 @@ class LearnableStateSpacePolicy:
             self._adam_step_cpu("W_fw_out", self.W_fw_out_, dW_fw_out, lr_cur)
         self._adam_step_cpu("W_out", self.W_out_, dW_out, lr_cur)
         self._adam_step_cpu("b_out", self.b_out_, db_out, lr_cur)
+        if self.W_future_ is not None:
+            self._adam_step_cpu("W_future", self.W_future_, dW_future, lr_cur)
         self.E_[0] = 0.0
         self.total_tokens_trained += bt
         return loss_val, s1_cur, s2_cur, s3_cur, M_cur
@@ -1298,6 +1403,7 @@ class LearnableStateSpacePolicy:
                 for k_step in range(n_steps):
                     s0 = k_step * T
                     step_i += 1
+                    future = self._future_targets(trimmed, s0, T, step_i - 1)
                     use_gpu_slice = (
                         on_gpu
                         and b_full_stream is not None
@@ -1317,6 +1423,7 @@ class LearnableStateSpacePolicy:
                         lv = self._gpu_bptt_step(
                             None, None, B=B, T=T,
                             reset_hidden=(k_step == 0), read_loss=read_l, total_steps=tot_steps,
+                            future=future,
                         )
                         if read_l:
                             loss_acc += lv
@@ -1341,6 +1448,7 @@ class LearnableStateSpacePolicy:
                             lv = self._gpu_bptt_step(
                                 t_in, t_tg, chk_in=c_in,
                                 reset_hidden=(k_step == 0), read_loss=read_l, total_steps=tot_steps,
+                                future=future,
                             )
                             if read_l:
                                 loss_acc += lv
@@ -1349,6 +1457,7 @@ class LearnableStateSpacePolicy:
                             lv, s1_cpu, s2_cpu, s3_cpu, M_cpu = self._cpu_bptt_step(
                                 t_in, t_tg, s_init=s1_cpu, s2_init=s2_cpu, s3_init=s3_cpu,
                                 M_init=M_cpu, chk_in=c_in, total_steps=tot_steps,
+                                future=future,
                             )
                             loss_acc += lv
                             loss_cnt += 1
@@ -1507,7 +1616,8 @@ class LearnableStateSpacePolicy:
         st.q_last[:] = og * q_vec
 
     def observe(self, symbol: int, *, chunk_id: int = 0, source: str = "external") -> LearnableSSMState:
-        return self._step_state_inplace(self.state, symbol, chunk_id=chunk_id, is_self=(source == "self"))
+        """Advance the live state for a committed symbol, regardless of its source."""
+        return self._step_state_inplace(self.state, symbol, chunk_id=chunk_id)
 
     def fork_step(
         self,
@@ -1515,7 +1625,7 @@ class LearnableStateSpacePolicy:
         symbol: int,
         *,
         chunk_id: int = 0,
-        is_self: bool = True,
+        is_self: bool = False,
     ) -> LearnableSSMState:
         child = parent_state.copy()
         return self._step_state_inplace(child, symbol, chunk_id=chunk_id, is_self=is_self)
@@ -1576,7 +1686,7 @@ class LearnableStateSpacePolicy:
         *,
         state: Optional[LearnableSSMState] = None,
         k: int = 16,
-        self_mode: bool = True,
+        self_mode: bool = False,
         need_pmi: bool = False,
     ) -> Tuple[Dict[int, float], Optional[np.ndarray]]:
         st = state if state is not None else self.state
@@ -1588,7 +1698,7 @@ class LearnableStateSpacePolicy:
         states: Sequence[LearnableSSMState],
         *,
         k: int = 16,
-        self_mode: bool = True,
+        self_mode: bool = False,
         need_pmi: bool = False,
     ) -> Tuple[List[Dict[int, float]], Optional[np.ndarray]]:
         """Ultra-fast batched readout of ``B`` persistent states (``[B, H] @ [H, V]`` < 0.2 ms!)."""
