@@ -6,13 +6,14 @@ import pickle
 
 from diagnose_rollout_context import start_episode
 from diagnose_stage_baselines import (
-    CHECKPOINT, CORPUS, COUNT, FIT_OFFSET, MODEL_160, OUT, SUMMARY, WIDTH,
-    StructuralSubstrateBundle, block_interval, encode, gather, np, read_slice,
+    CHECKPOINT, CORPUS, COUNT, MODEL_160, OUT, SUMMARY, WIDTH,
+    StructuralSubstrateBundle, block_interval, commit_symbol, encode, gather, np, read_slice,
 )
 from diagnose_stage_residual import checkpoints, design, log_loss, projection
 
 
 HORIZON = 16
+TRAIN_OFFSET = 251_000_000
 OFFSET = 253_000_000
 FIT_BLOCKS = 64
 EVAL_BLOCKS = 64
@@ -70,40 +71,52 @@ def evaluation_rows(bundle, blocks, block_ids, embeddings, summary, readout):
     return rows
 
 
-def features(model, blocks, rows):
+def same_state(left, right):
+    if left.steps != right.steps:
+        return False
+    for name in ("s", "s2", "s3", "M", "M_anchor", "r_hat", "q_last", "s_anchor", "slow_anchor_w", "z_ema_top"):
+        a, b = getattr(left, name), getattr(right, name)
+        if (a is None) != (b is None):
+            return False
+        if a is not None and not np.array_equal(a, b):
+            return False
+    return True
+
+
+def features(model, blocks, rows, chunk_memory):
     previous_block = None
     state_rows, action_rows, factual, start = [], [], [], 0
+    recent, checked, matched = [], 0, 0
     for index, end, actions, truth, _, _ in rows:
         if index != previous_block:
             model.state = model._make_zero_state()
-            previous_block, start = index, 0
+            previous_block, start, recent = index, 0, []
         for token in blocks[index, start:end + 1]:
-            model.observe(int(token), source="external")
+            commit_symbol(model, int(token), recent, chunk_memory)
         start = end + 1
         parent = model.state
         before = model._effective_readout_vec(parent, self_mode=False).copy()
         state_rows.append(before)
         ordered = list(dict.fromkeys((*actions, truth)))
-        trial = [
-            model._effective_readout_vec(model.fork_step(parent, action), self_mode=False).copy()
-            for action in ordered
-        ]
-        if len(state_rows) == 1:
-            np.testing.assert_array_equal(before, model._effective_readout_vec(parent, self_mode=False))
-            model.state = parent.copy()
-            model.observe(truth, source="external")
-            np.testing.assert_allclose(
-                trial[ordered.index(truth)], model._effective_readout_vec(model.state, self_mode=False),
-                atol=1e-6, rtol=0,
-            )
-            model.state = parent
-        factual.append(trial[ordered.index(truth)])
+        chunks = [int(chunk_memory.committed_chunk_id(recent + [int(action)])) for action in ordered]
+        trial_states = [model.fork_step(parent, int(action), chunk_id=chunk) for action, chunk in zip(ordered, chunks)]
+        trial = [model._effective_readout_vec(state, self_mode=False).copy() for state in trial_states]
+        truth_at = ordered.index(truth)
+        model.state = parent.copy()
+        commit_symbol(model, truth, recent, chunk_memory)
+        if not same_state(trial_states[truth_at], model.state):
+            raise RuntimeError(f"fork commit diverged at block {index} end {end}")
+        recent.pop()
+        checked += 1
+        matched += int(chunks[truth_at] != 0)
+        model.state = parent
+        factual.append(trial[truth_at])
         action_rows.extend(trial[:len(actions)])
-    return np.stack(state_rows), np.stack(action_rows), np.stack(factual)
+    return np.stack(state_rows), np.stack(action_rows), np.stack(factual), {"checked_commits": checked, "nonzero_true_chunks": matched}
 
 
-def compare(model, train, train_prior, train_target, blocks, rows, prior, target):
-    before, branches, actual = features(model, blocks, rows)
+def compare(model, train, train_prior, train_target, blocks, rows, prior, target, chunk_memory):
+    before, branches, actual, check = features(model, blocks, rows, chunk_memory)
     state_logits = prior + residual(train["state"], {"state": before}, train_prior, train_target)["state"]
     acted = residual(train["acted"], {"branch": branches, "true": actual}, train_prior, train_target)
     true_logits = prior + acted["true"]
@@ -132,6 +145,7 @@ def compare(model, train, train_prior, train_target, blocks, rows, prior, target
         "mean_l1_to_local_top": float(np.mean(distances)),
         "share_l1_over_0_01": float(np.mean(np.asarray(distances) > 0.01)),
         "matched_real_action_vs_other_candidate_gain": block_interval(mismatches, ids),
+        "commit_matches_fork": check,
     }
 
 
@@ -144,7 +158,7 @@ def main():
     readout = readouts["leaf"]
     fields, strength = settings["leaf"]
     embeddings = bundle.stage_model.feature_map.embeddings_
-    training = encode(bundle, read_slice(CORPUS, FIT_OFFSET, COUNT))
+    training = encode(bundle, read_slice(CORPUS, TRAIN_OFFSET, COUNT))
     fit_indices = np.linspace(1, len(training) // WIDTH - 2, FIT_BLOCKS, dtype=int)
     evaluation = encode(bundle, read_slice(CORPUS, OFFSET, COUNT)).reshape(-1, WIDTH)
     eval_indices = np.linspace(1, len(evaluation) - 2, EVAL_BLOCKS, dtype=int)
@@ -154,7 +168,7 @@ def main():
         np.asarray([row[5] for row in rows]),
     )
     report = {
-        "fit_offset": FIT_OFFSET,
+        "fit_offset": TRAIN_OFFSET,
         "eval_offset": OFFSET,
         "horizon": HORIZON,
         "dimension": DIMENSION,
@@ -162,16 +176,18 @@ def main():
         "steps": STEPS,
         "origins": len(rows),
         "real_action_in_pool": sum(row[3] in row[2] for row in rows),
+        "chunk_input": "committed_chunk_id on the same recent suffix as controller observe",
+        "fit_before_eval": TRAIN_OFFSET + COUNT <= OFFSET,
         "models": {},
     }
     for name, model in (("64M", bundle.stateful_policy), ("160M", large)):
         print("FIT AND FORK", name, flush=True)
-        fit = gather(model, training, embeddings, summary, fit_indices)
+        fit = gather(model, training, embeddings, summary, fit_indices, bundle.chunk_memory)
         fit_prior, fit_targets = prior_targets(
             readout, summary, fields, strength, fit["key"], fit["exit"][HORIZON],
         )
         report["models"][name] = compare(
-            model, fit, fit_prior, fit_targets, evaluation, rows, log_prior, targets,
+            model, fit, fit_prior, fit_targets, evaluation, rows, log_prior, targets, bundle.chunk_memory,
         )
         print(name, json.dumps(report["models"][name]), flush=True)
     path = OUT / "stage_candidate_fork.json"

@@ -217,6 +217,13 @@ class HierarchicalChunkMemory:
             cur = self._merge_stream_once(cur, pair_map)
         return cur
 
+    def committed_chunk_id(self, recent_atoms: Sequence[int]) -> int:
+        """Return the chunk id ``observe`` passes after committing ``recent_atoms[-1]``."""
+        matched = self.match_suffix_units(list(recent_atoms)[-6:])
+        if matched and int(matched[0]) >= int(self.vocab_size):
+            return int(matched[0])
+        return 0
+
     def match_suffix_units(self, recent_atoms: Sequence[int]) -> List[int]:
         """Return matched chunk unit IDs ending at ``recent_atoms[-1]`` (longest first + atom)."""
         n = len(recent_atoms)

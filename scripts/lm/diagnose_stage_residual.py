@@ -173,7 +173,7 @@ def main():
         blocks = np.linspace(1, len(ids) // WIDTH - 2, BLOCK_COUNTS[split], dtype=int)
         for name, model in models.items():
             print("COLLECT", split, name, flush=True)
-            stored[name][split] = gather(model, ids, embeddings, summarizer, blocks)
+            stored[name][split] = gather(model, ids, embeddings, summarizer, blocks, bundle.chunk_memory)
         small, large_split = (stored[name][split] for name in models)
         if not np.array_equal(small["key"], large_split["key"]) or any(
             not np.array_equal(small["exit"][horizon], large_split["exit"][horizon])

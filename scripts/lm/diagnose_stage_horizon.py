@@ -10,6 +10,7 @@ import gzip
 import json
 import pickle
 
+from diagnose_stage_baselines import commit_symbol
 from eval_multiscale_stage_16m import (
     BASE, CHECKPOINT, CORPUS, WIDTH, StructuralSubstrateBundle, encode, np, read_slice,
 )
@@ -25,18 +26,19 @@ FIT_BLOCKS = 64
 EVAL_BLOCKS = 32
 
 
-def feed_block(model, tokens, ends):
+def feed_block(model, tokens, ends, chunk_memory=None):
     model.state = model._make_zero_state()
     cursor = 0
+    recent = []
     state, acted = [], []
     for end in ends:
         while cursor <= int(end):
-            model.observe(int(tokens[cursor]), source="external")
+            commit_symbol(model, tokens[cursor], recent, chunk_memory)
             cursor += 1
         state.append(np.asarray(
             model._effective_readout_vec(model.state, self_mode=False), dtype=np.float32).ravel().copy())
         if int(end) + 1 < len(tokens):
-            model.observe(int(tokens[int(end) + 1]), source="external")
+            commit_symbol(model, tokens[int(end) + 1], recent, chunk_memory)
             cursor = int(end) + 2
             acted.append(np.asarray(
                 model._effective_readout_vec(model.state, self_mode=False), dtype=np.float32).ravel().copy())
@@ -80,7 +82,7 @@ def interval(values):
             "low": float(np.quantile(samples, 0.025)), "high": float(np.quantile(samples, 0.975))}
 
 
-def gather(model, ids, embeddings, summarizer, block_ids):
+def gather(model, ids, embeddings, summarizer, block_ids, chunk_memory=None):
     blocks = ids[:len(ids) // WIDTH * WIDTH].reshape(-1, WIDTH)
     chosen = np.linspace(1, len(blocks) - 2, len(block_ids), dtype=int) if False else block_ids
     state, acted = [], []
@@ -92,7 +94,7 @@ def gather(model, ids, embeddings, summarizer, block_ids):
         block = blocks[int(index)]
         summary = summarizer.summarize(embeddings[block][None])
         leaves, ends = summary.leaf[0], summary.ends
-        block_state, block_acted = feed_block(model, block, ends)
+        block_state, block_acted = feed_block(model, block, ends, chunk_memory)
         last = max(steps.values())
         for point in range(0, len(ends) - last):
             if int(ends[point]) + 1 >= WIDTH:
@@ -127,8 +129,8 @@ def main():
     stored = {}
     for name, model in models.items():
         print("COLLECT", name, flush=True)
-        fit = gather(model, fit_ids, embeddings, summarizer, fit_blocks)
-        held = gather(model, eval_ids, embeddings, summarizer, eval_blocks)
+        fit = gather(model, fit_ids, embeddings, summarizer, fit_blocks, bundle.chunk_memory)
+        held = gather(model, eval_ids, embeddings, summarizer, eval_blocks, bundle.chunk_memory)
         stored[name] = {"fit": fit, "eval": held, "probes": {}}
         for horizon in HORIZONS:
             print("PROBE", name, horizon, fit[0].shape[0], flush=True)

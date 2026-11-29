@@ -460,11 +460,13 @@ class TemporaryContextMemory:
             replaced: List[int] = []
             if cm_ref is not None and hasattr(cm_ref, "match_suffix_units"):
                 matched_u = cm_ref.match_suffix_units(self._recent[-6:])
-                if matched_u and matched_u[0] >= self.vocab_size:
+                if hasattr(cm_ref, "committed_chunk_id"):
+                    top_chunk_id = int(cm_ref.committed_chunk_id(self._recent))
+                elif matched_u and matched_u[0] >= self.vocab_size:
                     top_chunk_id = int(matched_u[0])
-                    atoms_c = cm_ref.chunk_to_atoms_.get(top_chunk_id, ())
-                    if len(atoms_c) >= 2:
-                        replaced = [int(a) for a in atoms_c[:-1]]
+                atoms_c = cm_ref.chunk_to_atoms_.get(top_chunk_id, ()) if top_chunk_id else ()
+                if len(atoms_c) >= 2:
+                    replaced = [int(a) for a in atoms_c[:-1]]
             else:
                 matched_u = [sym]
             if ci is not None and matched_u:

@@ -25,18 +25,27 @@ FIT_BLOCKS = 64
 EVAL_BLOCKS = 32
 
 
-def feed_block(model, tokens, ends):
+def commit_symbol(model, token, recent, chunk_memory):
+    """Commit one symbol with the same chunk id as a controller observe."""
+    recent.append(int(token))
+    chunk_id = 0 if chunk_memory is None else int(chunk_memory.committed_chunk_id(recent))
+    model.observe(int(token), chunk_id=chunk_id, source="external")
+    return chunk_id
+
+
+def feed_block(model, tokens, ends, chunk_memory=None):
     model.state = model._make_zero_state()
     cursor = 0
+    recent = []
     state, acted = [], []
     for end in ends:
         while cursor <= int(end):
-            model.observe(int(tokens[cursor]), source="external")
+            commit_symbol(model, tokens[cursor], recent, chunk_memory)
             cursor += 1
         state.append(np.asarray(
             model._effective_readout_vec(model.state, self_mode=False), dtype=np.float32).ravel().copy())
         if int(end) + 1 < len(tokens):
-            model.observe(int(tokens[int(end) + 1]), source="external")
+            commit_symbol(model, tokens[int(end) + 1], recent, chunk_memory)
             cursor = int(end) + 2
             acted.append(np.asarray(
                 model._effective_readout_vec(model.state, self_mode=False), dtype=np.float32).ravel().copy())
@@ -45,7 +54,7 @@ def feed_block(model, tokens, ends):
     return state, acted
 
 
-def gather(model, ids, embeddings, summarizer, block_ids):
+def gather(model, ids, embeddings, summarizer, block_ids, chunk_memory=None):
     blocks = ids[:len(ids) // WIDTH * WIDTH].reshape(-1, WIDTH)
     stay = summarizer.n_leaves
     steps = {horizon: horizon // summarizer.stride for horizon in HORIZONS}
@@ -58,7 +67,7 @@ def gather(model, ids, embeddings, summarizer, block_ids):
         summary = summarizer.summarize(embeddings[row][None])
         leaves, ends = summary.leaf[0], summary.ends
         keys = summary.keys(summarizer.n_leaves, summarizer.n_older)[0]
-        seen, done = feed_block(model, row, ends)
+        seen, done = feed_block(model, row, ends, chunk_memory)
         for point in range(0, len(ends) - last):
             if int(ends[point]) + 1 >= WIDTH:
                 continue
@@ -206,8 +215,8 @@ def main():
     for name, model in models.items():
         print("COLLECT", name, flush=True)
         stored[name] = {
-            "fit": gather(model, fit_ids, embeddings, summarizer, fit_blocks),
-            "eval": gather(model, eval_ids, embeddings, summarizer, eval_blocks),
+            "fit": gather(model, fit_ids, embeddings, summarizer, fit_blocks, bundle.chunk_memory),
+            "eval": gather(model, eval_ids, embeddings, summarizer, eval_blocks, bundle.chunk_memory),
         }
     reference = stored["64M"]
     for name in models:

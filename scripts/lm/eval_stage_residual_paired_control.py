@@ -23,10 +23,18 @@ def describe(history):
     return stage_descriptors(history, window=WINDOW, recent=RECENT, stride=STRIDE)[2][:, -1]
 
 
+def slice_pairs(data, start, stop):
+    return tuple(array[start:stop] for array in data)
+
+
 def outcome_rows(data, summary):
-    traces, rewards, terminal = data
+    traces, rewards, terminal, actions = data
+    actions = np.asarray(actions)
+    if actions.shape != (len(traces), 2):
+        raise RuntimeError("paired sample is missing an explicit action per branch")
     traces = traces.reshape(-1, *traces.shape[2:])
     terminal = terminal.ravel()
+    branch_actions = actions.reshape(-1)
     history = traces[:, :HISTORY]
     descriptions = summary.summarize(traces)
     origin = (HISTORY - WINDOW) // STRIDE
@@ -41,7 +49,7 @@ def outcome_rows(data, summary):
     destination = np.where(event == EXIT, future[np.arange(len(first)), first], -1)
     duration = np.minimum(np.minimum(exit_step, terminal), HORIZON)
     np.testing.assert_array_equal(history[::2], history[1::2])
-    return history, source, keys, destination, duration, event, rewards
+    return history, source, keys, destination, duration, event, rewards, branch_actions
 
 
 def dynamics_inputs(descriptor, action, center, scale):
@@ -56,17 +64,17 @@ def fit_dynamics(data):
     history = traces[:, :HISTORY]
     descriptor = describe(history)
     center, scale = descriptor.mean(axis=0), descriptor.std(axis=0).clip(1e-5)
-    action = np.arange(len(history)) % 2
+    action = np.asarray(data[3], dtype=float).reshape(-1)
     inputs = dynamics_inputs(descriptor, action, center, scale)
     delta = traces[:, HISTORY] - history[:, -1]
     coef = np.linalg.solve(inputs.T @ inputs + np.eye(inputs.shape[1]), inputs.T @ delta)
     return center, scale, coef
 
 
-def features(history, dynamics):
+def features(history, dynamics, actions):
     before = describe(history)
     center, scale, coef = dynamics
-    action = np.arange(len(history)) % 2
+    action = np.asarray(actions, dtype=float).reshape(-1)
     prediction = history[:, -1] + dynamics_inputs(before, action, center, scale) @ coef
     shifted = np.concatenate((history[:, 1:], prediction[:, None, :]), axis=1)
     return before, describe(shifted)
@@ -98,16 +106,16 @@ def paired_rank(predicted, realized):
 
 
 def evaluate(data, summary, readout, kernel, dynamics, train, values):
-    history, source, keys, dest, duration, event, rewards = outcome_rows(data, summary)
+    history, source, keys, dest, duration, event, rewards, actions = outcome_rows(data, summary)
     target = readout.outcome(dest, duration, event, HORIZON)
     prior = readout.probabilities(keys, HORIZON)
     base = np.log(np.maximum(prior, 1e-12))
-    before, after = features(history, dynamics)
+    before, after = features(history, dynamics, actions)
     state_logits = base + residual(train["before"], {"held": before}, train["prior"], train["target"])["held"]
     action_logits = base + residual(train["after"], {"held": after}, train["prior"], train["target"])["held"]
     counts = []
-    for index, leaf in enumerate(source):
-        estimate = kernel.predict(int(leaf), (index % 2,), HORIZON)
+    for index, (leaf, action) in enumerate(zip(source, actions)):
+        estimate = kernel.predict(int(leaf), (int(action),), HORIZON)
         combined = readout.with_action(estimate, prior[index])
         counts.append(prior[index] if combined is None else combined)
     count_logits = np.log(np.maximum(np.stack(counts), 1e-12))
@@ -152,7 +160,20 @@ def evaluate(data, summary, readout, kernel, dynamics, train, values):
         "action_gain_over_summary": block_interval(losses["summary"] - losses["action_residual"], branch_ids),
         "action_residual_minus_count_return_64": block_interval(
             total[indices, choices["action_residual"]] - total[indices, choices["count_action"]], indices),
+        "disagreement": disagreement(choices, total, indices),
         "prediction": prediction,
+    }
+
+
+def disagreement(choices, total, indices):
+    different = choices["action_residual"] != choices["count_action"]
+    gap = total[indices, choices["action_residual"]] - total[indices, choices["count_action"]]
+    return {
+        "pairs": int(different.sum()),
+        "share": float(different.mean()) if len(different) else 0.0,
+        "return_gain_64_residual_minus_count": (
+            block_interval(gap[different], indices[different]) if different.any() else None
+        ),
     }
 
 
@@ -162,28 +183,34 @@ def main():
     dynamics = fit_dynamics(collect(100_000, 1600, behavior, GRAVITY))
     print("COLLECT readout", flush=True)
     data = collect(200_000, 1600, behavior, GRAVITY)
-    history = data[0][:, 0, :HISTORY]
+    split = len(data[0]) // 2
+    base_data, residual_data = slice_pairs(data, 0, split), slice_pairs(data, split, len(data[0]))
+    history = base_data[0][:, 0, :HISTORY]
     encoder = StageEncoder().fit(describe(history), N_LEAVES)
     summary = StageSummarizer(encoder, window=WINDOW, recent=RECENT, stride=STRIDE,
                               older_window=HISTORY - WINDOW, n_older=8).fit_older(history)
-    history, source, keys, dest, duration, event, rewards = outcome_rows(data, summary)
+    history, source, keys, dest, duration, event, rewards, actions = outcome_rows(base_data, summary)
     readout = StageSummaryExitReadout(N_LEAVES, (HORIZON,)).fit(keys, dest, duration, event)
-    actions = (np.arange(len(source)) % 2)[:, None]
     kernel = StageExitKernel(N_LEAVES, 2, max_prefix=1, max_window=HORIZON).fit(
-        source, actions, np.repeat(np.arange(len(rewards)), 2), dest, duration, event,
+        source, actions.reshape(-1, 1), np.repeat(np.arange(len(rewards)), 2), dest, duration, event,
     )
-    prior = np.log(np.maximum(readout.probabilities(keys, HORIZON), 1e-12))
-    target = readout.outcome(dest, duration, event, HORIZON)
-    before, after = features(history, dynamics)
+    held_history, held_source, held_keys, held_dest, held_duration, held_event, _, held_actions = outcome_rows(
+        residual_data, summary)
+    prior = np.log(np.maximum(readout.probabilities(held_keys, HORIZON), 1e-12))
+    target = readout.outcome(held_dest, held_duration, held_event, HORIZON)
+    before, after = features(held_history, dynamics, held_actions)
     train = {
         "before": before, "after": after, "prior": prior, "target": target,
         "action_only_mean_return": rewards[:, :, HORIZON:].sum(axis=-1).mean(axis=0),
     }
-    values = target_values(source, target, rewards, prior.shape[1])
+    base_target = readout.outcome(dest, duration, event, HORIZON)
+    values = target_values(source, base_target, rewards, prior.shape[1])
     report = {
         "horizon_after_effect": HORIZON,
         "lag": LAG,
-        "readout_training_pairs": len(rewards),
+        "base_training_pairs": len(rewards),
+        "residual_training_pairs": len(held_source) // 2,
+        "cross_fit": "summary, action counts, and return values use the first half; the residual uses the second",
         "control_state": "raw observation summary advanced by a trained linear observation model",
         "evaluation": {},
     }

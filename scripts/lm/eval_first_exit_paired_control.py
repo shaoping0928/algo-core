@@ -60,7 +60,7 @@ def pair(seed, mixtures, physics):
         rewards.append(score)
         stops.append(stop)
     np.testing.assert_array_equal(trials[0][:HISTORY], trials[1][:HISTORY])
-    return trials, rewards, stops
+    return trials, rewards, stops, (0, 1)
 
 
 def collect(first_seed, n, mixtures, physics):
@@ -70,7 +70,7 @@ def collect(first_seed, n, mixtures, physics):
 
 
 def encode(data, summarizer):
-    traces, rewards, terminal = data
+    traces, rewards, terminal = data[:3]
     blocks = traces.reshape(-1, *traces.shape[2:])
     summary = summarizer.summarize(blocks)
     origin = (HISTORY - WINDOW) // STRIDE
