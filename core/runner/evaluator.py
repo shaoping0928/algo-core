@@ -523,6 +523,10 @@ def run_seed(task):
     world_online_refit_gain = float(task.get("world_online_refit_gain", 0.0))
     world_online_min_frames = int(task.get("world_online_min_frames", 1500))
     world_online_every = int(task.get("world_online_every", 5))
+    world_online_min_clean_rows = int(
+        task.get("world_online_min_clean_rows", 500)
+    )
+    world_online_z = float(task.get("world_online_z", 1.64))
     chain_adaptive = bool(task.get("chain_adaptive", False))
     chain_max_hops = int(task.get("chain_max_hops", 5))
     chain_wide_beam_width = int(task.get("chain_wide_beam_width", 6))
@@ -633,6 +637,8 @@ def run_seed(task):
                 min_rel_gain=world_online_refit_gain,
                 min_frames=world_online_min_frames,
                 update_every=world_online_every,
+                min_clean_rows=world_online_min_clean_rows,
+                z=world_online_z,
             )
     regime_evaluator = None
     regime_online_updater = None

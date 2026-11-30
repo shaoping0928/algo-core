@@ -509,6 +509,14 @@ def main():
                         help="minimum online frames before checking world refit")
     parser.add_argument("--world-online-every", type=int, default=5,
                         help="episode cadence for checking online world refit")
+    parser.add_argument("--world-online-min-clean-rows", type=int, default=500,
+                        help="minimum clean held-out rows before an online "
+                             "world refit can be accepted (0 = only the "
+                             "historical floor)")
+    parser.add_argument("--world-online-z", type=float, default=1.64,
+                        help="one-sided standard-error multiplier the held-out "
+                             "relative gain must clear in addition to "
+                             "--world-online-refit-gain (0 = no SE term)")
     parser.add_argument("--benchmark", action="store_true",
                         help="standard ruler: 1500 offline frames replayed "
                              "once, then one 5000-frame free-control round "
@@ -640,6 +648,10 @@ def main():
         raise ValueError("--world-online-min-frames must be at least 50")
     if args.world_online_every < 1:
         raise ValueError("--world-online-every must be positive")
+    if args.world_online_min_clean_rows < 0:
+        raise ValueError("--world-online-min-clean-rows must be non-negative")
+    if args.world_online_z < 0.0:
+        raise ValueError("--world-online-z must be non-negative")
     if args.lag < 0:
         raise ValueError("--lag must be non-negative")
     if args.pain_horizon < 0:
@@ -853,6 +865,8 @@ def main():
             world_online_refit_gain=args.world_online_refit_gain,
             world_online_min_frames=args.world_online_min_frames,
             world_online_every=args.world_online_every,
+            world_online_min_clean_rows=args.world_online_min_clean_rows,
+            world_online_z=args.world_online_z,
             chain_adaptive=args.chain_adaptive,
             chain_max_hops=args.chain_max_hops,
             chain_wide_beam_width=args.chain_wide_beam_width,
@@ -1098,13 +1112,16 @@ def main():
         if wr:
             print(
                 "world refit (seed %d): refitted=%s after %d episodes / %d "
-                "frames, last rel gain %.3f (min %.2f)"
+                "frames, clean %d, rel gain %.3f (se %.3f, z %.2f, min %.2f)"
                 % (
                     rows[0]["seed"],
                     "yes" if wr.get("refitted") else "no",
                     wr.get("episodes_seen", 0),
                     wr.get("online_frames", 0),
+                    wr.get("last_clean_rows", 0),
                     float(wr.get("last_rel_gain", 0.0)),
+                    float(wr.get("last_se_rel_gain", 0.0)),
+                    float(wr.get("z", 0.0)),
                     float(wr.get("min_rel_gain", 0.0)),
                 )
             )
@@ -1209,6 +1226,8 @@ def main():
                 world_online_refit_gain=args.world_online_refit_gain,
                 world_online_min_frames=args.world_online_min_frames,
                 world_online_every=args.world_online_every,
+                world_online_min_clean_rows=args.world_online_min_clean_rows,
+                world_online_z=args.world_online_z,
             ),
             rows=eval_rows,
             milestones=[

@@ -1,7 +1,7 @@
 """Residual-gated online world-model refitting (strictly task-agnostic)."""
 from __future__ import annotations
 
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Sequence
 
 import numpy as np
 
@@ -15,9 +15,17 @@ class OnlineWorldRefitGate:
     then checks on ``update_every`` episode boundaries whether refitting the
     linear observation model on ``base_rows + online_train`` reduces held-out
     clean (non-jump, non-terminal) validation MSE by at least ``min_rel_gain``.
-    Only when the held-out gate passes does it replace the active world model
-    on ``base_rows + all_online_rows``, leaving already-accurate world models
-    untouched.
+
+    A positive mean gain is not enough: the gain is a paired estimate over a
+    finite validation set, so the gate also requires it to clear ``z`` standard
+    errors of its own sampling distribution and requires at least
+    ``min_clean_rows`` clean validation transitions.  The standard error treats
+    clean rows as samples; correlated rows inside one episode make it a screen
+    rather than a formal test, so the absolute floor stays in force.  When the
+    online budget is too small to support that test the gate abstains and keeps
+    the base world.  Only when both gates pass does it replace the active world
+    model on ``base_rows + all_online_rows``, leaving already-accurate world
+    models untouched.
     """
 
     def __init__(
@@ -30,6 +38,8 @@ class OnlineWorldRefitGate:
         update_every: int = 5,
         jump_quantile: float = 0.90,
         jump_factor: float = 4.0,
+        min_clean_rows: int = 500,
+        z: float = 1.64,
     ):
         if not base_rows:
             raise ValueError("base_rows must not be empty")
@@ -39,6 +49,10 @@ class OnlineWorldRefitGate:
             raise ValueError("min_frames must be at least 50")
         if int(update_every) < 1:
             raise ValueError("update_every must be positive")
+        if int(min_clean_rows) < 0:
+            raise ValueError("min_clean_rows must be non-negative")
+        if float(z) < 0.0:
+            raise ValueError("z must be non-negative")
 
         self.base_world = base_world
         self.base_rows = list(base_rows)
@@ -46,6 +60,8 @@ class OnlineWorldRefitGate:
         self.min_rel_gain = float(min_rel_gain)
         self.min_frames = int(min_frames)
         self.update_every = int(update_every)
+        self.min_clean_rows = int(min_clean_rows)
+        self.z = float(z)
 
         obs_tr = np.asarray([r["obs"] for r in self.base_rows], dtype=float)
         nxt_tr = np.asarray([r["next_obs"] for r in self.base_rows], dtype=float)
@@ -60,6 +76,8 @@ class OnlineWorldRefitGate:
         self.episodes_seen: int = 0
         self.refitted: bool = False
         self.last_rel_gain: float = 0.0
+        self.last_se_rel_gain: float = 0.0
+        self.last_clean_rows: int = 0
 
     def record_episode_rows(self, ep_rows: Sequence[Mapping]) -> bool:
         """Ingest one episode and refit the world model once if held-out error drops."""
@@ -83,20 +101,45 @@ class OnlineWorldRefitGate:
         clean_mask = np.all(
             np.abs(nxt_v - obs_v) <= self._jump_thresh[None, :], axis=1,
         ) & np.asarray([not bool(r.get("done", False)) for r in val_rows], dtype=bool)
-        if int(np.sum(clean_mask)) < max(20, min(200, len(val_rows) // 2)):
+        n_clean = int(np.sum(clean_mask))
+        self.last_clean_rows = n_clean
+        required_clean = max(
+            int(self.min_clean_rows),
+            max(20, min(200, len(val_rows) // 2)),
+        )
+        if n_clean < required_clean:
             return False
 
-        pred_base = self.base_world.predict(obs_v[clean_mask], hist_v[clean_mask])
-        mse_base = float(np.mean((pred_base - nxt_v[clean_mask]) ** 2))
+        obs_c = obs_v[clean_mask]
+        nxt_c = nxt_v[clean_mask]
+        hist_c = hist_v[clean_mask]
+        pred_base = self.base_world.predict(obs_c, hist_c)
+        row_base = ((pred_base - nxt_c) ** 2).mean(axis=1)
+        mse_base = float(row_base.mean())
         if mse_base <= 1e-10:
             return False
 
         cand = fit_linear_world(tr_rows, seed=self.seed)[0]
-        pred_cand = cand.predict(obs_v[clean_mask], hist_v[clean_mask])
-        mse_cand = float(np.mean((pred_cand - nxt_v[clean_mask]) ** 2))
+        pred_cand = cand.predict(obs_c, hist_c)
+        row_cand = ((pred_cand - nxt_c) ** 2).mean(axis=1)
+        mse_cand = float(row_cand.mean())
         rel_gain = (mse_base - mse_cand) / mse_base
         self.last_rel_gain = float(rel_gain)
-        if rel_gain >= self.min_rel_gain:
+
+        # Paired standard error of the relative gain: the same clean rows score
+        # both models, so the per-row squared-error difference is the sample.
+        diff = row_base - row_cand
+        if int(diff.shape[0]) >= 2:
+            se_diff = float(np.std(diff, ddof=1)) / float(np.sqrt(diff.shape[0]))
+            se_rel = se_diff / mse_base
+        else:
+            se_rel = float("inf")
+        self.last_se_rel_gain = float(se_rel)
+        if not np.isfinite(se_rel):
+            return False
+
+        threshold = max(float(self.min_rel_gain), float(self.z) * se_rel)
+        if rel_gain > threshold:
             self.world = fit_linear_world(
                 self.base_rows + self._online_rows, seed=self.seed,
             )[0]
@@ -113,8 +156,12 @@ class OnlineWorldRefitGate:
             min_rel_gain=float(self.min_rel_gain),
             min_frames=int(self.min_frames),
             update_every=int(self.update_every),
+            min_clean_rows=int(self.min_clean_rows),
+            z=float(self.z),
             episodes_seen=int(self.episodes_seen),
             online_frames=len(self._online_rows),
             refitted=bool(self.refitted),
             last_rel_gain=round(float(self.last_rel_gain), 4),
+            last_se_rel_gain=round(float(self.last_se_rel_gain), 4),
+            last_clean_rows=int(self.last_clean_rows),
         )

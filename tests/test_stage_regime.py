@@ -1193,7 +1193,8 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
 
         # 1. Already-accurate world stays untouched (refitted=False)
         gate_exact = OnlineWorldRefitGate(
-            w_exact, clean_rows, seed=0, min_rel_gain=0.30, min_frames=60, update_every=2,
+            w_exact, clean_rows, seed=0, min_rel_gain=0.30, min_frames=60,
+            update_every=2, min_clean_rows=20, z=0.0,
         )
         for ep in range(4):
             self.assertFalse(gate_exact.record_episode_rows(clean_rows[ep * 25:(ep + 1) * 25]))
@@ -1202,7 +1203,8 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
 
         # 2. High-error cold-start world refits once held-out clean MSE drops >= 30%
         gate_heal = OnlineWorldRefitGate(
-            w_noisy, noisy_rows, seed=0, min_rel_gain=0.30, min_frames=60, update_every=2,
+            w_noisy, noisy_rows, seed=0, min_rel_gain=0.30, min_frames=60,
+            update_every=2, min_clean_rows=20, z=0.0,
         )
         refitted = False
         for ep in range(4):
@@ -1212,6 +1214,77 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertTrue(gate_heal.refitted)
         self.assertGreaterEqual(gate_heal.last_rel_gain, 0.30)
         self.assertIsNot(gate_heal.world, w_noisy)
+
+    def test_online_world_refit_gate_abstains_under_noise_or_short_budget(self):
+        from substrate_generic import fit as fit_linear_world
+        from world_refit import OnlineWorldRefitGate
+
+        rng = np.random.default_rng(23)
+
+        def _rows(n_ep, ep_len, noise):
+            out = []
+            for ep in range(n_ep):
+                x = np.zeros(2, dtype=float)
+                for t in range(ep_len):
+                    a = float(rng.integers(0, 2))
+                    hist = np.asarray([a, 0.0, 0.0, 0.0], dtype=float)
+                    nxt = 0.8 * x + np.asarray([0.5 * a, -0.3 * a])
+                    nxt = nxt + rng.normal(0.0, noise, size=2)
+                    out.append(dict(
+                        episode=ep,
+                        obs=x.copy(),
+                        next_obs=nxt.copy(),
+                        history=hist,
+                        signals=np.asarray([1.0, 0.0]),
+                        terminal=(t == ep_len - 1),
+                        done=(t == ep_len - 1),
+                    ))
+                    x = nxt
+            return out
+
+        rows = _rows(6, 30, 0.02)
+        # A deliberately wrong base world guarantees a large true gain.
+        class _WrongWorld:
+            def predict(self, st, hist):  # noqa: ARG002
+                return 0.2 * np.asarray(st, dtype=float)
+
+        def _run(**kwargs):
+            gate = OnlineWorldRefitGate(
+                _WrongWorld(), rows, seed=0, min_rel_gain=0.50,
+                min_frames=90, update_every=2, **kwargs,
+            )
+            changed = False
+            for ep in range(6):
+                if gate.record_episode_rows(rows[ep * 30:(ep + 1) * 30]):
+                    changed = True
+            return gate, changed
+
+        # Control: a large, well-supported gain is accepted.
+        gate, changed = _run(min_clean_rows=20, z=0.0)
+        self.assertTrue(changed)
+        self.assertTrue(gate.refitted)
+        self.assertGreater(gate.last_rel_gain, 0.50)
+        self.assertGreater(gate.last_se_rel_gain, 0.0)
+        self.assertGreaterEqual(gate.last_clean_rows, 20)
+
+        # A gain below z standard errors is not accepted even though it is
+        # positive and above every absolute floor.
+        gate_se, changed_se = _run(min_clean_rows=20, z=1.0e6)
+        self.assertFalse(changed_se)
+        self.assertFalse(gate_se.refitted)
+        self.assertGreater(gate_se.last_rel_gain, 0.50)
+        self.assertGreater(gate_se.last_se_rel_gain, 0.0)
+
+        # Too few clean validation rows abstains before any statistical test.
+        gate_budget, changed_budget = _run(min_clean_rows=10000, z=0.0)
+        self.assertFalse(changed_budget)
+        self.assertFalse(gate_budget.refitted)
+        self.assertGreater(gate_budget.last_clean_rows, 0)
+        self.assertLess(gate_budget.last_clean_rows, 10000)
+        snap = gate_budget.snapshot()
+        self.assertEqual(snap["min_clean_rows"], 10000)
+        self.assertEqual(snap["z"], 0.0)
+        self.assertIn("last_se_rel_gain", snap)
 
 
 if __name__ == "__main__":

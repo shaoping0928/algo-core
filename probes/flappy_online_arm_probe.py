@@ -56,6 +56,8 @@ def _task(seed, spacing, online, eval_seeds, base):
             world_online_refit_gain=0.30,
             world_online_min_frames=300,
             world_online_every=2,
+            world_online_min_clean_rows=int(base["min_clean_rows"]),
+            world_online_z=float(base["refit_z"]),
             chain_demand_online_every=2,
             chain_demand_min_frames=300,
             chain_demand_rel_pairs=2,
@@ -110,12 +112,15 @@ def main():
     parser.add_argument("--cap", type=int, default=900)
     parser.add_argument("--horizon", type=int, default=10)
     parser.add_argument("--spacings", type=float, nargs="+", default=[0.8, 1.2])
+    parser.add_argument("--min-clean-rows", type=int, default=500)
+    parser.add_argument("--refit-z", type=float, default=1.64)
     parser.add_argument("--report", default="")
     args = parser.parse_args()
 
     base = dict(
         steps=args.steps, epochs=args.epochs, max_nodes=args.max_nodes,
         coverage=args.coverage, cap=args.cap, horizon=args.horizon,
+        min_clean_rows=args.min_clean_rows, refit_z=args.refit_z,
     )
     world, agent = evaluator.fit(
         args.seed, steps=args.steps, coverage=args.coverage,
