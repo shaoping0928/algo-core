@@ -1200,6 +1200,7 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
             self.assertFalse(gate_exact.record_episode_rows(clean_rows[ep * 25:(ep + 1) * 25]))
         self.assertFalse(gate_exact.refitted)
         self.assertIs(gate_exact.world, w_exact)
+        self.assertGreaterEqual(gate_exact.checks, 1)
 
         # 2. High-error cold-start world refits once held-out clean MSE drops >= 30%
         gate_heal = OnlineWorldRefitGate(
@@ -1214,6 +1215,7 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertTrue(gate_heal.refitted)
         self.assertGreaterEqual(gate_heal.last_rel_gain, 0.30)
         self.assertIsNot(gate_heal.world, w_noisy)
+        self.assertGreaterEqual(gate_heal.checks, 1)
 
     def test_online_world_refit_gate_abstains_under_noise_or_short_budget(self):
         from substrate_generic import fit as fit_linear_world
@@ -1281,10 +1283,12 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertFalse(gate_budget.refitted)
         self.assertGreater(gate_budget.last_clean_rows, 0)
         self.assertLess(gate_budget.last_clean_rows, 10000)
+        self.assertGreaterEqual(gate_budget.checks, 1)
         snap = gate_budget.snapshot()
         self.assertEqual(snap["min_clean_rows"], 10000)
         self.assertEqual(snap["z"], 0.0)
         self.assertIn("last_se_rel_gain", snap)
+        self.assertIn("checks", snap)
 
 
 if __name__ == "__main__":

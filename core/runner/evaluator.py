@@ -534,6 +534,7 @@ def run_seed(task):
     chain_conf_decay = float(task.get("chain_conf_decay", 0.80))
     chain_meta_lcb = float(task.get("chain_meta_lcb", 0.65))
     chain_conf_quantile = float(task.get("chain_conf_quantile", 0.0))
+    online_trace = bool(task.get("online_trace", False))
     online_feature_options = task.get("online_feature_options")
 
     world, agent = fit(
@@ -766,6 +767,7 @@ def run_seed(task):
     if not explicit_eval:
         eval_seeds = [seed]
     rows = []
+    trace = []
     # The ruler is unshaped: curiosity shapes training-time execution (its
     # transitions are real data), never the evaluation episode.
     with _curiosity_off(agent):
@@ -784,12 +786,15 @@ def run_seed(task):
                 metrics = {}
                 if world_var_node is not None and world_var_reset_episode:
                     world_var_node.reset_variables()
+                adaptive_active = None
                 if adaptive_controller is not None:
                     stage_gate = (
                         regime_online_updater.stage_abstain_gate
                         if regime_online_updater is not None else None
                     )
-                    adaptive_controller.begin_episode(stage_gate)
+                    adaptive_active = bool(
+                        adaptive_controller.begin_episode(stage_gate)
+                    )
                 record_online = (
                     regime_online_updater is not None
                     or online_feature_demand is not None
@@ -830,21 +835,33 @@ def run_seed(task):
                 )
                 if adaptive_controller is not None:
                     adaptive_controller.record_episode(int(frames))
+                regime_updated = None
+                demand_updated = None
+                refit_accepted = None
+                demand_refit = False
                 if record_online:
                     online_episode_id += 1
                     if regime_online_updater is not None:
-                        regime_online_updater.record_episode_rows(
-                            ep_rows,
-                            lag=lag,
-                            var_signature=(
-                                world_var_node.world_signature()
-                                if world_var_node is not None else None
-                            ),
+                        regime_updated = bool(
+                            regime_online_updater.record_episode_rows(
+                                ep_rows,
+                                lag=lag,
+                                var_signature=(
+                                    world_var_node.world_signature()
+                                    if world_var_node is not None else None
+                                ),
+                            )
                         )
                         regime_evaluator = regime_online_updater.evaluator
                     if online_feature_demand is not None:
-                        online_feature_demand.record_episode_rows(ep_rows)
-                    if world_refit_gate is not None and world_refit_gate.record_episode_rows(ep_rows):
+                        demand_updated = bool(
+                            online_feature_demand.record_episode_rows(ep_rows)
+                        )
+                    if world_refit_gate is not None:
+                        refit_accepted = bool(
+                            world_refit_gate.record_episode_rows(ep_rows)
+                        )
+                    if refit_accepted:
                         eval_world = world_refit_gate.world
                         if (
                             decision == "chained"
@@ -857,6 +874,7 @@ def run_seed(task):
                             ).fit_rows(
                                 eval_world, agent, world_refit_gate.combined_rows(), lag=lag,
                             )
+                            demand_refit = True
                             if chain_demand_online_every > 0:
                                 online_feature_demand = OnlineFeatureDemandUpdater(
                                     feature_demand,
@@ -871,6 +889,41 @@ def run_seed(task):
                                 heuristic_demand_cb = online_feature_demand.distance_batch
                             else:
                                 heuristic_demand_cb = feature_demand.distance_batch
+                if online_trace:
+                    demand_snap = (
+                        online_feature_demand.snapshot()
+                        if online_feature_demand is not None else {}
+                    )
+                    regime_snap = (
+                        regime_online_updater.snapshot()
+                        if regime_online_updater is not None else {}
+                    )
+                    refit_snap = (
+                        world_refit_gate.snapshot()
+                        if world_refit_gate is not None else {}
+                    )
+                    stats_snap = regime_stats or {}
+                    trace.append(dict(
+                        episode=len(trace) + 1,
+                        eval_seed=int(eval_seed),
+                        frames=int(frames),
+                        passes=int(metrics.get("passes", 0)),
+                        adaptive_active=adaptive_active,
+                        regime_updated=regime_updated,
+                        regime_updates=regime_snap.get("updates"),
+                        regime_active=stats_snap.get("active"),
+                        regime_decisions=stats_snap.get("decisions"),
+                        demand_updated=demand_updated,
+                        demand_updates=demand_snap.get("updates"),
+                        demand_frames=demand_snap.get("online_frames"),
+                        demand_refit=bool(demand_refit),
+                        refit_accepted=refit_accepted,
+                        refit_checks=refit_snap.get("checks"),
+                        refit_refitted=refit_snap.get("refitted"),
+                        refit_gain=refit_snap.get("last_rel_gain"),
+                        refit_clean=refit_snap.get("last_clean_rows"),
+                        refit_se=refit_snap.get("last_se_rel_gain"),
+                    ))
                 rows.append(dict(
                     train_seed=seed,
                     eval_seed=int(eval_seed),
@@ -947,6 +1000,7 @@ def run_seed(task):
             world_refit_gate.snapshot()
             if world_refit_gate is not None else None
         ),
+        online_trace=(trace if online_trace else None),
         stage_tree_heuristic=(
             agent.stage_tree_heuristic.snapshot()
             if getattr(agent, "stage_tree_heuristic", None) is not None

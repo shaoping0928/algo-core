@@ -517,6 +517,9 @@ def main():
                         help="one-sided standard-error multiplier the held-out "
                              "relative gain must clear in addition to "
                              "--world-online-refit-gain (0 = no SE term)")
+    parser.add_argument("--online-trace", action="store_true",
+                        help="record per-episode online update events "
+                             "(demand, regime, adaptive, refit) in the report")
     parser.add_argument("--benchmark", action="store_true",
                         help="standard ruler: 1500 offline frames replayed "
                              "once, then one 5000-frame free-control round "
@@ -867,6 +870,7 @@ def main():
             world_online_every=args.world_online_every,
             world_online_min_clean_rows=args.world_online_min_clean_rows,
             world_online_z=args.world_online_z,
+            online_trace=args.online_trace,
             chain_adaptive=args.chain_adaptive,
             chain_max_hops=args.chain_max_hops,
             chain_wide_beam_width=args.chain_wide_beam_width,
@@ -1228,6 +1232,7 @@ def main():
                 world_online_every=args.world_online_every,
                 world_online_min_clean_rows=args.world_online_min_clean_rows,
                 world_online_z=args.world_online_z,
+                online_trace=args.online_trace,
             ),
             rows=eval_rows,
             milestones=[
@@ -1272,6 +1277,11 @@ def main():
                 dict(seed=row["seed"], census=row["world_refit"])
                 for row in rows
                 if row.get("world_refit") is not None
+            ],
+            online_trace=[
+                dict(seed=row["seed"], events=row["online_trace"])
+                for row in rows
+                if row.get("online_trace") is not None
             ],
             per_train_seed=per_train,
             per_eval_seed=per_eval,

@@ -74,6 +74,7 @@ class OnlineWorldRefitGate:
         self.world = base_world
         self._online_rows: List[Mapping] = []
         self.episodes_seen: int = 0
+        self.checks: int = 0
         self.refitted: bool = False
         self.last_rel_gain: float = 0.0
         self.last_se_rel_gain: float = 0.0
@@ -90,6 +91,7 @@ class OnlineWorldRefitGate:
             or self.episodes_seen % self.update_every != 0
         ):
             return False
+        self.checks += 1
 
         n_split = int(0.70 * len(self._online_rows))
         val_rows = self._online_rows[n_split:]
@@ -160,6 +162,7 @@ class OnlineWorldRefitGate:
             z=float(self.z),
             episodes_seen=int(self.episodes_seen),
             online_frames=len(self._online_rows),
+            checks=int(self.checks),
             refitted=bool(self.refitted),
             last_rel_gain=round(float(self.last_rel_gain), 4),
             last_se_rel_gain=round(float(self.last_se_rel_gain), 4),
