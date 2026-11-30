@@ -83,6 +83,15 @@ class AdaptiveSearchController:
         self.tier_counts: Dict[int, int] = {}
         self.audit_blocked_episodes: int = 0
         self.episodes_seen: int = 0
+        # Decision-time diagnostics for the opt-in online trace.
+        self.last_stage_ok: Optional[bool] = None
+        self.last_audit_ok: Optional[bool] = None
+        self.last_stage_trials: int = 0
+        self.last_stage_lcb: Optional[float] = None
+        self.last_audit_trials: int = 0
+        self.last_audit_lcb: Optional[float] = None
+        self.last_base_median: Optional[float] = None
+        self.last_audit_win: Optional[bool] = None
 
     def begin_episode(self, stage_gate=None) -> bool:
         """Decide causally whether the upcoming episode uses adaptive deepening.
@@ -111,6 +120,17 @@ class AdaptiveSearchController:
         if stage_ok and not audit_ok:
             self.audit_blocked_episodes += 1
         self.active = bool(stage_ok and audit_ok)
+        self.last_stage_ok = bool(stage_ok)
+        self.last_audit_ok = bool(audit_ok)
+        self.last_stage_trials = (
+            int(getattr(stage_gate, "raw_trials", 0))
+            if stage_gate is not None else 0
+        )
+        self.last_stage_lcb = (
+            float(stage_gate.lcb()) if stage_gate is not None else None
+        )
+        self.last_audit_trials = int(self.mode_audit_gate.raw_trials)
+        self.last_audit_lcb = float(self.mode_audit_gate.lcb())
         return self.active
 
     def record_episode(
@@ -125,11 +145,16 @@ class AdaptiveSearchController:
         ep_len = float(max(int(frames), 0))
         was_adaptive = self.active if used_adaptive is None else bool(used_adaptive)
         self.episodes_seen += 1
+        self.last_base_median = None
+        self.last_audit_win = None
         if not was_adaptive:
             self._base_episode_lengths.append(ep_len)
         elif self._base_episode_lengths:
             base_med = float(np.median(self._base_episode_lengths))
-            self.mode_audit_gate.observe(ep_len >= self.audit_ratio * base_med)
+            self.last_base_median = base_med
+            win = ep_len >= self.audit_ratio * base_med
+            self.last_audit_win = bool(win)
+            self.mode_audit_gate.observe(win)
 
     def observe_tier0_confidence(self, conf: float) -> Tuple[float, float]:
         """Record Tier-0 plan confidence and return ``(tau_0, decay)``.
@@ -173,10 +198,20 @@ class AdaptiveSearchController:
             conf_decay=self.conf_decay,
             conf_quantile=self.conf_quantile,
             meta_lcb=self.meta_lcb,
+            stage_warmup=int(self.stage_warmup),
+            audit_ratio=float(self.audit_ratio),
             active=bool(self.active),
             episodes_seen=int(self.episodes_seen),
             base_episodes=len(self._base_episode_lengths),
             audit_blocked_episodes=int(self.audit_blocked_episodes),
+            last_stage_ok=self.last_stage_ok,
+            last_audit_ok=self.last_audit_ok,
+            last_stage_trials=int(self.last_stage_trials),
+            last_stage_lcb=self.last_stage_lcb,
+            last_audit_trials=int(self.last_audit_trials),
+            last_audit_lcb=self.last_audit_lcb,
+            last_base_median=self.last_base_median,
+            last_audit_win=self.last_audit_win,
             base_steps=int(self.base_steps),
             adaptive_steps=int(self.adaptive_steps),
             adaptive_step_fraction=(

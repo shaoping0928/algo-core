@@ -909,6 +909,38 @@ def run_seed(task):
                         frames=int(frames),
                         passes=int(metrics.get("passes", 0)),
                         adaptive_active=adaptive_active,
+                        adaptive_stage_ok=(
+                            adaptive_controller.last_stage_ok
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_audit_ok=(
+                            adaptive_controller.last_audit_ok
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_stage_trials=(
+                            adaptive_controller.last_stage_trials
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_stage_lcb=(
+                            adaptive_controller.last_stage_lcb
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_audit_trials=(
+                            adaptive_controller.last_audit_trials
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_audit_lcb=(
+                            adaptive_controller.last_audit_lcb
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_base_median=(
+                            adaptive_controller.last_base_median
+                            if adaptive_controller is not None else None
+                        ),
+                        adaptive_audit_win=(
+                            adaptive_controller.last_audit_win
+                            if adaptive_controller is not None else None
+                        ),
                         regime_updated=regime_updated,
                         regime_updates=regime_snap.get("updates"),
                         regime_active=stats_snap.get("active"),
