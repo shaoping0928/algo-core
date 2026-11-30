@@ -62,6 +62,7 @@ def main():
     parser.add_argument("--warm-reports", nargs="+", required=True)
     parser.add_argument("--plain-reports", nargs="+", required=True)
     parser.add_argument("--reference", required=True)
+    parser.add_argument("--warm-label", default="0.15+W20")
     args = parser.parse_args()
 
     warm = {}
@@ -75,7 +76,8 @@ def main():
     ref = _reference(args.reference)
     seeds = sorted(warm)
 
-    print("seed | 0.65 ref | 0.15 plain | 0.15+W20 | d(ref) | d(plain) | sustained | active")
+    print("seed | 0.65 ref | 0.15 plain | %s | d(ref) | d(plain) | sustained | active"
+          % args.warm_label)
     for seed in seeds:
         stats = warm[seed]
         r = ref.get(seed)
@@ -97,15 +99,15 @@ def main():
 
     warm_means = {seed: warm[seed]["mean"] for seed in seeds}
     print("\ndirection counts")
-    _direction("0.15+W20 vs 0.65", ref, warm_means, seeds)
-    _direction("0.15+W20 vs 0.15", plain, warm_means, seeds)
+    _direction("%s vs 0.65" % args.warm_label, ref, warm_means, seeds)
+    _direction("%s vs 0.15" % args.warm_label, plain, warm_means, seeds)
 
     print("\naggregate over common seeds")
     common = [seed for seed in seeds if seed in ref and seed in plain]
     print("  0.65:        %.1f" % float(np.mean([ref[s] for s in common])))
     print("  0.15:        %.1f" % float(np.mean([plain[s] for s in common])))
-    print("  0.15+W20:    %.1f"
-          % float(np.mean([warm_means[s] for s in common])))
+    print("  %-11s %.1f"
+          % (args.warm_label + ":", float(np.mean([warm_means[s] for s in common]))))
 
 
 if __name__ == "__main__":

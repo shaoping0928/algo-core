@@ -870,6 +870,24 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertEqual(snap["min_episodes"], 3)
         self.assertIn("last_min_block", snap)
 
+    def test_controller_probe_schedule_forces_conservative_episode(self):
+        from stage_regime import AdaptiveSearchController
+
+        ctrl = AdaptiveSearchController(
+            meta_lcb=0.0, audit_target_lcb=0.0, probe_every=3,
+        )
+        activations = []
+        probes = []
+        for _ in range(6):
+            activations.append(ctrl.begin_episode(None))
+            probes.append(ctrl.last_probe)
+            ctrl.record_episode(200)
+        self.assertEqual(activations, [True, True, False, True, True, False])
+        self.assertEqual(probes, [False, False, True, False, False, True])
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["probe_every"], 3)
+        self.assertIn("last_probe", snap)
+
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController
 

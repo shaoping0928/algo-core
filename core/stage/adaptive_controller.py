@@ -40,6 +40,7 @@ class AdaptiveSearchController:
         audit_decay: float = 0.90,
         audit_z: float = 1.0,
         min_episodes: int = 0,
+        probe_every: int = 0,
     ):
         if not 0.0 <= float(conf_threshold) <= 1.0:
             raise ValueError("conf_threshold must be in [0, 1]")
@@ -61,6 +62,8 @@ class AdaptiveSearchController:
             raise ValueError("audit_ratio must be non-negative")
         if int(min_episodes) < 0:
             raise ValueError("min_episodes must be non-negative")
+        if int(probe_every) < 0:
+            raise ValueError("probe_every must be non-negative")
 
         from node_variables import SourceAbstainGate
 
@@ -71,6 +74,7 @@ class AdaptiveSearchController:
         self.meta_lcb = float(meta_lcb)
         self.stage_warmup = int(stage_warmup)
         self.min_episodes = int(min_episodes)
+        self.probe_every = int(probe_every)
         self.audit_ratio = float(audit_ratio)
         self.mode_audit_gate = SourceAbstainGate(
             warmup=int(audit_warmup),
@@ -97,6 +101,7 @@ class AdaptiveSearchController:
         self.last_base_median: Optional[float] = None
         self.last_audit_win: Optional[bool] = None
         self.last_min_block: bool = False
+        self.last_probe: bool = False
 
     def begin_episode(self, stage_gate=None) -> bool:
         """Decide causally whether the upcoming episode uses adaptive deepening.
@@ -124,9 +129,16 @@ class AdaptiveSearchController:
             audit_ok = False
         min_block = self.episodes_seen < self.min_episodes
         self.last_min_block = bool(min_block)
+        probe = (
+            self.probe_every > 0
+            and (self.episodes_seen + 1) % self.probe_every == 0
+        )
+        self.last_probe = bool(probe)
         if stage_ok and not audit_ok:
             self.audit_blocked_episodes += 1
-        self.active = bool(stage_ok and audit_ok and not min_block)
+        self.active = bool(
+            stage_ok and audit_ok and not min_block and not probe
+        )
         self.last_stage_ok = bool(stage_ok)
         self.last_audit_ok = bool(audit_ok)
         self.last_stage_trials = (
@@ -207,6 +219,7 @@ class AdaptiveSearchController:
             meta_lcb=self.meta_lcb,
             stage_warmup=int(self.stage_warmup),
             min_episodes=int(self.min_episodes),
+            probe_every=int(self.probe_every),
             audit_ratio=float(self.audit_ratio),
             active=bool(self.active),
             episodes_seen=int(self.episodes_seen),
@@ -221,6 +234,7 @@ class AdaptiveSearchController:
             last_base_median=self.last_base_median,
             last_audit_win=self.last_audit_win,
             last_min_block=bool(self.last_min_block),
+            last_probe=bool(self.last_probe),
             base_steps=int(self.base_steps),
             adaptive_steps=int(self.adaptive_steps),
             adaptive_step_fraction=(
