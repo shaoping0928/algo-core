@@ -854,6 +854,22 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
             ctrl_ok.record_episode(240, used_adaptive=True)
         self.assertEqual(ctrl_ok.audit_blocked_episodes, 0)
 
+    def test_controller_min_episodes_delays_activation(self):
+        from stage_regime import AdaptiveSearchController
+
+        ctrl = AdaptiveSearchController(
+            meta_lcb=0.0, audit_target_lcb=0.0, min_episodes=3,
+        )
+        for _ in range(3):
+            self.assertFalse(ctrl.begin_episode(None))
+            self.assertTrue(ctrl.last_min_block)
+            ctrl.record_episode(200, used_adaptive=False)
+        self.assertTrue(ctrl.begin_episode(None))
+        self.assertFalse(ctrl.last_min_block)
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["min_episodes"], 3)
+        self.assertIn("last_min_block", snap)
+
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController
 

@@ -528,6 +528,7 @@ def run_seed(task):
     )
     world_online_z = float(task.get("world_online_z", 1.64))
     chain_adaptive = bool(task.get("chain_adaptive", False))
+    adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     chain_max_hops = int(task.get("chain_max_hops", 5))
     chain_wide_beam_width = int(task.get("chain_wide_beam_width", 6))
     chain_conf_threshold = float(task.get("chain_conf_threshold", 0.72))
@@ -762,6 +763,7 @@ def run_seed(task):
                 conf_decay=chain_conf_decay,
                 conf_quantile=chain_conf_quantile,
                 meta_lcb=chain_meta_lcb,
+                min_episodes=adaptive_min_episodes,
             )
 
     if not explicit_eval:
@@ -909,6 +911,10 @@ def run_seed(task):
                         frames=int(frames),
                         passes=int(metrics.get("passes", 0)),
                         adaptive_active=adaptive_active,
+                        adaptive_min_block=(
+                            adaptive_controller.last_min_block
+                            if adaptive_controller is not None else None
+                        ),
                         adaptive_stage_ok=(
                             adaptive_controller.last_stage_ok
                             if adaptive_controller is not None else None

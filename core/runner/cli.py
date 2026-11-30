@@ -134,6 +134,9 @@ def main():
                              "segmented deepening under --decision chained "
                              "(combine with --regime-online-every 2 "
                              "--regime-abstain-lcb 0.45 for causal outer gating)")
+    parser.add_argument("--adaptive-min-episodes", type=int, default=0,
+                        help="hold adaptive deepening off for the first N "
+                             "evaluation episodes (0 = no forced warmup)")
     parser.add_argument("--chain-max-hops", type=int, default=5,
                         help="maximum segmented hops for --chain-adaptive deepening")
     parser.add_argument("--chain-wide-beam-width", type=int, default=6,
@@ -625,6 +628,8 @@ def main():
         raise ValueError("--chain-max-hops must be >= --chain-hops")
     if args.chain_wide_beam_width < 1:
         raise ValueError("--chain-wide-beam-width must be positive")
+    if args.adaptive_min_episodes < 0:
+        raise ValueError("--adaptive-min-episodes must be non-negative")
     if not 0.0 <= args.chain_conf_threshold <= 1.0:
         raise ValueError("--chain-conf-threshold must be in [0, 1]")
     if not 0.0 < args.chain_conf_decay <= 1.0:
@@ -872,6 +877,7 @@ def main():
             world_online_z=args.world_online_z,
             online_trace=args.online_trace,
             chain_adaptive=args.chain_adaptive,
+            adaptive_min_episodes=args.adaptive_min_episodes,
             chain_max_hops=args.chain_max_hops,
             chain_wide_beam_width=args.chain_wide_beam_width,
             chain_conf_threshold=args.chain_conf_threshold,
@@ -1215,6 +1221,7 @@ def main():
                 chain_hops=args.chain_hops,
                 chain_beam_width=args.chain_beam_width,
                 chain_adaptive=args.chain_adaptive,
+                adaptive_min_episodes=args.adaptive_min_episodes,
                 chain_max_hops=args.chain_max_hops,
                 chain_wide_beam_width=args.chain_wide_beam_width,
                 chain_conf_threshold=args.chain_conf_threshold,
