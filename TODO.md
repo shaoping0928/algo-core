@@ -264,6 +264,8 @@ Phase 17 的残差门控在短评测预算下只做过一次检查：5 局约 39
 
 逐局事件 trace（`--online-trace`，`probes/online_event_trace.py`）定位到 seed 100 第 52 局：`adaptive_active` 在该局首次由 `False` 翻 `True`，而 `begin_episode` 在 `evaluate` 之前调用，所以这是唯一能解释当局突变的**前置**事件。同局 `demand_updated` / `regime_updated` 也为真，但它们发生在 `evaluate` 之后（demand 每 4 局、regime 每 2 局），此前已多次例行更新且未引起跃迁，不能解释该局。世界重拟合到第 55 局才接受，是后续结果。结论：该种子的质量跃迁由 `AdaptiveSearchController` 解锁自适应加深触发。
 
+反事实确认（seed 100，唯一改动 `--chain-meta-lcb 1.0`，保持 `--chain-adaptive` 但永不满足解锁条件）：前 51 局与原 run 逐位一致（`+0`），第 52 局不再跃迁（`482` 而非 `5000`），全 100 局均值 `367.6`（原 `2618.6`），没有一次打满 cap；世界重拟合始终未接受（`last_rel_gain=-14.247`）。因此原 run 第 55 局的 refit 是自适应解锁带来长局后的下游结果，不是跃迁原因。对照脚本见 `probes/compare_seed_runs.py`。
+
 ##### 实验脉络与验收口径
 
 - **阶段压缩与各层转移**：从真实序列提取能表示当前内容和状态变化的叶阶段。父节点保留子阶段的摘要，同一父节点内的子阶段须在留出数据上具有可共享的后继预测。分别估计各层的有向转移和持续时间。文本的 16、32、64 字跨度和 Flappy 的远处柱子用于诊断决策视野，共享机制以预测有效性和转移证据选择尺度。
