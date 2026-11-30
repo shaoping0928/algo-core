@@ -905,6 +905,30 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         snap = ctrl.snapshot()
         self.assertEqual(snap["base_window"], 2)
 
+    def test_policy_portfolio_shadow_and_feedback(self):
+        from policy_portfolio import PolicyPortfolio
+
+        portfolio = PolicyPortfolio(
+            [
+                dict(name="stable", hops=3, beam=4),
+                dict(name="t1", hops=4, beam=6),
+                dict(name="t2", hops=5, beam=6),
+            ],
+            exploration=0.0,
+            feedback_weight=2.0,
+            success_margin=1.0,
+        )
+        portfolio.begin_episode(200, 0)
+        portfolio.observe_scores({"stable": 1.0, "t1": 2.0, "t2": 3.0})
+        selected = portfolio.select()
+        self.assertEqual(selected, "t2")
+        portfolio.record_episode(selected, 100)
+        self.assertEqual(len(portfolio.events), 1)
+        self.assertEqual(portfolio.events[0]["selected"], "t2")
+        snap = portfolio.snapshot()
+        self.assertIn("t2", snap["arms"])
+        self.assertEqual(snap["rounds"], 1)
+
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController
 

@@ -134,6 +134,15 @@ def main():
                              "segmented deepening under --decision chained "
                              "(combine with --regime-online-every 2 "
                              "--regime-abstain-lcb 0.45 for causal outer gating)")
+    parser.add_argument("--chain-portfolio", action="store_true",
+                        help="select among chained depths per episode with a "
+                             "shadow-score UCB portfolio (overrides the "
+                             "adaptive controller)")
+    parser.add_argument("--portfolio-exploration", type=float, default=1.0,
+                        help="UCB exploration coefficient for --chain-portfolio")
+    parser.add_argument("--portfolio-feedback", type=float, default=3.0,
+                        help="realized per-episode feedback weight for "
+                             "--chain-portfolio")
     parser.add_argument("--adaptive-min-episodes", type=int, default=0,
                         help="hold adaptive deepening off for the first N "
                              "evaluation episodes (0 = no forced warmup)")
@@ -641,6 +650,10 @@ def main():
         raise ValueError("--adaptive-probe-every must be non-negative")
     if args.adaptive_audit_window < 0:
         raise ValueError("--adaptive-audit-window must be non-negative")
+    if args.portfolio_exploration < 0.0:
+        raise ValueError("--portfolio-exploration must be non-negative")
+    if args.portfolio_feedback < 0.0:
+        raise ValueError("--portfolio-feedback must be non-negative")
     if not 0.0 <= args.chain_conf_threshold <= 1.0:
         raise ValueError("--chain-conf-threshold must be in [0, 1]")
     if not 0.0 < args.chain_conf_decay <= 1.0:
@@ -888,6 +901,9 @@ def main():
             world_online_z=args.world_online_z,
             online_trace=args.online_trace,
             chain_adaptive=args.chain_adaptive,
+            chain_portfolio=args.chain_portfolio,
+            portfolio_exploration=args.portfolio_exploration,
+            portfolio_feedback=args.portfolio_feedback,
             adaptive_min_episodes=args.adaptive_min_episodes,
             adaptive_probe_every=args.adaptive_probe_every,
             adaptive_audit_window=args.adaptive_audit_window,
@@ -1234,6 +1250,9 @@ def main():
                 chain_hops=args.chain_hops,
                 chain_beam_width=args.chain_beam_width,
                 chain_adaptive=args.chain_adaptive,
+                chain_portfolio=args.chain_portfolio,
+                portfolio_exploration=args.portfolio_exploration,
+                portfolio_feedback=args.portfolio_feedback,
                 adaptive_min_episodes=args.adaptive_min_episodes,
                 adaptive_probe_every=args.adaptive_probe_every,
                 adaptive_audit_window=args.adaptive_audit_window,
@@ -1304,6 +1323,15 @@ def main():
                 dict(seed=row["seed"], events=row["online_trace"])
                 for row in rows
                 if row.get("online_trace") is not None
+            ],
+            portfolio=[
+                dict(
+                    seed=row["seed"],
+                    summary=row["portfolio"]["summary"],
+                    events=row["portfolio"]["events"],
+                )
+                for row in rows
+                if row.get("portfolio") is not None
             ],
             per_train_seed=per_train,
             per_eval_seed=per_eval,

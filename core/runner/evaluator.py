@@ -102,7 +102,8 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
              chain_chunk_size=2, chain_hops=3, chain_beam_width=2,
              heuristic_demand=None, heuristic_demand_weight=0.0,
              adapt_world=False, adaptive_controller=None,
-             chain_max_hops=5, chain_wide_beam_width=6):
+             chain_max_hops=5, chain_wide_beam_width=6,
+             portfolio=None):
     """Run one deterministic evaluation episode.
 
     ``env_seed`` selects the world instance; when omitted the historical
@@ -170,6 +171,7 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
         if getattr(agent, "online_feature_learner", None) is not None
         else None
     )
+    portfolio_selected = None
     while not env.dead and env.t < cap:
         obs = np.asarray(env.obs(), dtype=float)
         agent_obs = obs[:int(agent.obs_dim)]
@@ -208,6 +210,37 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
         if candidate_out is not None:
             collected = []
             callback = collected.append
+        if portfolio is not None and env.t == 0:
+            from chained_search import chained_shallow_result
+            portfolio.begin_episode(
+                int(seed if env_seed is None else env_seed), int(episode)
+            )
+            auto_top_k = (
+                8 if len(getattr(agent, "action_space", (0, 1))) > 8 else 0
+            )
+            scores = {}
+            for policy in portfolio.policies:
+                shadow = chained_shallow_result(
+                    env, world, agent, prefix,
+                    chunk_size=chain_chunk_size,
+                    n_hops=int(policy["hops"]),
+                    beam_width=int(policy["beam"]),
+                    lag=lag,
+                    step_stride=step_stride,
+                    risk_weight=risk_weight,
+                    stage_value=stage_value,
+                    stage_value_weight=stage_value_weight,
+                    heuristic_demand=heuristic_demand,
+                    heuristic_demand_weight=heuristic_demand_weight,
+                    action_top_k=auto_top_k,
+                )
+                scores[str(policy["name"])] = -float(shadow.score[0])
+            portfolio.observe_scores(scores)
+            portfolio_selected = portfolio.select()
+            chosen = portfolio.policy(portfolio_selected)
+            chain_hops = int(chosen["hops"])
+            chain_beam_width = int(chosen["beam"])
+            adaptive_controller = None
         from substrate_nodes import decision_action
         action = decision_action(
             env, world, agent, prefix, horizon, lag=lag,
@@ -324,6 +357,8 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             metrics_out["milestone_coverage"] = milestone_coverage(
                 visited, getattr(agent, "milestone_keys", ())
             )
+    if portfolio is not None and portfolio_selected is not None:
+        portfolio.record_episode(portfolio_selected, env.t)
     return env.t, actions, transitions
 
 
@@ -528,6 +563,9 @@ def run_seed(task):
     )
     world_online_z = float(task.get("world_online_z", 1.64))
     chain_adaptive = bool(task.get("chain_adaptive", False))
+    chain_portfolio = bool(task.get("chain_portfolio", False))
+    portfolio_exploration = float(task.get("portfolio_exploration", 1.0))
+    portfolio_feedback = float(task.get("portfolio_feedback", 3.0))
     adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     adaptive_probe_every = int(task.get("adaptive_probe_every", 0))
     adaptive_audit_window = int(task.get("adaptive_audit_window", 0))
@@ -759,7 +797,7 @@ def run_seed(task):
                 heuristic_demand_cb = online_feature_demand.distance_batch
             else:
                 heuristic_demand_cb = feature_demand.distance_batch
-        if decision == "chained" and chain_adaptive:
+        if decision == "chained" and chain_adaptive and not chain_portfolio:
             adaptive_controller = AdaptiveSearchController(
                 conf_threshold=chain_conf_threshold,
                 conf_decay=chain_conf_decay,
@@ -772,6 +810,26 @@ def run_seed(task):
 
     if not explicit_eval:
         eval_seeds = [seed]
+    portfolio = None
+    if chain_portfolio and decision == "chained":
+        from policy_portfolio import PolicyPortfolio
+        policies = []
+        seen = set()
+        for name, hops, beam in (
+            ("stable", chain_hops, chain_beam_width),
+            ("t1", min(chain_hops + 1, chain_max_hops), chain_wide_beam_width),
+            ("t2", chain_max_hops, chain_wide_beam_width),
+        ):
+            key = (int(hops), int(beam))
+            if key in seen:
+                continue
+            seen.add(key)
+            policies.append(dict(name=name, hops=int(hops), beam=int(beam)))
+        portfolio = PolicyPortfolio(
+            policies,
+            exploration=portfolio_exploration,
+            feedback_weight=portfolio_feedback,
+        )
     rows = []
     trace = []
     # The ruler is unshaped: curiosity shapes training-time execution (its
@@ -840,6 +898,7 @@ def run_seed(task):
                     chain_max_hops=chain_max_hops,
                     chain_wide_beam_width=chain_wide_beam_width,
                     env_factory=env_factory,
+                    portfolio=portfolio,
                 )
                 if adaptive_controller is not None:
                     adaptive_controller.record_episode(int(frames))
@@ -1050,6 +1109,10 @@ def run_seed(task):
             if world_refit_gate is not None else None
         ),
         online_trace=(trace if online_trace else None),
+        portfolio=(
+            dict(summary=portfolio.snapshot(), events=list(portfolio.events))
+            if portfolio is not None else None
+        ),
         stage_tree_heuristic=(
             agent.stage_tree_heuristic.snapshot()
             if getattr(agent, "stage_tree_heuristic", None) is not None
