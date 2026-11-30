@@ -24,6 +24,7 @@ class PolicyPortfolio:
         feedback_weight: float = 3.0,
         recent_window: int = 10,
         success_margin: float = 1.0,
+        rollout_steps: int = 16,
     ):
         if not policies:
             raise ValueError("policies must not be empty")
@@ -33,11 +34,14 @@ class PolicyPortfolio:
             raise ValueError("feedback_weight must be non-negative")
         if int(recent_window) < 1:
             raise ValueError("recent_window must be positive")
+        if int(rollout_steps) < 1:
+            raise ValueError("rollout_steps must be positive")
 
         self.policies = [dict(policy) for policy in policies]
         self.exploration = float(exploration)
         self.feedback_weight = float(feedback_weight)
         self.success_margin = float(success_margin)
+        self.rollout_steps = int(rollout_steps)
         self._recent: deque = deque(maxlen=int(recent_window))
         self.stats: Dict[str, dict] = {}
         for policy in self.policies:

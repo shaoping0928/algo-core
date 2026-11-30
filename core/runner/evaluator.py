@@ -211,6 +211,7 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             collected = []
             callback = collected.append
         if portfolio is not None and env.t == 0:
+            import copy
             from chained_search import chained_shallow_result
             portfolio.begin_episode(
                 int(seed if env_seed is None else env_seed), int(episode)
@@ -220,26 +221,41 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             )
             scores = {}
             for policy in portfolio.policies:
-                shadow = chained_shallow_result(
-                    env, world, agent, prefix,
-                    chunk_size=chain_chunk_size,
-                    n_hops=int(policy["hops"]),
-                    beam_width=int(policy["beam"]),
-                    lag=lag,
-                    step_stride=step_stride,
-                    risk_weight=risk_weight,
-                    stage_value=stage_value,
-                    stage_value_weight=stage_value_weight,
-                    heuristic_demand=heuristic_demand,
-                    heuristic_demand_weight=heuristic_demand_weight,
-                    action_top_k=auto_top_k,
+                sim = copy.deepcopy(env)
+                sim_prefix = prefix.copy()
+                last_risk = 0.0
+                for _ in range(portfolio.rollout_steps):
+                    if sim.dead or sim.t >= cap:
+                        break
+                    shadow = chained_shallow_result(
+                        sim, world, agent, sim_prefix,
+                        chunk_size=chain_chunk_size,
+                        n_hops=int(policy["hops"]),
+                        beam_width=int(policy["beam"]),
+                        lag=lag,
+                        step_stride=step_stride,
+                        risk_weight=float(policy.get("risk_weight", 1.0)),
+                        stage_value=stage_value,
+                        stage_value_weight=stage_value_weight,
+                        heuristic_demand=heuristic_demand,
+                        heuristic_demand_weight=heuristic_demand_weight,
+                        action_top_k=auto_top_k,
+                    )
+                    last_risk = float(shadow.score[2])
+                    action = int(shadow.actions[0])
+                    sim_prefix = np.concatenate(
+                        [[float(action)], sim_prefix[:-1]]
+                    )
+                    sim.step(action)
+                scores[str(policy["name"])] = (
+                    float(sim.t) - 0.1 * last_risk
                 )
-                scores[str(policy["name"])] = -float(shadow.score[0])
             portfolio.observe_scores(scores)
             portfolio_selected = portfolio.select()
             chosen = portfolio.policy(portfolio_selected)
             chain_hops = int(chosen["hops"])
             chain_beam_width = int(chosen["beam"])
+            risk_weight = float(chosen.get("risk_weight", risk_weight))
             adaptive_controller = None
         from substrate_nodes import decision_action
         action = decision_action(
@@ -566,6 +582,7 @@ def run_seed(task):
     chain_portfolio = bool(task.get("chain_portfolio", False))
     portfolio_exploration = float(task.get("portfolio_exploration", 1.0))
     portfolio_feedback = float(task.get("portfolio_feedback", 3.0))
+    portfolio_rollout = int(task.get("portfolio_rollout", 16))
     adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     adaptive_probe_every = int(task.get("adaptive_probe_every", 0))
     adaptive_audit_window = int(task.get("adaptive_audit_window", 0))
@@ -815,20 +832,24 @@ def run_seed(task):
         from policy_portfolio import PolicyPortfolio
         policies = []
         seen = set()
-        for name, hops, beam in (
-            ("stable", chain_hops, chain_beam_width),
-            ("t1", min(chain_hops + 1, chain_max_hops), chain_wide_beam_width),
-            ("t2", chain_max_hops, chain_wide_beam_width),
+        for name, hops, beam, risk in (
+            ("stable", chain_hops, chain_beam_width, 1.0),
+            ("t1", min(chain_hops + 1, chain_max_hops), chain_wide_beam_width, 0.0),
+            ("t2", chain_max_hops, chain_wide_beam_width, 0.0),
         ):
-            key = (int(hops), int(beam))
+            key = (int(hops), int(beam), float(risk))
             if key in seen:
                 continue
             seen.add(key)
-            policies.append(dict(name=name, hops=int(hops), beam=int(beam)))
+            policies.append(dict(
+                name=name, hops=int(hops), beam=int(beam),
+                risk_weight=float(risk),
+            ))
         portfolio = PolicyPortfolio(
             policies,
             exploration=portfolio_exploration,
             feedback_weight=portfolio_feedback,
+            rollout_steps=portfolio_rollout,
         )
     rows = []
     trace = []
