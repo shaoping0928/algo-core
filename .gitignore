@@ -31,3 +31,5 @@ accuracy-coverage-*.log
 flappy-adaptation-*.json
 flappy-adaptation-*.log
 flappy-online-*.log
+flappy-online-*.json
+tmp-*.json

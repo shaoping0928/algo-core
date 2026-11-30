@@ -1093,6 +1093,21 @@ def main():
                     fm_note,
                 )
             )
+    if args.world_online_refit_gain > 0.0:
+        wr = rows[0].get("world_refit")
+        if wr:
+            print(
+                "world refit (seed %d): refitted=%s after %d episodes / %d "
+                "frames, last rel gain %.3f (min %.2f)"
+                % (
+                    rows[0]["seed"],
+                    "yes" if wr.get("refitted") else "no",
+                    wr.get("episodes_seen", 0),
+                    wr.get("online_frames", 0),
+                    float(wr.get("last_rel_gain", 0.0)),
+                    float(wr.get("min_rel_gain", 0.0)),
+                )
+            )
     if args.world_variables:
         wv = rows[0].get("world_variables")
         if wv:
@@ -1175,6 +1190,9 @@ def main():
                 world_var_reset_episode=args.world_var_reset_episode,
                 world_var_sigma=args.world_var_sigma,
                 world_var_abstain_lcb=args.world_var_abstain_lcb,
+                chain_chunk_size=args.chain_chunk_size,
+                chain_hops=args.chain_hops,
+                chain_beam_width=args.chain_beam_width,
                 chain_adaptive=args.chain_adaptive,
                 chain_max_hops=args.chain_max_hops,
                 chain_wide_beam_width=args.chain_wide_beam_width,
@@ -1230,6 +1248,11 @@ def main():
                 dict(seed=row["seed"], census=row["stage_tree_heuristic"])
                 for row in rows
                 if row.get("stage_tree_heuristic") is not None
+            ],
+            world_refit=[
+                dict(seed=row["seed"], census=row["world_refit"])
+                for row in rows
+                if row.get("world_refit") is not None
             ],
             per_train_seed=per_train,
             per_eval_seed=per_eval,
