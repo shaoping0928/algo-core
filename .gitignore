@@ -28,3 +28,6 @@ stage-executor-*.json
 stage-executor-*.log
 accuracy-coverage-*.json
 accuracy-coverage-*.log
+flappy-adaptation-*.json
+flappy-adaptation-*.log
+flappy-online-*.log
