@@ -1,11 +1,12 @@
-"""Episode-level portfolio selection over chained-search depths.
+"""Block-level portfolio selection over chained-search depths.
 
-The stable shallow policy remains one arm of the portfolio.  At the start of
-each episode every arm is scored on the current state (a shadow evaluation),
-the arms' win rates are updated, and one arm is selected by an upper confidence
-bound.  The realized survival then provides a strong win/loss update for the
-selected arm, so success is reinforced and failure decays that arm without
-retiring it from the pool.
+The stable shallow policy remains one arm of the portfolio.  At each block
+boundary every arm is scored on the current state (a short shadow rollout), the
+arms' win rates are updated, and one arm is selected by an upper confidence
+bound.  The arm then runs for a whole block of episodes, and the block's mean
+survival provides a strong win/loss update.  Block-level selection is what lets
+a conservative arm show its post-refit trajectory; per-episode selection can
+only see the immediate episode.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from typing import Dict, List, Mapping, Optional
 
 
 class PolicyPortfolio:
-    """Task-agnostic win-rate portfolio with shadow scores and UCB selection."""
+    """Task-agnostic block portfolio with shadow scores and UCB selection."""
 
     def __init__(
         self,
@@ -25,6 +26,7 @@ class PolicyPortfolio:
         recent_window: int = 10,
         success_margin: float = 1.0,
         rollout_steps: int = 16,
+        block_size: int = 10,
     ):
         if not policies:
             raise ValueError("policies must not be empty")
@@ -36,12 +38,15 @@ class PolicyPortfolio:
             raise ValueError("recent_window must be positive")
         if int(rollout_steps) < 1:
             raise ValueError("rollout_steps must be positive")
+        if int(block_size) < 1:
+            raise ValueError("block_size must be positive")
 
         self.policies = [dict(policy) for policy in policies]
         self.exploration = float(exploration)
         self.feedback_weight = float(feedback_weight)
         self.success_margin = float(success_margin)
         self.rollout_steps = int(rollout_steps)
+        self.block_size = int(block_size)
         self._recent: deque = deque(maxlen=int(recent_window))
         self.stats: Dict[str, dict] = {}
         for policy in self.policies:
@@ -59,14 +64,32 @@ class PolicyPortfolio:
         self.selected: Optional[str] = None
         self.last_scores: Dict[str, float] = {}
         self.events: List[dict] = []
+        self.block_events: List[dict] = []
         self.current_episode: Optional[dict] = None
+        self.episode_index = 0
+        self.block_index = 0
+        self.block_arm: Optional[str] = None
+        self.block_frames: List[float] = []
+        self.needs_select = False
 
-    def begin_episode(self, eval_seed: int, episode: int) -> None:
+    def begin_episode(self, eval_seed: int, episode: int) -> bool:
+        """Advance the episode counter and report whether a block starts here."""
+        self.episode_index += 1
+        if (self.episode_index - 1) % self.block_size == 0:
+            self.block_index += 1
+            self.block_frames = []
+            self.block_arm = None
+            self.selected = None
+            self.last_scores = {}
+            self.needs_select = True
+        else:
+            self.needs_select = False
         self.current_episode = dict(
-            eval_seed=int(eval_seed), episode=int(episode)
+            eval_seed=int(eval_seed),
+            episode=int(episode),
+            block=int(self.block_index),
         )
-        self.selected = None
-        self.last_scores = {}
+        return self.needs_select
 
     def observe_scores(self, scores: Mapping[str, float]) -> None:
         """Record one shadow comparison: the best-scoring arm gets a win."""
@@ -103,33 +126,45 @@ class PolicyPortfolio:
                 best_ucb = ucb
                 best_name = name
         self.selected = best_name
+        self.block_arm = best_name
         return best_name
 
     def record_episode(self, name: str, frames: float) -> None:
-        """Strong realized feedback for the executed arm."""
+        """Record one episode and apply block-level feedback at block end."""
         value = float(max(int(frames), 0))
-        baseline = self.recent_mean()
-        self._recent.append(value)
-        stats = self.stats.get(name)
-        if stats is None:
-            return
-        stats["survival_sum"] += value
-        stats["survival_n"] += 1
-        win = None
-        if baseline > 0.0 and self.feedback_weight > 0.0:
-            win = value >= self.success_margin * baseline
-            weight = self.feedback_weight
-            stats["trials"] += weight
-            stats["wins"] += weight if win else 0.0
+        arm = self.block_arm or name
+        stats = self.stats.get(arm)
+        if stats is not None:
+            stats["survival_sum"] += value
+            stats["survival_n"] += 1
+        self.block_frames.append(value)
         if self.current_episode is not None:
             self.events.append(dict(
                 **self.current_episode,
-                selected=name,
+                selected=arm,
                 scores=dict(self.last_scores),
                 frames=int(value),
-                baseline=round(float(baseline), 2),
-                win=win,
             ))
+        if len(self.block_frames) < self.block_size:
+            return
+        block_mean = float(sum(self.block_frames)) / float(len(self.block_frames))
+        baseline = self.recent_mean()
+        win = None
+        if stats is not None and baseline > 0.0 and self.feedback_weight > 0.0:
+            win = block_mean >= self.success_margin * baseline
+            weight = self.feedback_weight
+            stats["trials"] += weight
+            stats["wins"] += weight if win else 0.0
+        self.block_events.append(dict(
+            block=int(self.block_index),
+            arm=arm,
+            episodes=len(self.block_frames),
+            mean_frames=round(block_mean, 2),
+            baseline=round(float(baseline), 2),
+            win=win,
+        ))
+        self._recent.append(block_mean)
+        self.block_frames = []
 
     def recent_mean(self) -> float:
         if not self._recent:
@@ -145,9 +180,14 @@ class PolicyPortfolio:
     def snapshot(self) -> dict:
         return dict(
             selected=self.selected,
+            block_arm=self.block_arm,
+            block_size=int(self.block_size),
+            block_index=int(self.block_index),
+            episode_index=int(self.episode_index),
             rounds=int(self.rounds),
             recent_mean=round(self.recent_mean(), 3),
             last_scores=dict(self.last_scores),
+            blocks=list(self.block_events),
             arms={
                 name: dict(
                     wins=round(stats["wins"], 3),

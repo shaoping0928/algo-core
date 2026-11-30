@@ -22,6 +22,7 @@ def _load(path):
         capped=int(np.sum(frames >= 5000)),
         selections=dict(selections),
         summary=summary,
+        blocks=(summary or {}).get("blocks", []),
     )
 
 
@@ -73,6 +74,20 @@ def main():
                 for name, arm in sorted(arms.items())
             ),
         ))
+
+    print("\nblock sequence (block:arm(mean)[W/L])")
+    for seed, stats in rows:
+        sequence = ", ".join(
+            "%d:%s(%s)%s"
+            % (
+                block.get("block"), block.get("arm"),
+                block.get("mean_frames"),
+                "" if block.get("win") is None
+                else ("W" if block.get("win") else "L"),
+            )
+            for block in stats["blocks"]
+        )
+        print(" seed %d: %s" % (seed, sequence))
 
     if ref:
         deltas = [

@@ -146,6 +146,9 @@ def main():
     parser.add_argument("--portfolio-rollout", type=int, default=16,
                         help="environment rollout steps used to shadow-score "
                              "each portfolio arm")
+    parser.add_argument("--portfolio-block", type=int, default=10,
+                        help="episodes per selected portfolio arm before "
+                             "re-selecting")
     parser.add_argument("--adaptive-min-episodes", type=int, default=0,
                         help="hold adaptive deepening off for the first N "
                              "evaluation episodes (0 = no forced warmup)")
@@ -659,6 +662,8 @@ def main():
         raise ValueError("--portfolio-feedback must be non-negative")
     if args.portfolio_rollout < 1:
         raise ValueError("--portfolio-rollout must be positive")
+    if args.portfolio_block < 1:
+        raise ValueError("--portfolio-block must be positive")
     if not 0.0 <= args.chain_conf_threshold <= 1.0:
         raise ValueError("--chain-conf-threshold must be in [0, 1]")
     if not 0.0 < args.chain_conf_decay <= 1.0:
@@ -910,6 +915,7 @@ def main():
             portfolio_exploration=args.portfolio_exploration,
             portfolio_feedback=args.portfolio_feedback,
             portfolio_rollout=args.portfolio_rollout,
+            portfolio_block=args.portfolio_block,
             adaptive_min_episodes=args.adaptive_min_episodes,
             adaptive_probe_every=args.adaptive_probe_every,
             adaptive_audit_window=args.adaptive_audit_window,
@@ -1260,6 +1266,7 @@ def main():
                 portfolio_exploration=args.portfolio_exploration,
                 portfolio_feedback=args.portfolio_feedback,
                 portfolio_rollout=args.portfolio_rollout,
+                portfolio_block=args.portfolio_block,
                 adaptive_min_episodes=args.adaptive_min_episodes,
                 adaptive_probe_every=args.adaptive_probe_every,
                 adaptive_audit_window=args.adaptive_audit_window,

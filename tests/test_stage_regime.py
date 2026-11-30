@@ -929,6 +929,34 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertIn("t2", snap["arms"])
         self.assertEqual(snap["rounds"], 1)
 
+    def test_policy_portfolio_block_selection(self):
+        from policy_portfolio import PolicyPortfolio
+
+        portfolio = PolicyPortfolio(
+            [
+                dict(name="stable", hops=3, beam=4),
+                dict(name="t1", hops=4, beam=6),
+            ],
+            exploration=0.0,
+            feedback_weight=2.0,
+            rollout_steps=1,
+            block_size=2,
+        )
+        self.assertTrue(portfolio.begin_episode(200, 0))
+        portfolio.observe_scores({"stable": 1.0, "t1": 2.0})
+        self.assertEqual(portfolio.select(), "t1")
+        portfolio.record_episode("t1", 100)
+        self.assertFalse(portfolio.begin_episode(200, 1))
+        self.assertEqual(portfolio.block_arm, "t1")
+        portfolio.record_episode("t1", 300)
+        self.assertEqual(len(portfolio.block_events), 1)
+        self.assertEqual(portfolio.block_events[0]["arm"], "t1")
+        self.assertEqual(portfolio.block_events[0]["mean_frames"], 200.0)
+        self.assertTrue(portfolio.begin_episode(200, 2))
+        snap = portfolio.snapshot()
+        self.assertEqual(snap["block_size"], 2)
+        self.assertEqual(snap["block_index"], 2)
+
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController
 

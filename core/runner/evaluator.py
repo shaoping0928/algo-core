@@ -211,47 +211,52 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             collected = []
             callback = collected.append
         if portfolio is not None and env.t == 0:
-            import copy
-            from chained_search import chained_shallow_result
-            portfolio.begin_episode(
+            needs_select = portfolio.begin_episode(
                 int(seed if env_seed is None else env_seed), int(episode)
             )
-            auto_top_k = (
-                8 if len(getattr(agent, "action_space", (0, 1))) > 8 else 0
-            )
-            scores = {}
-            for policy in portfolio.policies:
-                sim = copy.deepcopy(env)
-                sim_prefix = prefix.copy()
-                last_risk = 0.0
-                for _ in range(portfolio.rollout_steps):
-                    if sim.dead or sim.t >= cap:
-                        break
-                    shadow = chained_shallow_result(
-                        sim, world, agent, sim_prefix,
-                        chunk_size=chain_chunk_size,
-                        n_hops=int(policy["hops"]),
-                        beam_width=int(policy["beam"]),
-                        lag=lag,
-                        step_stride=step_stride,
-                        risk_weight=float(policy.get("risk_weight", 1.0)),
-                        stage_value=stage_value,
-                        stage_value_weight=stage_value_weight,
-                        heuristic_demand=heuristic_demand,
-                        heuristic_demand_weight=heuristic_demand_weight,
-                        action_top_k=auto_top_k,
-                    )
-                    last_risk = float(shadow.score[2])
-                    action = int(shadow.actions[0])
-                    sim_prefix = np.concatenate(
-                        [[float(action)], sim_prefix[:-1]]
-                    )
-                    sim.step(action)
-                scores[str(policy["name"])] = (
-                    float(sim.t) - 0.1 * last_risk
+            if needs_select:
+                import copy
+                from chained_search import chained_shallow_result
+                auto_top_k = (
+                    8 if len(getattr(agent, "action_space", (0, 1))) > 8 else 0
                 )
-            portfolio.observe_scores(scores)
-            portfolio_selected = portfolio.select()
+                scores = {}
+                for policy in portfolio.policies:
+                    sim = copy.deepcopy(env)
+                    sim_prefix = prefix.copy()
+                    last_risk = 0.0
+                    for _ in range(portfolio.rollout_steps):
+                        if sim.dead or sim.t >= cap:
+                            break
+                        shadow = chained_shallow_result(
+                            sim, world, agent, sim_prefix,
+                            chunk_size=chain_chunk_size,
+                            n_hops=int(policy["hops"]),
+                            beam_width=int(policy["beam"]),
+                            lag=lag,
+                            step_stride=step_stride,
+                            risk_weight=float(policy.get("risk_weight", 1.0)),
+                            stage_value=stage_value,
+                            stage_value_weight=stage_value_weight,
+                            heuristic_demand=heuristic_demand,
+                            heuristic_demand_weight=heuristic_demand_weight,
+                            action_top_k=auto_top_k,
+                        )
+                        last_risk = float(shadow.score[2])
+                        action = int(shadow.actions[0])
+                        sim_prefix = np.concatenate(
+                            [[float(action)], sim_prefix[:-1]]
+                        )
+                        sim.step(action)
+                    scores[str(policy["name"])] = (
+                        float(sim.t) - 0.1 * last_risk
+                    )
+                portfolio.observe_scores(scores)
+                portfolio_selected = portfolio.select()
+            else:
+                portfolio_selected = portfolio.block_arm or portfolio.selected
+                if portfolio_selected is None:
+                    portfolio_selected = portfolio.policies[0]["name"]
             chosen = portfolio.policy(portfolio_selected)
             chain_hops = int(chosen["hops"])
             chain_beam_width = int(chosen["beam"])
@@ -583,6 +588,7 @@ def run_seed(task):
     portfolio_exploration = float(task.get("portfolio_exploration", 1.0))
     portfolio_feedback = float(task.get("portfolio_feedback", 3.0))
     portfolio_rollout = int(task.get("portfolio_rollout", 16))
+    portfolio_block = int(task.get("portfolio_block", 10))
     adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     adaptive_probe_every = int(task.get("adaptive_probe_every", 0))
     adaptive_audit_window = int(task.get("adaptive_audit_window", 0))
@@ -850,6 +856,7 @@ def run_seed(task):
             exploration=portfolio_exploration,
             feedback_weight=portfolio_feedback,
             rollout_steps=portfolio_rollout,
+            block_size=portfolio_block,
         )
     rows = []
     trace = []
