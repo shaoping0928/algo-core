@@ -41,6 +41,7 @@ class AdaptiveSearchController:
         audit_z: float = 1.0,
         min_episodes: int = 0,
         probe_every: int = 0,
+        base_window: int = 0,
     ):
         if not 0.0 <= float(conf_threshold) <= 1.0:
             raise ValueError("conf_threshold must be in [0, 1]")
@@ -64,6 +65,8 @@ class AdaptiveSearchController:
             raise ValueError("min_episodes must be non-negative")
         if int(probe_every) < 0:
             raise ValueError("probe_every must be non-negative")
+        if int(base_window) < 0:
+            raise ValueError("base_window must be non-negative")
 
         from node_variables import SourceAbstainGate
 
@@ -75,6 +78,7 @@ class AdaptiveSearchController:
         self.stage_warmup = int(stage_warmup)
         self.min_episodes = int(min_episodes)
         self.probe_every = int(probe_every)
+        self.base_window = int(base_window)
         self.audit_ratio = float(audit_ratio)
         self.mode_audit_gate = SourceAbstainGate(
             warmup=int(audit_warmup),
@@ -83,7 +87,9 @@ class AdaptiveSearchController:
             floor_weight=0.0,
             z=float(audit_z),
         )
-        self._base_episode_lengths: List[float] = []
+        self._base_episode_lengths: deque = deque(
+            maxlen=(self.base_window or None)
+        )
         self._conf_history: deque = deque(maxlen=self.conf_window)
         self.active: bool = False
         self.base_steps: int = 0
@@ -169,7 +175,7 @@ class AdaptiveSearchController:
         if not was_adaptive:
             self._base_episode_lengths.append(ep_len)
         elif self._base_episode_lengths:
-            base_med = float(np.median(self._base_episode_lengths))
+            base_med = float(np.median(list(self._base_episode_lengths)))
             self.last_base_median = base_med
             win = ep_len >= self.audit_ratio * base_med
             self.last_audit_win = bool(win)
@@ -220,6 +226,7 @@ class AdaptiveSearchController:
             stage_warmup=int(self.stage_warmup),
             min_episodes=int(self.min_episodes),
             probe_every=int(self.probe_every),
+            base_window=int(self.base_window),
             audit_ratio=float(self.audit_ratio),
             active=bool(self.active),
             episodes_seen=int(self.episodes_seen),

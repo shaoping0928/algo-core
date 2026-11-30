@@ -888,6 +888,23 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertEqual(snap["probe_every"], 3)
         self.assertIn("last_probe", snap)
 
+    def test_controller_audit_window_keeps_recent_baseline(self):
+        from stage_regime import AdaptiveSearchController
+
+        ctrl = AdaptiveSearchController(
+            meta_lcb=0.0, audit_target_lcb=0.0, base_window=2,
+        )
+        ctrl.record_episode(100, used_adaptive=False)
+        ctrl.record_episode(200, used_adaptive=False)
+        ctrl.record_episode(400, used_adaptive=False)
+        self.assertEqual(len(ctrl._base_episode_lengths), 2)
+        self.assertTrue(ctrl.begin_episode(None))
+        ctrl.record_episode(150)
+        self.assertAlmostEqual(ctrl.last_base_median, 300.0, places=6)
+        self.assertFalse(ctrl.last_audit_win)
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["base_window"], 2)
+
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController
 

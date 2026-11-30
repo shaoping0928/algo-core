@@ -530,6 +530,7 @@ def run_seed(task):
     chain_adaptive = bool(task.get("chain_adaptive", False))
     adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     adaptive_probe_every = int(task.get("adaptive_probe_every", 0))
+    adaptive_audit_window = int(task.get("adaptive_audit_window", 0))
     chain_max_hops = int(task.get("chain_max_hops", 5))
     chain_wide_beam_width = int(task.get("chain_wide_beam_width", 6))
     chain_conf_threshold = float(task.get("chain_conf_threshold", 0.72))
@@ -766,6 +767,7 @@ def run_seed(task):
                 meta_lcb=chain_meta_lcb,
                 min_episodes=adaptive_min_episodes,
                 probe_every=adaptive_probe_every,
+                base_window=adaptive_audit_window,
             )
 
     if not explicit_eval:
@@ -791,6 +793,7 @@ def run_seed(task):
                 if world_var_node is not None and world_var_reset_episode:
                     world_var_node.reset_variables()
                 adaptive_active = None
+                probe_episode = False
                 if adaptive_controller is not None:
                     stage_gate = (
                         regime_online_updater.stage_abstain_gate
@@ -799,6 +802,7 @@ def run_seed(task):
                     adaptive_active = bool(
                         adaptive_controller.begin_episode(stage_gate)
                     )
+                    probe_episode = bool(adaptive_controller.last_probe)
                 record_online = (
                     regime_online_updater is not None
                     or online_feature_demand is not None
@@ -854,6 +858,7 @@ def run_seed(task):
                                     world_var_node.world_signature()
                                     if world_var_node is not None else None
                                 ),
+                                observe_stage=not probe_episode,
                             )
                         )
                         regime_evaluator = regime_online_updater.evaluator

@@ -1050,15 +1050,21 @@ class OnlineRegimeContinuationUpdater:
         rows: Sequence[Mapping],
         lag: int = 0,
         var_signature: Optional[np.ndarray] = None,
+        observe_stage: bool = True,
     ) -> bool:
         """Ingest one realized episode's rows and refit on cadence.
+
+        ``observe_stage=False`` keeps a deliberately conservative probe episode
+        out of the stage-gate statistics so probing does not lower the LCB the
+        adaptive controller uses for its own unlock decision.
 
         Returns ``True`` when a transition/value refit ran on this call.
         """
         if not rows:
             return False
         if (
-            self.stage_abstain_gate is not None
+            observe_stage
+            and self.stage_abstain_gate is not None
             and bool(rows[-1].get("done", False))
             and len(rows) >= 25
         ):

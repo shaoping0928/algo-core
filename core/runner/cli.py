@@ -141,6 +141,9 @@ def main():
                         help="force one conservative probe episode every N "
                              "episodes to refresh the audit baseline "
                              "(0 = never probe)")
+    parser.add_argument("--adaptive-audit-window", type=int, default=0,
+                        help="keep only the last N conservative/probe "
+                             "episodes in the audit baseline (0 = all history)")
     parser.add_argument("--chain-max-hops", type=int, default=5,
                         help="maximum segmented hops for --chain-adaptive deepening")
     parser.add_argument("--chain-wide-beam-width", type=int, default=6,
@@ -636,6 +639,8 @@ def main():
         raise ValueError("--adaptive-min-episodes must be non-negative")
     if args.adaptive_probe_every < 0:
         raise ValueError("--adaptive-probe-every must be non-negative")
+    if args.adaptive_audit_window < 0:
+        raise ValueError("--adaptive-audit-window must be non-negative")
     if not 0.0 <= args.chain_conf_threshold <= 1.0:
         raise ValueError("--chain-conf-threshold must be in [0, 1]")
     if not 0.0 < args.chain_conf_decay <= 1.0:
@@ -885,6 +890,7 @@ def main():
             chain_adaptive=args.chain_adaptive,
             adaptive_min_episodes=args.adaptive_min_episodes,
             adaptive_probe_every=args.adaptive_probe_every,
+            adaptive_audit_window=args.adaptive_audit_window,
             chain_max_hops=args.chain_max_hops,
             chain_wide_beam_width=args.chain_wide_beam_width,
             chain_conf_threshold=args.chain_conf_threshold,
@@ -1230,6 +1236,7 @@ def main():
                 chain_adaptive=args.chain_adaptive,
                 adaptive_min_episodes=args.adaptive_min_episodes,
                 adaptive_probe_every=args.adaptive_probe_every,
+                adaptive_audit_window=args.adaptive_audit_window,
                 chain_max_hops=args.chain_max_hops,
                 chain_wide_beam_width=args.chain_wide_beam_width,
                 chain_conf_threshold=args.chain_conf_threshold,
