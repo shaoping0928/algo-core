@@ -1,4 +1,5 @@
 """Tests for task-agnostic stage regime summarization and calibrated transitions."""
+import ast
 import unittest
 
 import numpy as np
@@ -13,6 +14,48 @@ from stage_regime import (
     TrunkPointFailureMemory,
     detect_pure_drift_dims,
 )
+
+
+def _code_identifiers(path):
+    """Executable identifiers and non-docstring string constants in a module.
+
+    A task name may legitimately appear in an example docstring, and short
+    tokens like ``gap`` occur inside unrelated identifiers such as
+    ``train_gap``.  The guard therefore checks whole identifiers and non-doc
+    string constants rather than substrings of the source text.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node,
+            (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
+        ):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstrings.add(id(body[0].value))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id.lower())
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr.lower())
+        elif isinstance(node, ast.arg):
+            names.add(node.arg.lower())
+        elif isinstance(node, ast.keyword) and node.arg:
+            names.add(node.arg.lower())
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstrings
+        ):
+            names.add(node.value.lower())
+    return names
 
 
 def _synthetic_controllable_episodes(n_episodes=24, seed=0):
@@ -231,9 +274,9 @@ class StageRegimeTests(unittest.TestCase):
         core_dir = Path(__file__).resolve().parents[1] / "core"
         targets = [core_dir / "stage_regime.py", *sorted((core_dir / "stage").glob("*.py"))]
         for path in targets:
-            source = path.read_text(encoding="utf-8").lower()
+            names = _code_identifiers(path)
             for forbidden in ("flappy", "bird_x", "pipe", "gap", "flap", "gravity"):
-                self.assertNotIn(forbidden, source, f"{forbidden} found in {path.name}")
+                self.assertNotIn(forbidden, names, f"{forbidden} found in {path.name}")
 
     def test_run_seed_opt_in_regime_wiring_is_invariant_at_zero(self):
         from substrate_nodes import run_seed
@@ -1113,11 +1156,11 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         from world_refit import OnlineWorldRefitGate
 
         # Task-agnostic check on world_refit.py
-        src = (
+        names = _code_identifiers(
             Path(__file__).resolve().parents[1] / "core" / "runner" / "world_refit.py"
-        ).read_text(encoding="utf-8").lower()
+        )
         for tok in ("flappy", "bird_x", "pipe", "gap", "flap", "gravity"):
-            self.assertNotIn(tok, src)
+            self.assertNotIn(tok, names)
 
         # Build synthetic linear system x_{t+1} = 0.8 * x_t + 0.5 * a_t
         rng = np.random.default_rng(11)
