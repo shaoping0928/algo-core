@@ -187,6 +187,48 @@ the transition model, the demonstration data or the search depth.  The next
 diagnostic is the label side: check whether the goal returns ever reach the
 value labels and whether the feature cells cover the MountainCar states.
 
+### Phase demo: the two transitions exist, and return-to-go prices them
+
+`probes/mountaincar_phase_demo.py` splits the pump into the two phases:
+
+| phase | time | position | velocity | action |
+| --- | ---: | ---: | ---: | ---: |
+| start | 0 | -0.410 | 0.0000 | 0 (away) |
+| left extreme | 40 | -0.945 | -0.0001 | 0 |
+| first right | 41 | -0.944 | +0.0013 | 2 (return) |
+| goal | 86 | +0.496 | +0.0264 | 2 |
+
+Both transitions are present in the learned model: at the start action 0
+predicts `-0.001 / -0.001` (true `-0.002 / -0.002`), and at the left extreme
+action 2 predicts `+0.003 / +0.003` (true `+0.003 / +0.003`).  A full world
+rollout also separates them: pump reaches `x=+0.32`, all-left stays at
+`x=-0.41`.
+
+The demo return-to-go already contains the needed gradient:
+
+| phase | return-to-go | current value | support |
+| --- | ---: | ---: | ---: |
+| start | +3.635 | +4.202 | 0 |
+| left extreme | **+5.928** | +4.202 | 0 |
+| first right | +5.998 | +4.202 | 0 |
+
+Moving away from the goal raises the potential because the car has stored
+reverse momentum and is closer in time to the goal.  The current value is flat
+and cannot represent that.
+
+Using the demo return-to-go as a k-NN potential (position/velocity only) gives:
+
+| potential weight | goals (5 worlds) | position range | action 0/1/2 |
+| ---: | ---: | --- | ---: |
+| 0.0 | 0/5 | -0.95..-0.41 | 1000/0/0 |
+| 0.2 | **3/5** | -1.20..+0.49 | 429/165/339 |
+| 0.5 | 2/5 | -1.20..+0.50 | 478/166/309 |
+
+So the system does learn the away-then-return behaviour once the demonstration
+prices the reverse move.  The next step is to make the potential general
+(full observation or learned latent, no hardcoded dimensions), put it behind a
+flag, and validate it on the other tasks without the MountainCar geometry.
+
 ## MountainCar verification plan
 
 ### Stage 1: mechanism validation (seeded coverage)
