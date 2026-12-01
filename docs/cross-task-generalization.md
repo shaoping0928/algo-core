@@ -268,6 +268,54 @@ not implemented yet.
   guard now covers `policy_portfolio.py` only, with this file tracked as
   separate cross-task debt rather than silently excluded.
 
+## Memory compression tree and long-range transitions: audit
+
+The control runner fits both objects, but neither is in the decision loop.  The
+audit (`probes/stage_memory_audit.py`, MountainCar, 5,000 rows, `cap=200`,
+`stage_memory=True`) shows:
+
+| object | built? | shape | read by planner? |
+| --- | --- | --- | --- |
+| `PredictiveStageTree` | only with `--stage-memory` | 5k rows: 5 types/5 roots, `max_level=0`; **20k rows: 6 types, 8 nodes, 2 merges, 4 roots, `max_level=1`, support 346** | **no** |
+| `StageExperience` | with `--stage-memory` | 5k: 25 episodes/84 stages/59 transitions; **20k: 100 episodes/425 stages/325 transitions** | diagnostics only |
+| `MultiViewTransitionModel` | every run | 5k: 199 edges; **20k: 386 edges, radius 0.76**; window 1 supported, windows 4/8/16 still `unknown=1.0` | **no** |
+| `RegimeContinuation` (`survival_tree`) | `regime_value_weight > 0` | 14 regimes, 80/80 decisions active | yes, via `stage_value` |
+
+The data threshold matters: the tree is flat at 5,000 rows and first merges at
+20,000 rows (2 merges, one parent level).  The long-range kernel does **not**
+improve with the same data: it remains a one-step kernel, and composed 4/8/16
+queries are still all `UNKNOWN`.  Raw prototype states are too fine for
+long-range composition; the next attempt should fit the kernel over the tree's
+roots (coarse states), where 4/8/16 paths have a chance to be supported.
+
+Two concrete gaps:
+
+1. **The compression tree needs data, then wiring.**  At 5,000 rows it is flat
+   (`max_level=0`, `merges=0`); at 20,000 rows it reaches `max_level=1` with
+   two merges.  So the tree *does* start compressing, but only above a data
+   threshold, and it is still off by default (`stage_memory=False`) and not
+   read by the planner.
+2. **The long-range kernel is one-step only, even at 20k rows.**
+   `MultiViewTransitionModel` is fitted on every run, but the planner does not
+   consume it (the trainer says so explicitly), and composed queries at 4/8/16
+   frames return `UNKNOWN=1.0` on MountainCar.  More raw transitions do not fix
+   this; the states are too fine.  A root-level kernel is the next test.
+
+The only stage-level signal actually in the plan is the regime continuation
+(`survival_tree`), and it is a survival prior, not a goal-progress or
+long-range transition.  This is why the hierarchical and long-range experiments
+have not moved MountainCar.
+
+Next:
+
+1. use the 20k-row tree (`max_level=1`) as the first real compression object;
+   wire its root-level value/macro-transition into the planner instead of
+   leaving it as a diagnostic;
+2. build the long-range kernel over the tree roots (coarse states) instead of
+   raw prototypes, and check support at 4/8/16 before wiring;
+3. connect it to the planner with explicit `UNKNOWN` gates, and measure on
+   MountainCar and Flappy.
+
 ## Generic utility (implemented behind a flag)
 
 Every environment already emits the valence channels the learner consumes:
