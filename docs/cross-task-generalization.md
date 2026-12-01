@@ -97,6 +97,64 @@ The environment terminates on the goal, so `frames` is maximised by **not**
 reaching it.  Both the model and random run to the timeout.  This is a direct
 demonstration that the episode score used by the selector is task-bound.
 
+### MountainCar diagnosis: the goal is reachable but never sampled
+
+Before treating MountainCar as a planner failure, check the two halves
+separately:
+
+| check | result |
+| --- | --- |
+| random policy, 200 episodes | 0 goals, every episode 200 frames |
+| energy-pumping heuristic (push with velocity), 200 episodes | **200/200 goals**, mean 121.6 frames, min 88 |
+| same heuristic, action lag 0/1/2/3/5 | 100/100, 99/100, 100/100, 100/100, 100/100 |
+| training stream `collect(5000 steps, coverage 0.0)` | **0 goal transitions** |
+| training stream `collect(5000 steps, coverage 0.1)` | **0 goal transitions** |
+| training stream `collect(5000 steps, coverage 0.3)` | **0 goal transitions** |
+
+So the environment is solvable and lag-tolerant, but the behaviour stream never
+enters the goal region, so the world/value/planner never receives a positive
+goal label.  The `frames` selector then scores the timeout as the best outcome.
+MountainCar is an **exploration/coverage** problem first, and a utility problem
+second.
+
+## MountainCar verification plan
+
+### Stage 1: mechanism validation (seeded coverage)
+
+Inject a small number of goal-reaching transitions into the training stream
+(a controlled demonstration, not part of the learner), then run the unchanged
+stack.  Questions:
+
+1. Does the world/value learn a gradient toward the goal from a handful of
+   positive transitions?
+2. Does the planner reach the goal with `horizon` 10/20/40?
+3. Does `--portfolio-reward return` prefer a goal-reaching arm while `frames`
+   prefers the timeout?
+
+Acceptance for Stage 1: at least one goal in 20 evaluation episodes on seed
+100; the `return` selector's chosen arm has a higher goal rate than the
+`frames` arm; Flappy and CartPole results unchanged.
+
+### Stage 2: remove the demonstration
+
+A hand-coded pump policy is task-specific and cannot be the final mechanism.
+Replace the seed with a task-agnostic exploration rule and repeat Stage 1:
+
+- count-based novelty over observation buckets (already the `coverage` idea,
+  but with a goal-ward intrinsic bonus rather than action-count balancing);
+- ensemble/world-model disagreement;
+- reverse curriculum: start episodes closer to the goal and move the start
+  state back as success becomes reliable (uses only `passed`/valence, not
+  MountainCar geometry);
+- hindsight relabelling: treat reached states as achieved goals and learn a
+  goal-conditioned value.
+
+### Stage 3: confirm
+
+3-seed screen, then 6-seed confirmation; keep the default Flappy stack
+bit-identical and report MountainCar goal rate separately from `frames`.
+
+
 ### Symbolic sequence: `frames` is constant, but frame alignment decides learning
 
 DelayedSymbolicSeq (vocab 64), seed 100, 10 episodes, `cap=120`:

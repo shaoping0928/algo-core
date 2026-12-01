@@ -310,13 +310,19 @@ K 策略组合最小版（`--chain-portfolio`，池 stable 3/4、t1 4/6、t2 5/6
 跨任务复核（2026-12-01，`--env` 同一套 CLI，零任务分支；详见 [cross-task-generalization.md](docs/cross-task-generalization.md)）：
 
 - **CartPole（语义对齐：frames=平衡时长）**：3 seeds × 50 局（`eval 200–249`, `cap=500`, `steps=5000/epochs=5/nodes=5000`）均值 0.65 `54.7`、W20 `53.5`、plain 0.15 `50.8`、块级组合 `46.2`、强制 `meta_lcb=0.0` `45.6`；随机 `19.6`。**0.65 最好**，与 Flappy 上 0.15/W20 局部占优相反；块级组合和强制 early-adaptive 都变差。归档的 CartPole `369.3`（6×50, cap=500, `phase12_full_online`）未被当前栈复现（最好 `54.7`，`0.0` 也只有 `45.6`），需要配置审计，先不称为回归。
-- **MountainCar（语义反对齐：goal 终止，frames 反而奖励超时）**：seed 100 × 10 局（`lag=3`, `horizon=10`），当前栈 `frames=200`、`passes=0`，随机也是 `200/0`；改成 `lag=2, horizon=20` 后仍是 `200/0`。`frames` 目标会主动避开 goal；utility 也无可选的成功臂，长时程动量探索仍是未解问题。
+- **MountainCar（语义反对齐：goal 终止，frames 反而奖励超时）**：seed 100 × 10 局（`lag=3`, `horizon=10`），当前栈 `frames=200`、`passes=0`，随机也是 `200/0`；改成 `lag=2, horizon=20` 后仍是 `200/0`。可达性诊断：能量泵策略（顺速度方向推）**200/200 到达 goal**，均值 `121.6` 帧、最快 `88`；`lag 0/1/2/3/5` 分别为 `100/99/100/100/100`（每 100 局）。训练流 `collect(5000 steps)` 在 `coverage 0.0/0.1/0.3` 下 **goal transition 都是 0**。结论：goal 可达且 lag 容忍，但当前行为流从未进入 goal 区域，世界/价值/planner 没收到正 goal 标签；这是**探索/覆盖问题**，不是帧轴或 utility 接线问题；`frames` 只是在超时上打分。
 - **SymbolicSeq（语义正交：每局固定 cap 帧，目标是 match 数）**：`seq64` seed 100 × 10 局，`frames=120` 恒定。默认 `--lag 3` 时 `passes=1.9`（随机 `1.93`）；**`--lag 0` 时 `passes=3–15，均值 8.9`（7.4% vs 随机 1.6%）**。此前“64 动作不可覆盖”的判断被推翻，主因是帧轴错位（预测 3 个 token 之后），不是动作数。`frames` 仍然无法区分臂。
 - **Text（把“一个字 = 一帧”接入同一循环）**：新增 `--env text:<path>`（`make_text_corpus_factory`，每个字符一步，`lag/horizon/stage window` 全部按字符计）。seed 100 × 3 局、400 字符、23 字表：`--lag 3` 只有 `0–1` 次匹配；**`--lag 0` 为 `168–172`（42–43%），随机 `16.8`（4.2%）**。这直接验证了输入适配：同一套 planner/评估器不需要任务分支，只要把模态映射成帧并把 `lag` 设对。
 - **通用效用已接线（默认不变）**：`evaluate()` 累计 `sum(dopamine-pain)` 写入 `episode_return`；新增 `--portfolio-reward {frames,return}`（默认 `frames`）；块事件分开记录 `mean_frames` 和 `mean_reward`，避免把 utility 当 survival。`--portfolio-reward return` 冒烟（seed 100 × 20 局）：MountainCar return `-2.99`、goal `0`；Seq (`lag 3`) return `-28.25`、matches `2.0`；Seq (`lag 0`) return `-19.48`、matches `8.9`；Text (`lag 0`) return `+112.8`、matches `170.7`。**效用是必要但不充分的**：selector 已能拿到非恒定任务信号，CartPole/Seq/Text 能学，MountainCar 仍缺长时程探索。
 - **task-agnostic 扫描扩展到 `core/planning/policy_portfolio.py`**（通过）；更宽的 `core/planning` 扫描发现 `substrate_value.py` 仍含 `pipe_dx/gap_dy/near_pipe`，作为跨任务债务单独记录，未混入本次声明。
 
-结论：结构（同一套 trainer/evaluator/portfolio、无任务分支）是通用的；**帧轴输入适配是第一优先级**（文字/序列在 `lag 0` 下即可学习），**语义仍需 utility 适配**（MountainCar 的 `frames` 反向），**学习能力还没到通用**（MountainCar 长时程动量仍是硬点）。下一步：把 `episode_return` 用于 adaptive 审计基线（配对实验），单独攻 MountainCar 的长 horizon/探索，并把 `FrameAdapter` 接口固化为 `text:<path>` / 未来 `video:<path>` / `gym:<id>` 的统一入口；跨任务验收为 CartPole 保持、Seq > `1.93`（已 `8.9`）、Text > `16.8`（已 `170.7`）、MountainCar 至少 1 次 goal。
+结论：结构（同一套 trainer/evaluator/portfolio、无任务分支）是通用的；**帧轴输入适配是第一优先级**（文字/序列在 `lag 0` 下即可学习），**语义仍需 utility 适配**（MountainCar 的 `frames` 反向），**学习能力还没到通用**（MountainCar 的 goal 从未被采样）。下一步：把 `episode_return` 用于 adaptive 审计基线（配对实验），并把 `FrameAdapter` 接口固化为 `text:<path>` / 未来 `video:<path>` / `gym:<id>` 的统一入口；跨任务验收为 CartPole 保持、Seq > `1.93`（已 `8.9`）、Text > `16.8`（已 `170.7`）、MountainCar 至少 1 次 goal。
+
+下一验证方向：**MountainCar 的探索/覆盖**（已确认 goal 可达，训练流 0 个 goal transition）：
+
+1. **Stage 1（机制验证，受控输入）**：向训练流注入少量 goal-reaching transitions（演示，不进入 learner 规则），跑不变的全栈；检查 world/value 是否从少量正样本学到 goal 梯度、planner 在 `horizon 10/20/40` 下是否到达、`--portfolio-reward return` 是否选中 goal 臂而 `frames` 仍选超时臂。验收：seed 100 × 20 局至少 1 次 goal；`return` 选中臂的 goal rate 高于 `frames` 臂；Flappy/CartPole 不变。
+2. **Stage 2（去掉手工演示）**：用任务无关探索替换演示，重复 Stage 1。候选：基于观测桶的 count novelty + goal 方向内在奖励、world-model disagreement、reverse curriculum（从靠近 goal 的起点逐步回退，只用 `passed`/valence，不用 MountainCar 几何）、hindsight relabeling。手写“顺速度推”的策略不能进入最终机制，只能作为 Stage 1 的可达性对照。
+3. **Stage 3（确认）**：3-seed screen → 6-seed confirmation；MountainCar 单独报 goal rate/time-to-goal，不混入 `frames`；默认 Flappy 栈保持逐位不变。
 
 ##### 实验脉络与验收口径
 
