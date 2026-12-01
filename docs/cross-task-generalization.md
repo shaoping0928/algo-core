@@ -231,9 +231,11 @@ and the fitted action coefficients were `~0.0002`, against CartPole's `0.39`.
 The planner feeds the true prefix, so the failure presented as a constant-action
 tie-break and looked like a value-readout problem.
 
-The fix keeps an explicit per-episode queue of issued actions.  The two-action
-path is unchanged (CartPole action weights `-0.5827` versus `-0.58252`) and
-`lag=0` tasks are untouched.  After the fix the correlation is `0.768`, the
+The fix keeps an explicit per-episode queue of issued actions.  The same
+`history` feeds `_encoded_pending`, so the stage/regime readouts had also been
+reading zeroed pending actions for these tasks.  The two-action path is
+unchanged (CartPole action weights `-0.5827` versus `-0.58252`) and `lag=0`
+tasks are untouched.  After the fix the correlation is `0.768`, the
 action coefficient `0.06`, and the collapse disappears: seed 100 at
 5000/7000/8000/10000 steps gives `209/400/400`, `209/177/211`, `214/226/96`
 and `201/149/168`.  The six-seed table above was measured before the fix and is
@@ -456,21 +458,26 @@ actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
 300/307/320 right actions and position ranges `-1.20..+0.50`.
 
 At lag 2 the swing still appears but the 200-frame cap truncates it: seed 100
-`1/5`, 101 `1/5`, 103 `0/5`.  With `cap=400` the same potential reaches
-**13/15** (seed 100 `4/5`, 101 `5/5`, 103 `4/5`) with ranges `-1.20..+0.50`.
-The action delay is not the failure; the evaluation window was.
+`1/5`, 101 `1/5`, 103 `0/5`.  With `cap=400` the same potential reached
+**13/15** pre-fix (seed 100 `4/5`, 101 `5/5`, 103 `4/5`) and **15/15** after
+the `collect` action-history fix, with ranges `-1.20..+0.50`.  The action delay
+is not the failure; the evaluation window was.
 
 The six-seed lag-0 confirmation is complete: seeds 100-105, five evaluation
 worlds each.  Weight 0 gives **0/30** goals and 989-1000 left actions; weight
 0.2 gives **30/30 goals**, frames 112-141, 215-289 left and 280-320 right
 actions, position ranges `-1.20..+0.50`.
 
-The lag-2 `cap=400` six-seed confirmation gives **26/30 goals** (seed 100
-`4/5`, 101 `5/5`, 102 `5/5`, 103 `4/5`, 104 `5/5`, 105 `3/5`), all six seeds
-positive, with frames 155-305 and left/right actions in the same away/return
-pattern.  The demonstration potential therefore works with and without action
-delay; the remaining generality gap is **demo acquisition**, not the potential
-or the world model.
+The lag-2 `cap=400` six-seed confirmation originally gave **26/30 goals**
+(seed 100 `4/5`, 101 `5/5`, 102 `5/5`, 103 `4/5`, 104 `5/5`, 105 `3/5`), all
+six seeds positive, with frames 155-305 and left/right actions in the same
+away/return pattern.  After the `collect` action-history fix (see the pendulum
+section) the same protocol gives **30/30 goals** with frames `103-148`: the
+lag-2 world model now sees the acting action, and the three pre-fix misses
+disappear.  The lag-1 check is also `15/15` (seeds 100/101/103).
+The demonstration potential therefore works with and without action delay; the
+remaining generality gap is **demo acquisition**, not the potential or the
+world model.
 
 ## MountainCar verification plan
 
