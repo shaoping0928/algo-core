@@ -563,6 +563,10 @@ def main():
                              "'mountaincar', 'seq[V]', 'text:<path>' (one "
                              "character per frame), or 'gym:<env_id>' "
                              "(default: flappy)")
+    parser.add_argument("--mountaincar-progress", type=float, default=0.0,
+                        help="diagnostic MountainCar task adapter: add a "
+                             "dense valence bonus proportional to normalized "
+                             "position (0 = off, the sparse-goal baseline)")
     parser.add_argument("--self-state", action="store_true",
                         help="append 4D behavior-into-state (self_state) "
                              "channels to observations")
@@ -786,6 +790,7 @@ def main():
     tasks = [
         dict(
             env=args.env,
+            mountaincar_progress=args.mountaincar_progress,
             self_state=args.self_state,
             seed=seed,
             steps=args.steps,

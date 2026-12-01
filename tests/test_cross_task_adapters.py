@@ -146,5 +146,22 @@ class CrossTaskAdapterTests(unittest.TestCase):
         )
 
 
+    def test_mountaincar_progress_feedback_is_monotone(self):
+        from mountaincar_env import DelayedMountainCar
+
+        env = DelayedMountainCar(seed=0, lag=0, cap=20, progress_weight=0.5)
+        values = []
+        for position in (-1.0, -0.5, 0.0, 0.4):
+            env.position = position
+            values.append(env.feedback()["dopamine"])
+        self.assertLess(values[0], values[1])
+        self.assertLess(values[1], values[2])
+        self.assertLess(values[2], values[3])
+        # Off by default: the sparse baseline is unchanged.
+        plain = DelayedMountainCar(seed=0, lag=0, cap=20)
+        plain.position = 0.4
+        self.assertEqual(plain.feedback()["dopamine"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -397,7 +397,9 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
     return env.t, actions, transitions
 
 
-def _resolve_env_factory(env_name: str, lag: int, cap: int, self_state: bool = False):
+def _resolve_env_factory(env_name: str, lag: int, cap: int,
+                         self_state: bool = False,
+                         mountaincar_progress: float = 0.0):
     """Resolve a CLI ``--env`` name into an ``env_factory`` (or ``None`` for Flappy)."""
     name = str(env_name or "flappy").strip()
     low = name.lower()
@@ -412,7 +414,9 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int, self_state: bool = F
         factory = make_cartpole_factory(lag=lag, cap=cap)
     elif low == "mountaincar":
         from mountaincar_env import make_mountaincar_factory
-        factory = make_mountaincar_factory(lag=lag, cap=cap)
+        factory = make_mountaincar_factory(
+            lag=lag, cap=cap, progress_weight=mountaincar_progress,
+        )
     elif low == "seq" or (low.startswith("seq") and low[3:].isdigit()):
         from symbolic_seq_env import make_symbolic_seq_factory
         vocab = int(low[3:]) if len(low) > 3 else 64
@@ -456,6 +460,7 @@ def run_seed(task):
     steps = int(task.get("steps", 5000))
     coverage = float(task.get("coverage", 0.1))
     seed_transitions = task.get("seed_transitions")
+    mountaincar_progress = float(task.get("mountaincar_progress", 0.0))
     cap = int(task.get("cap", 6000))
     max_nodes = int(task.get("max_nodes", 5000))
     birth_threshold = float(task.get("birth_threshold", 0.45))
@@ -464,6 +469,7 @@ def run_seed(task):
     lag = int(task.get("lag", LAG))
     env_factory = _resolve_env_factory(
         env_name, lag=lag, cap=cap, self_state=self_state,
+        mountaincar_progress=mountaincar_progress,
     )
     component_kinds = tuple(task.get("component_kinds", ()))
     component_min_count = int(task.get("component_min_count", 8))

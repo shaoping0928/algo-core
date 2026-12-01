@@ -163,6 +163,31 @@ long-chain planner (`chunk_size=10, max_hops=15` -> 150 frames) on the same
 seeded data; if that reaches the goal, the first blocker is planner depth, and
 exploration/coverage remains a separate Stage 2 problem.
 
+`chunk_size` is **not** a horizon knob: `chained_shallow_result` enumerates
+every action inside a chunk and prunes only at hop boundaries, so a chunk of
+`20` with 3 actions expands to `3^20` candidates and OOMs (12.8 GiB requested).
+The depth knob is `hops` / `max_hops` with a small chunk (`2`).
+
+#### Feedback is sparse; progress shaping changes the return but not the depth
+
+The current MountainCar feedback has no proximity gradient: `dopamine=10` only
+on the goal, `pain=1.0` on timeout, and `pain=0.01` on every ordinary step.  A
+diagnostic `--mountaincar-progress` adapter adds a dense bonus proportional to
+the normalized position (task-specific, for hypothesis testing only):
+
+| feedback | goal | frames | return |
+| --- | ---: | ---: | ---: |
+| sparse (baseline) | 0/10 | 200.0 | -2.99 |
+| progress 0.5, no demo | 0/10 | 200.0 | **+33.79** |
+| progress 0.5, demo | 0/10 | 200.0 | **+35.86** |
+
+The learner immediately consumes the dense signal (return changes from -2.99 to
++33.8), so the sparse feedback is a real blocker.  But the default 10-frame
+planner still cannot complete the swing-up, so feedback and depth are separate
+problems.  The proper task-agnostic version is potential-based shaping
+`r' = r + gamma*Phi(s') - Phi(s)` with `Phi` learned from terminal success or a
+goal-distance model, not a hard-coded position.
+
 ### Stage 2: remove the demonstration
 
 A hand-coded pump policy is task-specific and cannot be the final mechanism.

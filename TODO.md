@@ -321,9 +321,10 @@ K 策略组合最小版（`--chain-portfolio`，池 stable 3/4、t1 4/6、t2 5/6
 下一验证方向：**MountainCar 的探索/覆盖**（已确认 goal 可达，训练流 0 个 goal transition）：
 
 1. **Stage 1（机制验证，受控输入）首轮结果（2026-12-01）**：无 demo `0/20` goal；demo `1000` 步（`9` 个 goal transition）+ normal `5000` → `0/20`；demo `5000` 步（`41` 个 goal）+ normal `500` → `0/20`；demo `2000` + `feature_value_weight=0.5` + `value_trust_samples=20` → `0/20`。world 对 goal 邻域的预测很准（goal 步 `0.501` vs 实际 `0.504`），feature value 在 pre-goal 为 `8.06–8.30`、start 为 `7.14`，有梯度但不够深。**“少量 goal 数据”不是充分条件。**
-2. **Stage 1b（planner 深度）**：`--decision chained` 不读 `--horizon`，实际深度 = `chain_chunk_size × hops`，默认 `2×5=10` 帧；而能量泵轨迹需要 `~122` 帧。10 帧的 planner 无法为 100 帧后的 goal 选择第一步“向左”。下一步用 demo + 长链（`chunk_size=10, max_hops=15` → 150 帧）验证：若到达 goal，则**第一阻塞是 planner 深度**，探索/覆盖是独立的第二阶段问题。
-3. **Stage 2（去掉手工演示）**：用任务无关探索替换演示，重复 Stage 1。候选：基于观测桶的 count novelty + goal 方向内在奖励、world-model disagreement、reverse curriculum（从靠近 goal 的起点逐步回退，只用 `passed`/valence，不用 MountainCar 几何）、hindsight relabeling。手写“顺速度推”的策略不能进入最终机制，只能作为 Stage 1 的可达性对照。
-4. **Stage 3（确认）**：3-seed screen → 6-seed confirmation；MountainCar 单独报 goal rate/time-to-goal，不混入 `frames`；默认 Flappy 栈保持逐位不变。
+2. **反馈形态（用户提出）**：当前是稀疏终点反馈（goal `+10`、timeout `-1`、中间 `-0.01`），没有“越靠近 goal 越好”的梯度。加诊断用 `--mountaincar-progress 0.5`（按归一化位置给每步 dopamine，**任务相关，仅用于假设验证**）后：无 demo return `-2.99 → +33.79`、demo `+35.86`，但默认 10 帧深度仍 `0/10` goal。说明 **learner 能消费稠密反馈，反馈与深度是两个独立阻塞**。通用版本应为 potential-based shaping `r' = r + γΦ(s') − Φ(s)`，`Φ` 从终端成功/学到的 goal-distance 得到，不硬编码位置。
+3. **Stage 1b（planner 深度）**：`--decision chained` 不读 `--horizon`，实际深度 = `chain_hops`（`chunk_size` 是分支因子，不是视野；`chunk 20 × 6` 会 `3^20` 组合爆炸，12.8 GiB OOM）。默认 `chunk 2 × hops 5 = 10` 帧，而能量泵轨迹需要 `~122` 帧。下一步用 `chunk=2, hops=30/60`（60/120 帧）+ progress shaping 验证；若到达 goal，则第一阻塞是 planner 深度。
+4. **Stage 2（去掉手工演示与手工 shaping）**：用任务无关探索和学到的 potential 替换演示/位置 bonus，重复 Stage 1。候选：count novelty + goal 方向内在奖励、world-model disagreement、reverse curriculum（只用 `passed`/valence）、hindsight relabeling、用 `V(s)` 或 goal-distance 作为 potential。手写“顺速度推”和 `position` bonus 都不能进入最终机制，只能作为可达性/反馈形态对照。
+5. **Stage 3（确认）**：3-seed screen → 6-seed confirmation；MountainCar 单独报 goal rate/time-to-goal，不混入 `frames`；默认 Flappy 栈保持逐位不变。
 
 ##### 实验脉络与验收口径
 

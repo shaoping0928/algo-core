@@ -24,12 +24,14 @@ class DelayedMountainCar:
         cap: int = 200,
         force: float = 0.001,
         gravity: float = 0.0025,
+        progress_weight: float = 0.0,
     ):
         self.seed = int(seed)
         self.lag = max(int(lag), 0)
         self.max_t = int(cap)
         self.force = float(force)
         self.gravity = float(gravity)
+        self.progress_weight = float(progress_weight)
         self.min_position = -1.2
         self.max_position = 0.6
         self.max_speed = 0.07
@@ -52,11 +54,17 @@ class DelayedMountainCar:
         return list(self._q)[1:]
 
     def feedback(self) -> dict:
+        progress = 0.0
+        if self.progress_weight:
+            span = self.max_position - self.min_position
+            progress = self.progress_weight * (
+                self.position - self.min_position
+            ) / span
         if self._goal_reached:
-            return dict(dopamine=10.0, pain=0.0)
+            return dict(dopamine=10.0 + progress, pain=0.0)
         if self.dead:
-            return dict(dopamine=0.0, pain=1.0)
-        return dict(dopamine=0.0, pain=0.01)
+            return dict(dopamine=progress, pain=1.0)
+        return dict(dopamine=progress, pain=0.01)
 
     def obs(self) -> np.ndarray:
         return np.asarray(
@@ -85,11 +93,15 @@ class DelayedMountainCar:
         return self.obs(), 0.0, False
 
 
-def make_mountaincar_factory(lag: int = 2, cap: int = 200):
+def make_mountaincar_factory(lag: int = 2, cap: int = 200,
+                             progress_weight: float = 0.0):
     """Return an ``env_factory`` compatible with ``trainer.fit`` / ``evaluator.evaluate``."""
     def factory(seed, spacing=None, gravity=None, flap=None, speed=None):
         del spacing, flap, speed
-        kwargs = dict(seed=int(seed), lag=lag, cap=cap)
+        kwargs = dict(
+            seed=int(seed), lag=lag, cap=cap,
+            progress_weight=float(progress_weight),
+        )
         if gravity is not None:
             kwargs["gravity"] = float(gravity)
         return DelayedMountainCar(**kwargs)

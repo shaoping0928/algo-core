@@ -36,11 +36,13 @@ def pump_from_obs(obs):
     return 0 if position < 0.0 else 2
 
 
-def build_demo(seed, steps, lag, cap, offset=1_000_000):
+def build_demo(seed, steps, lag, cap, offset=1_000_000, progress_weight=0.0):
     rows, _counts = collect(
         seed, steps=steps, coverage=0.0, lag=lag,
         guide=pump_from_obs, budget=steps,
-        env_factory=make_mountaincar_factory(lag=lag, cap=cap),
+        env_factory=make_mountaincar_factory(
+            lag=lag, cap=cap, progress_weight=progress_weight,
+        ),
     )
     for row in rows:
         row["episode"] = int(row["episode"]) + int(offset)
@@ -94,17 +96,20 @@ def main():
     parser.add_argument("--chain-chunk-size", type=int, default=2)
     parser.add_argument("--chain-hops", type=int, default=3)
     parser.add_argument("--chain-max-hops", type=int, default=5)
+    parser.add_argument("--progress-weight", type=float, default=0.0)
     parser.add_argument("--conditions", choices=("all", "demo", "control"),
                         default="all")
     args = parser.parse_args()
 
     demo, demo_goals = build_demo(
         args.demo_seed, args.demo_steps, args.lag, args.cap,
+        progress_weight=args.progress_weight,
     )
     print("demo: rows=%d goal_transitions=%d" % (len(demo), demo_goals))
 
     base = dict(
         env="mountaincar",
+        mountaincar_progress=args.progress_weight,
         seed=args.seed,
         steps=args.steps,
         coverage=args.coverage,
