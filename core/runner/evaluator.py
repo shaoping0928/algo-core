@@ -400,7 +400,9 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
 def _resolve_env_factory(env_name: str, lag: int, cap: int,
                          self_state: bool = False,
                          mountaincar_progress: float = 0.0,
-                         physics=None):
+                         physics=None,
+                         live_memory_nodes: int = 0,
+                         live_memory_threshold: float = 3.0):
     """Resolve a CLI ``--env`` name into an ``env_factory`` (or ``None`` for Flappy).
 
     ``physics`` is an optional adapter-level override of the task's physical
@@ -459,6 +461,13 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
     if self_state:
         from self_state import wrap_env_factory_with_self_state
         factory = wrap_env_factory_with_self_state(factory)
+    if int(live_memory_nodes) > 0:
+        from live_stage_memory import wrap_env_factory_with_live_memory
+        factory = wrap_env_factory_with_live_memory(
+            factory,
+            recent_nodes=int(live_memory_nodes),
+            threshold=float(live_memory_threshold),
+        )
     return factory
 
 
@@ -485,10 +494,14 @@ def run_seed(task):
     epochs = int(task.get("epochs", 5))
     lag = int(task.get("lag", LAG))
     physics = task.get("physics") or None
+    live_memory_nodes = int(task.get("live_memory_nodes", 0))
+    live_memory_threshold = float(task.get("live_memory_threshold", 3.0))
     env_factory = _resolve_env_factory(
         env_name, lag=lag, cap=cap, self_state=self_state,
         mountaincar_progress=mountaincar_progress,
         physics=physics,
+        live_memory_nodes=live_memory_nodes,
+        live_memory_threshold=live_memory_threshold,
     )
     # The model is trained on the nominal adapter.  An optional separate eval
     # adapter scores the same model on a shifted world (variable-physics
@@ -500,6 +513,8 @@ def run_seed(task):
             env_name, lag=lag, cap=cap, self_state=self_state,
             mountaincar_progress=mountaincar_progress,
             physics=eval_physics,
+            live_memory_nodes=live_memory_nodes,
+            live_memory_threshold=live_memory_threshold,
         )
     component_kinds = tuple(task.get("component_kinds", ()))
     component_min_count = int(task.get("component_min_count", 8))

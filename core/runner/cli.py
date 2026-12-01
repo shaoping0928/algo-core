@@ -611,6 +611,13 @@ def main():
     parser.add_argument("--eval-cartpole-masspole", type=float, default=None,
                         help="score the trained CartPole model on a shifted "
                              "pole mass without retraining the learner")
+    parser.add_argument("--live-memory-nodes", type=int, default=0,
+                        help="append an online stage-memory summary to the "
+                             "observation (number of closed stage nodes kept; "
+                             "0 = off)")
+    parser.add_argument("--live-memory-threshold", type=float, default=3.0,
+                        help="surprise threshold (in units of the running "
+                             "per-dimension delta scale) that closes a stage")
     parser.add_argument("--self-state", action="store_true",
                         help="append 4D behavior-into-state (self_state) "
                              "channels to observations")
@@ -835,6 +842,8 @@ def main():
         dict(
             env=args.env,
             mountaincar_progress=args.mountaincar_progress,
+            live_memory_nodes=args.live_memory_nodes,
+            live_memory_threshold=args.live_memory_threshold,
             physics=_cartpole_physics(
                 args.cartpole_gravity, args.cartpole_masspole,
             ),
