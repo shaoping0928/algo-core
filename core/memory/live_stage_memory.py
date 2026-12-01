@@ -48,11 +48,13 @@ class LiveStageMemory:
         self.current_count = 0
         self.prev = None
         self.ref_mean = np.zeros(self.obs_dim, dtype=np.float64)
-        self.ref_var = np.ones(self.obs_dim, dtype=np.float64)
+        self.ref_var = np.zeros(self.obs_dim, dtype=np.float64)
         self.seen = 0
         self.boundaries = 0
         if initial is not None:
-            self._start(np.asarray(initial, dtype=np.float64).reshape(-1))
+            start = np.asarray(initial, dtype=np.float64).reshape(-1)
+            self._start(start)
+            self.prev = start.copy()
 
     def _start(self, obs) -> None:
         self.current_entry = obs.copy()
@@ -90,12 +92,14 @@ class LiveStageMemory:
             (1.0 - alpha) * self.ref_var
             + alpha * (current - self.ref_mean) ** 2
         )
-        scale = np.sqrt(np.maximum(self.ref_var, 0.0)) + self.eps
+        # A floor keeps an unseen dimension from turning every tiny change into
+        # a boundary, and lets the first observed change still be surprising.
+        scale = np.maximum(np.sqrt(np.maximum(self.ref_var, 0.0)), 0.05) + self.eps
         surprise = delta / scale
         score = float(np.max(surprise)) if surprise.size else 0.0
         self.current_sum += current
         self.current_count += 1
-        if score >= self.threshold and self.current_count > self.min_dwell:
+        if score >= self.threshold and self.current_count >= self.min_dwell:
             # The previous frame is the last of the closing stage.
             self._close(current)
             self._start(current)
