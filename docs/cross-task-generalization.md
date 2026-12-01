@@ -233,10 +233,13 @@ The potential is now `core/planning/demo_potential.py` with a
 `--demo-potential-weight` flag (requires `seed_transitions`; `k=5`,
 `gamma=0.99`).  It drops dimensions that are monotone across episodes (the
 alive clock), standardizes the rest, and reads the discounted return-to-go by
-k-nearest neighbours.  Nothing in the module names a task or a geometry.  Seed
-100 gives `0/5` goals at weight 0 and `3/5` at weight 0.2; a three-seed screen
-(`probes/mountaincar_demo_potential_screen.py`) is the acceptance gate before
-anything is enabled by default.
+k-nearest neighbours.  Nothing in the module names a task or a geometry.
+
+Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
+5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left
+actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
+300/307/320 right actions and position ranges `-1.20..+0.50`.  A lag-2 screen
+is the next gate because the default control stack uses action delay.
 
 ## MountainCar verification plan
 
