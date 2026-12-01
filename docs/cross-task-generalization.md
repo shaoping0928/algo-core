@@ -294,6 +294,20 @@ oracle and random baselines behave correctly):
    but the answer's reward is in the transition, not in the next state's
    return-to-go; with the visible cue the control still fails.
 
+Enabling the stage memory and the stage-tree value does not change either
+number.  On this task the fitted predictive stage tree collapses to a single
+root (`1` node), so `make_stage_tree_value` returns the neutral `0.5` for every
+endpoint and the term cannot discriminate candidates.  The compression tree
+exists and is the right abstraction: it distils multi-frame spans into parent
+nodes that keep entry/mean/delta states and key-information slots, with a
+top-down confidence-gated attention in the language path.  In the control path
+it is (a) fitted offline from the training stream, (b) described by a 32-frame
+mean/recent window, so a one-frame cue averages to roughly `0.04` and the
+monotone clock dominates, and (c) consumed only as an endpoint stage value,
+not as a live per-decision memory channel.  Making it a working memory means
+building it online per episode and feeding the attended parent summary (or its
+slots) into the frame-level decision.
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
