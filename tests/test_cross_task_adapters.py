@@ -163,6 +163,27 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertEqual(plain.feedback()["dopamine"], 0.0)
 
 
+    def test_run_seed_with_eval_physics(self):
+        from evaluator import run_seed
+
+        task = dict(
+            env="cartpole",
+            seed=100,
+            steps=300,
+            coverage=0.1,
+            cap=100,
+            max_nodes=300,
+            epochs=1,
+            lag=2,
+            eval_seeds=[200],
+            eval_episodes=1,
+        )
+        nominal = run_seed(dict(task))
+        self.assertEqual(nominal["evals"][0]["physics"], {})
+        shifted = run_seed(dict(task, eval_physics={"gravity": 11.0}))
+        self.assertEqual(shifted["evals"][0]["physics"], {"gravity": 11.0})
+
+
     def test_run_seed_with_stage_chain_value(self):
         from evaluator import run_seed
 

@@ -18,6 +18,16 @@ from eval_protocol import (
 from latent_world import SEEDS
 
 
+def _cartpole_physics(gravity, masspole):
+    """Adapter-level CartPole constants; ``None`` keeps the default physics."""
+    physics = {}
+    if gravity is not None:
+        physics["gravity"] = float(gravity)
+    if masspole is not None:
+        physics["masspole"] = float(masspole)
+    return physics or None
+
+
 def main():
     """Parse CLI flags, validate options, run parallel seed evaluation, and print reports."""
     from substrate_nodes import DEFAULT_JOBS, FREE_THREADED, LAG, run_seed
@@ -588,6 +598,18 @@ def main():
                         help="diagnostic MountainCar task adapter: add a "
                              "dense valence bonus proportional to normalized "
                              "position (0 = off, the sparse-goal baseline)")
+    parser.add_argument("--cartpole-gravity", type=float, default=None,
+                        help="CartPole adapter gravity for training "
+                             "(default 9.8)")
+    parser.add_argument("--cartpole-masspole", type=float, default=None,
+                        help="CartPole adapter pole mass for training "
+                             "(default 0.1)")
+    parser.add_argument("--eval-cartpole-gravity", type=float, default=None,
+                        help="score the trained CartPole model on a shifted "
+                             "gravity without retraining the learner")
+    parser.add_argument("--eval-cartpole-masspole", type=float, default=None,
+                        help="score the trained CartPole model on a shifted "
+                             "pole mass without retraining the learner")
     parser.add_argument("--self-state", action="store_true",
                         help="append 4D behavior-into-state (self_state) "
                              "channels to observations")
@@ -812,6 +834,12 @@ def main():
         dict(
             env=args.env,
             mountaincar_progress=args.mountaincar_progress,
+            physics=_cartpole_physics(
+                args.cartpole_gravity, args.cartpole_masspole,
+            ),
+            eval_physics=_cartpole_physics(
+                args.eval_cartpole_gravity, args.eval_cartpole_masspole,
+            ),
             self_state=args.self_state,
             seed=seed,
             steps=args.steps,
@@ -1246,6 +1274,12 @@ def main():
                 steps=args.steps,
                 coverage=args.coverage,
                 cap=args.cap,
+                physics=_cartpole_physics(
+                    args.cartpole_gravity, args.cartpole_masspole,
+                ),
+                eval_physics=_cartpole_physics(
+                    args.eval_cartpole_gravity, args.eval_cartpole_masspole,
+                ),
                 horizon=args.horizon,
                 epochs=args.epochs,
                 max_nodes=args.max_nodes,

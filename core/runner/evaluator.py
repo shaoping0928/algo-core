@@ -399,10 +399,18 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
 
 def _resolve_env_factory(env_name: str, lag: int, cap: int,
                          self_state: bool = False,
-                         mountaincar_progress: float = 0.0):
-    """Resolve a CLI ``--env`` name into an ``env_factory`` (or ``None`` for Flappy)."""
+                         mountaincar_progress: float = 0.0,
+                         physics=None):
+    """Resolve a CLI ``--env`` name into an ``env_factory`` (or ``None`` for Flappy).
+
+    ``physics`` is an optional adapter-level override of the task's physical
+    constants (for CartPole: ``gravity``, ``masspole``).  It only changes the
+    adapter, never the learner: the same trained model can be scored on a
+    shifted world.
+    """
     name = str(env_name or "flappy").strip()
     low = name.lower()
+    physics = dict(physics or {})
     factory = None
     if low == "flappy":
         if not self_state:
@@ -411,7 +419,7 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
         factory = latent[int(lag)]
     elif low == "cartpole":
         from cartpole_env import make_cartpole_factory
-        factory = make_cartpole_factory(lag=lag, cap=cap)
+        factory = make_cartpole_factory(lag=lag, cap=cap, **physics)
     elif low == "mountaincar":
         from mountaincar_env import make_mountaincar_factory
         factory = make_mountaincar_factory(
@@ -467,10 +475,23 @@ def run_seed(task):
     horizon = int(task.get("horizon", 10))
     epochs = int(task.get("epochs", 5))
     lag = int(task.get("lag", LAG))
+    physics = task.get("physics") or None
     env_factory = _resolve_env_factory(
         env_name, lag=lag, cap=cap, self_state=self_state,
         mountaincar_progress=mountaincar_progress,
+        physics=physics,
     )
+    # The model is trained on the nominal adapter.  An optional separate eval
+    # adapter scores the same model on a shifted world (variable-physics
+    # benchmark) without touching the learner.
+    eval_physics = task.get("eval_physics") or None
+    eval_env_factory = env_factory
+    if eval_physics:
+        eval_env_factory = _resolve_env_factory(
+            env_name, lag=lag, cap=cap, self_state=self_state,
+            mountaincar_progress=mountaincar_progress,
+            physics=eval_physics,
+        )
     component_kinds = tuple(task.get("component_kinds", ()))
     component_min_count = int(task.get("component_min_count", 8))
     max_components = int(task.get("max_components", 128))
@@ -1009,7 +1030,7 @@ def run_seed(task):
                     adaptive_controller=adaptive_controller,
                     chain_max_hops=chain_max_hops,
                     chain_wide_beam_width=chain_wide_beam_width,
-                    env_factory=env_factory,
+                    env_factory=eval_env_factory,
                     portfolio=portfolio,
                     portfolio_reward=portfolio_reward,
                 )
@@ -1150,6 +1171,7 @@ def run_seed(task):
                     eval_seed=int(eval_seed),
                     episode=episode,
                     env_seed=int(env_seed),
+                    physics=dict(eval_physics or {}),
                     frames=int(frames),
                     passes=int(metrics.get("passes", 0)),
                     episode_return=float(metrics.get("return", 0.0)),
