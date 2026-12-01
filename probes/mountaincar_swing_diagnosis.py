@@ -23,6 +23,7 @@ import tests  # noqa: F401,E402
 from evaluator import evaluate  # noqa: E402
 from mountaincar_env import DelayedMountainCar, make_mountaincar_factory  # noqa: E402
 from mountaincar_stage1 import build_demo  # noqa: E402
+from substrate_nodes import decision_action  # noqa: E402
 from trainer import fit  # noqa: E402
 
 
@@ -99,8 +100,12 @@ def main():
     parser.add_argument("--cap", type=int, default=200)
     parser.add_argument("--lag", type=int, default=2)
     parser.add_argument("--demo-steps", type=int, default=0)
+    parser.add_argument("--demo-repeat", type=int, default=1)
     parser.add_argument("--progress-weight", type=float, default=0.0)
     parser.add_argument("--risk-weight", type=float, default=1.0)
+    parser.add_argument("--force-right", action="store_true",
+                        help="prime the action queue with right pushes before "
+                             "the planner takes over")
     parser.add_argument("--trace", type=int, default=20)
     args = parser.parse_args()
 
@@ -114,7 +119,19 @@ def main():
             args.seed, args.demo_steps, args.lag, args.cap,
             progress_weight=args.progress_weight,
         )
-        print("demo rows=%d goals=%d" % (len(demo), goals))
+        if args.demo_repeat > 1:
+            base = list(demo)
+            demo = []
+            for repeat in range(args.demo_repeat):
+                for row in base:
+                    copy = dict(row)
+                    copy["episode"] = (
+                        int(row["episode"]) + repeat * 1_000_000
+                    )
+                    demo.append(copy)
+        print("demo rows=%d goals=%d repeat=%d" % (
+            len(demo), goals * args.demo_repeat, args.demo_repeat,
+        ))
 
     world, agent = fit(
         args.seed,
@@ -126,18 +143,42 @@ def main():
         env_factory=factory,
         seed_transitions=demo,
     )
-    frames, actions, transitions = evaluate(
-        args.seed, world, agent, cap=args.cap, horizon=20, lag=args.lag,
-        decision="chained", chain_chunk_size=2, chain_hops=5,
-        chain_beam_width=6, chain_max_hops=5, chain_wide_beam_width=6,
-        risk_weight=args.risk_weight,
-        env_factory=factory, env_seed=args.eval_seed, record=True,
-    )
-    positions = [float(row["obs"][0]) for row in transitions]
-    velocities = [float(row["obs"][1]) for row in transitions]
-    goals = sum(
-        1 for row in transitions if float(row["signals"][0]) >= 10.0
-    )
+    if args.force_right:
+        from collections import deque
+
+        env = factory(args.eval_seed)
+        env._q = deque(
+            [2] * (args.lag + 1), maxlen=args.lag + 1,
+        )
+        prefix = np.asarray([2.0] * args.lag, dtype=float)
+        actions, positions, velocities = [], [], []
+        while not env.dead and env.t < args.cap:
+            actions.append(int(list(env._q)[0]))
+            positions.append(float(env.position))
+            velocities.append(float(env.velocity))
+            action = int(decision_action(
+                env, world, agent, prefix, horizon=20, lag=args.lag,
+                decision="chained", chain_chunk_size=2, chain_hops=5,
+                chain_beam_width=6, chain_max_hops=5,
+                chain_wide_beam_width=6, risk_weight=args.risk_weight,
+            ))
+            prefix = np.concatenate([[float(action)], prefix[:-1]])
+            env.step(action)
+        frames = len(actions)
+        goals = int(env.passed)
+    else:
+        frames, actions, transitions = evaluate(
+            args.seed, world, agent, cap=args.cap, horizon=20, lag=args.lag,
+            decision="chained", chain_chunk_size=2, chain_hops=5,
+            chain_beam_width=6, chain_max_hops=5, chain_wide_beam_width=6,
+            risk_weight=args.risk_weight,
+            env_factory=factory, env_seed=args.eval_seed, record=True,
+        )
+        positions = [float(row["obs"][0]) for row in transitions]
+        velocities = [float(row["obs"][1]) for row in transitions]
+        goals = sum(
+            1 for row in transitions if float(row["signals"][0]) >= 10.0
+        )
     _metrics("learned", actions, positions, velocities, goals)
     _metrics(
         "pump",

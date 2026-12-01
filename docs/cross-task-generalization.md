@@ -142,13 +142,23 @@ The bias is not removed by the obvious signals:
 | demo 2000 (17 goal transitions) | 197/2/1 | 0 |
 | progress shaping 0.5 | 197/3/0 | 0 |
 | `risk_weight=0.0` (t1 arm) | 200/0/0 | 0 |
+| demo 2000 x10 (170 goals) + normal 5000 | 200/0/0 | 0 |
+| demo 5000 only (41 goals) + normal 500 | 200/0/0 | 0 |
+| forced right queue (first 3 actions) | 197/0/3 | 0 |
 
 So the system has **not** learned the left-right pump.  Goal demonstrations,
-dense progress feedback and removing the risk term all leave the right push at
-zero; the planner is stuck in a one-sided local optimum.  The next attempt
-should force or propose the rightward phase (stage-level rightward option,
-forced-action probe, or a curriculum that starts the car with rightward
-velocity), not just add more value to the same frame-level candidates.
+dense progress feedback, removing the risk term, oversampling the demo to 80%
+of the training rows, and even priming the action queue with right pushes all
+leave the policy in the left cycle.  The demonstrations are **observed but not
+used as a behavioural prior**: the planner's candidate ranking still puts
+action 0 first at every state.
+
+The next attempt should use the demonstration as a **prior/guidance**, not as
+more rows: learn a state-conditioned action distribution from the demo and add
+it to the planner's candidate score (or inject the demonstrated action into the
+beam), with the world/value still validating.  A stage-level rightward option
+is the alternative.  More data or more value weight on the same frame-level
+candidates cannot create the missing direction.
 
 ## MountainCar verification plan
 
