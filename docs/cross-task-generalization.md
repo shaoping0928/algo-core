@@ -160,6 +160,33 @@ beam), with the world/value still validating.  A stage-level rightward option
 is the alternative.  More data or more value weight on the same frame-level
 candidates cannot create the missing direction.
 
+### The world model predicts the reverse push; the value does not price it
+
+`probes/mountaincar_reverse_push.py`, lag-0 counterfactual, action 0 (left) vs
+2 (right):
+
+| velocity | action | predicted dx/dv | true dx/dv | value (cells) | pain | support |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| v>0 | 0 | +0.009 / +0.001 | +0.009 / +0.001 | 4.202 | 0.000 | 0 |
+| v>0 | 2 | +0.011 / +0.003 | +0.011 / +0.003 | 4.202 | 0.000 | 0 |
+| v<0 | 0 | -0.007 / -0.001 | -0.007 / -0.002 | 4.202 | 0.000 | 0 |
+| v<0 | 2 | -0.005 / +0.001 | -0.005 / +0.000 | 4.202 | 0.000 | 0 |
+
+The world model reproduces the one-step effect of both actions, including the
+reverse push that builds momentum.  The value readout does not:
+
+- `cells`: **support 0** on every state/action, so the read is the global
+  baseline `4.202`;
+- `association`: support is nonzero (11-224), but the value is **saturated at
+  `1.000`** for every state/action;
+- `pain` is `0.000` for every state/action.
+
+With a flat value and flat risk, every candidate ties and the planner falls
+back to action `0`.  The missing link is therefore **value/risk pricing**, not
+the transition model, the demonstration data or the search depth.  The next
+diagnostic is the label side: check whether the goal returns ever reach the
+value labels and whether the feature cells cover the MountainCar states.
+
 ## MountainCar verification plan
 
 ### Stage 1: mechanism validation (seeded coverage)

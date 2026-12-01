@@ -103,6 +103,8 @@ def main():
     parser.add_argument("--demo-repeat", type=int, default=1)
     parser.add_argument("--progress-weight", type=float, default=0.0)
     parser.add_argument("--risk-weight", type=float, default=1.0)
+    parser.add_argument("--value-readout", choices=("cells", "association"),
+                        default="cells")
     parser.add_argument("--force-right", action="store_true",
                         help="prime the action queue with right pushes before "
                              "the planner takes over")
@@ -142,6 +144,7 @@ def main():
         lag=args.lag,
         env_factory=factory,
         seed_transitions=demo,
+        value_readout=args.value_readout,
     )
     if args.force_right:
         from collections import deque
