@@ -101,6 +101,7 @@ def main():
                     seed=int(seed),
                     variant=name,
                     physics=dict(physics),
+                    frames=[float(value) for value in frames],
                     frames_mean=float(frames.mean()),
                     frames_std=float(frames.std()),
                     frames_min=float(frames.min()),

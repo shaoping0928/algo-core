@@ -88,6 +88,40 @@ def main():
             line += " %10s" % ("-" if not finite else "%+.1f" % np.mean(finite))
             print(line)
 
+        # Per-world paired test when raw frames are available: the same eval
+        # seeds are used for every variant, so world i is directly comparable.
+        raw = {}
+        for item in rows:
+            key = (float(item["regime_value"]), int(item["world_variables"]))
+            if key != config or "frames" not in item:
+                continue
+            raw[(int(item["seed"]), item["variant"])] = np.asarray(
+                item["frames"], dtype=float,
+            )
+        if raw and ("nominal" in variants):
+            print("")
+            print("%-18s %10s %10s %10s %10s" % (
+                "world-paired", "mean", "se", "worse%", "n",
+            ))
+            for variant in variants:
+                if variant == "nominal":
+                    continue
+                pooled = []
+                for seed in seeds:
+                    a = raw.get((seed, variant))
+                    b = raw.get((seed, "nominal"))
+                    if a is None or b is None or len(a) != len(b):
+                        continue
+                    pooled.append(a - b)
+                if not pooled:
+                    continue
+                deltas = np.concatenate(pooled)
+                se = deltas.std(ddof=1) / np.sqrt(len(deltas)) if len(deltas) > 1 else 0.0
+                print("%-18s %10.1f %10.1f %9.1f%% %10d" % (
+                    variant, deltas.mean(), se,
+                    100.0 * float(np.mean(deltas < 0.0)), len(deltas),
+                ))
+
 
 if __name__ == "__main__":
     main()

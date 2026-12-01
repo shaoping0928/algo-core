@@ -84,6 +84,56 @@ the best current run is `54.7`, and `meta_lcb=0.0` gives `45.6`.  The archive
 does not include the exact command, so the difference needs a configuration
 audit before it can be called a regression.
 
+On the current code, the same nominal protocol (seed 100, 50 evaluation
+worlds) gives `89.6` with the `search` decision and a `0.65` regime weight;
+the first ten worlds give `93.5`, so the ten-world screen below is
+representative for that seed.  `horizon 8/10/12` gives `99.9/93.5/103.6` and
+`lag 0/2/3` gives `110.2/93.5/97.8`, so neither explains the older `54.7`.
+
+### CartPole: variable physics
+
+`run_seed` accepts `physics` (training adapter) and `eval_physics` (scoring
+adapter), exposed as `--cartpole-gravity` / `--cartpole-masspole` and
+`--eval-cartpole-gravity` / `--eval-cartpole-masspole`.  The shift only changes
+the task adapter; the trained model and the learner are untouched, so the same
+model is scored on the nominal and shifted worlds.
+
+Protocol: `search` decision, `steps=5000`, `epochs=5`, `max_nodes=5000`,
+`cap=500`, `lag=2`, `coverage=0.1`, ten evaluation worlds, paired per seed.
+Uniform random is `18.3` nominal and `19.2-22.4` on the shifted worlds.
+
+Three-seed screen (100/101/103), paired change relative to each seed's nominal:
+
+| config | gravity x1.12 | gravity x1.25 | masspole x1.5 |
+| --- | ---: | ---: | ---: |
+| regime `0.65` | -4.1 | -18.1 | -6.0 |
+| regime `0.0` | -4.4 | -5.3 | +0.3 |
+
+The shift damage is seed-specific: with regime `0.65`, seeds 100 and 103 lose
+`34.9` and `29.9` frames at gravity x1.25 while seed 101 gains `10.4`.  The
+nominal means of the two configs are within `5` frames (`121.2` vs `126.5`), so
+on this protocol the regime value adds fragility under shift without a nominal
+benefit.
+
+Two adaptation mechanisms were tested on the shift:
+
+- **online world refit** (`world_online_refit_gain`): the default `z=1.64`
+  gate never accepts inside ten episodes even at a `4.3%` relative prediction
+  gain.  A relaxed gate (`z=0`, `min_frames=200`, gain `0.005`) does refit
+  (7.6% on gravity, 31.1% on pole mass) but control does not improve: seed 100
+  gravity x1.25 goes `58.6 -> 53.3` and pole mass `70.0 -> 70.8`.  Better
+  prediction gain is not better control.
+- **world variables** (`--world-variables`): abstains on nominal (no active
+  channels, frames identical to off) and activates on gravity x1.25
+  (channels `[1, 3]`, credibility `1.0`, `dynamics_delta` bindings), lifting
+  seed 100 from `58.6` to `84.5`.  Detection at the dynamics-class level helps
+  where raw refitting does not.
+
+`--decision chained` degenerates on CartPole: `hops=3/beam=4` and
+`hops=5/beam=6` both give `10.1` frames, and the action rate is `0.0-0.22`
+(almost always action `0`), so the chained scorer does not balance here and the
+CartPole screen uses `search`.
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
