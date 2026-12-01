@@ -42,14 +42,15 @@ training budget (`steps=5000`, `epochs=5`, `max_nodes=5000`):
 | plain `0.15` | 50.5 | 39.8 | 62.0 | 50.8 | 1/3 |
 | `0.15 + W20` | 66.2 | 39.9 | 54.3 | 53.5 | 0/3 |
 | block portfolio | 46.8 | 34.2 | 57.4 | 46.2 | 1/3 |
-| adaptive `0.0` | 45.9 | 34.1 | 56.8 | 45.6 | 1/3 |
+| adaptive `0.0` | 45.9 | 34.1 | 56.8 | 45.6 | 0/3 |
 | uniform random | 19.6 | | | | |
 
 On CartPole the **default 0.65 is the best configuration**, the opposite of the
-Flappy pattern where 0.15/W20/portfolio win on some seeds.  Forcing the gate
-open (`0.0`) is the worst of the tuned variants, so early adaptive is not a
-CartPole bootstrap the way it is for Flappy seed 105.  So the current
-meta-regime result is Flappy tuning, not a transferable improvement.
+Flappy pattern where 0.15/W20/portfolio win on some seeds.  The block portfolio
+and forced `0.0` are the two worst variants.  Forcing the gate open (`0.0`) is
+also worse than the default, so early adaptive is not a CartPole bootstrap the
+way it is for Flappy seed 105.  The current meta-regime result is Flappy tuning,
+not a transferable improvement.
 
 The archived CartPole result `369.3` (`18x` random, 6 seeds x 50 worlds,
 `cap=500`, `phase12_full_online`) is **not reproduced** by the current stack;
