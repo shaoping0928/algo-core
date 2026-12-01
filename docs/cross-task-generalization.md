@@ -343,9 +343,21 @@ probabilities.  The first implementation used the counts directly, so the
 frontier mass exploded (sampled values reached `1e13`).  Dividing by
 `sum(outcomes.values())` and applying a per-stage discount (`gamma=0.8`) gives
 a graded expected feedback: over sampled states the value ranges
-`0.55 / 1.08 / 9.79` (min/mean/max) with three distinct levels.  The planner
-now uses that value through `--stage-tree-value-weight`; its 20k paired test is
-the next measurement.
+`0.55 / 1.08 / 9.79` (min/mean/max) with three distinct levels.
+
+The 20k paired test still shows **no behavioural change**: weight `0` and
+weight `0.5` both give `0/10` goals, `200` frames and `-2.99` return.  A
+callback audit explains why: over one 200-frame episode the stage value is
+called 1,000 times, but only 90 calls see more than one value; most candidate
+sets resolve to the same stage (a constant `2.53`).  The stage abstraction is
+constant **within** a stage, while the planner ranks candidates **within** a
+10-frame plan.  The two granularities are misaligned.
+
+The tree is a stage-level object.  Making it effective needs a stage-level
+decision point: choose the next stage/root as a macro-action (option) and let
+the low-level planner execute inside it, or apply the stage value only when
+the plan endpoint crosses a stage boundary.  Re-weighting the same frame-level
+callback cannot fix the constant-value problem.
 
 Two concrete gaps:
 
