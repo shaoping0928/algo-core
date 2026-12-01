@@ -645,6 +645,171 @@ def make_node_root_rank_step(agent, demand, heuristic,
     )
 
 
+def stage_chain_success(tree, key, horizon_stages: int = 8,
+                        gamma: float = 0.8):
+    """Discounted probability of a successful terminal within ``horizon``.
+
+    The tree stores the realized next-stage outcome in each profile.  A
+    terminal transition contributes its stage's feedback success
+    ``dopamine / (dopamine + pain)``, discounted by how many stages away it
+    is.  The discount is what gives the value a gradient: a state that reaches
+    success in one stage scores higher than one that needs eight.  The raw
+    undiscounted probability saturates at 1.0 when every path eventually
+    succeeds and cannot rank candidates.
+    """
+    frontier = {key: 1.0}
+    success = 0.0
+    discount = 1.0
+    for _ in range(max(int(horizon_stages), 1)):
+        following = {}
+        for current, mass in frontier.items():
+            node = tree.node_for(current)
+            if node is None:
+                continue
+            profile = tree.profiles.get(node)
+            if profile is None or profile.count <= 0:
+                continue
+            stage_success = 0.5
+            if profile.feedback_sum is not None:
+                mean = np.asarray(profile.feedback_sum, dtype=float) / float(
+                    profile.count
+                )
+                dopamine = float(mean[0]) if mean.size > 0 else 0.0
+                pain = float(mean[1]) if mean.size > 1 else 0.0
+                total = dopamine + pain
+                if total > 1e-9:
+                    stage_success = dopamine / total
+            total = float(sum(profile.outcomes.values()))
+            if total <= 0.0:
+                continue
+            for (next_key, terminal, censored), count in (
+                    profile.outcomes.items()):
+                moved = mass * (float(count) / total)
+                if terminal:
+                    success += discount * moved * stage_success
+                elif next_key is not None and not censored:
+                    following[next_key] = following.get(next_key, 0.0) + moved
+        frontier = following
+        discount *= float(gamma)
+        if not frontier:
+            break
+    return float(min(max(success, 0.0), 1.0))
+
+
+def stage_chain_feedback(tree, key, horizon_stages: int = 16,
+                         gamma: float = 0.8):
+    """Discounted expected stage feedback over the successor chain.
+
+    ``dopamine - pain`` is averaged per stage and propagated with the tree's
+    realized successor probabilities.  Unlike the success probability this
+    quantity is not capped at one, so it keeps a gradient even when every path
+    eventually terminates.
+    """
+    frontier = {key: 1.0}
+    value = 0.0
+    discount = 1.0
+    for _ in range(max(int(horizon_stages), 1)):
+        following = {}
+        for current, mass in frontier.items():
+            node = tree.node_for(current)
+            if node is None:
+                continue
+            profile = tree.profiles.get(node)
+            if profile is None or profile.count <= 0:
+                continue
+            if profile.feedback_sum is not None:
+                mean = np.asarray(profile.feedback_sum, dtype=float) / float(
+                    profile.count
+                )
+                dopamine = float(mean[0]) if mean.size > 0 else 0.0
+                pain = float(mean[1]) if mean.size > 1 else 0.0
+                value += discount * mass * (dopamine - pain)
+            total = float(sum(profile.outcomes.values()))
+            if total <= 0.0:
+                continue
+            for (next_key, terminal, censored), count in (
+                    profile.outcomes.items()):
+                if terminal or next_key is None or censored:
+                    continue
+                following[next_key] = (
+                    following.get(next_key, 0.0)
+                    + mass * (float(count) / total)
+                )
+        frontier = following
+        discount *= float(gamma)
+        if not frontier:
+            break
+    return float(value)
+
+
+def make_stage_chain_value(agent, lag, horizon_stages: int = 8,
+                           neutral: float = 0.0, gamma: float = 0.8):
+    """Map final plan states to ``-E[discounted stage feedback]``."""
+    resolver = getattr(agent, "stage_resolver", None)
+    tree = getattr(agent, "stage_tree", None)
+    if resolver is None or tree is None:
+        raise ValueError("stage chain value needs a resolver and stage tree")
+    obs_dim = int(agent.obs_dim)
+    lag = int(lag)
+    pending_prefix = np.zeros(lag, dtype=float)
+
+    def penalty(states, sequences):
+        states = np.asarray(states, dtype=float)
+        sequences = np.asarray(sequences, dtype=float)
+        history = history_features(
+            sequences, sequences.shape[1], pending_prefix,
+            action_dim=lag + 1,
+        )
+        pending = history[:, :lag][:, ::-1] if lag else np.zeros(
+            (len(states), 0)
+        )
+        values = np.full(len(states), float(neutral), dtype=float)
+        for index, (state, queue) in enumerate(zip(states, pending)):
+            observation = np.asarray(state[:obs_dim], dtype=float)
+            resolved = resolver.resolve(agent, observation, queue)
+            if resolved.get("status") != "supported":
+                continue
+            values[index] = -stage_chain_feedback(
+                tree, resolved["key"], horizon_stages, gamma=gamma,
+            )
+        return values
+
+    return penalty
+
+
+def make_stage_tree_value(agent, lag, neutral: float = 0.5):
+    """Stage value from the predictive tree's own root feedback.
+
+    The root's mean ``(dopamine, pain)`` becomes a success ratio; the planner
+    receives ``1 - success`` as a penalty.  Unknown roots keep the neutral
+    penalty.  This is the first wiring of the compression tree into a
+    decision, so it deliberately uses only the realized stage feedback, not a
+    task-specific distance.
+    """
+    tree = getattr(agent, "stage_tree", None)
+    if tree is None:
+        raise ValueError("stage tree value needs a fitted stage tree")
+    penalties = {}
+    for node, parent in tree.parent.items():
+        if parent is not None:
+            continue
+        profile = tree.profiles.get(node)
+        if profile is None or profile.count <= 0 or profile.feedback_sum is None:
+            continue
+        mean = np.asarray(profile.feedback_sum, dtype=float) / float(
+            profile.count
+        )
+        dopamine = float(mean[0]) if mean.size > 0 else 0.0
+        pain = float(mean[1]) if mean.size > 1 else 0.0
+        total = dopamine + pain
+        success = dopamine / total if total > 1e-9 else 0.5
+        penalties[("tree", str(node))] = 1.0 - success
+    return make_stage_value_penalty(
+        agent, penalties, np.zeros(int(lag), dtype=float), int(lag),
+        neutral=neutral,
+    )
+
+
 def make_stage_value_penalty(agent, root_penalties, prefix, lag,
                              neutral: float = 0.5):
     """Map final plan states to a soft stage-type value penalty.

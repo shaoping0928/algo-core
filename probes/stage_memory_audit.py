@@ -55,7 +55,9 @@ def _stage_distribution(tree, key):
     profile = tree.profiles.get(node)
     if profile is None or profile.count <= 0:
         return None
-    total = float(profile.count)
+    total = float(sum(profile.outcomes.values()))
+    if total <= 0.0:
+        return None
     return (
         {outcome: count / total for outcome, count in profile.outcomes.items()},
         total,

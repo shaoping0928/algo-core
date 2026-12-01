@@ -321,10 +321,31 @@ At 20,000 rows the same composition is fully supported:
 The stage chain keeps **100% of its mass supported** at 8-16 stages and the
 terminal probability rises monotonically to 0.808, whereas the prototype
 kernel has 0% support at the same horizons.  The tree is the first substrate
-that actually composes over long horizons.  Its profiles also carry feedback
-sums (dopamine/pain), so a stage-level value can separate a goal stage from a
-timeout stage.  The next attempt should wire **this** model, not the
-prototype/root kernel.
+that actually composes over long horizons.
+
+### First wiring: static root feedback is inert
+
+`--stage-tree-value-weight` now maps a final plan state through the resolver
+to its tree root and uses `1 - dopamine/(dopamine+pain)` as a penalty.  On
+20k MountainCar rows, 10 episodes, the static root value made no difference:
+
+| weight | goals | frames | return |
+| ---: | ---: | ---: | ---: |
+| 0.0 | 0/10 | 200.0 | -2.99 |
+| 0.5 | 0/10 | 200.0 | -2.99 |
+
+The root feedback is a one-stage, coarse signal; it does not carry the
+long-range success probability.  The wiring has therefore moved to the
+**stage-chain** value, composed from the tree's successor profiles.
+
+One correctness detail: `profile.outcomes` stores **counts**, not
+probabilities.  The first implementation used the counts directly, so the
+frontier mass exploded (sampled values reached `1e13`).  Dividing by
+`sum(outcomes.values())` and applying a per-stage discount (`gamma=0.8`) gives
+a graded expected feedback: over sampled states the value ranges
+`0.55 / 1.08 / 9.79` (min/mean/max) with three distinct levels.  The planner
+now uses that value through `--stage-tree-value-weight`; its 20k paired test is
+the next measurement.
 
 Two concrete gaps:
 

@@ -576,6 +576,11 @@ def run_seed(task):
         task.get("online_feature_learning", False)
     )
     regime_value_weight = float(task.get("regime_value_weight", 0.0))
+    stage_tree_value_weight = float(
+        task.get("stage_tree_value_weight", 0.0)
+    )
+    stage_chain_horizon = int(task.get("stage_chain_horizon", 8))
+    stage_chain_gamma = float(task.get("stage_chain_gamma", 0.8))
     regime_n_regimes = int(task.get("regime_n_regimes", 16))
     regime_min_dwell = int(task.get("regime_min_dwell", 6))
     regime_partition = str(task.get("regime_partition", "survival_tree"))
@@ -747,6 +752,18 @@ def run_seed(task):
     heuristic_demand_cb = None
     adaptive_controller = None
     online_episode_id = 0
+    tree_stage_value = None
+    if stage_tree_value_weight > 0.0:
+        if getattr(agent, "stage_tree", None) is None:
+            raise ValueError(
+                "stage_tree_value_weight requires a fitted stage tree; "
+                "enable stage_memory first"
+            )
+        from substrate_nodes import make_stage_chain_value
+        tree_stage_value = make_stage_chain_value(
+            agent, lag=lag, horizon_stages=stage_chain_horizon,
+            gamma=stage_chain_gamma,
+        )
     if regime_value_weight > 0.0:
         from stage_regime import (
             AdaptiveSearchController,
@@ -944,8 +961,14 @@ def run_seed(task):
                     spacing=eval_spacing if eval_spacing > 0.0 else None,
                     milestone_weight=milestone_weight,
                     milestone_mode=milestone_mode,
-                    stage_value=regime_stage_value,
-                    stage_value_weight=regime_value_weight,
+                    stage_value=(
+                        tree_stage_value
+                        if tree_stage_value is not None else regime_stage_value
+                    ),
+                    stage_value_weight=(
+                        stage_tree_value_weight
+                        if tree_stage_value is not None else regime_value_weight
+                    ),
                     chain_chunk_size=chain_chunk_size,
                     chain_hops=chain_hops,
                     chain_beam_width=chain_beam_width,

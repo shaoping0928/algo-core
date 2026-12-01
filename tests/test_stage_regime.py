@@ -1442,5 +1442,109 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         self.assertIn("checks", snap)
 
 
+    def test_stage_tree_value_uses_root_feedback(self):
+        from substrate_nodes import make_stage_tree_value
+
+        class _Profile:
+            count = 2
+            feedback_sum = np.asarray([10.0, 0.0])
+
+        class _Tree:
+            parent = {"root": None}
+            profiles = {"root": _Profile()}
+
+            def chain(self, key):
+                return ["root"]
+
+        class _Resolver:
+            def resolve(self, agent, observation, pending):
+                return {"status": "supported", "key": ("k",)}
+
+        class _Agent:
+            obs_dim = 1
+            stage_tree = _Tree()
+            stage_resolver = _Resolver()
+
+        callback = make_stage_tree_value(_Agent(), lag=1)
+        values = callback(np.zeros((1, 1)), np.zeros((1, 1)))
+        # dopamine=10, pain=0 -> success=1 -> penalty=0.
+        self.assertAlmostEqual(float(values[0]), 0.0, places=6)
+
+
+    def test_stage_chain_success_uses_terminal_feedback(self):
+        from substrate_nodes import stage_chain_success
+
+        class _Profile:
+            def __init__(self, count, feedback_sum, outcomes):
+                self.count = count
+                self.feedback_sum = np.asarray(feedback_sum, dtype=float)
+                self.outcomes = outcomes
+
+        class _Tree:
+            def __init__(self, goal):
+                second = (None, True, False)
+                first = ("next", False, False)
+                self.profiles = {
+                    "root": _Profile(
+                        2, [0.0, 0.02], {first: 1.0},
+                    ),
+                    "next": _Profile(
+                        1, [10.0, 0.0] if goal else [0.0, 1.0],
+                        {second: 1.0},
+                    ),
+                }
+
+            def node_for(self, key):
+                return key if key in self.profiles else None
+
+        self.assertAlmostEqual(
+            stage_chain_success(_Tree(True), "root", 2, gamma=1.0),
+            1.0, places=6,
+        )
+        self.assertAlmostEqual(
+            stage_chain_success(_Tree(False), "root", 2, gamma=1.0),
+            0.0, places=6,
+        )
+        self.assertAlmostEqual(
+            stage_chain_success(_Tree(True), "root", 2, gamma=0.8),
+            0.8, places=6,
+        )
+
+
+    def test_stage_chain_feedback_is_graded(self):
+        from substrate_nodes import stage_chain_feedback
+
+        class _Profile:
+            def __init__(self, feedback_sum):
+                self.count = 1
+                self.feedback_sum = np.asarray(feedback_sum, dtype=float)
+                self.outcomes = {}
+
+        class _Tree:
+            def __init__(self, goal):
+                self.profiles = {
+                    "root": _Profile([0.0, 0.0]),
+                    "next": _Profile([10.0, 0.0] if goal else [0.0, 1.0]),
+                }
+                self.profiles["root"].outcomes = {("next", False, False): 1.0}
+
+            def node_for(self, key):
+                return key if key in self.profiles else None
+
+        self.assertAlmostEqual(
+            stage_chain_feedback(_Tree(True), "root", 2, gamma=1.0),
+            10.0, places=6,
+        )
+        self.assertAlmostEqual(
+            stage_chain_feedback(_Tree(False), "root", 2, gamma=1.0),
+            -1.0, places=6,
+        )
+        # The second stage is discounted, so the goal contributes 5 at gamma 0.5.
+        self.assertAlmostEqual(
+            stage_chain_feedback(_Tree(True), "root", 2, gamma=0.5),
+            5.0, places=6,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

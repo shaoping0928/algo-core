@@ -442,7 +442,16 @@ def main():
                              "collected (0 = use --dagger-episodes as-is)")
     parser.add_argument("--stage-memory", action="store_true",
                         help="build the self-supervised stage experience from "
-                             "the realized stream (read-only; planner unwired)")
+                             "the realized stream (read-only unless "
+                             "--stage-tree-value-weight is set)")
+    parser.add_argument("--stage-tree-value-weight", type=float, default=0.0,
+                        help="weight on the predictive-tree stage-chain "
+                             "success value (requires --stage-memory; 0 = off)")
+    parser.add_argument("--stage-chain-horizon", type=int, default=8,
+                        help="number of stage transitions composed by "
+                             "--stage-tree-value-weight")
+    parser.add_argument("--stage-chain-gamma", type=float, default=0.8,
+                        help="per-stage discount for the stage-chain value")
     parser.add_argument("--online-feature-learning", action="store_true",
                         help="update the default-off online feature candidate "
                              "bank from each real transition; it does not "
@@ -882,6 +891,9 @@ def main():
             dagger_horizon=args.dagger_horizon,
             dagger_frames=args.dagger_frames,
             stage_memory=args.stage_memory,
+            stage_tree_value_weight=args.stage_tree_value_weight,
+            stage_chain_horizon=args.stage_chain_horizon,
+            stage_chain_gamma=args.stage_chain_gamma,
             stage_memory_quantile=args.stage_memory_quantile,
             stage_memory_feature_source=args.stage_feature_source,
             online_feature_learning=args.online_feature_learning,
@@ -1258,6 +1270,9 @@ def main():
                 dagger_offset=args.dagger_offset,
                 dagger_horizon=args.dagger_horizon,
                 stage_memory=args.stage_memory,
+                stage_tree_value_weight=args.stage_tree_value_weight,
+                stage_chain_horizon=args.stage_chain_horizon,
+                stage_chain_gamma=args.stage_chain_gamma,
                 stage_memory_quantile=args.stage_memory_quantile,
                 stage_feature_source=args.stage_feature_source,
                 regime_value_weight=args.regime_value_weight,

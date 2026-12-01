@@ -163,5 +163,34 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertEqual(plain.feedback()["dopamine"], 0.0)
 
 
+    def test_run_seed_with_stage_chain_value(self):
+        from evaluator import run_seed
+
+        row = run_seed(dict(
+            env="mountaincar",
+            seed=100,
+            steps=1000,
+            coverage=0.1,
+            cap=50,
+            max_nodes=300,
+            epochs=1,
+            lag=2,
+            eval_seeds=[200],
+            eval_episodes=1,
+            decision="chained",
+            chain_adaptive=True,
+            chain_meta_lcb=0.0,
+            chain_chunk_size=2,
+            chain_hops=2,
+            chain_max_hops=2,
+            chain_beam_width=2,
+            chain_wide_beam_width=2,
+            stage_memory=True,
+            stage_tree_value_weight=0.5,
+            regime_value_weight=0.0,
+        ))
+        self.assertEqual(len(row["evals"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
