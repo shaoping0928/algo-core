@@ -216,15 +216,28 @@ Same stack, 7000 training steps, `lag=1`, `horizon=8`, six seeds:
 | 105 | 195-206 |
 
 `5/6` seeds beat the passive baseline by a wide margin; seed 102 sits at random
-level.  The action-delay alignment matters: on seed 100 at 5000 steps `lag=0`
-gives `59-61` and `lag=2` gives `45-48`, while `lag=1` gives `169-178`.
+level.  The action-delay alignment was also compared, but the pre-fix
+comparison mixed in the data-path bug below: the `lag=0`/`lag=2` numbers
+(`59-61`, `45-48`) came from a world model that could not see the acting action
+at `lag >= 1`, and are being re-measured after the fix.
 
-The learned solution is **budget-fragile**: seed 100 is `173-178` at 5000,
-`365-398` at 7000, then collapses to `24-37` at 8000, 10000 and 20000; raising
-`max_nodes` to 12000 and 20000 does not recover it.  The collapse looks like the
-MountainCar constant-action tie-break (the action rate falls to `0.1-0.4`, i.e.
-almost always one torque level), so the value readout is the next target.  This
-task is recorded as learnable but not yet stable, not as solved.
+The 7000-to-8000 collapse was traced to the shared data path, not to the
+pendulum or the value readout.  `collect` built the world model's action
+history from `lp.hist`, which `LayerPair.observe` only maintains for two-action
+environments; with three or more actions the delayed slots stayed at zero, so
+at `lag >= 1` the world model never saw the acting action.  On the pendulum the
+correlation between `history[lag]` and the change in `theta_dot` was `-0.015`
+and the fitted action coefficients were `~0.0002`, against CartPole's `0.39`.
+The planner feeds the true prefix, so the failure presented as a constant-action
+tie-break and looked like a value-readout problem.
+
+The fix keeps an explicit per-episode queue of issued actions.  The two-action
+path is unchanged (CartPole action weights `-0.5827` versus `-0.58252`) and
+`lag=0` tasks are untouched.  After the fix the correlation is `0.768`, the
+action coefficient `0.06`, and the collapse disappears: seed 100 at
+5000/7000/8000/10000 steps gives `209/400/400`, `209/177/211`, `214/226/96`
+and `201/149/168`.  The six-seed table above was measured before the fix and is
+being re-run; the pre-fix numbers are kept only to document the failure mode.
 
 ### MountainCar: `frames` rewards the wrong behaviour
 
