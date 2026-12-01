@@ -248,8 +248,14 @@ The action delay is not the failure; the evaluation window was.
 The six-seed lag-0 confirmation is complete: seeds 100-105, five evaluation
 worlds each.  Weight 0 gives **0/30** goals and 989-1000 left actions; weight
 0.2 gives **30/30 goals**, frames 112-141, 215-289 left and 280-320 right
-actions, position ranges `-1.20..+0.50`.  The lag-2 `cap=400` six-seed
-confirmation is the remaining deployment gate.
+actions, position ranges `-1.20..+0.50`.
+
+The lag-2 `cap=400` six-seed confirmation gives **26/30 goals** (seed 100
+`4/5`, 101 `5/5`, 102 `5/5`, 103 `4/5`, 104 `5/5`, 105 `3/5`), all six seeds
+positive, with frames 155-305 and left/right actions in the same away/return
+pattern.  The demonstration potential therefore works with and without action
+delay; the remaining generality gap is **demo acquisition**, not the potential
+or the world model.
 
 ## MountainCar verification plan
 
