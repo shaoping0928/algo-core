@@ -47,6 +47,68 @@ def _issued(rows, start, window):
     ]
 
 
+def _coarse_node_map(agent, level="root"):
+    """Map prototype nodes to a coarse token (stage type or tree root)."""
+    tree = getattr(agent, "stage_tree", None)
+    resolver = getattr(agent, "stage_resolver", None)
+    if resolver is None:
+        return None
+    if level == "root" and tree is None:
+        return None
+    scales = np.asarray(agent.scales, dtype=float)
+    mapping = {}
+    for index, node_id in enumerate(getattr(agent, "_prototype_ids", ())):
+        raw = np.asarray(agent._prototype_matrix[index], dtype=float) * scales
+        observation = raw[:int(agent.obs_dim)]
+        pending = raw[int(agent.obs_dim):]
+        resolved = resolver.resolve(agent, observation, pending)
+        if resolved.get("status") != "supported":
+            continue
+        if level == "stage":
+            mapping[str(node_id)] = "stage:" + str(resolved["key"])
+            continue
+        chain = tree.chain(resolved["key"])
+        root = "base" if not chain else str(chain[-1])
+        mapping[str(node_id)] = "root:" + root
+    return mapping
+
+
+def _print_queries(label, model, agent, rows, lag, starts, windows):
+    print("%s: rows=%d edges=%d radius=%.3f" % (
+        label, model.training_rows, len(model.edges), model.state_radius,
+    ))
+    if len(rows) < max(windows) + 2:
+        print("  not enough rows to query")
+        return
+    step = max(1, (len(rows) - max(windows) - 1) // max(1, starts))
+    for index in range(starts):
+        start = 1 + index * step
+        start = min(start, len(rows) - max(windows) - 1)
+        row = rows[start]
+        try:
+            snapshots = model.predict_views(
+                agent,
+                row["obs"],
+                _pending(row["history"], lag),
+                _issued(rows, start, max(windows)),
+                windows=windows,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit must report, not crash
+            print("  start %d query failed: %s" % (start, exc))
+            continue
+        summary = {
+            window: (
+                round(float(snapshot["unknown"]), 3),
+                round(float(snapshot["terminal"]), 3),
+                int(snapshot["supported_rows"]),
+                len(snapshot["distribution"]),
+            )
+            for window, snapshot in snapshots.items()
+        }
+        print("  start %4d windows(unknown,terminal,support,targets)=%s"
+              % (start, summary))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", default="mountaincar")
@@ -57,6 +119,11 @@ def main():
     parser.add_argument("--max-nodes", type=int, default=5000)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--starts", type=int, default=5)
+    parser.add_argument("--root-kernel", action="store_true",
+                        help="also fit the kernel over predictive-tree roots")
+    parser.add_argument("--kernel-level", choices=("root", "stage"),
+                        default="root",
+                        help="coarse token for --root-kernel")
     args = parser.parse_args()
 
     world, agent = fit(
@@ -80,42 +147,24 @@ def main():
     if multiview is None:
         print("multiview: absent")
         return
-    print("multiview rows=%d edges=%d radius=%.3f" % (
-        multiview.training_rows, len(multiview.edges),
-        multiview.state_radius,
-    ))
     rows = getattr(agent, "milestone_training_rows", ())
     windows = [1, 4, 8, 16]
-    if len(rows) < max(windows) + 2:
-        print("not enough rows to query")
-        return
-    step = max(1, (len(rows) - max(windows) - 1) // max(1, args.starts))
-    for index in range(args.starts):
-        start = 1 + index * step
-        start = min(start, len(rows) - max(windows) - 1)
-        row = rows[start]
-        try:
-            snapshots = multiview.predict_views(
-                agent,
-                row["obs"],
-                _pending(row["history"], args.lag),
-                _issued(rows, start, max(windows)),
-                windows=windows,
+    _print_queries(
+        "multiview", multiview, agent, rows, args.lag, args.starts, windows,
+    )
+    if args.root_kernel:
+        from multiview_transitions import MultiViewTransitionModel
+        mapping = _coarse_node_map(agent, args.kernel_level)
+        if not mapping:
+            print("multiview/%s: no supported node map" % args.kernel_level)
+        else:
+            root_model = MultiViewTransitionModel.fit_rows(
+                rows, agent, lag=args.lag, node_map=mapping,
             )
-        except Exception as exc:  # noqa: BLE001 - audit must report, not crash
-            print("start %d query failed: %s" % (start, exc))
-            continue
-        summary = {
-            window: (
-                round(float(snapshot["unknown"]), 3),
-                round(float(snapshot["terminal"]), 3),
-                int(snapshot["supported_rows"]),
-                len(snapshot["distribution"]),
+            _print_queries(
+                "multiview/%s" % args.kernel_level, root_model, agent, rows,
+                args.lag, args.starts, windows,
             )
-            for window, snapshot in snapshots.items()
-        }
-        print("start %4d obs=%s windows(unknown,terminal,support,targets)=%s"
-              % (start, np.round(np.asarray(row["obs"])[:2], 2), summary))
 
 
 if __name__ == "__main__":

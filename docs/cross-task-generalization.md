@@ -285,8 +285,22 @@ The data threshold matters: the tree is flat at 5,000 rows and first merges at
 20,000 rows (2 merges, one parent level).  The long-range kernel does **not**
 improve with the same data: it remains a one-step kernel, and composed 4/8/16
 queries are still all `UNKNOWN`.  Raw prototype states are too fine for
-long-range composition; the next attempt should fit the kernel over the tree's
-roots (coarse states), where 4/8/16 paths have a chance to be supported.
+long-range composition.
+
+A coarse root-level kernel was the next test (`node_map` from prototypes to
+tree roots, 20k rows):
+
+| kernel | rows covered | edges | window 1 | windows 4/8/16 |
+| --- | ---: | ---: | --- | --- |
+| prototype | 20,000 | 386 | supported | `unknown=1.0` |
+| root | 6,602 | 4 | supported, 4 targets | **`unknown=0.975`** |
+
+The root abstraction only covers a third of the rows and produces four edges;
+97.5% of the composed mass is still unsupported.  The empirical kernel is not
+a viable long-range substrate on this task, even after coarsening.  The stage
+tree already contains 325 realized stage transitions over 7 stage types; the
+next attempt should compose those successor statistics (or a learned latent
+model), not the prototype/root kernel.
 
 Two concrete gaps:
 
@@ -311,8 +325,9 @@ Next:
 1. use the 20k-row tree (`max_level=1`) as the first real compression object;
    wire its root-level value/macro-transition into the planner instead of
    leaving it as a diagnostic;
-2. build the long-range kernel over the tree roots (coarse states) instead of
-   raw prototypes, and check support at 4/8/16 before wiring;
+2. replace the prototype/root kernel with a **stage-level successor model**
+   over the tree's 325 realized stage transitions (or a learned latent model),
+   and check support at 4/8/16 before wiring;
 3. connect it to the planner with explicit `UNKNOWN` gates, and measure on
    MountainCar and Flappy.
 
