@@ -117,21 +117,24 @@ class ContextDrivenDecisionTests(unittest.TestCase):
                 prefix.append(sym)
             trace = {}
             ctrl.decide_distribution(prefix, None, trace=trace)
+            differentiator = tcm.circuit_differentiator().copy()
             override_trace = {}
             ctrl.decide_distribution(
                 prefix, None, state_override=ssm.state.copy(),
-                vdiff_override=tcm.circuit_differentiator().copy(), trace=override_trace,
+                vdiff_override=differentiator, trace=override_trace,
             )
             self.assertEqual(trace, override_trace)
             self.assertIn(21, tcm.episodic_cache_probs([20]))
-            candidates, probs, _ = ctrl.decide_with_lookahead(prefix, None, depth=2)
-            return trace, candidates, probs, ssm.state.s2.copy()
+            return trace["ssm"], ssm.state.s.copy(), ssm.state.s2.copy(), differentiator
 
         external = replay("external")
         generated = replay("self")
-        self.assertEqual(external[:2], generated[:2])
+        # The recurrent state does not branch on the source label.
+        self.assertEqual(external[0], generated[0])
+        np.testing.assert_array_equal(external[1], generated[1])
         np.testing.assert_array_equal(external[2], generated[2])
-        np.testing.assert_array_equal(external[3], generated[3])
+        # Emitting a symbol adapts its differentiator downward relative to hearing it.
+        self.assertLess(float(generated[3][21]), float(external[3][21]))
 
         circuit = tcm.circuit_field
         circuit.V_cap[0, 21] = 0.5

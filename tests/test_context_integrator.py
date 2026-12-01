@@ -356,6 +356,19 @@ class ContextualIntegratorTests(unittest.TestCase):
         expected = np.concatenate((features[stream[:, 4:7].T], features[stream[:, 6:9].T]), axis=-1)
         np.testing.assert_array_equal(targets, expected.reshape(-1, 10))
         self.assertIsNone(coupled._future_targets(stream, T, T, 0))
+        center = np.arange(10, dtype=np.float32)
+        scale = np.linspace(0.5, 2.0, 10, dtype=np.float32)
+        for model in (probe, coupled, gpu):
+            model.configure_future_observation_loss(
+                features, span_starts=(1, 3), target_normalization=(center, scale),
+                positions_per_window=3, update_state=model is not probe,
+            )
+        first, targets = coupled._future_targets(stream, 0, T, 2)
+        pooled = np.stack([np.concatenate((features[stream[:, t + 1:t + 3]].mean(axis=1),
+                                           features[stream[:, t + 3:t + 5]].mean(axis=1)), axis=1)
+                           for t in range(2, 5)])
+        self.assertEqual(first, 2 * B)
+        np.testing.assert_allclose(targets, (pooled.reshape(-1, 10) - center) / scale, atol=1e-6)
         tokens, next_tokens = stream[:, :T].T.copy(), stream[:, 1:T + 1].T.copy()
         gpu_available = gpu._ensure_gpu_trainer(B, T)
         try:

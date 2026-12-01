@@ -35,14 +35,18 @@ def frozen_features(embeddings, width=32):
     return np.asarray(x, dtype=np.float32)
 
 
-def run_fit(source, tokens, chunks, features, update_state, smoke, weight):
+def run_fit(source, tokens, chunks, features, update_state, smoke, weight, *, horizons=HORIZONS,
+            span_starts=None, target_normalization=None, state_scope="all"):
     with gzip.open(source, "rb") as file:
         model = pickle.load(file)
     model.close_gpu()
     model._adam_t = 0
     model.bptt_len, model.batch_streams = (32, 16) if smoke else (96, 256)
     model.lr, model.min_lr_ratio = 0.0004, 0.25
-    model.configure_future_observation_loss(features, horizons=HORIZONS, weight=weight, update_state=update_state)
+    model.configure_future_observation_loss(
+        features, horizons=horizons, span_starts=span_starts, target_normalization=target_normalization,
+        weight=weight, update_state=update_state, state_scope=state_scope,
+    )
     before = model.total_tokens_trained
     start = perf_counter()
     if not model._ensure_gpu_trainer(model.batch_streams, model.bptt_len):
@@ -58,7 +62,7 @@ def run_fit(source, tokens, chunks, features, update_state, smoke, weight):
     return model, report
 
 
-def readout_states(model, blocks, aligned_chunks):
+def readout_states(model, blocks, aligned_chunks, *, history=None):
     """Use the training recurrence on independent, time-major blocks."""
     chunk_ids = aligned_chunks.T
     tokens = blocks.T
@@ -67,6 +71,12 @@ def readout_states(model, blocks, aligned_chunks):
     if model.chunk_vocab_size:
         aligned = np.where(chunk_ids < model.chunk_vocab_size, chunk_ids, 0)
         x += model.E_chunk_[aligned]
+    if model.W_history_ is not None:
+        forecast = model.history_forecast
+        if history is None:
+            direction = forecast.block_directions(blocks)
+            history = direction[:, np.arange(tokens.shape[0]) // forecast.span]
+        x += history.transpose(1, 0, 2) @ model.W_history_
     zeros = np.zeros((len(blocks), model.hidden_dim), dtype=np.float32)
     layer = model._cpu_gru_layer_fwd
     s1, _, c1 = layer(x, model.W_x_, model.b_x_, model.U_s_, model.b_s_, zeros)
@@ -146,11 +156,14 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--weight", type=float, default=0.2)
+    parser.add_argument("--train-chars", type=int, default=4_000_000)
     args = parser.parse_args()
     if not np.isfinite(args.weight) or args.weight <= 0:
         parser.error("--weight must be finite and positive")
+    if not args.evaluate_only and not args.smoke and args.train_chars <= max(HORIZONS):
+        parser.error("--train-chars must exceed the longest forecast horizon")
     bundle = StructuralSubstrateBundle.load(str(CHECKPOINT))
-    length = 4096 if args.smoke else 4_000_000
+    length = 4096 if args.smoke else args.train_chars
     args.output.mkdir(parents=True, exist_ok=True)
     models = {}
     if args.evaluate_only:

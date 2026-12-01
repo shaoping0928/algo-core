@@ -61,6 +61,23 @@ def future_origin_interval(available: int, limit: int, index: int) -> tuple[int,
     return index % (available - count + 1), count
 
 
+def future_observation_targets(table, streams, start, count, spans):
+    """Return time-major rows of mean features over inclusive future intervals."""
+    pieces = []
+    for first, last in spans:
+        if first == last:
+            features = table[streams[:, start + first:start + first + count].T]
+        else:
+            width = last - first + 1
+            values = table[streams[:, start + first:start + last + count].T]
+            sums = np.cumsum(values, axis=0, dtype=np.float32)
+            features = sums[width - 1:].copy()
+            features[1:] -= sums[:-width]
+            features /= width
+        pieces.append(features)
+    return np.concatenate(pieces, axis=-1).reshape(count * len(streams), -1)
+
+
 def future_readout_gradient(origin, weights, target, loss_weight, *, update_state):
     """Differentiate half-mean squared error for a fixed-origin linear forecast."""
     residual = (origin @ weights - target) * np.float32(loss_weight / target.size)
@@ -82,6 +99,7 @@ class LearnableSSMState:
     s_anchor: Optional[np.ndarray] = None
     slow_anchor_w: Optional[np.ndarray] = None
     z_ema_top: Optional[np.ndarray] = None
+    history_tree: Optional[object] = None
 
     def copy(self) -> "LearnableSSMState":
         return LearnableSSMState(
@@ -96,6 +114,7 @@ class LearnableSSMState:
             s_anchor=self.s_anchor.copy() if self.s_anchor is not None else None,
             slow_anchor_w=self.slow_anchor_w.copy() if self.slow_anchor_w is not None else None,
             z_ema_top=self.z_ema_top.copy() if self.z_ema_top is not None else None,
+            history_tree=self.history_tree.copy() if self.history_tree is not None else None,
         )
 
 
@@ -184,11 +203,16 @@ class LearnableStateSpacePolicy:
         self.b_out_: Optional[np.ndarray] = None   # [V]
         self.W_future_: Optional[np.ndarray] = None
         self._future_features: Optional[np.ndarray] = None
+        self._future_spans: Optional[tuple] = None
+        self._future_normalization: Optional[tuple] = None
+        self._future_state_scope = "none"
 
         # Transient runtime & optimizer state (stripped on pickle)
         self._adam_m: Dict[str, np.ndarray] = {}
         self._adam_v: Dict[str, np.ndarray] = {}
         self._adam_t: int = 0
+        self.history_forecast = None
+        self.W_history_ = None
         self._gpu: Optional[OpenCLAccelerator] = None
         self._gpu_bufs: Dict[str, object] = {}
         self._gpu_bt: Tuple[int, int] = (0, 0)
@@ -216,6 +240,8 @@ class LearnableStateSpacePolicy:
         names.extend(["W_out", "b_out"])
         if self.W_future_ is not None:
             names.append("W_future")
+        if self.W_history_ is not None:
+            names.append("W_history")
         return tuple(names)
 
     def __getstate__(self) -> dict:
@@ -238,6 +264,11 @@ class LearnableStateSpacePolicy:
         self.__dict__.setdefault("fw_slow_decay", _FW_SLOW_DECAY)
         self.__dict__.setdefault("W_future_", None)
         self.__dict__.setdefault("_future_features", None)
+        self.__dict__.setdefault("_future_spans", None)
+        self.__dict__.setdefault("_future_normalization", None)
+        self.__dict__.setdefault("_future_state_scope", "all" if self.__dict__.get("_future_update_state") else "none")
+        self.__dict__.setdefault("history_forecast", None)
+        self.__dict__.setdefault("W_history_", None)
         if not hasattr(self, "chunk_vocab_size"):
             self.chunk_vocab_size = 0
         if not hasattr(self, "min_lr_ratio"):
@@ -327,6 +358,7 @@ class LearnableStateSpacePolicy:
             s_anchor=None,
             slow_anchor_w=None,
             z_ema_top=None,
+            history_tree=self.history_forecast.start() if self.history_forecast is not None else None,
         )
 
     def _local_chunk_index(self, chunk_id: int) -> int:
@@ -425,15 +457,18 @@ class LearnableStateSpacePolicy:
         features: np.ndarray,
         *,
         horizons: tuple[int, ...] = (2, 4),
+        span_starts: Optional[tuple[int, ...]] = None,
+        target_normalization: Optional[tuple[np.ndarray, np.ndarray]] = None,
         weight: float = 0.2,
         positions_per_window: int = 8,
         update_state: bool = True,
+        state_scope: str = "all",
     ) -> None:
         """Fit an auxiliary linear readout of fixed future observation features.
 
-        Each forecast uses the state at its origin. Intermediate observations
-        supply neither readout inputs nor rollout steps. The ordinary readout
-        and all inference paths continue to use the original parameters.
+        Each horizon can predict a point or the mean from its inclusive
+        span start through the horizon. The readout input is the state at
+        the origin. Target normalization is a fixed (center, scale) pair.
         """
         table = np.asarray(features, dtype=np.float32)
         horizons = tuple(horizons)
@@ -447,13 +482,36 @@ class LearnableStateSpacePolicy:
             raise ValueError("horizons must be distinct integers of at least two")
         if not isinstance(positions_per_window, (int, np.integer)) or positions_per_window < 1:
             raise ValueError("positions_per_window must be a positive integer")
+        if state_scope not in ("all", "layer2", "none"):
+            raise ValueError("state_scope must be all, layer2, or none")
+        if state_scope == "layer2" and self.num_layers != 2:
+            raise ValueError("layer2 future scope requires a two-layer model")
+        if not update_state:
+            state_scope = "none"
+        starts = horizons if span_starts is None else tuple(span_starts)
+        if len(starts) != len(horizons) or any(
+            not isinstance(left, (int, np.integer)) or not 1 <= left <= right
+            for left, right in zip(starts, horizons)
+        ):
+            raise ValueError("each span must start after the origin and end at its horizon")
+        width = table.shape[1] * len(horizons)
+        normalization = None
+        if target_normalization is not None:
+            center, scale = (np.array(item, dtype=np.float32, copy=True) for item in target_normalization)
+            if (center.shape != (width,) or scale.shape != (width,)
+                    or not np.isfinite(center).all() or not np.isfinite(scale).all() or np.any(scale <= 0)):
+                raise ValueError("target normalization must have one finite center and positive scale per feature")
+            normalization = center, scale
         self.close_gpu()
         self._future_features = np.array(table, order="C", copy=True)
         self._future_horizons = horizons
+        self._future_spans = tuple(zip(starts, horizons))
+        self._future_normalization = normalization
         self._future_weight = float(weight)
         self._future_positions = int(positions_per_window)
-        self._future_update_state = bool(update_state)
-        self.W_future_ = np.zeros((self.hidden_dim, table.shape[1] * len(horizons)), dtype=np.float32)
+        self._future_update_state = state_scope != "none"
+        self._future_state_scope = state_scope
+        self.W_future_ = np.zeros((self.hidden_dim, width), dtype=np.float32)
         self._adam_m.pop("W_future", None)
         self._adam_v.pop("W_future", None)
 
@@ -464,9 +522,13 @@ class LearnableStateSpacePolicy:
         if available <= 0:
             return None
         first, count = future_origin_interval(available, self._future_positions, index)
-        positions = start + first + np.arange(count)
-        pieces = [self._future_features[streams[:, positions + h].T] for h in self._future_horizons]
-        return first * len(streams), np.concatenate(pieces, axis=-1).reshape(count * len(streams), -1)
+        spans = self._future_spans or tuple((h, h) for h in self._future_horizons)
+        target = future_observation_targets(self._future_features, streams, start + first, count, spans)
+        if self._future_normalization is not None:
+            center, scale = self._future_normalization
+            target -= center
+            target /= scale
+        return first * len(streams), target
 
     def _lr_for_step(self, step_t: int, total_steps: int = 0) -> float:
         if total_steps > 0:
@@ -546,6 +608,8 @@ class LearnableStateSpacePolicy:
             _alloc_empty("chk_in", bt * 4)
         _alloc_empty("X_all", bt * d * 4)
         _alloc_empty("dX_all", bt * d * 4)
+        if self.W_history_ is not None:
+            _alloc_empty("history_direction", bt * self.W_history_.shape[0] * 4)
 
         _alloc_empty("Xg_all", bt * 3 * h * 4)
         _alloc_empty("dXg_all", bt * 3 * h * 4)
@@ -599,6 +663,10 @@ class LearnableStateSpacePolicy:
         if self.num_layers >= 2 or self.fw_dim > 0:
             _alloc_empty("S_out_all", bt * h * 4)
             _alloc_empty("dS1_total", bt * h * 4)
+        if getattr(self, "_future_state_scope", "none") == "layer2":
+            _alloc_empty("dS_future", bt * h * 4)
+            _alloc_empty("g_b_x2_future", 3 * h * 4)
+            _alloc_empty("g_b_s2_future", 3 * h * 4)
 
         _alloc_empty("dS_out_all", bt * h * 4)
         _alloc_empty("dS_carry", B * h * 4)
@@ -634,6 +702,7 @@ class LearnableStateSpacePolicy:
         read_loss: bool = False,
         total_steps: int = 0,
         future=None,
+        history=None,
     ) -> float:
         g = self._gpu
         assert g is not None
@@ -641,6 +710,10 @@ class LearnableStateSpacePolicy:
         if future is not None:
             # Upload before enqueuing the recurrent scan to avoid blocking mid-step.
             g.write_buffer(bufs["future_residual"], future[1])
+        if self.W_history_ is not None:
+            if history is None:
+                raise ValueError("Causal history directions are required when feedback is enabled")
+            g.write_buffer(bufs["history_direction"], history)
         if tok_in is not None:
             T, B = tok_in.shape
             g.write_buffer(bufs["tok_in"], np.ascontiguousarray(tok_in, dtype=np.int32))
@@ -666,6 +739,9 @@ class LearnableStateSpacePolicy:
         g.launch_embed_gather_1(bt, d, bufs["tok_in"], bufs["p_E"], bufs["X_all"])
         if self.chunk_vocab_size > 0:
             g.launch_embed_add_1(bt, self.chunk_vocab_size, d, bufs["chk_in"], bufs["p_E_chunk"], bufs["X_all"])
+        if self.W_history_ is not None:
+            g.launch_sgemm(bt, d, self.W_history_.shape[0], bufs["history_direction"],
+                           bufs["p_W_history"], bufs["X_all"], beta=1.0)
         g.launch_sgemm(bt, 3 * h, d, bufs["X_all"], bufs["p_W_x"], bufs["Xg_all"], beta=0.0)
 
         # 2. Layer-1 forward recurrent scan t = 0..T-1
@@ -777,9 +853,13 @@ class LearnableStateSpacePolicy:
                                alpha=scale, beta=-scale, a_offset=first * h)
                 g.launch_sgemm(h, width, rows, s_out_buf, residual, bufs["g_W_future"],
                                transA=True, a_offset=first * h)
-                if self._future_update_state:
+                if self._future_state_scope == "all":
                     g.launch_sgemm(rows, h, width, residual, params, bufs["dS_out_all"],
                                    transB=True, beta=1.0, c_offset=first * h)
+                elif self._future_state_scope == "layer2":
+                    g.launch_zero_buf(bt * h, bufs["dS_future"])
+                    g.launch_sgemm(rows, h, width, residual, params, bufs["dS_future"],
+                                   transB=True, beta=0.0, c_offset=first * h)
 
         # 4a. Optional Layer-3 exact BPTT
         if self.num_layers >= 3:
@@ -824,6 +904,29 @@ class LearnableStateSpacePolicy:
             g.launch_sgemm(h, 3 * h, bt, bufs["S2_prev_all"], bufs["dSg2_all"], bufs["g_U_s2"], transA=True, beta=0.0)
             g.launch_col_sum(bt, 3 * h, bufs["dSg2_all"], bufs["g_b_s2"])
             g.launch_sgemm(bt, h, 3 * h, bufs["dXg2_all"], bufs["p_W_x2"], bufs["dS1_from_l2"], transB=True, beta=0.0)
+            if getattr(self, "_future_state_scope", "none") == "layer2" and future is not None:
+                g.launch_zero_buf(B * h, bufs["dS_carry"])
+                for t in range(T - 1, -1, -1):
+                    g.launch_gru_step_bwd(
+                        B, h, t,
+                        bufs["dS_future"], bufs["dS_carry"], bufs["cache2_zrh"],
+                        bufs["S2_prev_all"], bufs["Sg2_all"], bufs["p_b_s2"],
+                        bufs["dXg2_all"], bufs["dSg2_all"], bufs["dS_carry"],
+                    )
+                    g.launch_sgemm(
+                        B, h, 3 * h, bufs["dSg2_all"], bufs["p_U_s2"], bufs["dS_carry"],
+                        transB=True, beta=1.0, a_offset=t * gate_stride,
+                    )
+                g.launch_sgemm(h, 3 * h, bt, bufs["S_all"], bufs["dXg2_all"], bufs["g_W_x2"], transA=True, beta=1.0)
+                g.launch_col_sum(bt, 3 * h, bufs["dXg2_all"], bufs["g_b_x2_future"])
+                g.launch_sgemm(h, 3 * h, bt, bufs["S2_prev_all"], bufs["dSg2_all"], bufs["g_U_s2"], transA=True, beta=1.0)
+                g.launch_col_sum(bt, 3 * h, bufs["dSg2_all"], bufs["g_b_s2_future"])
+                held_bias = np.empty(3 * h, dtype=np.float32)
+                extra_bias = np.empty(3 * h, dtype=np.float32)
+                for base, extra in (("g_b_x2", "g_b_x2_future"), ("g_b_s2", "g_b_s2_future")):
+                    g.read_buffer(bufs[base], held_bias)
+                    g.read_buffer(bufs[extra], extra_bias)
+                    g.write_buffer(bufs[base], held_bias + extra_bias)
             g.launch_vec_add(bt * h, bufs["dS_out_all"], bufs["dS1_from_l2"], bufs["dS1_total"])
             dS1_buf = bufs["dS1_total"]
         else:
@@ -876,6 +979,9 @@ class LearnableStateSpacePolicy:
         g.launch_sgemm(h, 3 * h, bt, bufs["S_prev_all"], bufs["dSg_all"], bufs["g_U_s"], transA=True, beta=0.0)
         g.launch_col_sum(bt, 3 * h, bufs["dSg_all"], bufs["g_b_s"])
         g.launch_sgemm(bt, d, 3 * h, bufs["dXg_all"], bufs["p_W_x"], bufs["dX_all"], transB=True, beta=0.0)
+        if self.W_history_ is not None:
+            g.launch_sgemm(self.W_history_.shape[0], d, bt, bufs["history_direction"],
+                           bufs["dX_all"], bufs["g_W_history"], transA=True)
         g.launch_embed_grad_reduce_1(bt, v, d, bufs["tok_in"], bufs["dX_all"], bufs["g_E"])
         if self.chunk_vocab_size > 0:
             g.launch_embed_grad_reduce_1(bt, self.chunk_vocab_size, d, bufs["chk_in"], bufs["dX_all"], bufs["g_E_chunk"])
@@ -1162,6 +1268,7 @@ class LearnableStateSpacePolicy:
         chk_in: Optional[np.ndarray] = None,
         total_steps: int = 0,
         future=None,
+        history=None,
     ) -> Tuple[float, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
         T, B = tok_in.shape
         bt = B * T
@@ -1173,6 +1280,10 @@ class LearnableStateSpacePolicy:
             valid_c = (cf > 0) & (cf < self.chunk_vocab_size)
             if np.any(valid_c):
                 X_flat[valid_c] += self.E_chunk_[cf[valid_c]]
+        if self.W_history_ is not None:
+            if history is None:
+                raise ValueError("Causal history directions are required when feedback is enabled")
+            X_flat += history.reshape(bt, -1) @ self.W_history_
         X_in = X_flat.reshape(T, B, d)
 
         s1_0 = np.zeros((B, h), dtype=np.float32) if s_init is None else s_init
@@ -1227,6 +1338,7 @@ class LearnableStateSpacePolicy:
         dW_out = S_flat.T @ dL
         db_out = dL.sum(axis=0)
         dS_out = (dL @ self.W_out_.T).reshape(T, B, h)
+        future_state = None
         if self.W_future_ is not None:
             if future is None:
                 dW_future = np.zeros_like(self.W_future_)
@@ -1236,8 +1348,13 @@ class LearnableStateSpacePolicy:
                 dW_future, d_origin = future_readout_gradient(
                     origin, self.W_future_, target, self._future_weight, update_state=self._future_update_state,
                 )
-                if d_origin is not None:
+                if d_origin is not None and self._future_state_scope == "all":
                     dS_out.reshape(bt, h)[first:first + len(target)] += d_origin
+                elif d_origin is not None and self._future_state_scope == "layer2":
+                    future_state = np.zeros_like(dS_out)
+                    future_state.reshape(bt, h)[first:first + len(target)] = d_origin
+                else:
+                    future_state = None
 
         if self.num_layers >= 3:
             dS2_from_l3, dW_x3, db_x3, dU_s3, db_s3 = self._cpu_gru_layer_bwd(
@@ -1251,6 +1368,14 @@ class LearnableStateSpacePolicy:
             dS1_from_l2, dW_x2, db_x2, dU_s2, db_s2 = self._cpu_gru_layer_bwd(
                 S1_all, dS2_in, self.W_x2_, self.U_s2_, self.b_s2_, cache2,
             )
+            if future_state is not None:
+                _, extra_w, extra_bx, extra_u, extra_bs = self._cpu_gru_layer_bwd(
+                    S1_all, future_state, self.W_x2_, self.U_s2_, self.b_s2_, cache2,
+                )
+                dW_x2 += extra_w
+                db_x2 += extra_bx
+                dU_s2 += extra_u
+                db_s2 += extra_bs
             dS1_tot = dS_out + dS1_from_l2
         else:
             dS1_tot = dS_out.copy()
@@ -1282,6 +1407,9 @@ class LearnableStateSpacePolicy:
 
         self._adam_t += 1
         lr_cur = self._lr_for_step(self._adam_t, total_steps=total_steps)
+        if self.W_history_ is not None:
+            grad = history.reshape(bt, -1).T @ dX_in.reshape(bt, d)
+            self._adam_step_cpu("W_history", self.W_history_, grad, lr_cur)
         self._adam_step_cpu("E", self.E_, dE, lr_cur)
         if dE_chunk is not None:
             self._adam_step_cpu("E_chunk", self.E_chunk_, dE_chunk, lr_cur)
@@ -1337,18 +1465,119 @@ class LearnableStateSpacePolicy:
             arr, chunk_ids=chunk_ids, epochs=epochs, log_every=log_every, total_steps_hint=total_steps_hint,
         )
 
+    def loss_gradient_alignment(
+        self,
+        tok_in: np.ndarray,
+        tok_tgt: np.ndarray,
+        chk_in: Optional[np.ndarray],
+        future,
+    ) -> dict:
+        """Compare next-token and interval gradients on one batch without updating."""
+        T, B = tok_in.shape
+        bt, h, d = B * T, self.hidden_dim, self.embed_dim
+        x = np.where(tok_in.reshape(bt, 1) > 0, self.E_[tok_in.reshape(bt)], 0.0).astype(np.float32)
+        if chk_in is not None and self.E_chunk_ is not None:
+            flat = chk_in.reshape(bt)
+            valid = (flat > 0) & (flat < self.chunk_vocab_size)
+            x[valid] += self.E_chunk_[flat[valid]]
+        x = x.reshape(T, B, d)
+        zeros = np.zeros((B, h), dtype=np.float32)
+        s1, _, cache1 = self._cpu_gru_layer_fwd(x, self.W_x_, self.b_x_, self.U_s_, self.b_s_, zeros)
+        s2, _, cache2 = self._cpu_gru_layer_fwd(s1, self.W_x2_, self.b_x2_, self.U_s2_, self.b_s2_, zeros)
+        state = s1 + s2
+        cache_fw = None
+        if self.fw_dim:
+            memory, _, cache_fw = self._cpu_fast_weight_fwd(
+                cache1[0], s1, self.W_k_, self.b_k_, self.W_qvg_, self.b_qvg_, self.W_fw_out_,
+                np.zeros((B, *self._fw_matrix_shape), dtype=np.float32),
+            )
+            state = state + memory
+        flat_state = state.reshape(bt, h)
+        logits = flat_state @ self.W_out_ + self.b_out_
+        logits[:, 0] = -1e4
+        shifted = logits - logits.max(axis=1, keepdims=True)
+        probability = np.exp(np.clip(shifted, -30.0, 0.0))
+        probability /= np.maximum(probability.sum(axis=1, keepdims=True), 1e-12)
+        target = tok_tgt.reshape(bt)
+        valid = (target > 0) & (target < self.vocab_size)
+        residual = probability.copy()
+        residual[np.arange(bt)[valid], target[valid]] -= 1.0
+        residual[~valid] = 0.0
+        residual *= np.float32(1.0 / bt)
+        token_state = (residual @ self.W_out_.T).reshape(T, B, h)
+        first, values = future
+        origin = flat_state[first:first + len(values)]
+        _, interval_origin = future_readout_gradient(
+            origin, self.W_future_, values, self._future_weight, update_state=True,
+        )
+        interval_state = np.zeros_like(token_state)
+        interval_state.reshape(bt, h)[first:first + len(values)] = interval_origin
+
+        def backward(signal):
+            layer2 = self._cpu_gru_layer_bwd(s1, signal, self.W_x2_, self.U_s2_, self.b_s2_, cache2)
+            carried = signal + layer2[0]
+            layer1 = self._cpu_gru_layer_bwd(x, carried, self.W_x_, self.U_s_, self.b_s_, cache1)
+            fast = self._cpu_fast_weight_bwd(
+                cache1[0], s1, signal, self.W_k_, self.W_qvg_, self.W_fw_out_, cache_fw,
+            )
+            return layer1, layer2, fast
+
+        token = backward(token_state)
+        interval = backward(interval_state)
+        width = self.fw_head_dim
+        gate = 2 * width + 3
+        fast_heads = self.fw_heads - self.fw_slow_heads
+
+        def pieces(grads, kind):
+            layer1, layer2, fast = grads
+            _, weight2, bias2, recurrent2, recurrent_bias2 = layer2
+            _, weight1, bias1, recurrent1, recurrent_bias1 = layer1
+            _, _, weight_k, bias_k, weight_q, bias_q, weight_out = fast
+            if kind == "layer1":
+                return weight1, bias1, recurrent1, recurrent_bias1
+            if kind == "layer2":
+                return weight2, bias2, recurrent2, recurrent_bias2
+            stop = fast_heads * (width if kind != "qvg" else gate)
+            if kind == "fast":
+                return (weight_k[:, :fast_heads * width], bias_k[:fast_heads * width],
+                        weight_q[:, :fast_heads * gate], bias_q[:fast_heads * gate],
+                        weight_out[:fast_heads * width])
+            return (weight_k[:, fast_heads * width:], bias_k[fast_heads * width:],
+                    weight_q[:, fast_heads * gate:], bias_q[fast_heads * gate:],
+                    weight_out[fast_heads * width:])
+
+        def summarize(kind):
+            left = np.concatenate([np.asarray(part, dtype=np.float64).ravel() for part in pieces(token, kind)])
+            right = np.concatenate([np.asarray(part, dtype=np.float64).ravel() for part in pieces(interval, kind)])
+            left_norm, right_norm = np.linalg.norm(left), np.linalg.norm(right)
+            cosine = None if left_norm == 0 or right_norm == 0 else float(np.dot(left, right) / (left_norm * right_norm))
+            return {"next_norm": float(left_norm), "interval_norm": float(right_norm), "cosine": cosine}
+
+        names = ("layer1", "layer2", "fast", "slow") if self.fw_slow_heads else ("layer1", "layer2", "fast")
+        return {name: summarize(name) for name in names}
+
     def ingest_chunk(
         self,
         tokens: Sequence[int],
         *,
+        target_tokens: Optional[Sequence[int]] = None,
         chunk_ids: Optional[Sequence[int]] = None,
         epochs: int = 1,
         log_every: int = 0,
         total_steps_hint: int = 0,
     ) -> "LearnableStateSpacePolicy":
-        """Stream-train BPTT with the ENTIRE token (and optional chunk) array resident in GPU VRAM."""
+        """Stream-train BPTT with optional separate next-token supervision.
+
+        ``target_tokens`` is aligned with ``tokens`` and supplies the label at
+        each stream position while recurrent inputs remain the original tokens.
+        """
         arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
         n = len(arr)
+        target_arr = arr if target_tokens is None else np.clip(
+            np.asarray(target_tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1,
+        )
+        if len(target_arr) != n:
+            raise ValueError("target_tokens must have the same length as tokens")
         T = min(self.bptt_len, max(n // 16, 4))
         B = min(self.batch_streams, max(n // (T * 4), 1))
         if n < B * (T + 1):
@@ -1361,6 +1590,10 @@ class LearnableStateSpacePolicy:
         if n_steps <= 0:
             return self
         trimmed = np.ascontiguousarray(arr[: B * stream_len].reshape(B, stream_len), dtype=np.int32)
+        trimmed_targets = (
+            trimmed if target_tokens is None
+            else np.ascontiguousarray(target_arr[: B * stream_len].reshape(B, stream_len), dtype=np.int32)
+        )
         trimmed_chk = None
         if self.chunk_vocab_size > 0:
             if chunk_ids is not None:
@@ -1372,6 +1605,8 @@ class LearnableStateSpacePolicy:
 
         n_ep = max(int(epochs), 1)
         tot_steps = int(total_steps_hint) if total_steps_hint > 0 else (n_ep * n_steps)
+        forecast = self.history_forecast
+        directions = forecast.block_directions(trimmed) if forecast is not None else None
 
         on_gpu = (B * T >= 512) and self._ensure_gpu_trainer(B, T)
         if not on_gpu:
@@ -1380,7 +1615,8 @@ class LearnableStateSpacePolicy:
         b_full_stream = None
         b_full_chunks = None
         extra_vram_bytes = 0
-        if on_gpu and self._gpu is not None and self._gpu._k_slice_tokens is not None:
+        if (on_gpu and target_tokens is None and self._gpu is not None
+                and self._gpu._k_slice_tokens is not None):
             b_full_stream = self._gpu.create_buffer_from_array(trimmed, read_only=True)
             extra_vram_bytes += trimmed.nbytes
             if trimmed_chk is not None and self._gpu._k_slice_stream_1 is not None:
@@ -1404,8 +1640,13 @@ class LearnableStateSpacePolicy:
                     s0 = k_step * T
                     step_i += 1
                     future = self._future_targets(trimmed, s0, T, step_i - 1)
+                    history = None
+                    if directions is not None:
+                        indices = np.arange(s0, s0 + T) // forecast.span
+                        history = np.ascontiguousarray(directions[:, indices].transpose(1, 0, 2))
                     use_gpu_slice = (
                         on_gpu
+                        and target_tokens is None
                         and b_full_stream is not None
                         and (trimmed_chk is None or b_full_chunks is not None)
                     )
@@ -1423,7 +1664,7 @@ class LearnableStateSpacePolicy:
                         lv = self._gpu_bptt_step(
                             None, None, B=B, T=T,
                             reset_hidden=(k_step == 0), read_loss=read_l, total_steps=tot_steps,
-                            future=future,
+                            future=future, history=history,
                         )
                         if read_l:
                             loss_acc += lv
@@ -1437,7 +1678,9 @@ class LearnableStateSpacePolicy:
                                 )
                     else:
                         t_in = np.ascontiguousarray(trimmed[:, s0 : s0 + T].T, dtype=np.int32)
-                        t_tg = np.ascontiguousarray(trimmed[:, s0 + 1 : s0 + T + 1].T, dtype=np.int32)
+                        t_tg = np.ascontiguousarray(
+                            trimmed_targets[:, s0 + 1 : s0 + T + 1].T, dtype=np.int32,
+                        )
                         c_in = (
                             np.ascontiguousarray(trimmed_chk[:, s0 : s0 + T].T, dtype=np.int32)
                             if trimmed_chk is not None
@@ -1448,7 +1691,7 @@ class LearnableStateSpacePolicy:
                             lv = self._gpu_bptt_step(
                                 t_in, t_tg, chk_in=c_in,
                                 reset_hidden=(k_step == 0), read_loss=read_l, total_steps=tot_steps,
-                                future=future,
+                                future=future, history=history,
                             )
                             if read_l:
                                 loss_acc += lv
@@ -1457,7 +1700,7 @@ class LearnableStateSpacePolicy:
                             lv, s1_cpu, s2_cpu, s3_cpu, M_cpu = self._cpu_bptt_step(
                                 t_in, t_tg, s_init=s1_cpu, s2_init=s2_cpu, s3_init=s3_cpu,
                                 M_init=M_cpu, chk_in=c_in, total_steps=tot_steps,
-                                future=future,
+                                future=future, history=history,
                             )
                             loss_acc += lv
                             loss_cnt += 1
@@ -1485,6 +1728,17 @@ class LearnableStateSpacePolicy:
 
     def reset_state(self) -> None:
         self.state = self._make_zero_state()
+
+    def configure_history_forecast(self, forecast) -> None:
+        """Enable a fitted causal forecast as a zero-initialized input to layer 1."""
+        if forecast.weights is None or len(forecast.observations) != self.vocab_size:
+            raise ValueError("Expected a fitted forecast over the model observations")
+        self.close_gpu()
+        self._adam_m.pop("W_history", None)
+        self._adam_v.pop("W_history", None)
+        self.history_forecast = forecast
+        self.W_history_ = np.zeros((forecast.width, self.embed_dim), dtype=np.float32)
+        self.reset_state()
 
     def pin_macro_anchor(self) -> None:
         """Freeze the prompt's slow macro-context state, high-tau mask, & fast-weight snapshot."""
@@ -1521,6 +1775,9 @@ class LearnableStateSpacePolicy:
             c_idx = self._local_chunk_index(chunk_id)
             if c_idx > 0:
                 x = (x + self.E_chunk_[c_idx]).astype(np.float32, copy=False)
+        if st.history_tree is not None:
+            x += st.history_tree.direction @ self.W_history_
+            self.history_forecast.observe(st.history_tree, sym if 0 < sym < self.vocab_size else 0)
 
         # Save s1_prev before Layer-1 in-place update for fast-weight key binding
         s1_prev = st.s.copy() if self.fw_dim > 0 else None

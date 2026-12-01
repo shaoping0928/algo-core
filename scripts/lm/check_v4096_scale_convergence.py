@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--dev-offsets", nargs="+", type=int, default=DEV_OFFSETS)
     parser.add_argument("--peak-lr", type=float, default=PEAK_LR)
     parser.add_argument("--floor-lr", type=float, default=PEAK_LR * LR_FLOOR_RATIO)
+    parser.add_argument("--wide-sgemm", action="store_true", help="enable the large FP32 GEMM tile")
     args = parser.parse_args()
     extension = args.extend_m * 1_000_000
     eval_every = args.eval_every_m * 1_000_000
@@ -129,8 +130,8 @@ def main():
             raise ValueError("Resume snapshot does not match the original model architecture")
         if model.total_tokens_trained != prior_cfg["base_bptt_positions"] + record["train"]["added_bptt_positions"]:
             raise ValueError("Resume snapshot and summary have different training progress")
-    if min(args.dev_offsets) < start_offset + extension:
-        parser.error("Development windows must start after training ends")
+    if min(args.dev_offsets) < start_offset + extension or max(args.dev_offsets) + DEV_BLOCKS * BLOCK > 260_000_000:
+        parser.error("Development windows must be after training and below the reserved @260M slice")
     if model.chunk_vocab_size != cm.n_multi_chunks + 1 or model.W_future_ is not None:
         raise ValueError("Expected the original dual-stream checkpoint and next-token objective")
     if model.fw_dim and model.W_qvg_.shape[1] != model._fw_qvg_dim:
@@ -156,6 +157,7 @@ def main():
         "floor_lr": args.floor_lr, "dev_offsets": args.dev_offsets,
         "resume_model": str(resume_model) if resume_model else None, "adam_reset_at_start": True,
         "extension": extension, "eval_every": eval_every,
+        "wide_sgemm": args.wide_sgemm,
     }
     emit("SETUP", cfg)
     dev = prepare_dev(args.corpus, bundle, args.dev_offsets)
@@ -179,6 +181,9 @@ def main():
     report(0)
     if not model._ensure_gpu_trainer(b, t):
         raise RuntimeError("Convergence run requires the same OpenCL trainer as the baseline")
+    if args.wide_sgemm and not model._gpu._k_sgemm_wide:
+        raise RuntimeError("wide SGEMM could not be created")
+    model._gpu.wide_sgemm = args.wide_sgemm
     buffers = model._gpu_bufs
     phase_start = perf_counter()
     try:

@@ -6,6 +6,37 @@ import numpy as np
 
 
 class CircuitFieldAndGPUTests(unittest.TestCase):
+    def test_wide_sgemm_matches_numpy_for_aligned_transposed_projections(self):
+        from opencl_gpu import OpenCLAccelerator
+
+        gpu = OpenCLAccelerator()
+        if not gpu.available:
+            self.skipTest("No OpenCL GPU available on this host")
+        self.assertTrue(gpu._k_sgemm_wide)
+        gpu.wide_sgemm = True
+        rng = np.random.default_rng(29)
+        m, n, k = 512, 576, 640
+        a = rng.standard_normal((m, k), dtype=np.float32)
+        b = rng.standard_normal((k, n), dtype=np.float32)
+        c = rng.standard_normal(m * n + 12, dtype=np.float32)
+        expected = c.copy()
+        expected[7:7 + m * n] = 0.75 * (a @ b).ravel() + 0.25 * c[7:7 + m * n]
+        for trans_a, trans_b in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(trans_a=trans_a, trans_b=trans_b):
+                a_storage = np.concatenate((np.zeros(5, np.float32), (a.T if trans_a else a).ravel()))
+                b_storage = np.ascontiguousarray(b.T if trans_b else b)
+                buffers = (gpu.create_buffer_from_array(a_storage, read_only=True),
+                           gpu.create_buffer_from_array(b_storage, read_only=True),
+                           gpu.create_buffer_from_array(c))
+                try:
+                    gpu.launch_sgemm(m, n, k, *buffers, transA=trans_a, transB=trans_b,
+                                     alpha=0.75, beta=0.25, a_offset=5, c_offset=7)
+                    actual = gpu.read_buffer(buffers[2], np.empty_like(c))
+                    np.testing.assert_allclose(actual, expected, atol=5e-4, rtol=0.0)
+                finally:
+                    for buffer in buffers:
+                        gpu.release_buffer(buffer)
+
     def test_sgemm_transposed_tiles_respect_offsets_and_partial_tiles(self):
         from opencl_gpu import OpenCLAccelerator
 

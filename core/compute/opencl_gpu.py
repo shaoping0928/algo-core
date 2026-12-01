@@ -238,6 +238,66 @@ __kernel void sgemm_tiled_kernel(
     }
 }
 
+// Large FP32 projections: each thread accumulates a 4x4 register tile.
+// The launcher uses this kernel only for dimensions aligned to 64.
+__kernel void sgemm_wide_kernel(
+    const int M, const int N, const int K, const int transA, const int transB,
+    const float alpha, const float beta, const int a_offset, const int c_offset,
+    __global const float* A, __global const float* B, __global float* C
+) {
+    A += a_offset;
+    C += c_offset;
+    __local float As[64][17];
+    __local float Bs[16][65];
+    int lx = get_local_id(0);
+    int ly = get_local_id(1);
+    int row = get_group_id(1) * 64;
+    int col = get_group_id(0) * 64;
+    float accum[4][4] = {{0.0f}};
+    for (int base = 0; base < K; base += 16) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int lane = i * 16;
+            if (transA) {
+                As[lx + lane][ly] = A[(base + ly) * M + row + lx + lane];
+            } else {
+                As[ly + lane][lx] = A[(row + ly + lane) * K + base + lx];
+            }
+            if (transB) {
+                Bs[lx][ly + lane] = B[(col + ly + lane) * K + base + lx];
+            } else {
+                Bs[ly][lx + lane] = B[(base + ly) * N + col + lx + lane];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float ar[4], br[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ar[i] = As[ly + i * 16][k];
+                br[i] = Bs[k][lx + i * 16];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    accum[i][j] = fma(ar[i], br[j], accum[i][j]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int idx = (row + ly + i * 16) * N + col + lx + j * 16;
+            C[idx] = (beta == 0.0f) ? (alpha * accum[i][j]) : fma(alpha, accum[i][j], beta * C[idx]);
+        }
+    }
+}
+
 __kernel void gated_bilinear_fwd_kernel(
     const int B,
     const int R,
@@ -1112,6 +1172,8 @@ class OpenCLAccelerator:
         self._k_spmv = None
         self._k_beam = None
         self._k_sgemm = None
+        self._k_sgemm_wide = None
+        self.wide_sgemm = False
         self._k_gb_fwd = None
         self._k_gb_bwd = None
         self._k_softmax_ce = None
@@ -1247,6 +1309,7 @@ class OpenCLAccelerator:
         if err.value != 0 or not k_beam:
             return
         k_sgemm = ocl.clCreateKernel(prog, b"sgemm_tiled_kernel", ctypes.byref(err))
+        k_sgemm_wide = ocl.clCreateKernel(prog, b"sgemm_wide_kernel", ctypes.byref(err))
         k_gb_fwd = ocl.clCreateKernel(prog, b"gated_bilinear_fwd_kernel", ctypes.byref(err))
         k_gb_bwd = ocl.clCreateKernel(prog, b"gated_bilinear_bwd_kernel", ctypes.byref(err))
         k_sm_ce = ocl.clCreateKernel(prog, b"softmax_ce_grad_kernel", ctypes.byref(err))
@@ -1280,6 +1343,7 @@ class OpenCLAccelerator:
         self._k_spmv = k_spmv
         self._k_beam = k_beam
         self._k_sgemm = k_sgemm
+        self._k_sgemm_wide = k_sgemm_wide
         self._k_gb_fwd = k_gb_fwd
         self._k_gb_bwd = k_gb_bwd
         self._k_softmax_ce = k_sm_ce
@@ -1520,7 +1584,11 @@ class OpenCLAccelerator:
         c_offset: int = 0,
     ) -> None:
         vp = ctypes.sizeof(ctypes.c_void_p)
-        self._set_args(self._k_sgemm, [
+        wide = (self.wide_sgemm and self._k_sgemm_wide and min(M, N, K) >= 512
+                and M % 64 == N % 64 == K % 64 == 0)
+        kernel = self._k_sgemm_wide if wide else self._k_sgemm
+        tile = 64 if wide else 32
+        self._set_args(kernel, [
             (ctypes.c_int32(M), 4),
             (ctypes.c_int32(N), 4),
             (ctypes.c_int32(K), 4),
@@ -1534,9 +1602,9 @@ class OpenCLAccelerator:
             (ctypes.c_void_p(b_B), vp),
             (ctypes.c_void_p(b_C), vp),
         ])
-        gs = (ctypes.c_size_t * 2)(((int(N) + 31) // 32) * 16, ((int(M) + 31) // 32) * 16)
+        gs = (ctypes.c_size_t * 2)(((int(N) + tile - 1) // tile) * 16, ((int(M) + tile - 1) // tile) * 16)
         ls = (ctypes.c_size_t * 2)(16, 16)
-        rc = self._ocl.clEnqueueNDRangeKernel(self._queue, self._k_sgemm, 2, None, gs, ls, 0, None, None)
+        rc = self._ocl.clEnqueueNDRangeKernel(self._queue, kernel, 2, None, gs, ls, 0, None, None)
         if rc != 0:
             raise RuntimeError(f"clEnqueueNDRangeKernel(sgemm) failed: {rc}")
         if sync:

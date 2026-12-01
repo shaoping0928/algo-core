@@ -388,6 +388,9 @@ class TemporaryContextMemory:
             if len(self._recent) > self.max_recent:
                 self._recent = self._recent[-self.max_recent :]
             self._steps += 1
+            policy = getattr(self, "_stateful_policy", None)
+            if getattr(policy, "history_forecast", None) is not None:
+                policy.observe(0)
             return
 
         # 1. Decay temporary episodic cache & anchor field
@@ -444,7 +447,9 @@ class TemporaryContextMemory:
                     if (pair_k is not None and pair_k in self.assoc_graph_compound_)
                     else self.assoc_graph_.get(sym, ())
                 )
-                cf.step_single_event(sym, sal, assoc_neighbors=edges)
+                cf.step_single_event(
+                    sym, sal, is_self=(source == "self"), assoc_neighbors=edges,
+                )
 
         self._recent.append(sym)
         if len(self._recent) > self.max_recent:

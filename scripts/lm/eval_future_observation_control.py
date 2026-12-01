@@ -54,12 +54,12 @@ def prepare(data, center, scale):
     return np.pad(inputs, ((0, 0), (0, 0), (0, 8 - inputs.shape[-1]))), normalized
 
 
-def new_model(width, seed):
-    model = LearnableStateSpacePolicy(2, embed_dim=8, hidden_dim=48, num_layers=2,
+def new_model(width, seed, *, input_width=8, future_width=None):
+    model = LearnableStateSpacePolicy(2, embed_dim=input_width, hidden_dim=48, num_layers=2,
                                      lr=0.002, use_gpu=False, seed=seed)
     model.init_params()
     model.W_out_ = np.zeros((model.hidden_dim, width), dtype=np.float32)
-    model.W_future_ = np.zeros((model.hidden_dim, width * len(HORIZONS)), dtype=np.float32)
+    model.W_future_ = np.zeros((model.hidden_dim, future_width or width * len(HORIZONS)), dtype=np.float32)
     return model
 
 
@@ -71,21 +71,27 @@ def forward(model, inputs):
     return first + second, first, c1, c2
 
 
-def fit(inputs, targets, update_state, updates, weight, seed):
-    model = new_model(targets.shape[-1], seed)
+def fit(inputs, targets, update_state, updates, weight, seed, *, future_targets=None):
+    steps, streams, input_width = inputs.shape
+    batch = min(streams, STREAMS)
+    future_width = future_targets.shape[-1] if future_targets is not None else None
+    model = new_model(targets.shape[-1], seed, input_width=input_width, future_width=future_width)
     rng = np.random.default_rng(27)
     for step in range(updates):
-        subset = rng.choice(inputs.shape[1], size=STREAMS, replace=False)
+        subset = rng.choice(streams, size=batch, replace=False)
         x = inputs[:, subset]
         states, first, c1, c2 = forward(model, x)
         observed = targets[:, subset]
         flat = states.reshape(-1, model.hidden_dim)
-        one = observed[1:STEPS + 1].reshape(len(flat), -1)
+        one = observed[1:steps + 1].reshape(len(flat), -1)
         d_main, d_flat = future_readout_gradient(flat, model.W_out_, one, 1.0, update_state=True)
-        start, count = future_origin_interval(STEPS, 8, step)
-        future = np.concatenate([observed[start + h:start + h + count] for h in HORIZONS], axis=-1)
-        future = future.reshape(count * STREAMS, -1)
-        section = slice(start * STREAMS, (start + count) * STREAMS)
+        start, count = future_origin_interval(steps, 8, step)
+        if future_targets is None:
+            future = np.concatenate([observed[start + h:start + h + count] for h in HORIZONS], axis=-1)
+        else:
+            future = future_targets[start:start + count, subset]
+        future = future.reshape(count * batch, -1)
+        section = slice(start * batch, (start + count) * batch)
         d_future, d_memory = future_readout_gradient(
             flat[section], model.W_future_, future, weight, update_state=update_state,
         )
