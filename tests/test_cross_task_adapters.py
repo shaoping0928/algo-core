@@ -203,7 +203,7 @@ class CrossTaskAdapterTests(unittest.TestCase):
         )
         for transition in demo:
             transition["episode"] = int(transition["episode"]) + 1000
-        row = run_seed(dict(
+        task = dict(
             env="mountaincar",
             seed=100,
             steps=500,
@@ -225,8 +225,13 @@ class CrossTaskAdapterTests(unittest.TestCase):
             seed_transitions=demo,
             demo_potential_weight=0.2,
             demo_potential_gamma=0.9,
-        ))
-        self.assertEqual(len(row["evals"]), 1)
+        )
+        self.assertEqual(len(run_seed(dict(task))["evals"]), 1)
+        # Observation-only mode: the demo trains the potential, not the world
+        # model; the dynamics come from the normal stream.
+        self.assertEqual(
+            len(run_seed(dict(task, demo_potential_only=True))["evals"]), 1,
+        )
 
 
 if __name__ == "__main__":

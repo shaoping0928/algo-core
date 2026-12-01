@@ -584,6 +584,7 @@ def run_seed(task):
     demo_potential_weight = float(task.get("demo_potential_weight", 0.0))
     demo_potential_k = int(task.get("demo_potential_k", 5))
     demo_potential_gamma = float(task.get("demo_potential_gamma", 0.99))
+    demo_potential_only = bool(task.get("demo_potential_only", False))
     regime_n_regimes = int(task.get("regime_n_regimes", 16))
     regime_min_dwell = int(task.get("regime_min_dwell", 6))
     regime_partition = str(task.get("regime_partition", "survival_tree"))
@@ -717,7 +718,9 @@ def run_seed(task):
         online_feature_learning=online_feature_learning,
         online_feature_options=online_feature_options,
         env_factory=env_factory,
-        seed_transitions=seed_transitions,
+        seed_transitions=(
+            None if demo_potential_only else seed_transitions
+        ),
     )
     explicit_eval = bool(eval_seeds)
     eval_world = world

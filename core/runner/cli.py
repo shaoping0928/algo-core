@@ -455,6 +455,10 @@ def main():
                         help="k-nearest-neighbour count for the demo potential")
     parser.add_argument("--demo-potential-gamma", type=float, default=0.99,
                         help="discount for the demo return-to-go")
+    parser.add_argument("--demo-potential-only", action="store_true",
+                        help="use the demonstration only for the potential; "
+                             "the world model learns dynamics from the normal "
+                             "stream instead of the demo actions")
     parser.add_argument("--stage-chain-horizon", type=int, default=8,
                         help="number of stage transitions composed by "
                              "--stage-tree-value-weight")
@@ -905,6 +909,7 @@ def main():
             demo_potential_weight=args.demo_potential_weight,
             demo_potential_k=args.demo_potential_k,
             demo_potential_gamma=args.demo_potential_gamma,
+            demo_potential_only=args.demo_potential_only,
             stage_memory_quantile=args.stage_memory_quantile,
             stage_memory_feature_source=args.stage_feature_source,
             online_feature_learning=args.online_feature_learning,

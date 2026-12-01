@@ -273,6 +273,19 @@ yourself”; the full demo is “watch the screen, score and controls”.  A pur
 video without score has no return-to-go; a pure video without actions cannot
 teach counterfactual dynamics.
 
+This is formalised as a two-stage teaching mode.  `--demo-potential-only`
+takes the demonstration for the potential only and leaves the world model to
+the normal action stream; without it the demo also trains the dynamics.  The
+two stages are:
+
+1. **watch** `obs + valence` -> `Φ(s)` (action-free);
+2. **practise** `obs + action + next_obs` -> action-conditioned dynamics.
+
+The full demo pre-learns both; potential-only pre-learns stage 1 and acquires
+stage 2 by interaction.  The ablation (full 10/10 vs potential-only 9/10 on
+seeds 100/101) shows the demonstrator's controls are largely replaceable by
+practice; the valence is not.
+
 Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left
 actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
