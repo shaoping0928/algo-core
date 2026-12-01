@@ -156,7 +156,7 @@ gain, and a relaxed gate (`z=0`, `min_frames=200`, gain `0.005`) refits (7.6% /
 31.1%) without improving control (`58.6 -> 53.3`, `70.0 -> 70.8`).  Prediction
 gain is not control gain.
 
-### General learning: one stack, three modalities
+### General learning: one stack, four adapters
 
 The same trainer, evaluator and planner, with no task branch in the learner,
 trained at increasing budgets on three structurally different adapters
@@ -186,6 +186,10 @@ search over those action spaces is pathological at low budgets (a 200-step
 seq64 fit did not finish a single evaluation in minutes; the chained beam does
 it in seconds and reaches the documented level).
 
+The fourth adapter, the direct-torque pendulum below, adds a different physical
+system: at 5000 steps it reaches `347.6` frames over six seeds against `58.0`
+random, with `6/6` seeds far above baseline and two seeded runs at the cap.
+
 This probe also exposed a real robustness bug: `_transition_table` sized its
 action counter from the actions observed so far, so a rare action first seen
 later raised `IndexError` (seq64 at 200 steps: action `63` against a `62`-wide
@@ -200,26 +204,27 @@ torque levels (`-3`, `0`, `+3`), the angle measured from upright, 3D
 observation `[theta, theta_dot, alive_clock]`, `dt=0.02`, a `0.6` rad dead
 band, `cap=400` and the same configurable action delay.
 
-Reference levels on ten worlds: random `15.4`, zero torque `63.8`, and a
+Reference levels on ten worlds: random `58.0`, zero torque `63.8`, and a
 hand-written bang-bang controller reaches `400/400` on all ten, so the task is
 controllable and the failure signal is unambiguous.
 
-Same stack, 7000 training steps, `lag=1`, `horizon=8`, six seeds:
+Same stack, 5000 training steps, `lag=1`, `horizon=8`, six seeds, ten worlds
+each (after the `collect` fix below):
 
-| seed | frames |
+| seed | frames (mean of ten worlds) |
 | --- | ---: |
-| 100 | 365-398 |
-| 101 | 226-231 |
-| 102 | 25-32 |
-| 103 | 102 / 230 / 233 |
-| 104 | 151-162 |
-| 105 | 195-206 |
+| 100 | 342.7 |
+| 101 | 400.0 |
+| 102 | 400.0 |
+| 103 | 370.8 |
+| 104 | 295.2 |
+| 105 | 277.0 |
+| **mean** | **347.6** |
 
-`5/6` seeds beat the passive baseline by a wide margin; seed 102 sits at random
-level.  The action-delay alignment was also compared, but the pre-fix
-comparison mixed in the data-path bug below: the `lag=0`/`lag=2` numbers
-(`59-61`, `45-48`) came from a world model that could not see the acting action
-at `lag >= 1`, and are being re-measured after the fix.
+`6/6` seeds are far above the passive baseline and two reach the cap.  Before
+the fix the same task was measured at 7000 steps and only `5/6` seeds learned,
+with one at random level; that table is kept in the git history, not repeated
+here.
 
 The 7000-to-8000 collapse was traced to the shared data path, not to the
 pendulum or the value readout.  `collect` built the world model's action
