@@ -879,7 +879,7 @@ def policy_result(env, world, agent, prefix, horizon, lag=LAG,
                   rank_mode="order", rank_margin=0.0,
                   stage_value=None, stage_value_weight=0.0,
                   frontier_callback=None, search_chunk_size=0,
-                  rank_group_quota=1):
+                  rank_group_quota=1, outcome_weight=0.0):
     initial = np.asarray(env.obs(), dtype=float)
     agent_obs_dim = int(agent.obs_dim)
     if (stage_demand is None) != (demand_heuristic is None):
@@ -1194,9 +1194,21 @@ def policy_result(env, world, agent, prefix, horizon, lag=LAG,
                     q_pain / (1.0 + np.abs(q_pain))
                 )
             zeros = np.zeros(len(states))
+            outcome = zeros
+            if float(outcome_weight) > 0.0:
+                # Immediate outcome: the learned valence of the state this step
+                # leads to.  The endpoint value cannot see a reward that is
+                # booked by the transition itself (a correct answer, a token
+                # match), so this term is what lets such tasks steer the plan.
+                _outcome_pain, outcome_dopamine = agent.valence_state_batch(
+                    encoded
+                )
+                outcome = -float(outcome_weight) * np.asarray(
+                    outcome_dopamine, dtype=float
+                )
             return (
                 np.column_stack([
-                    risk + q_cost, zeros, risk, zeros, zeros, q_cost,
+                    risk + q_cost + outcome, zeros, risk, zeros, zeros, q_cost,
                 ]),
                 np.isfinite(encoded).all(axis=1),
             )
@@ -1747,7 +1759,7 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
                     chain_chunk_size=2, chain_hops=3, chain_beam_width=2,
                     heuristic_demand=None, heuristic_demand_weight=0.0,
                     adaptive_controller=None, chain_max_hops=5,
-                    chain_wide_beam_width=6):
+                    chain_wide_beam_width=6, outcome_weight=0.0):
     """Dispatch one decision to the searched or the cell-Q-only policy.
 
     With `ledger_out` (a list) and the search decision, the winning
@@ -1800,6 +1812,7 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
             frontier_callback=frontier_callback,
             search_chunk_size=search_chunk_size,
             rank_group_quota=rank_group_quota,
+            outcome_weight=outcome_weight,
         )
         if ledger_out is not None:
             score = result.score
@@ -1860,6 +1873,7 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
                 heuristic_demand=heuristic_demand,
                 heuristic_demand_weight=heuristic_demand_weight,
                 action_top_k=auto_top_k,
+                outcome_weight=outcome_weight,
             )
         if ledger_out is not None:
             score = result.score

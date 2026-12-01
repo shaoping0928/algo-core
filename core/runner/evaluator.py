@@ -103,7 +103,8 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
              heuristic_demand=None, heuristic_demand_weight=0.0,
              adapt_world=False, adaptive_controller=None,
              chain_max_hops=5, chain_wide_beam_width=6,
-             portfolio=None, portfolio_reward="frames"):
+             portfolio=None, portfolio_reward="frames",
+             outcome_weight=0.0):
     """Run one deterministic evaluation episode.
 
     ``env_seed`` selects the world instance; when omitted the historical
@@ -304,6 +305,7 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             adaptive_controller=adaptive_controller,
             chain_max_hops=chain_max_hops,
             chain_wide_beam_width=chain_wide_beam_width,
+            outcome_weight=outcome_weight,
         )
         if candidate_out is not None:
             candidate_out.append(collected)
@@ -496,6 +498,7 @@ def run_seed(task):
     physics = task.get("physics") or None
     live_memory_nodes = int(task.get("live_memory_nodes", 0))
     live_memory_threshold = float(task.get("live_memory_threshold", 3.0))
+    outcome_weight = float(task.get("outcome_weight", 0.0))
     env_factory = _resolve_env_factory(
         env_name, lag=lag, cap=cap, self_state=self_state,
         mountaincar_progress=mountaincar_progress,
@@ -1057,6 +1060,7 @@ def run_seed(task):
                     env_factory=eval_env_factory,
                     portfolio=portfolio,
                     portfolio_reward=portfolio_reward,
+                    outcome_weight=outcome_weight,
                 )
                 if adaptive_controller is not None:
                     adaptive_controller.record_episode(int(frames))

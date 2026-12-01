@@ -74,6 +74,7 @@ def chained_shallow_result(
     diverse_first_action=True,
     action_top_k: int = 0,
     action_proposer=None,
+    outcome_weight: float = 0.0,
 ) -> SearchResult:
     """Chained 2-3 frame active-pruning shallow search.
 
@@ -115,6 +116,8 @@ def chained_shallow_result(
     states = initial.reshape(1, -1)
     sequences = np.zeros((1, horizon), dtype=float)
     cum_risk = np.zeros(1, dtype=float)
+    cum_outcome = np.zeros(1, dtype=float)
+    outcome_weight = float(outcome_weight)
     first_states = None
     candidate_count = 0
 
@@ -140,6 +143,7 @@ def chained_shallow_result(
                 first_states = np.repeat(first_states, k_act, axis=0)
             candidate_count += len(next_states)
             next_risk = np.repeat(cum_risk, k_act)
+            next_outcome = np.repeat(cum_outcome, k_act)
             if step % step_stride == 0 and step < horizon - 1:
                 pending = history[:, :agent.lag][:, ::-1]
                 encoded = np.concatenate(
@@ -148,14 +152,27 @@ def chained_shallow_result(
                 next_risk = next_risk + np.asarray(
                     agent.pain_signal_batch(encoded), dtype=float
                 ) * risk_weight
+                if outcome_weight > 0.0:
+                    # Immediate outcome of the transition this step takes: the
+                    # learned valence of the state it lands in.  Reward-only
+                    # tasks book their signal here, not in the endpoint value.
+                    _outcome_pain, outcome_dopamine = agent.valence_state_batch(
+                        encoded
+                    )
+                    next_outcome = next_outcome - outcome_weight * np.asarray(
+                        outcome_dopamine, dtype=float
+                    )
             states = next_states
             sequences = next_seqs
             cum_risk = next_risk
+            cum_outcome = next_outcome
 
         if hop < n_hops - 1:
             # Intermediate active pruning: heuristic ranker only (separate from
-            # the true terminal objective).
-            h_score = cum_risk.copy()
+            # the true terminal objective).  The immediate-outcome term must be
+            # part of the pruning score, otherwise a branch that wins on
+            # reward is dropped before the final objective ever sees it.
+            h_score = cum_risk + cum_outcome
             if stage_value is not None and sv_weight > 0.0:
                 pen = np.asarray(
                     stage_value(states, sequences), dtype=float
@@ -193,6 +210,7 @@ def chained_shallow_result(
             states = states[keep]
             sequences = sequences[keep]
             cum_risk = cum_risk[keep]
+            cum_outcome = cum_outcome[keep]
             first_states = first_states[keep]
 
     # Final terminal evaluation using strictly the true calibrated objective.
@@ -220,7 +238,7 @@ def chained_shallow_result(
         )
     trust = support / (support + getattr(agent, "value_trust_samples", 150.0))
     value_term = -agent.feature_value_weight * trust * value
-    cost = risk + value_term
+    cost = risk + value_term + cum_outcome
     if stage_value is not None and sv_weight > 0.0:
         penalties = np.asarray(
             stage_value(states, sequences), dtype=float

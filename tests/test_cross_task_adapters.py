@@ -192,6 +192,32 @@ class CrossTaskAdapterTests(unittest.TestCase):
         correlation = float(np.corrcoef(history[:, 1], delta)[0, 1])
         self.assertGreater(correlation, 0.5)
 
+    def test_run_seed_with_outcome_weight(self):
+        from evaluator import run_seed
+
+        task = dict(
+            env="memory_visible",
+            seed=100,
+            steps=300,
+            coverage=0.1,
+            cap=40,
+            max_nodes=300,
+            epochs=1,
+            lag=0,
+            decision="chained",
+            chain_chunk_size=2,
+            chain_hops=3,
+            chain_beam_width=4,
+            chain_max_hops=2,
+            chain_wide_beam_width=4,
+            eval_seeds=[200],
+            eval_episodes=1,
+        )
+        plain = run_seed(dict(task))
+        weighted = run_seed(dict(task, outcome_weight=5.0))
+        self.assertEqual(len(plain["evals"]), 1)
+        self.assertEqual(len(weighted["evals"]), 1)
+
     def test_run_seed_with_eval_physics(self):
         from evaluator import run_seed
 
