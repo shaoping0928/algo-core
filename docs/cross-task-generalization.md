@@ -190,6 +190,12 @@ The fourth adapter, the direct-torque pendulum below, adds a different physical
 system: at 5000 steps it reaches `347.6` frames over six seeds against `58.0`
 random, with `6/6` seeds far above baseline and two seeded runs at the cap.
 
+The lag sweep was re-run after the `collect` fix: seq64 at lag 1/2/3 gives
+`1.77/2.23/2.47` matched tokens and text gives `9.7/5.2/9.0` matched characters,
+against `8.7/226.6` at lag 0 and random `1.5/16.2`.  Token prediction really
+does require `lag=0` (the acting action must predict the next token, not one to
+three tokens ahead); correcting the action history does not change that.
+
 This probe also exposed a real robustness bug: `_transition_table` sized its
 action counter from the actions observed so far, so a rare action first seen
 later raised `IndexError` (seq64 at 200 steps: action `63` against a `62`-wide
