@@ -47,6 +47,14 @@ TASKS = {
         env="pendulum", cap=400, lag=1, metric="frames", kind="pendulum",
         decision="search", horizon=8,
     ),
+    "memory": dict(
+        env="memory", cap=120, lag=0, metric="passes", kind="memory",
+        decision="chained",
+    ),
+    "memory_visible": dict(
+        env="memory_visible", cap=120, lag=0, metric="passes", kind="memory",
+        decision="chained",
+    ),
 }
 
 CHAIN = dict(

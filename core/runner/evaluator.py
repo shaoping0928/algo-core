@@ -423,6 +423,12 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
     elif low == "pendulum":
         from pendulum_env import make_pendulum_factory
         factory = make_pendulum_factory(lag=lag, cap=cap)
+    elif low in ("memory", "memory_visible"):
+        from memory_env import make_memory_factory
+        factory = make_memory_factory(
+            cues=4, delay=3, lag=lag, cap=cap,
+            visible=(low == "memory_visible"),
+        )
     elif low == "mountaincar":
         from mountaincar_env import make_mountaincar_factory
         factory = make_mountaincar_factory(

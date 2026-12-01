@@ -26,6 +26,7 @@ TASK_METRICS = {
     "flappy": ("frames", "survival frames"),
     "cartpole": ("frames", "balance frames"),
     "pendulum": ("frames", "upright frames"),
+    "memory": ("passes", "matched cues"),
     "mountaincar": ("passes", "goal reaches"),
     "seq": ("passes", "matched tokens"),
     "text": ("passes", "matched characters"),

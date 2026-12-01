@@ -592,6 +592,7 @@ def main():
     parser.add_argument("--env", default="flappy",
                         help="environment to run: 'flappy', 'cartpole', "
                              "'pendulum', 'mountaincar', 'seq[V]', "
+                             "'memory' / 'memory_visible', "
                              "'text:<path>' (one character per frame), or "
                              "'gym:<env_id>' (default: flappy)")
     parser.add_argument("--mountaincar-progress", type=float, default=0.0,
