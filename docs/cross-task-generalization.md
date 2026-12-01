@@ -90,66 +90,71 @@ the first ten worlds give `93.5`, so the ten-world screen below is
 representative for that seed.  `horizon 8/10/12` gives `99.9/93.5/103.6` and
 `lag 0/2/3` gives `110.2/93.5/97.8`, so neither explains the older `54.7`.
 
-### CartPole: variable physics
+### CartPole: variable physics (long-online protocol)
 
-`run_seed` accepts `physics` (training adapter) and `eval_physics` (scoring
-adapter), exposed as `--cartpole-gravity` / `--cartpole-masspole` and
-`--eval-cartpole-gravity` / `--eval-cartpole-masspole`.  The shift only changes
-the task adapter; the trained model and the learner are untouched, so the same
-model is scored on the nominal and shifted worlds.
+The archived CartPole numbers come from a **long-online** run, not from fitting
+one model and scoring a handful of worlds.  `probes/cartpole_online_screen.py`
+reproduces that protocol: chained adaptive search (chunk 2, hops 3, beam 4, max
+hops 5, wide beam 6, meta LCB `0.65`) with the regime continuation updated every
+two episodes (8 regimes, dwell 3, 6 stages, abstain LCB `0.45`), controllable
+feature demand updated online (weight `0.10`, every 2 episodes, EMA `0.30`),
+and a warm-up window.
 
-Protocol: `search` decision, `steps=5000`, `epochs=5`, `max_nodes=5000`,
-`cap=500`, `lag=2`, `coverage=0.1`, ten evaluation worlds, paired per seed.
-Uniform random is `18.3` nominal and `19.2-22.4` on the shifted worlds.
+Seed 100, 50 episodes, `cap=500`: mean `397.6`, median `500`, `33/50` capped,
+post-warm-up `458.9`; the archive records `369.3`, median `477.5`, `140/300`
+capped.  The shape matches.  At `cap=2000` with 60 episodes the same seed keeps
+climbing: mean `902.9`, last ten `1194.0`, max `2000`.  Seed 101 plateaus near
+`400` and seed 103 near `200`, so the long-online level is seed-dependent; the
+`1996`/`2512` figures in the archive are the delayed-control (Flappy) benchmark,
+not CartPole.
 
-Three-seed screen (100/101/103), paired change relative to each seed's nominal:
+Variable physics uses the same adapter switch (`physics` / `eval_physics`,
+`--cartpole-gravity` / `--cartpole-masspole`, `--eval-cartpole-*`): only the
+evaluation adapter changes, the learner does not.
 
-| config | gravity x1.12 | gravity x1.25 | masspole x1.5 |
+Six seeds, 50 episodes (50 worlds), `cap=500`, paired per episode:
+
+| variant | seed-mean delta | se | seeds worse |
 | --- | ---: | ---: | ---: |
-| regime `0.65` | -4.1 | -18.1 | -6.0 |
-| regime `0.0` | -4.4 | -5.3 | +0.3 |
+| gravity x0.75 | +54.9 | 60.4 | 2/6 |
+| gravity x1.25 | -12.7 | 63.8 | 4/6 |
+| masspole x1.5 | +29.6 | 57.8 | 3/6 |
 
-The shift damage is seed-specific: with regime `0.65`, seeds 100 and 103 lose
-`34.9` and `29.9` frames at gravity x1.25 while seed 101 gains `10.4`.  The
-nominal means of the two configs are within `5` frames (`121.2` vs `126.5`), so
-on this protocol the regime value adds fragility under shift without a nominal
-benefit.
+No shift produces a consistent direction: the seed spread is an order of
+magnitude larger than the shift effect.  The per-seed deltas for gravity x1.25
+run from `-196.6` (seed 105) to `+199.8` (seed 103).  The pattern is explained by
+the nominal level: seeds already near the `500` cap (`383`, `442`, `433`) can
+only lose, while seeds whose nominal policy fails (`128`, `127`) improve under
+almost any change, including the pole-mass shift (`+299.2` on seed 102).  At
+`cap=2000` with 60 episodes the same three seeds give `-612.9`, `+253.4` and
+`+544.1` for gravity x1.25, i.e. the same seed-dominated picture with headroom.
 
-Six-seed confirmation (100-105, ten worlds each, paired per seed):
+So in the long-online protocol the online stage/regime/demand updates absorb the
+physics shift to within seed variance.  The earlier **short-horizon** screen
+(`probes/cartpole_physics_screen.py`: one fit, ten worlds, `search`, no online
+updates) told a different story, with a `5/6` gravity-x1.25 degradation at
+regime `0.65`; that protocol is not the archived one and its conclusions do not
+transfer.
 
-| variant | regime `0.65` mean | regime `0.0` mean | 0.65 minus 0.0 | seeds where 0.65 worse |
-| --- | ---: | ---: | ---: | ---: |
-| nominal | 102.0 | 102.4 | -0.4 (se 6.2) | 1/6 |
-| gravity x1.25 | 90.2 | 102.8 | **-12.6 (se 6.1)** | **5/6** |
-| masspole x1.5 | 99.7 | 105.6 | -6.0 (se 5.7) | 3/6 |
+Two mechanism-level observations still hold:
 
-The gravity effect passes the same-direction rule (5/6) with an equal nominal
-level, so the tuned regime value is what fails under the shift, not the base
-stack.  Pole mass x1.5 is not a reliable shift (3/6, about half the paired
-worlds worse in both configs).  On the base config, gravity x1.25 alone is
-`-11.8` frames (se 4.6, 4/6 seeds, 70% of paired worlds worse).
+- **bare chained without the online stack degenerates**: `hops=3/beam=4` and
+  `hops=5/beam=6` both give `10.1` frames with action rate `0.0-0.22` (almost
+  always action `0`).  The phase-12 stage value and online demand are what make
+  the chained path balance, so enabling `--decision chained` alone is not
+  enough.  The short screen therefore uses `search`, the long-online screen
+  uses the full stack.
+- **world variables do not add in long-online**: on the same protocol they are
+  `+2.8` on nominal, `-19.9` on gravity x1.25 and `-20.5` on gravity x0.75,
+  with only 1-2 of 6 seeds positive.  Their short-screen gain (`4/6`, `+4.2`
+  mean) came from a protocol without online regime/demand updates.  They stay
+  opt-in.
 
-Two adaptation mechanisms were tested on the shift:
-
-- **online world refit** (`world_online_refit_gain`): the default `z=1.64`
-  gate never accepts inside ten episodes even at a `4.3%` relative prediction
-  gain.  A relaxed gate (`z=0`, `min_frames=200`, gain `0.005`) does refit
-  (7.6% on gravity, 31.1% on pole mass) but control does not improve: seed 100
-  gravity x1.25 goes `58.6 -> 53.3` and pole mass `70.0 -> 70.8`.  Better
-  prediction gain is not better control.
-- **world variables** (`--world-variables`): abstains on nominal (frames
-  identical to off on 3/6 seeds, mean `+0.2`) and activates on gravity x1.25
-  (channels `[1, 3]`, credibility `1.0`, `dynamics_delta` bindings), lifting
-  seed 100 from `58.6` to `84.5`.  Over six seeds the shift gain is `+4.2`
-  frames with `4/6` seeds positive (`+25.9, +0.2, +8.8, +2.1` versus `-9.7,
-  -2.2`), so it is a promising but unconfirmed mitigation: it repairs the
-  worst seed, not every seed.  Detection at the dynamics-class level helps
-  where raw refitting does not.
-
-`--decision chained` degenerates on CartPole: `hops=3/beam=4` and
-`hops=5/beam=6` both give `10.1` frames, and the action rate is `0.0-0.22`
-(almost always action `0`), so the chained scorer does not balance here and the
-CartPole screen uses `search`.
+The online world-refit gate was also tested in the short screen: the default
+`z=1.64` never accepts inside ten episodes even at a `4.3%` relative prediction
+gain, and a relaxed gate (`z=0`, `min_frames=200`, gain `0.005`) refits (7.6% /
+31.1%) without improving control (`58.6 -> 53.3`, `70.0 -> 70.8`).  Prediction
+gain is not control gain.
 
 ### MountainCar: `frames` rewards the wrong behaviour
 
