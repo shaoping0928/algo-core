@@ -229,6 +229,15 @@ prices the reverse move.  The next step is to make the potential general
 (full observation or learned latent, no hardcoded dimensions), put it behind a
 flag, and validate it on the other tasks without the MountainCar geometry.
 
+The potential is now `core/planning/demo_potential.py` with a
+`--demo-potential-weight` flag (requires `seed_transitions`; `k=5`,
+`gamma=0.99`).  It drops dimensions that are monotone across episodes (the
+alive clock), standardizes the rest, and reads the discounted return-to-go by
+k-nearest neighbours.  Nothing in the module names a task or a geometry.  Seed
+100 gives `0/5` goals at weight 0 and `3/5` at weight 0.2; a three-seed screen
+(`probes/mountaincar_demo_potential_screen.py`) is the acceptance gate before
+anything is enabled by default.
+
 ## MountainCar verification plan
 
 ### Stage 1: mechanism validation (seeded coverage)

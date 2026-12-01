@@ -581,6 +581,9 @@ def run_seed(task):
     )
     stage_chain_horizon = int(task.get("stage_chain_horizon", 8))
     stage_chain_gamma = float(task.get("stage_chain_gamma", 0.8))
+    demo_potential_weight = float(task.get("demo_potential_weight", 0.0))
+    demo_potential_k = int(task.get("demo_potential_k", 5))
+    demo_potential_gamma = float(task.get("demo_potential_gamma", 0.99))
     regime_n_regimes = int(task.get("regime_n_regimes", 16))
     regime_min_dwell = int(task.get("regime_min_dwell", 6))
     regime_partition = str(task.get("regime_partition", "survival_tree"))
@@ -753,6 +756,18 @@ def run_seed(task):
     adaptive_controller = None
     online_episode_id = 0
     tree_stage_value = None
+    demo_stage_value = None
+    if demo_potential_weight > 0.0:
+        if not seed_transitions:
+            raise ValueError(
+                "demo_potential_weight requires seed_transitions"
+            )
+        from demo_potential import DemoPotential
+        demo_stage_value = DemoPotential.fit_rows(
+            seed_transitions,
+            gamma=demo_potential_gamma,
+            k=demo_potential_k,
+        ).penalty
     if stage_tree_value_weight > 0.0:
         if getattr(agent, "stage_tree", None) is None:
             raise ValueError(
@@ -962,12 +977,22 @@ def run_seed(task):
                     milestone_weight=milestone_weight,
                     milestone_mode=milestone_mode,
                     stage_value=(
-                        tree_stage_value
-                        if tree_stage_value is not None else regime_stage_value
+                        demo_stage_value
+                        if demo_stage_value is not None
+                        else (
+                            tree_stage_value
+                            if tree_stage_value is not None
+                            else regime_stage_value
+                        )
                     ),
                     stage_value_weight=(
-                        stage_tree_value_weight
-                        if tree_stage_value is not None else regime_value_weight
+                        demo_potential_weight
+                        if demo_stage_value is not None
+                        else (
+                            stage_tree_value_weight
+                            if tree_stage_value is not None
+                            else regime_value_weight
+                        )
                     ),
                     chain_chunk_size=chain_chunk_size,
                     chain_hops=chain_hops,

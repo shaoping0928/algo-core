@@ -447,6 +447,14 @@ def main():
     parser.add_argument("--stage-tree-value-weight", type=float, default=0.0,
                         help="weight on the predictive-tree stage-chain "
                              "success value (requires --stage-memory; 0 = off)")
+    parser.add_argument("--demo-potential-weight", type=float, default=0.0,
+                        help="weight on the return-to-go potential fitted from "
+                             "the supplied demonstration transitions "
+                             "(requires seed_transitions; 0 = off)")
+    parser.add_argument("--demo-potential-k", type=int, default=5,
+                        help="k-nearest-neighbour count for the demo potential")
+    parser.add_argument("--demo-potential-gamma", type=float, default=0.99,
+                        help="discount for the demo return-to-go")
     parser.add_argument("--stage-chain-horizon", type=int, default=8,
                         help="number of stage transitions composed by "
                              "--stage-tree-value-weight")
@@ -894,6 +902,9 @@ def main():
             stage_tree_value_weight=args.stage_tree_value_weight,
             stage_chain_horizon=args.stage_chain_horizon,
             stage_chain_gamma=args.stage_chain_gamma,
+            demo_potential_weight=args.demo_potential_weight,
+            demo_potential_k=args.demo_potential_k,
+            demo_potential_gamma=args.demo_potential_gamma,
             stage_memory_quantile=args.stage_memory_quantile,
             stage_memory_feature_source=args.stage_feature_source,
             online_feature_learning=args.online_feature_learning,
@@ -1273,6 +1284,9 @@ def main():
                 stage_tree_value_weight=args.stage_tree_value_weight,
                 stage_chain_horizon=args.stage_chain_horizon,
                 stage_chain_gamma=args.stage_chain_gamma,
+                demo_potential_weight=args.demo_potential_weight,
+                demo_potential_k=args.demo_potential_k,
+                demo_potential_gamma=args.demo_potential_gamma,
                 stage_memory_quantile=args.stage_memory_quantile,
                 stage_feature_source=args.stage_feature_source,
                 regime_value_weight=args.regime_value_weight,

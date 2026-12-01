@@ -192,5 +192,42 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertEqual(len(row["evals"]), 1)
 
 
+    def test_run_seed_with_demo_potential(self):
+        from evaluator import run_seed
+        from mountaincar_env import make_mountaincar_factory
+        from substrate_generic import collect
+
+        factory = make_mountaincar_factory(lag=0, cap=40)
+        demo, _counts = collect(
+            100, steps=100, coverage=0.0, lag=0, env_factory=factory,
+        )
+        for transition in demo:
+            transition["episode"] = int(transition["episode"]) + 1000
+        row = run_seed(dict(
+            env="mountaincar",
+            seed=100,
+            steps=500,
+            coverage=0.1,
+            cap=40,
+            max_nodes=300,
+            epochs=1,
+            lag=0,
+            eval_seeds=[200],
+            eval_episodes=1,
+            decision="chained",
+            chain_adaptive=True,
+            chain_meta_lcb=0.0,
+            chain_chunk_size=2,
+            chain_hops=2,
+            chain_max_hops=2,
+            chain_beam_width=2,
+            chain_wide_beam_width=2,
+            seed_transitions=demo,
+            demo_potential_weight=0.2,
+            demo_potential_gamma=0.9,
+        ))
+        self.assertEqual(len(row["evals"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
