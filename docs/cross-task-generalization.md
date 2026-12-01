@@ -192,6 +192,40 @@ later raised `IndexError` (seq64 at 200 steps: action `63` against a `62`-wide
 counter).  The counter now grows to the observed maximum
 (`test_action_beyond_inferred_space_grows_the_counter`).
 
+### A new task: direct-torque pendulum
+
+`--env pendulum` is a fourth adapter, written after the screens above and never
+tuned against the learner: one rotational degree of freedom driven by three
+torque levels (`-3`, `0`, `+3`), the angle measured from upright, 3D
+observation `[theta, theta_dot, alive_clock]`, `dt=0.02`, a `0.6` rad dead
+band, `cap=400` and the same configurable action delay.
+
+Reference levels on ten worlds: random `15.4`, zero torque `63.8`, and a
+hand-written bang-bang controller reaches `400/400` on all ten, so the task is
+controllable and the failure signal is unambiguous.
+
+Same stack, 7000 training steps, `lag=1`, `horizon=8`, six seeds:
+
+| seed | frames |
+| --- | ---: |
+| 100 | 365-398 |
+| 101 | 226-231 |
+| 102 | 25-32 |
+| 103 | 102 / 230 / 233 |
+| 104 | 151-162 |
+| 105 | 195-206 |
+
+`5/6` seeds beat the passive baseline by a wide margin; seed 102 sits at random
+level.  The action-delay alignment matters: on seed 100 at 5000 steps `lag=0`
+gives `59-61` and `lag=2` gives `45-48`, while `lag=1` gives `169-178`.
+
+The learned solution is **budget-fragile**: seed 100 is `173-178` at 5000,
+`365-398` at 7000, then collapses to `24-37` at 8000, 10000 and 20000; raising
+`max_nodes` to 12000 and 20000 does not recover it.  The collapse looks like the
+MountainCar constant-action tie-break (the action rate falls to `0.1-0.4`, i.e.
+almost always one torque level), so the value readout is the next target.  This
+task is recorded as learnable but not yet stable, not as solved.
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
