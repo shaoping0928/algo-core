@@ -118,6 +118,38 @@ MountainCar has three separate blockers: **coverage** (the stream never sees the
 goal), **utility** (`frames` rewards the timeout), and **planner depth** (the
 chained search sees at most 10 frames while the solution needs ~122).
 
+### Behaviour diagnosis: the policy is a left-only limit cycle
+
+`probes/mountaincar_swing_diagnosis.py`, seed 100, evaluation world 200,
+`cap=200`:
+
+| policy | goals | position range | peak speed | velocity sign changes | action reversals | action 0/1/2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| learned | 0 | 0.53 | 0.021 | 5 | **0** | **199/1/0** |
+| pump reference | 1 | 1.43 | 0.046 | 2 | 1 | 42/0/47 |
+| random | 0 | 0.60 | 0.029 | 6 | 74 | 74/64/62 |
+
+The learned trace cycles `-0.41 -> -0.60 -> -0.89 -> -0.91 -> -0.63 -> -0.41`
+with action `0` throughout.  It builds a left-valley limit cycle but never
+pushes right, so it cannot climb the right hill.  The pump policy alternates
+42 left / 47 right and reaches the goal in 89 frames.
+
+The bias is not removed by the obvious signals:
+
+| condition | action 0/1/2 | goals |
+| --- | ---: | ---: |
+| baseline | 199/1/0 | 0 |
+| demo 2000 (17 goal transitions) | 197/2/1 | 0 |
+| progress shaping 0.5 | 197/3/0 | 0 |
+| `risk_weight=0.0` (t1 arm) | 200/0/0 | 0 |
+
+So the system has **not** learned the left-right pump.  Goal demonstrations,
+dense progress feedback and removing the risk term all leave the right push at
+zero; the planner is stuck in a one-sided local optimum.  The next attempt
+should force or propose the rightward phase (stage-level rightward option,
+forced-action probe, or a curriculum that starts the car with rightward
+velocity), not just add more value to the same frame-level candidates.
+
 ## MountainCar verification plan
 
 ### Stage 1: mechanism validation (seeded coverage)
