@@ -115,6 +115,20 @@ nominal means of the two configs are within `5` frames (`121.2` vs `126.5`), so
 on this protocol the regime value adds fragility under shift without a nominal
 benefit.
 
+Six-seed confirmation (100-105, ten worlds each, paired per seed):
+
+| variant | regime `0.65` mean | regime `0.0` mean | 0.65 minus 0.0 | seeds where 0.65 worse |
+| --- | ---: | ---: | ---: | ---: |
+| nominal | 102.0 | 102.4 | -0.4 (se 6.2) | 1/6 |
+| gravity x1.25 | 90.2 | 102.8 | **-12.6 (se 6.1)** | **5/6** |
+| masspole x1.5 | 99.7 | 105.6 | -6.0 (se 5.7) | 3/6 |
+
+The gravity effect passes the same-direction rule (5/6) with an equal nominal
+level, so the tuned regime value is what fails under the shift, not the base
+stack.  Pole mass x1.5 is not a reliable shift (3/6, about half the paired
+worlds worse in both configs).  On the base config, gravity x1.25 alone is
+`-11.8` frames (se 4.6, 4/6 seeds, 70% of paired worlds worse).
+
 Two adaptation mechanisms were tested on the shift:
 
 - **online world refit** (`world_online_refit_gain`): the default `z=1.64`
@@ -123,10 +137,13 @@ Two adaptation mechanisms were tested on the shift:
   (7.6% on gravity, 31.1% on pole mass) but control does not improve: seed 100
   gravity x1.25 goes `58.6 -> 53.3` and pole mass `70.0 -> 70.8`.  Better
   prediction gain is not better control.
-- **world variables** (`--world-variables`): abstains on nominal (no active
-  channels, frames identical to off) and activates on gravity x1.25
+- **world variables** (`--world-variables`): abstains on nominal (frames
+  identical to off on 3/6 seeds, mean `+0.2`) and activates on gravity x1.25
   (channels `[1, 3]`, credibility `1.0`, `dynamics_delta` bindings), lifting
-  seed 100 from `58.6` to `84.5`.  Detection at the dynamics-class level helps
+  seed 100 from `58.6` to `84.5`.  Over six seeds the shift gain is `+4.2`
+  frames with `4/6` seeds positive (`+25.9, +0.2, +8.8, +2.1` versus `-9.7,
+  -2.2`), so it is a promising but unconfirmed mitigation: it repairs the
+  worst seed, not every seed.  Detection at the dynamics-class level helps
   where raw refitting does not.
 
 `--decision chained` degenerates on CartPole: `hops=3/beam=4` and
