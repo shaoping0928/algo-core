@@ -272,7 +272,16 @@ class StageRegimeTests(unittest.TestCase):
     def test_module_is_task_agnostic(self):
         from pathlib import Path
         core_dir = Path(__file__).resolve().parents[1] / "core"
-        targets = [core_dir / "stage_regime.py", *sorted((core_dir / "stage").glob("*.py"))]
+        targets = [
+            core_dir / "stage_regime.py",
+            *sorted((core_dir / "stage").glob("*.py")),
+            core_dir / "planning" / "policy_portfolio.py",
+        ]
+        # NOTE: the wider ``core/planning`` package is not clean yet:
+        # ``substrate_value.py`` still carries Flappy event features
+        # (``pipe_dx``/``gap_dy``/``near_pipe``).  Guarding the portfolio
+        # selector is the part that the meta-regime work touches; that value
+        # module is tracked separately as cross-task debt.
         for path in targets:
             names = _code_identifiers(path)
             for forbidden in ("flappy", "bird_x", "pipe", "gap", "flap", "gravity"):
@@ -956,6 +965,45 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
         snap = portfolio.snapshot()
         self.assertEqual(snap["block_size"], 2)
         self.assertEqual(snap["block_index"], 2)
+
+    def test_policy_portfolio_can_score_supplied_utility(self):
+        """A non-survival task can replace frames with its own episode value."""
+        from policy_portfolio import PolicyPortfolio
+
+        portfolio = PolicyPortfolio(
+            [
+                dict(name="stable", hops=3, beam=4),
+                dict(name="t1", hops=4, beam=6),
+            ],
+            exploration=0.0,
+            feedback_weight=2.0,
+            rollout_steps=1,
+            block_size=2,
+        )
+        portfolio.begin_episode(200, 0)
+        portfolio.observe_scores({"stable": 1.0, "t1": 2.0})
+        portfolio.select()
+        # Frames are identical, but the task utility separates the episodes.
+        portfolio.record_episode("t1", 500, reward=1.0)
+        portfolio.begin_episode(200, 1)
+        portfolio.record_episode("t1", 500, reward=10.0)
+        self.assertEqual(len(portfolio.block_events), 1)
+        self.assertAlmostEqual(
+            portfolio.block_events[0]["mean_frames"], 500.0, places=6,
+        )
+        self.assertAlmostEqual(
+            portfolio.block_events[0]["mean_reward"], 5.5, places=6,
+        )
+        snap = portfolio.snapshot()
+        self.assertAlmostEqual(
+            snap["arms"]["t1"]["survival_mean"], 5.5, places=6,
+        )
+        # Negative utility (a cost task) must not be clamped away:
+        # 1 + 10 - 2 = 9, not 11 or 7.
+        portfolio.record_episode("t1", 500, reward=-2.0)
+        self.assertAlmostEqual(
+            portfolio.stats["t1"]["survival_sum"], 9.0, places=6,
+        )
 
     def test_controller_decaying_threshold_and_self_calibrating_quantile(self):
         from stage_regime import AdaptiveSearchController

@@ -1,0 +1,188 @@
+# Cross-task generalization tests
+
+## Decision
+
+The same CLI already runs on `flappy`, `cartpole`, `mountaincar` and `seq64`
+with no task-specific code path.  The **structure** transfers.  The **selection
+objective** does not: the portfolio and adaptive controller both score episodes
+with `frames`, which is the survival score only for Flappy and CartPole.  Until
+the selector consumes a task-supplied utility, cross-task results are evidence
+about the world model and planner, not about a general learning mechanism.
+
+## Why a second task at all
+
+Flappy-only results cannot separate three things:
+
+1. a general transition/decision mechanism;
+2. tuning that happens to fit one geometry and reward;
+3. a world model that only predicts well on one observation stream.
+
+The repository has three ready tasks with different relations to `frames`:
+
+| task | dynamics | actions | objective | relation to `frames` |
+| --- | --- | --- | --- | --- |
+| Flappy | 1D gravity + pipes | 2 | survive, pass pipes | aligned |
+| DelayedCartPole | nonlinear coupled ODE | 2 symmetric | balance | aligned |
+| DelayedMountainCar | momentum + sparse goal | 3 | reach the goal | **anti-aligned**: a timeout scores higher than a goal |
+| DelayedSymbolicSeq | discrete grammar | 64 | match the next token | **orthogonal**: every episode is exactly `cap` frames |
+
+`gym:<env_id>` is wired too, but `gymnasium` is not installed in this
+environment, so it is not part of the current screen.
+
+## Current evidence (2026-12-01)
+
+### CartPole: structure runs, tuning does not transfer
+
+DelayedCartPole, 3 seeds x 50 episodes (`eval 200-249`), `cap=500`, identical
+training budget (`steps=5000`, `epochs=5`, `max_nodes=5000`):
+
+| config | seed 100 | seed 101 | seed 103 | mean | vs 0.65 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default `0.65` | 67.1 | 40.1 | 56.8 | **54.7** | - |
+| plain `0.15` | 50.5 | 39.8 | 62.0 | 50.8 | 1/3 |
+| `0.15 + W20` | 66.2 | 39.9 | 54.3 | 53.5 | 0/3 |
+| block portfolio | 46.8 | 34.2 | 57.4 | 46.2 | 1/3 |
+| adaptive `0.0` | 45.9 | 34.1 | 56.8 | 45.6 | 1/3 |
+| uniform random | 19.6 | | | | |
+
+On CartPole the **default 0.65 is the best configuration**, the opposite of the
+Flappy pattern where 0.15/W20/portfolio win on some seeds.  Forcing the gate
+open (`0.0`) is the worst of the tuned variants, so early adaptive is not a
+CartPole bootstrap the way it is for Flappy seed 105.  So the current
+meta-regime result is Flappy tuning, not a transferable improvement.
+
+The archived CartPole result `369.3` (`18x` random, 6 seeds x 50 worlds,
+`cap=500`, `phase12_full_online`) is **not reproduced** by the current stack;
+the best current run is `54.7`, and `meta_lcb=0.0` gives `45.6`.  The archive
+does not include the exact command, so the difference needs a configuration
+audit before it can be called a regression.
+
+### MountainCar: `frames` rewards the wrong behaviour
+
+DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
+
+| policy | frames | capped | goal reaches |
+| --- | ---: | ---: | ---: |
+| current stack (`0.0` adaptive) | 200.0 | 10/10 | 0 |
+| uniform random | 200.0 | 200/200 | 0 |
+
+The environment terminates on the goal, so `frames` is maximised by **not**
+reaching it.  Both the model and random run to the timeout.  This is a direct
+demonstration that the episode score used by the selector is task-bound.
+
+### Symbolic sequence: `frames` is constant
+
+DelayedSymbolicSeq (vocab 64), seed 100, 10 episodes, `cap=120`:
+
+| policy | frames | matched tokens |
+| --- | ---: | ---: |
+| current stack (`0.0` adaptive) | 120.0 | 1.9 |
+| uniform random | 120.0 | 1.93 |
+
+Every episode is exactly `cap` frames, so the selector sees a constant reward
+and cannot rank arms.  The planner is also at chance on the 64-way match, which
+is a second, independent failure: a large discrete action space plus sparse
+positive feedback is not solved by the current chained search.
+
+## What this says about "general learning ability"
+
+- **Structure: task-agnostic.**  One CLI, one trainer/evaluator, no task branch
+  in the loop.  `policy_portfolio.py` now passes the identifier guard, and the
+  stage modules were already clean.
+- **Semantics: the selector can now take a task utility, but the default is
+  still survival.**  The report rows now carry `episode_return`
+  (`sum(dopamine - pain)`), and `--portfolio-reward return` makes
+  `PolicyPortfolio.record_episode` rank arms by that value instead of
+  `frames`.  The default stays `frames` for backward compatibility, and the
+  adaptive controller's audit baseline still uses frames.
+- **Learning: not yet general.**  The planner also fails on a sparse goal with
+  momentum (the 10-frame horizon cannot plan the swing-up) and on a 64-way
+  action space (beam 4/6 cannot cover it).  A utility fix alone will not make
+  those two tasks succeed.
+- **Static debt found by the wider scan.**  `core/planning/substrate_value.py`
+  still contains Flappy event features (`pipe_dx`, `gap_dy`, `near_pipe`).  The
+  guard now covers `policy_portfolio.py` only, with this file tracked as
+  separate cross-task debt rather than silently excluded.
+
+## Generic utility (implemented behind a flag)
+
+Every environment already emits the valence channels the learner consumes:
+
+```text
+utility(episode) = sum_t (dopamine_t - pain_t)
+```
+
+- Flappy / CartPole: `1` per alive step and `-1` on death, so utility ~ frames.
+- MountainCar: `10` on the goal, `-1` on timeout, so utility is a goal indicator.
+- Sequence: `1` per match, `0.25` per miss, so utility ranks match quality.
+
+Wiring, with the Flappy default kept bit-identical:
+
+1. `evaluate()` accumulates the episode utility and writes `episode_return` into
+   each report row next to `frames` and `passes`;
+2. `--portfolio-reward {frames,return}` (default `frames`) chooses the value
+   passed to `PolicyPortfolio.record_episode`;
+3. block events now report `mean_frames` and `mean_reward` separately, so the
+   diagnostics do not confuse utility with survival;
+4. the adaptive controller's audit baseline still uses frames; moving it to the
+   utility is a separate, paired change;
+5. the environment label stays out of the learner: only the evaluator/probe
+   chooses which column to report.
+
+Smoke with `--portfolio-reward return`, seed 100, 20 episodes (two 10-episode
+blocks):
+
+| task | frames | passes | episode return | reading |
+| --- | ---: | ---: | ---: | --- |
+| MountainCar | 200.0 | 0 | -2.99 | every episode times out; a goal would have been ~+10 |
+| Sequence | 120.0 | 2.0 | -28.25 | chance matches; utility now varies with match count |
+
+The utility is recorded correctly and is no longer constant for the sequence
+task, but the planner still never reaches the MountainCar goal and still
+matches at chance.  So the utility is **necessary but not sufficient**: the
+next blockers are the 10-frame horizon on a momentum task and the 64-way action
+space on the sequence task.
+
+Acceptance per task: CartPole keeps its `frames` level; MountainCar reaches the
+goal at least once and beats the random goal rate; the sequence task beats
+`1.93` matches.  If `return` selection still leaves MountainCar/sequence at
+chance, the next work is horizon/exploration and action pruning, not another
+selector.
+
+## Reproduce
+
+```powershell
+# CartPole screen (3 seeds x 4 configs x 50 episodes)
+& C:\Users\HX370\AppData\Local\Temp\opencode\run_cross_cartpole.ps1
+
+# Summarise any task with its own score
+python probes/cross_task_summary.py --task cartpole --cap 500 \
+    --reports results/xcart_base065_s*.json ...
+python probes/cross_task_summary.py --task mountaincar --cap 200 \
+    --reports results/xmc_adapt0_s100.json
+python probes/cross_task_summary.py --task seq --cap 120 \
+    --reports results/xseq_adapt0_s100.json
+```
+
+## Commands for a single run
+
+```powershell
+python run_algo_cli.py --env mountaincar --seed 100 --seeds 1 --jobs 1 `
+  --steps 5000 --epochs 5 --max-nodes 5000 --coverage 0.1 `
+  --cap 200 --horizon 10 --eval-seeds 200-209 --eval-episodes 1 `
+  --decision chained --chain-chunk-size 2 --chain-hops 3 `
+  --chain-beam-width 4 --chain-max-hops 5 --chain-wide-beam-width 6 `
+  --chain-adaptive --chain-meta-lcb 0.0 `
+  --report results/xmc_adapt0_s100.json
+```
+
+## Open questions
+
+- Was the archived `369.3` produced with a different chain depth, a different
+  evaluation cap, or a `phase12` world that predates the current decision
+  layer?  `meta_lcb=0.0` gives `45.6`, so it is not the missing switch.
+- Does episode utility change the planner's *behaviour* (not just the ranking),
+  or only the arm selection?  MountainCar needs a horizon long enough to build
+  momentum; the selector cannot fix that.
+- Should the utility be normalised per task (MountainCar `10` vs CartPole `1`)?
+  A per-adapter scale is cleaner than a global constant.

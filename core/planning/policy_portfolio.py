@@ -70,6 +70,7 @@ class PolicyPortfolio:
         self.block_index = 0
         self.block_arm: Optional[str] = None
         self.block_frames: List[float] = []
+        self.block_rewards: List[float] = []
         self.needs_select = False
 
     def begin_episode(self, eval_seed: int, episode: int) -> bool:
@@ -78,6 +79,7 @@ class PolicyPortfolio:
         if (self.episode_index - 1) % self.block_size == 0:
             self.block_index += 1
             self.block_frames = []
+            self.block_rewards = []
             self.block_arm = None
             self.selected = None
             self.last_scores = {}
@@ -129,25 +131,40 @@ class PolicyPortfolio:
         self.block_arm = best_name
         return best_name
 
-    def record_episode(self, name: str, frames: float) -> None:
-        """Record one episode and apply block-level feedback at block end."""
-        value = float(max(int(frames), 0))
+    def record_episode(self, name: str, frames: float,
+                       reward: Optional[float] = None) -> None:
+        """Record one episode and apply block-level feedback at block end.
+
+        ``reward`` is the task-supplied episode utility.  When omitted the
+        portfolio keeps the historical survival score (``frames``); callers on
+        a non-survival task pass the utility so the selector does not rank arms
+        by a quantity the task never asked to maximise.
+        """
+        value = float(frames) if reward is None else float(reward)
+        frame_value = float(frames)
         arm = self.block_arm or name
         stats = self.stats.get(arm)
         if stats is not None:
             stats["survival_sum"] += value
             stats["survival_n"] += 1
-        self.block_frames.append(value)
+        self.block_frames.append(frame_value)
+        self.block_rewards.append(value)
         if self.current_episode is not None:
             self.events.append(dict(
                 **self.current_episode,
                 selected=arm,
                 scores=dict(self.last_scores),
-                frames=int(value),
+                frames=int(frame_value),
+                reward=None if reward is None else round(value, 6),
             ))
         if len(self.block_frames) < self.block_size:
             return
-        block_mean = float(sum(self.block_frames)) / float(len(self.block_frames))
+        block_mean = (
+            float(sum(self.block_rewards)) / float(len(self.block_rewards))
+        )
+        frame_mean = (
+            float(sum(self.block_frames)) / float(len(self.block_frames))
+        )
         baseline = self.recent_mean()
         win = None
         if stats is not None and baseline > 0.0 and self.feedback_weight > 0.0:
@@ -158,13 +175,15 @@ class PolicyPortfolio:
         self.block_events.append(dict(
             block=int(self.block_index),
             arm=arm,
-            episodes=len(self.block_frames),
-            mean_frames=round(block_mean, 2),
+            episodes=len(self.block_rewards),
+            mean_frames=round(frame_mean, 2),
+            mean_reward=round(block_mean, 2),
             baseline=round(float(baseline), 2),
             win=win,
         ))
         self._recent.append(block_mean)
         self.block_frames = []
+        self.block_rewards = []
 
     def recent_mean(self) -> float:
         if not self._recent:

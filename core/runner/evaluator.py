@@ -103,7 +103,7 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
              heuristic_demand=None, heuristic_demand_weight=0.0,
              adapt_world=False, adaptive_controller=None,
              chain_max_hops=5, chain_wide_beam_width=6,
-             portfolio=None):
+             portfolio=None, portfolio_reward="frames"):
     """Run one deterministic evaluation episode.
 
     ``env_seed`` selects the world instance; when omitted the historical
@@ -151,6 +151,7 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
     actions = []
     last_action = None
     transitions = []
+    episode_return = 0.0
     # Epoch-level commitment: the tracker tells the planner which milestone
     # identity the stream is in right now, and the rate learned for that
     # identity is the action tendency the plan should honour.  Built for
@@ -317,6 +318,10 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
         last_action = int(action)
         prefix = np.concatenate([[float(action)], prefix[:-1]])
         env.step(action)
+        feedback = env.feedback()
+        episode_return += float(feedback.get("dopamine", 0.0)) - float(
+            feedback.get("pain", 0.0)
+        )
         observe_provider = getattr(
             stage_demand_provider, "observe_transition", None
         )
@@ -330,7 +335,6 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
             agent.observe_prediction(next_obs[:int(agent.obs_dim)])
         if (record or observe_provider is not None
                 or observe_online_features is not None):
-            feedback = env.feedback()
             transition_record = dict(
                 obs=obs,
                 next_obs=next_obs,
@@ -372,6 +376,11 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
         # time; milestones count outcomes, which is the scale a frame-horizon
         # planner cannot reach on its own.
         metrics_out["passes"] = int(getattr(env, "passed", 0))
+        # Episode valence: the task adapter's own reward, summed over executed
+        # steps.  This is the cross-task utility (survival for Flappy/CartPole,
+        # goal for MountainCar, matches for the sequence task), never a task
+        # name or a fixed formula.
+        metrics_out["return"] = float(episode_return)
         if visited is not None:
             # How much of the planner's own stream the milestone memory -
             # learned on the behaviour stream - can actually speak to.
@@ -379,7 +388,12 @@ def evaluate(seed, world, agent, cap=6000, horizon=10, lag=LAG,
                 visited, getattr(agent, "milestone_keys", ())
             )
     if portfolio is not None and portfolio_selected is not None:
-        portfolio.record_episode(portfolio_selected, env.t)
+        portfolio.record_episode(
+            portfolio_selected, env.t,
+            reward=(
+                episode_return if portfolio_reward == "return" else None
+            ),
+        )
     return env.t, actions, transitions
 
 
@@ -589,6 +603,7 @@ def run_seed(task):
     portfolio_feedback = float(task.get("portfolio_feedback", 3.0))
     portfolio_rollout = int(task.get("portfolio_rollout", 16))
     portfolio_block = int(task.get("portfolio_block", 10))
+    portfolio_reward = str(task.get("portfolio_reward", "frames"))
     adaptive_min_episodes = int(task.get("adaptive_min_episodes", 0))
     adaptive_probe_every = int(task.get("adaptive_probe_every", 0))
     adaptive_audit_window = int(task.get("adaptive_audit_window", 0))
@@ -927,6 +942,7 @@ def run_seed(task):
                     chain_wide_beam_width=chain_wide_beam_width,
                     env_factory=env_factory,
                     portfolio=portfolio,
+                    portfolio_reward=portfolio_reward,
                 )
                 if adaptive_controller is not None:
                     adaptive_controller.record_episode(int(frames))
@@ -1067,6 +1083,7 @@ def run_seed(task):
                     env_seed=int(env_seed),
                     frames=int(frames),
                     passes=int(metrics.get("passes", 0)),
+                    episode_return=float(metrics.get("return", 0.0)),
                     action_rate=(
                         float(np.mean(actions)) if actions else 0.0
                     ),

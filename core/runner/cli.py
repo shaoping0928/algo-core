@@ -149,6 +149,12 @@ def main():
     parser.add_argument("--portfolio-block", type=int, default=10,
                         help="episodes per selected portfolio arm before "
                              "re-selecting")
+    parser.add_argument("--portfolio-reward", choices=("frames", "return"),
+                        default="frames",
+                        help="episode value used by --chain-portfolio: "
+                             "'frames' keeps the survival score, 'return' uses "
+                             "the task's own cumulative valence (dopamine-pain)"
+                             " so non-survival tasks can rank arms")
     parser.add_argument("--adaptive-min-episodes", type=int, default=0,
                         help="hold adaptive deepening off for the first N "
                              "evaluation episodes (0 = no forced warmup)")
@@ -916,6 +922,7 @@ def main():
             portfolio_feedback=args.portfolio_feedback,
             portfolio_rollout=args.portfolio_rollout,
             portfolio_block=args.portfolio_block,
+            portfolio_reward=args.portfolio_reward,
             adaptive_min_episodes=args.adaptive_min_episodes,
             adaptive_probe_every=args.adaptive_probe_every,
             adaptive_audit_window=args.adaptive_audit_window,
@@ -1267,6 +1274,7 @@ def main():
                 portfolio_feedback=args.portfolio_feedback,
                 portfolio_rollout=args.portfolio_rollout,
                 portfolio_block=args.portfolio_block,
+                portfolio_reward=args.portfolio_reward,
                 adaptive_min_episodes=args.adaptive_min_episodes,
                 adaptive_probe_every=args.adaptive_probe_every,
                 adaptive_audit_window=args.adaptive_audit_window,
