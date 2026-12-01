@@ -297,10 +297,24 @@ tree roots, 20k rows):
 
 The root abstraction only covers a third of the rows and produces four edges;
 97.5% of the composed mass is still unsupported.  The empirical kernel is not
-a viable long-range substrate on this task, even after coarsening.  The stage
-tree already contains 325 realized stage transitions over 7 stage types; the
-next attempt should compose those successor statistics (or a learned latent
-model), not the prototype/root kernel.
+a viable long-range substrate on this task, even after coarsening.
+
+The tree's own successor profiles are different.  Composing
+`_Profile.outcomes` from a keyed stage, 1,000 rows:
+
+| horizon (stages) | unknown | terminal | support | paths |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.000 | 0.333 | 6.0 | 2 |
+| 4 | 0.292 | 0.625 | 11.2 | 2 |
+| 8 | 0.331 | 0.664 | 12.0 | 2 |
+| 16 | 0.333 | 0.667 | 12.0 | 2 |
+
+The stage chain keeps ~67% of its mass supported at 8-16 stages, whereas the
+prototype kernel has 0%.  The tree is the first substrate that actually
+composes over long horizons.  Its profiles also carry feedback sums
+(dopamine/pain), so a stage-level value can separate a goal stage from a
+timeout stage.  The next attempt should wire **this** model, not the
+prototype/root kernel.
 
 Two concrete gaps:
 

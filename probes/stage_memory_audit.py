@@ -47,6 +47,74 @@ def _issued(rows, start, window):
     ]
 
 
+def _stage_distribution(tree, key):
+    """Successor outcome distribution for one realized stage key."""
+    node = tree.node_for(key)
+    if node is None:
+        return None
+    profile = tree.profiles.get(node)
+    if profile is None or profile.count <= 0:
+        return None
+    total = float(profile.count)
+    return (
+        {outcome: count / total for outcome, count in profile.outcomes.items()},
+        total,
+    )
+
+
+def _stage_horizon(tree, key, horizon):
+    """Compose the tree's stage-successor profiles to ``horizon`` stages."""
+    frontier = {key: 1.0}
+    unknown = 0.0
+    terminal = 0.0
+    support = 0.0
+    for _ in range(int(horizon)):
+        following = {}
+        for current, mass in frontier.items():
+            distribution = _stage_distribution(tree, current)
+            if distribution is None:
+                unknown += mass
+                continue
+            outcomes, total = distribution
+            support += mass * total
+            for (next_key, is_terminal, censored), probability in outcomes.items():
+                moved = mass * probability
+                if is_terminal:
+                    terminal += moved
+                elif next_key is None or censored:
+                    unknown += moved
+                else:
+                    following[next_key] = following.get(next_key, 0.0) + moved
+        frontier = following
+        if not frontier:
+            break
+    return unknown, terminal, support, len(frontier)
+
+
+def _print_stage_chains(tree, episodes, horizons, starts):
+    keys = []
+    for episode in episodes:
+        stages = list(episode)
+        for stage in stages:
+            if stage.key:
+                keys.append(tuple(stage.key))
+                break
+        if len(keys) >= starts:
+            break
+    for key in keys:
+        summary = {}
+        for horizon in horizons:
+            unknown, terminal, support, paths = _stage_horizon(
+                tree, key, horizon,
+            )
+            summary[horizon] = (
+                round(unknown, 3), round(terminal, 3),
+                round(support, 1), paths,
+            )
+        print("stage start %s horizons(unknown,terminal,support,paths)=%s"
+              % (key, summary))
+
+
 def _coarse_node_map(agent, level="root"):
     """Map prototype nodes to a coarse token (stage type or tree root)."""
     tree = getattr(agent, "stage_tree", None)
@@ -124,6 +192,8 @@ def main():
     parser.add_argument("--kernel-level", choices=("root", "stage"),
                         default="root",
                         help="coarse token for --root-kernel")
+    parser.add_argument("--stage-chain", action="store_true",
+                        help="compose the predictive tree's stage successors")
     args = parser.parse_args()
 
     world, agent = fit(
@@ -142,6 +212,11 @@ def main():
     print("stage_tree:", tree.snapshot() if tree is not None else None)
     print("stage_memory:", memory.snapshot() if memory is not None else None)
     print("stage_resolver:", resolver.snapshot() if resolver is not None else None)
+    if args.stage_chain and tree is not None and memory is not None:
+        _print_stage_chains(
+            tree, getattr(memory, "episodes", ()), [1, 4, 8, 16],
+            args.starts,
+        )
 
     multiview = getattr(agent, "multiview_transitions", None)
     if multiview is None:
