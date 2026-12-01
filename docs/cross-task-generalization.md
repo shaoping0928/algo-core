@@ -309,10 +309,20 @@ The tree's own successor profiles are different.  Composing
 | 8 | 0.331 | 0.664 | 12.0 | 2 |
 | 16 | 0.333 | 0.667 | 12.0 | 2 |
 
-The stage chain keeps ~67% of its mass supported at 8-16 stages, whereas the
-prototype kernel has 0%.  The tree is the first substrate that actually
-composes over long horizons.  Its profiles also carry feedback sums
-(dopamine/pain), so a stage-level value can separate a goal stage from a
+At 20,000 rows the same composition is fully supported:
+
+| horizon (stages) | unknown | terminal | support | paths |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.000 | 0.068 | 118.0 | 4 |
+| 4 | 0.000 | 0.326 | 355.8 | 5 |
+| 8 | 0.000 | 0.558 | 561.7 | 5 |
+| 16 | 0.000 | 0.808 | 785.6 | 5 |
+
+The stage chain keeps **100% of its mass supported** at 8-16 stages and the
+terminal probability rises monotonically to 0.808, whereas the prototype
+kernel has 0% support at the same horizons.  The tree is the first substrate
+that actually composes over long horizons.  Its profiles also carry feedback
+sums (dopamine/pain), so a stage-level value can separate a goal stage from a
 timeout stage.  The next attempt should wire **this** model, not the
 prototype/root kernel.
 
