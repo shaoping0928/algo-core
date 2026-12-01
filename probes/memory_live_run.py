@@ -30,8 +30,15 @@ def main():
     parser.add_argument("--cap", type=int, default=120)
     parser.add_argument("--nodes", type=int, default=2)
     parser.add_argument("--threshold", type=float, default=2.0)
+    parser.add_argument("--outcome-weight", type=float, default=0.0)
+    parser.add_argument("--beam", type=int, default=4)
     parser.add_argument("--json", default="")
     args = parser.parse_args()
+
+    chain = dict(CHAIN)
+    if int(args.beam) > 0:
+        chain["chain_beam_width"] = int(args.beam)
+        chain["chain_wide_beam_width"] = int(args.beam)
 
     row = run_seed(dict(
         env=args.env,
@@ -44,14 +51,16 @@ def main():
         lag=0,
         live_memory_nodes=int(args.nodes),
         live_memory_threshold=float(args.threshold),
+        outcome_weight=float(args.outcome_weight),
         eval_seeds=list(range(200, 200 + int(args.worlds))),
         eval_episodes=1,
-        **CHAIN,
+        **chain,
     ))
     passes = [int(item["passes"]) for item in row["evals"]]
     summary = dict(
         env=args.env, seed=int(args.seed), nodes=int(args.nodes),
-        threshold=float(args.threshold), passes=passes,
+        threshold=float(args.threshold), outcome_weight=float(args.outcome_weight),
+        beam=int(args.beam), passes=passes,
         mean=float(np.mean(passes)),
     )
     print(json.dumps(summary))
