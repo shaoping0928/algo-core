@@ -240,11 +240,16 @@ Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
 300/307/320 right actions and position ranges `-1.20..+0.50`.
 
-At lag 2 the swing still appears but the goal rate drops: seed 100 `1/5`,
-seed 101 `1/5`, seed 103 `0/5`, with 468/341/471 left and 308/392/318 right
-actions and ranges up to `+0.48`.  The 200-frame cap may truncate the delayed
-swing; a lag-2 `cap=400` screen and a six-seed lag-0 confirmation are the next
-gates.
+At lag 2 the swing still appears but the 200-frame cap truncates it: seed 100
+`1/5`, 101 `1/5`, 103 `0/5`.  With `cap=400` the same potential reaches
+**13/15** (seed 100 `4/5`, 101 `5/5`, 103 `4/5`) with ranges `-1.20..+0.50`.
+The action delay is not the failure; the evaluation window was.
+
+The six-seed lag-0 confirmation is complete: seeds 100-105, five evaluation
+worlds each.  Weight 0 gives **0/30** goals and 989-1000 left actions; weight
+0.2 gives **30/30 goals**, frames 112-141, 215-289 left and 280-320 right
+actions, position ranges `-1.20..+0.50`.  The lag-2 `cap=400` six-seed
+confirmation is the remaining deployment gate.
 
 ## MountainCar verification plan
 
