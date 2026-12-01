@@ -240,8 +240,24 @@ actions and `next_obs` from the demonstration leaves it bit-identical
 (`max_abs_diff=0`, `test_actions_are_not_needed`).  It is therefore a passive
 **offline observation + valence** reader.  The world model still consumes the
 action-conditioned transitions; the demo can supply both, but only the
-potential is action-free.  This separation matters for a later video/log
-adapter: the value side can watch, while the dynamics side needs actions.
+potential is action-free.
+
+An ablation fits the world model **without** the demo actions (the potential
+still comes from the full demo; the dynamics come only from the normal 5k
+exploration stream):
+
+| condition | seed 100 | seed 101 |
+| --- | ---: | ---: |
+| full demo (world + potential) | 5/5 | 5/5 |
+| potential only (world without demo actions) | 5/5 | 4/5 |
+
+So the demo's action channel is largely redundant with ordinary interaction in
+this task; the irreplaceable demo content is the **valence/return-to-go**.  The
+world model still needs action-conditioned transitions from somewhere: with no
+action-labeled stream at all it could only learn a passive `P(s'|s)` and could
+not answer “what happens if I take action a”.  This separation matters for a
+later video/log adapter: the value side can watch, while the dynamics side
+gets actions from the agent's own interaction or an action-labeled stream.
 
 Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left

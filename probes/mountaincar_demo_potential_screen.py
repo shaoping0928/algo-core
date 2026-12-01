@@ -44,6 +44,8 @@ def main():
     parser.add_argument("--episodes", type=int, default=5)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--lag", type=int, default=0)
+    parser.add_argument("--potential-only", action="store_true",
+                        help="fit the world model without the demo actions")
     args = parser.parse_args()
 
     seeds = [int(value) for value in args.seeds.split(",") if value.strip()]
@@ -56,7 +58,7 @@ def main():
         world, agent = fit(
             seed, steps=args.steps, coverage=0.1, max_nodes=5000,
             epochs=5, lag=args.lag, env_factory=factory,
-            seed_transitions=demo,
+            seed_transitions=None if args.potential_only else demo,
         )
         for weight in args.weights:
             total_goals = 0
