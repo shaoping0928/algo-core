@@ -417,6 +417,14 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int, self_state: bool = F
         from symbolic_seq_env import make_symbolic_seq_factory
         vocab = int(low[3:]) if len(low) > 3 else 64
         factory = make_symbolic_seq_factory(vocab_size=vocab, lag=lag, cap=cap)
+    elif low.startswith("text:"):
+        # Input adapter: one character per frame.  The path keeps its original
+        # case; only the ``text:`` prefix is matched case-insensitively.
+        path = name.split(":", 1)[1].strip()
+        if not path:
+            raise ValueError("text:<path> requires a corpus file path")
+        from text_corpus_env import make_text_corpus_factory
+        factory = make_text_corpus_factory(path, lag=lag, cap=cap)
     elif low.startswith("gym:"):
         gym_id = name.split(":", 1)[1].strip()
         if not gym_id:
@@ -424,7 +432,9 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int, self_state: bool = F
         from gym_adapter import make_gym_factory
         factory = make_gym_factory(gym_id, lag=lag, cap=cap)
     else:
-        raise ValueError(f"unsupported --env {env_name!r}; expected 'flappy', 'cartpole', or 'gym:<env_id>'")
+        raise ValueError(f"unsupported --env {env_name!r}; expected 'flappy', "
+                         "'cartpole', 'mountaincar', 'seq[V]', 'text:<path>', "
+                         "or 'gym:<env_id>'")
     if self_state:
         from self_state import wrap_env_factory_with_self_state
         factory = wrap_env_factory_with_self_state(factory)

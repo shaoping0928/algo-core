@@ -25,9 +25,35 @@ The repository has three ready tasks with different relations to `frames`:
 | DelayedCartPole | nonlinear coupled ODE | 2 symmetric | balance | aligned |
 | DelayedMountainCar | momentum + sparse goal | 3 | reach the goal | **anti-aligned**: a timeout scores higher than a goal |
 | DelayedSymbolicSeq | discrete grammar | 64 | match the next token | **orthogonal**: every episode is exactly `cap` frames |
+| DelayedTextCorpus | character stream | vocabulary | predict the next character | **orthogonal**: every episode is exactly `cap` characters |
 
 `gym:<env_id>` is wired too, but `gymnasium` is not installed in this
 environment, so it is not part of the current screen.
+
+## Frame is the input clock
+
+`frame` is the atomic transition, not a task vocabulary.  Each modality is
+mapped to frames by an adapter:
+
+| modality | one frame |
+| --- | --- |
+| control (Flappy/CartPole/MountainCar) | one `env.step` tick |
+| text (`--env text:<path>`) | one character |
+| symbolic sequence (`--env seq64`) | one token |
+| video (not implemented) | one decoded video frame |
+| Gymnasium (`--env gym:<id>`) | one wrapped env step |
+
+Once the stream is in frames, `lag`, `horizon`, the stage windows and the
+planner rollout are all measured in the same unit.  This is a **time-axis**
+adapter and it is independent of the **objective-axis** adapter:
+
+- time axis: what counts as one frame (`FrameAdapter`);
+- objective axis: what an episode is worth (`UtilityAdapter`).
+
+The cross-task failures below are mostly objective-axis failures, plus one
+time-axis failure that is easy to miss: the default `--lag 3` makes the text
+and 64-way sequence tasks predict three tokens ahead instead of one.  With
+`--lag 0` both tasks learn (see below).
 
 ## Current evidence (2026-12-01)
 
@@ -71,19 +97,41 @@ The environment terminates on the goal, so `frames` is maximised by **not**
 reaching it.  Both the model and random run to the timeout.  This is a direct
 demonstration that the episode score used by the selector is task-bound.
 
-### Symbolic sequence: `frames` is constant
+### Symbolic sequence: `frames` is constant, but frame alignment decides learning
 
 DelayedSymbolicSeq (vocab 64), seed 100, 10 episodes, `cap=120`:
 
-| policy | frames | matched tokens |
-| --- | ---: | ---: |
-| current stack (`0.0` adaptive) | 120.0 | 1.9 |
-| uniform random | 120.0 | 1.93 |
+| policy | action lag | frames | matched tokens |
+| --- | ---: | ---: | ---: |
+| current stack (`0.0` adaptive) | 3 | 120.0 | 1.9 |
+| current stack (`0.0` adaptive) | **0** | 120.0 | **8.9** (3-15) |
+| uniform random | - | 120.0 | 1.93 |
 
-Every episode is exactly `cap` frames, so the selector sees a constant reward
-and cannot rank arms.  The planner is also at chance on the 64-way match, which
-is a second, independent failure: a large discrete action space plus sparse
-positive feedback is not solved by the current chained search.
+Every episode is exactly `cap` frames, so `frames` still cannot rank arms.
+With the default `--lag 3` the planner matches at chance.  With `--lag 0` the
+same planner reaches `8.9/120` (`7.4%`) against `1.93` random (`1.6%`), so the
+earlier "64-way action space is hopeless" reading was wrong: the dominant
+problem was a **frame-axis misalignment** (predicting three tokens ahead),
+not the action count.
+
+### Text: one character per frame
+
+`--env text:<path>` reads a bounded corpus slice and emits one character per
+step (`core/env/text_corpus_env.py::make_text_corpus_factory`).  On a 400-char
+slice with 23 distinct characters, seed 100, 3 episodes, `cap=400`:
+
+| action lag | frames | matched characters | rate |
+| --- | ---: | ---: | ---: |
+| 3 (CLI default) | 400 | 0-1 | ~0% |
+| **0** | 400 | **168-172** | **42-43%** |
+| uniform random | - | 16.8 | 4.2% |
+
+Again the same stack learns once the frame clock is aligned; the delayed
+version is a harder task, not a broken adapter.  The text adapter is the
+concrete demonstration that "one character = one frame" is enough to reuse the
+control loop, `lag`, `horizon` and the stage windows without change.  A video
+adapter would follow the same contract with one decoded frame per step; it is
+not implemented yet.
 
 ## What this says about "general learning ability"
 
@@ -96,10 +144,14 @@ positive feedback is not solved by the current chained search.
   `PolicyPortfolio.record_episode` rank arms by that value instead of
   `frames`.  The default stays `frames` for backward compatibility, and the
   adaptive controller's audit baseline still uses frames.
-- **Learning: not yet general.**  The planner also fails on a sparse goal with
-  momentum (the 10-frame horizon cannot plan the swing-up) and on a 64-way
-  action space (beam 4/6 cannot cover it).  A utility fix alone will not make
-  those two tasks succeed.
+- **Frame alignment is first-order.**  Text and the 64-way sequence task were
+  at chance under the default `--lag 3`; with `--lag 0` they reach 42-43% and
+  7.4% against 4.2% and 1.6% random.  The frame clock is the right abstraction;
+  a wrong lag setting can look like a modality failure.
+- **Learning: MountainCar is still unsolved.**  Even with `--horizon 20` and
+  `--lag 2`, the planner reaches zero goals; the 200-frame timeout is the only
+  behaviour the utility can score.  This looks like a genuine long-horizon
+  exploration problem (momentum accumulation), not a selector problem.
 - **Static debt found by the wider scan.**  `core/planning/substrate_value.py`
   still contains Flappy event features (`pipe_dx`, `gap_dy`, `near_pipe`).  The
   guard now covers `policy_portfolio.py` only, with this file tracked as
@@ -115,7 +167,7 @@ utility(episode) = sum_t (dopamine_t - pain_t)
 
 - Flappy / CartPole: `1` per alive step and `-1` on death, so utility ~ frames.
 - MountainCar: `10` on the goal, `-1` on timeout, so utility is a goal indicator.
-- Sequence: `1` per match, `0.25` per miss, so utility ranks match quality.
+- Sequence / text: `1` per match, `0.25` per miss, so utility ranks match quality.
 
 Wiring, with the Flappy default kept bit-identical:
 
@@ -135,20 +187,22 @@ blocks):
 
 | task | frames | passes | episode return | reading |
 | --- | ---: | ---: | ---: | --- |
-| MountainCar | 200.0 | 0 | -2.99 | every episode times out; a goal would have been ~+10 |
-| Sequence | 120.0 | 2.0 | -28.25 | chance matches; utility now varies with match count |
+| MountainCar (`horizon 20`, `lag 2`) | 200.0 | 0 | -2.99 | every episode times out; a goal would have been ~+10 |
+| Sequence (`lag 3`) | 120.0 | 2.0 | -28.25 | chance matches; utility varies with match count |
+| Sequence (`lag 0`) | 120.0 | 8.9 | -19.48 | learns once the frame clock is aligned |
+| Text (`lag 0`) | 400.0 | 170.7 | +112.8 | 42.7% next-character accuracy |
 
 The utility is recorded correctly and is no longer constant for the sequence
-task, but the planner still never reaches the MountainCar goal and still
-matches at chance.  So the utility is **necessary but not sufficient**: the
-next blockers are the 10-frame horizon on a momentum task and the 64-way action
-space on the sequence task.
+and text tasks.  With `--lag 0` both learn; MountainCar still never reaches the
+goal even at `horizon 20`, so the utility is **necessary but not sufficient**.
+The remaining blocker is long-horizon momentum exploration, not the action
+count.
 
 Acceptance per task: CartPole keeps its `frames` level; MountainCar reaches the
 goal at least once and beats the random goal rate; the sequence task beats
-`1.93` matches.  If `return` selection still leaves MountainCar/sequence at
-chance, the next work is horizon/exploration and action pruning, not another
-selector.
+`1.93` matches (it does with aligned lag: `8.9`); text beats `16.8` matches (it
+does: `170.7`).  If `return` selection still leaves MountainCar at zero goals,
+the next work is horizon/exploration, not another selector.
 
 ## Reproduce
 
@@ -160,9 +214,9 @@ selector.
 python probes/cross_task_summary.py --task cartpole --cap 500 \
     --reports results/xcart_base065_s*.json ...
 python probes/cross_task_summary.py --task mountaincar --cap 200 \
-    --reports results/xmc_adapt0_s100.json
+    --reports results/xmc_h20_return.json
 python probes/cross_task_summary.py --task seq --cap 120 \
-    --reports results/xseq_adapt0_s100.json
+    --reports results/xseq_lag0_s100.json
 ```
 
 ## Commands for a single run
@@ -170,11 +224,21 @@ python probes/cross_task_summary.py --task seq --cap 120 \
 ```powershell
 python run_algo_cli.py --env mountaincar --seed 100 --seeds 1 --jobs 1 `
   --steps 5000 --epochs 5 --max-nodes 5000 --coverage 0.1 `
-  --cap 200 --horizon 10 --eval-seeds 200-209 --eval-episodes 1 `
+  --cap 200 --horizon 20 --lag 2 --eval-seeds 200-219 --eval-episodes 1 `
   --decision chained --chain-chunk-size 2 --chain-hops 3 `
   --chain-beam-width 4 --chain-max-hops 5 --chain-wide-beam-width 6 `
-  --chain-adaptive --chain-meta-lcb 0.0 `
-  --report results/xmc_adapt0_s100.json
+  --chain-portfolio --portfolio-block 10 --portfolio-reward return `
+  --report results/xmc_h20_return.json
+```
+
+Text is the same loop with the input clock set to characters:
+
+```powershell
+python run_algo_cli.py --env text:results/text_smoke.txt --lag 0 --fast `
+  --seed 100 --seeds 1 --jobs 1 --eval-seeds 200-202 --eval-episodes 1 `
+  --decision chained --chain-chunk-size 2 --chain-hops 3 `
+  --chain-beam-width 4 --chain-max-hops 5 --chain-wide-beam-width 6 `
+  --report results/xtext_smoke_lag0.json
 ```
 
 ## Open questions

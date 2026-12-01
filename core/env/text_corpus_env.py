@@ -135,3 +135,42 @@ class TextCorpusSeqEnv:
         self.dead = bool(self.t >= self.max_t or self.pos >= len(self.tokens) - 1)
         dopamine = 1.0 if self._last_match else 0.0
         return self.obs(), dopamine, self.dead
+
+
+def make_text_corpus_factory(
+    path: str,
+    vocab_size: int = 256,
+    ctx_len: int = 4,
+    lag: int = 0,
+    cap: int = 200,
+    max_chars: int = 80000,
+    offset_chars: int = 0,
+):
+    """Return an ``env_factory`` whose clock is one character per frame.
+
+    This is the text input adapter: the learner sees the same
+    ``obs/step/feedback/dead`` frame protocol as the control environments, so
+    ``lag``, ``horizon`` and the stage windows are all measured in characters
+    rather than in wall-clock time.  A video adapter would follow the same
+    contract with one decoded video frame per step.
+    """
+    tokens, vocab, _ = load_corpus_tokens(
+        path,
+        max_chars=max_chars,
+        vocab_size=vocab_size,
+        offset_chars=offset_chars,
+    )
+    resolved_vocab = max(len(vocab), 2)
+
+    def factory(seed, spacing=None, gravity=None, flap=None, speed=None):
+        del spacing, gravity, flap, speed
+        return TextCorpusSeqEnv(
+            tokens,
+            resolved_vocab,
+            seed=int(seed),
+            ctx_len=ctx_len,
+            lag=lag,
+            cap=cap,
+        )
+
+    return factory

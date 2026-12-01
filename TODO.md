@@ -310,12 +310,13 @@ K 策略组合最小版（`--chain-portfolio`，池 stable 3/4、t1 4/6、t2 5/6
 跨任务复核（2026-12-01，`--env` 同一套 CLI，零任务分支；详见 [cross-task-generalization.md](docs/cross-task-generalization.md)）：
 
 - **CartPole（语义对齐：frames=平衡时长）**：3 seeds × 50 局（`eval 200–249`, `cap=500`, `steps=5000/epochs=5/nodes=5000`）均值 0.65 `54.7`、W20 `53.5`、plain 0.15 `50.8`、块级组合 `46.2`、强制 `meta_lcb=0.0` `45.6`；随机 `19.6`。**0.65 最好**，与 Flappy 上 0.15/W20 局部占优相反；块级组合和强制 early-adaptive 都变差。归档的 CartPole `369.3`（6×50, cap=500, `phase12_full_online`）未被当前栈复现（最好 `54.7`，`0.0` 也只有 `45.6`），需要配置审计，先不称为回归。
-- **MountainCar（语义反对齐：goal 终止，frames 反而奖励超时）**：seed 100 × 10 局，当前栈 `frames=200`、`passes=0`，随机也是 `200/0`。`frames` 目标会主动避开 goal。
-- **SymbolicSeq（语义正交：每局固定 cap 帧，目标是 match 数）**：`seq64` seed 100 × 10 局，`frames=120` 恒定，`passes=1.9`，随机 `1.93`；`frames` 无法区分臂，planner 在 64 动作上也只到随机。
-- **通用效用已接线（默认不变）**：`evaluate()` 累计 `sum(dopamine-pain)` 写入 `episode_return`；新增 `--portfolio-reward {frames,return}`（默认 `frames`）；块事件分开记录 `mean_frames` 和 `mean_reward`，避免把 utility 当 survival。`--portfolio-reward return` 冒烟（seed 100 × 20 局）：MountainCar return `-2.99`、goal `0`；Seq return `-28.25`、matches `2.0`。**效用是必要但不充分**：selector 已能拿到非恒定任务信号，但 10 帧 horizon 仍爬不上 MountainCar 的动量坡，beam 4/6 也覆盖不了 64 动作。
+- **MountainCar（语义反对齐：goal 终止，frames 反而奖励超时）**：seed 100 × 10 局（`lag=3`, `horizon=10`），当前栈 `frames=200`、`passes=0`，随机也是 `200/0`；改成 `lag=2, horizon=20` 后仍是 `200/0`。`frames` 目标会主动避开 goal；utility 也无可选的成功臂，长时程动量探索仍是未解问题。
+- **SymbolicSeq（语义正交：每局固定 cap 帧，目标是 match 数）**：`seq64` seed 100 × 10 局，`frames=120` 恒定。默认 `--lag 3` 时 `passes=1.9`（随机 `1.93`）；**`--lag 0` 时 `passes=3–15，均值 8.9`（7.4% vs 随机 1.6%）**。此前“64 动作不可覆盖”的判断被推翻，主因是帧轴错位（预测 3 个 token 之后），不是动作数。`frames` 仍然无法区分臂。
+- **Text（把“一个字 = 一帧”接入同一循环）**：新增 `--env text:<path>`（`make_text_corpus_factory`，每个字符一步，`lag/horizon/stage window` 全部按字符计）。seed 100 × 3 局、400 字符、23 字表：`--lag 3` 只有 `0–1` 次匹配；**`--lag 0` 为 `168–172`（42–43%），随机 `16.8`（4.2%）**。这直接验证了输入适配：同一套 planner/评估器不需要任务分支，只要把模态映射成帧并把 `lag` 设对。
+- **通用效用已接线（默认不变）**：`evaluate()` 累计 `sum(dopamine-pain)` 写入 `episode_return`；新增 `--portfolio-reward {frames,return}`（默认 `frames`）；块事件分开记录 `mean_frames` 和 `mean_reward`，避免把 utility 当 survival。`--portfolio-reward return` 冒烟（seed 100 × 20 局）：MountainCar return `-2.99`、goal `0`；Seq (`lag 3`) return `-28.25`、matches `2.0`；Seq (`lag 0`) return `-19.48`、matches `8.9`；Text (`lag 0`) return `+112.8`、matches `170.7`。**效用是必要但不充分的**：selector 已能拿到非恒定任务信号，CartPole/Seq/Text 能学，MountainCar 仍缺长时程探索。
 - **task-agnostic 扫描扩展到 `core/planning/policy_portfolio.py`**（通过）；更宽的 `core/planning` 扫描发现 `substrate_value.py` 仍含 `pipe_dx/gap_dy/near_pipe`，作为跨任务债务单独记录，未混入本次声明。
 
-结论：结构（同一套 trainer/evaluator/portfolio、无任务分支）是通用的；**语义仍是 episodic survival，学习能力尚未通用**。下一步不是在 Flappy 上继续调组合，而是把 `episode_return` 用于 adaptive 审计基线（配对实验），并分别处理长 horizon 动量与 64 动作剪枝；跨任务验收目标为 CartPole 保持、MountainCar 至少 1 次 goal、Seq > `1.93` matches。
+结论：结构（同一套 trainer/evaluator/portfolio、无任务分支）是通用的；**帧轴输入适配是第一优先级**（文字/序列在 `lag 0` 下即可学习），**语义仍需 utility 适配**（MountainCar 的 `frames` 反向），**学习能力还没到通用**（MountainCar 长时程动量仍是硬点）。下一步：把 `episode_return` 用于 adaptive 审计基线（配对实验），单独攻 MountainCar 的长 horizon/探索，并把 `FrameAdapter` 接口固化为 `text:<path>` / 未来 `video:<path>` / `gym:<id>` 的统一入口；跨任务验收为 CartPole 保持、Seq > `1.93`（已 `8.9`）、Text > `16.8`（已 `170.7`）、MountainCar 至少 1 次 goal。
 
 ##### 实验脉络与验收口径
 

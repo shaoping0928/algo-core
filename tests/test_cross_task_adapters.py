@@ -48,6 +48,31 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertFalse(dead1)
         self.assertAlmostEqual(float(obs1[0]), -0.25, places=5)
 
+    def test_text_corpus_factory_is_one_character_per_frame(self):
+        import os
+        import tempfile
+
+        from text_corpus_env import make_text_corpus_factory
+
+        text = "abcdefghij" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "corpus.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            factory = make_text_corpus_factory(
+                path, vocab_size=32, ctx_len=4, lag=0, cap=12,
+                max_chars=400,
+            )
+            env = factory(seed=200)
+            start = env.pos
+            for frame in range(12):
+                obs, _dopamine, dead = env.step(0)
+                self.assertEqual(env.t, frame + 1)
+                self.assertEqual(env.pos, start + frame + 1)
+                self.assertEqual(obs.shape, (5,))
+            self.assertTrue(dead)
+            self.assertTrue(env.dead)
+
     def test_delayed_mountaincar_3actions_and_lag(self):
         from mountaincar_env import DelayedMountainCar
 

@@ -560,7 +560,8 @@ def main():
                              "1000 nodes, 400-frame evaluation")
     parser.add_argument("--env", default="flappy",
                         help="environment to run: 'flappy', 'cartpole', "
-                             "'mountaincar', 'seq[V]', or 'gym:<env_id>' "
+                             "'mountaincar', 'seq[V]', 'text:<path>' (one "
+                             "character per frame), or 'gym:<env_id>' "
                              "(default: flappy)")
     parser.add_argument("--self-state", action="store_true",
                         help="append 4D behavior-into-state (self_state) "

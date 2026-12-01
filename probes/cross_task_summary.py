@@ -27,6 +27,7 @@ TASK_METRICS = {
     "cartpole": ("frames", "balance frames"),
     "mountaincar": ("passes", "goal reaches"),
     "seq": ("passes", "matched tokens"),
+    "text": ("passes", "matched characters"),
 }
 
 
