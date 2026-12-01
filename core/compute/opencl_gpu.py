@@ -340,6 +340,31 @@ __kernel void gated_bilinear_bwd_kernel(
     dG_pre[gid] = dq * a * g * (1.0f - g);
 }
 
+__kernel void swiglu_fwd_kernel(
+    const int count, const int width, __global const float* projected, __global float* output
+) {
+    const int i = get_global_id(0);
+    if (i >= count) return;
+    const int j = i + (i / width) * width;
+    const float gate = projected[j];
+    const float sigmoid = 1.0f / (1.0f + exp(-clamp(gate, -16.0f, 16.0f)));
+    output[i] = gate * sigmoid * projected[j + width];
+}
+
+__kernel void swiglu_bwd_kernel(
+    const int count, const int width, __global const float* projected,
+    __global const float* gradient, __global float* d_projected
+) {
+    const int i = get_global_id(0);
+    if (i >= count) return;
+    const int j = i + (i / width) * width;
+    const float gate = projected[j];
+    const float sigmoid = 1.0f / (1.0f + exp(-clamp(gate, -16.0f, 16.0f)));
+    const float slope = sigmoid + (fabs(gate) < 16.0f ? gate * sigmoid * (1.0f - sigmoid) : 0.0f);
+    d_projected[j] = gradient[i] * projected[j + width] * slope;
+    d_projected[j + width] = gradient[i] * gate * sigmoid;
+}
+
 // 1 work-group of 256 threads per row: exact parallel Softmax + Cross-Entropy + in-place dL
 __kernel void softmax_ce_grad_kernel(
     const int B,
@@ -1176,6 +1201,8 @@ class OpenCLAccelerator:
         self.wide_sgemm = False
         self._k_gb_fwd = None
         self._k_gb_bwd = None
+        self._k_swiglu_fwd = None
+        self._k_swiglu_bwd = None
         self._k_softmax_ce = None
         self._k_col_sum = None
         self._k_adamw = None
@@ -1312,6 +1339,8 @@ class OpenCLAccelerator:
         k_sgemm_wide = ocl.clCreateKernel(prog, b"sgemm_wide_kernel", ctypes.byref(err))
         k_gb_fwd = ocl.clCreateKernel(prog, b"gated_bilinear_fwd_kernel", ctypes.byref(err))
         k_gb_bwd = ocl.clCreateKernel(prog, b"gated_bilinear_bwd_kernel", ctypes.byref(err))
+        k_swiglu_fwd = ocl.clCreateKernel(prog, b"swiglu_fwd_kernel", ctypes.byref(err))
+        k_swiglu_bwd = ocl.clCreateKernel(prog, b"swiglu_bwd_kernel", ctypes.byref(err))
         k_sm_ce = ocl.clCreateKernel(prog, b"softmax_ce_grad_kernel", ctypes.byref(err))
         k_col_s = ocl.clCreateKernel(prog, b"col_sum_kernel", ctypes.byref(err))
         k_adamw = ocl.clCreateKernel(prog, b"adamw_update_kernel", ctypes.byref(err))
@@ -1346,6 +1375,8 @@ class OpenCLAccelerator:
         self._k_sgemm_wide = k_sgemm_wide
         self._k_gb_fwd = k_gb_fwd
         self._k_gb_bwd = k_gb_bwd
+        self._k_swiglu_fwd = k_swiglu_fwd
+        self._k_swiglu_bwd = k_swiglu_bwd
         self._k_softmax_ce = k_sm_ce
         self._k_col_sum = k_col_s
         self._k_adamw = k_adamw
@@ -1667,6 +1698,20 @@ class OpenCLAccelerator:
         rc = self._ocl.clEnqueueNDRangeKernel(self._queue, self._k_gb_bwd, 1, None, ctypes.byref(gs), ctypes.byref(ls), 0, None, None)
         if rc != 0:
             raise RuntimeError(f"clEnqueueNDRangeKernel(gb_bwd) failed: {rc}")
+
+    def launch_swiglu(self, rows: int, width: int, projected, output, *, gradient=None) -> None:
+        kernel = self._k_swiglu_fwd if gradient is None else self._k_swiglu_bwd
+        buffers = (projected, output) if gradient is None else (projected, gradient, output)
+        count = rows * width
+        vp = ctypes.sizeof(ctypes.c_void_p)
+        args = [(ctypes.c_int32(count), 4), (ctypes.c_int32(width), 4)]
+        args.extend((ctypes.c_void_p(buf), vp) for buf in buffers)
+        self._set_args(kernel, args)
+        gs = ctypes.c_size_t(((count + 255) // 256) * 256)
+        ls = ctypes.c_size_t(256)
+        rc = self._ocl.clEnqueueNDRangeKernel(self._queue, kernel, 1, None, ctypes.byref(gs), ctypes.byref(ls), 0, None, None)
+        if rc != 0:
+            raise RuntimeError(f"clEnqueueNDRangeKernel(swiglu) failed: {rc}")
 
     def launch_softmax_ce_grad(
         self,

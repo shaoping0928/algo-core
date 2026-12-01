@@ -20,6 +20,9 @@ with optional:
   3. **1/2/3-Layer Multi-Timescale Residual RC Dynamics** (``num_layers in {1, 2, 3}``, P0-2 Path B):
        Layer-1 fast/mid syntax, Layer-2 slow phrase/discourse, optional Layer-3 ultra-slow
        macro-context, summed into the residual readout ``s1 (+ s2) (+ s3) (+ m_t)``.
+       For two layers, ``top_down_rank`` optionally projects the previous upper state
+       into the lower input gates and trains both directions through the same BPTT scan.
+       ``ffn_dim`` optionally adds a residual SwiGLU transform before the output projection.
   4. **Self-Learned High-tau Slow-Channel Selective Anchor Gating (Task-Agnostic)**:
        Tracks each top-layer channel's learned write gate ``z_ema`` during external observation
        and anchors only high-tau slow channels during ``self_mode``.
@@ -132,6 +135,8 @@ class LearnableStateSpacePolicy:
         fw_heads: int = 1,
         fw_slow_heads: int = 0,
         fw_slow_decay: tuple[float, float] = _FW_SLOW_DECAY,
+        top_down_rank: int = 0,
+        ffn_dim: int = 0,
         chunk_vocab_size: int = 0,
         bptt_len: int = 48,
         batch_streams: int = 256,
@@ -148,6 +153,16 @@ class LearnableStateSpacePolicy:
         self.embed_dim = max(int(embed_dim), 8)
         self.hidden_dim = max(int(hidden_dim), 32)
         self.num_layers = int(min(max(int(num_layers), 1), 3))
+        self.top_down_rank = int(top_down_rank)
+        if not 0 <= self.top_down_rank <= self.hidden_dim or (self.top_down_rank and self.num_layers != 2):
+            raise ValueError("top_down_rank requires two layers and must fit the hidden width")
+        self.W_top_down_in_ = None
+        self.W_top_down_out_ = None
+        self.ffn_dim = int(ffn_dim)
+        if self.ffn_dim < 0:
+            raise ValueError("ffn_dim must be nonnegative")
+        self.W_ffn_in_ = None
+        self.W_ffn_out_ = None
         fw_d = max(int(fw_dim), 0)
         self.fw_heads = int(fw_heads)
         self.fw_slow_heads = int(fw_slow_heads)
@@ -242,6 +257,10 @@ class LearnableStateSpacePolicy:
             names.append("W_future")
         if self.W_history_ is not None:
             names.append("W_history")
+        if self.top_down_rank:
+            names.extend(("W_top_down_in", "W_top_down_out"))
+        if self.ffn_dim:
+            names.extend(("W_ffn_in", "W_ffn_out"))
         return tuple(names)
 
     def __getstate__(self) -> dict:
@@ -269,6 +288,12 @@ class LearnableStateSpacePolicy:
         self.__dict__.setdefault("_future_state_scope", "all" if self.__dict__.get("_future_update_state") else "none")
         self.__dict__.setdefault("history_forecast", None)
         self.__dict__.setdefault("W_history_", None)
+        self.__dict__.setdefault("top_down_rank", 0)
+        self.__dict__.setdefault("W_top_down_in_", None)
+        self.__dict__.setdefault("W_top_down_out_", None)
+        self.__dict__.setdefault("ffn_dim", 0)
+        self.__dict__.setdefault("W_ffn_in_", None)
+        self.__dict__.setdefault("W_ffn_out_", None)
         if not hasattr(self, "chunk_vocab_size"):
             self.chunk_vocab_size = 0
         if not hasattr(self, "min_lr_ratio"):
@@ -437,6 +462,13 @@ class LearnableStateSpacePolicy:
         out_scale = np.sqrt(0.35 / max(h, 1)) if self.num_layers >= 2 else np.sqrt(0.5 / max(h, 1))
         self.W_out_ = (rng.randn(h, v) * out_scale).astype(np.float32)
         self.b_out_ = np.zeros(v, dtype=np.float32)
+        if self.top_down_rank:
+            # Start as the uncoupled model while allowing the output factor to learn immediately.
+            self.W_top_down_in_ = (rng.randn(h, self.top_down_rank) / np.sqrt(h)).astype(np.float32)
+            self.W_top_down_out_ = np.zeros((self.top_down_rank, 3 * h), dtype=np.float32)
+        if self.ffn_dim:
+            self.W_ffn_in_ = (rng.randn(h, 2 * self.ffn_dim) / np.sqrt(h)).astype(np.float32)
+            self.W_ffn_out_ = np.zeros((self.ffn_dim, h), dtype=np.float32)
         if self.W_future_ is not None:
             self.W_future_.fill(0.0)
         self._adam_m.clear()
@@ -484,6 +516,8 @@ class LearnableStateSpacePolicy:
             raise ValueError("positions_per_window must be a positive integer")
         if state_scope not in ("all", "layer2", "none"):
             raise ValueError("state_scope must be all, layer2, or none")
+        if state_scope == "layer2" and (self.top_down_rank or self.ffn_dim):
+            raise ValueError("Layer-2-only auxiliary gradients require the additive readout without top-down feedback")
         if state_scope == "layer2" and self.num_layers != 2:
             raise ValueError("layer2 future scope requires a two-layer model")
         if not update_state:
@@ -566,6 +600,8 @@ class LearnableStateSpacePolicy:
                 )
             if ok and self.chunk_vocab_size > 0:
                 ok = acc._k_embed_add_1 is not None
+            if ok and self.ffn_dim:
+                ok = acc._k_swiglu_fwd is not None and acc._k_swiglu_bwd is not None
             if ok:
                 self._gpu = acc
             else:
@@ -630,6 +666,10 @@ class LearnableStateSpacePolicy:
             _alloc_empty("cache2_zrh", bt * 3 * h * 4)
             _alloc_arr("s2_cur", np.zeros((B, h), dtype=np.float32))
             _alloc_empty("dS1_from_l2", bt * h * 4)
+        if self.top_down_rank:
+            _alloc_empty("top_down_all", bt * self.top_down_rank * 4)
+            _alloc_empty("dtop_down_all", bt * self.top_down_rank * 4)
+            _alloc_empty("dS2_carry", B * h * 4)
 
         if self.num_layers >= 3:
             _alloc_empty("Xg3_all", bt * 3 * h * 4)
@@ -669,6 +709,12 @@ class LearnableStateSpacePolicy:
             _alloc_empty("g_b_s2_future", 3 * h * 4)
 
         _alloc_empty("dS_out_all", bt * h * 4)
+        if self.ffn_dim:
+            _alloc_empty("ffn_readout", bt * h * 4)
+            for name in ("ffn_projected", "dffn_projected"):
+                _alloc_empty(name, bt * 2 * self.ffn_dim * 4)
+            for name in ("ffn_hidden", "dffn_hidden"):
+                _alloc_empty(name, bt * self.ffn_dim * 4)
         _alloc_empty("dS_carry", B * h * 4)
         _alloc_empty("logits", bt * v * 4)
         _alloc_empty("losses", bt * 4)
@@ -703,7 +749,11 @@ class LearnableStateSpacePolicy:
         total_steps: int = 0,
         future=None,
         history=None,
-    ) -> float:
+        preview_logits: bool = False,
+    ) -> float | np.ndarray:
+        """Run a training step, or read final-prefix logits from a disposable zero state."""
+        if preview_logits and (not reset_hidden or tok_in is None or tok_in.shape[0] == 0):
+            raise ValueError("A logits preview requires an explicit nonempty prefix and zero state")
         g = self._gpu
         assert g is not None
         bufs = self._gpu_bufs
@@ -717,7 +767,8 @@ class LearnableStateSpacePolicy:
         if tok_in is not None:
             T, B = tok_in.shape
             g.write_buffer(bufs["tok_in"], np.ascontiguousarray(tok_in, dtype=np.int32))
-            g.write_buffer(bufs["tok_tgt"], np.ascontiguousarray(tok_tgt, dtype=np.int32))
+            if not preview_logits:
+                g.write_buffer(bufs["tok_tgt"], np.ascontiguousarray(tok_tgt, dtype=np.int32))
             if self.chunk_vocab_size > 0:
                 if chk_in is not None:
                     g.write_buffer(bufs["chk_in"], np.ascontiguousarray(chk_in, dtype=np.int32))
@@ -747,42 +798,41 @@ class LearnableStateSpacePolicy:
         # 2. Layer-1 forward recurrent scan t = 0..T-1
         gate_stride = B * 3 * h
         use_fused_recurrent = T > 1 and getattr(g, "_k_gru_proj_fused", None) is not None
-        for t in range(T):
+
+        def forward_step(t, suffix):
+            xg, sg = bufs[f"Xg{suffix}_all"], bufs[f"Sg{suffix}_all"]
+            ux, bx, bs = (bufs[f"p_{name}{suffix}"] for name in ("U_s", "b_x", "b_s"))
+            cur = bufs[f"s{suffix}_cur"]
+            prev, states = bufs[f"S{suffix}_prev_all"], bufs[f"S{suffix}_all"]
+            cache = bufs[f"cache{suffix}_zrh"]
             if use_fused_recurrent:
                 g.launch_gru_projection_fused(
-                    B, h, T, t, bufs["Xg_all"], bufs["p_U_s"], bufs["p_b_x"], bufs["p_b_s"],
-                    bufs["s_cur"], bufs["S_prev_all"], bufs["S_all"], bufs["Sg_all"], bufs["cache_zrh"],
+                    B, h, T, t, xg, ux, bx, bs, cur, prev, states, sg, cache,
                 )
             else:
-                g.launch_sgemm(
-                    B, 3 * h, h, bufs["s_cur"], bufs["p_U_s"], bufs["Sg_all"],
-                    c_offset=t * gate_stride,
-                )
-                g.launch_gru_step_fwd(
-                    B, h, t,
-                    bufs["Xg_all"], bufs["Sg_all"], bufs["p_b_x"], bufs["p_b_s"],
-                    bufs["s_cur"], bufs["S_prev_all"], bufs["S_all"], bufs["cache_zrh"],
-                )
+                g.launch_sgemm(B, 3 * h, h, cur, ux, sg, c_offset=t * gate_stride)
+                g.launch_gru_step_fwd(B, h, t, xg, sg, bx, bs, cur, prev, states, cache)
 
-        # 2b. Optional Layer-2 forward recurrent scan
-        if self.num_layers >= 2:
-            g.launch_sgemm(bt, 3 * h, h, bufs["S_all"], bufs["p_W_x2"], bufs["Xg2_all"], beta=0.0)
+        rank = self.top_down_rank
+        if rank:
+            # The lower step reads the previous upper state; the upper step reads the new lower state.
             for t in range(T):
-                if use_fused_recurrent:
-                    g.launch_gru_projection_fused(
-                        B, h, T, t, bufs["Xg2_all"], bufs["p_U_s2"], bufs["p_b_x2"], bufs["p_b_s2"],
-                        bufs["s2_cur"], bufs["S2_prev_all"], bufs["S2_all"], bufs["Sg2_all"], bufs["cache2_zrh"],
-                    )
-                else:
-                    g.launch_sgemm(
-                        B, 3 * h, h, bufs["s2_cur"], bufs["p_U_s2"], bufs["Sg2_all"],
-                        c_offset=t * gate_stride,
-                    )
-                    g.launch_gru_step_fwd(
-                        B, h, t,
-                        bufs["Xg2_all"], bufs["Sg2_all"], bufs["p_b_x2"], bufs["p_b_s2"],
-                        bufs["s2_cur"], bufs["S2_prev_all"], bufs["S2_all"], bufs["cache2_zrh"],
-                    )
+                upper_prev = bufs["S2_all"] if t else bufs["s2_cur"]
+                g.launch_sgemm(B, rank, h, upper_prev, bufs["p_W_top_down_in"],
+                               bufs["top_down_all"], a_offset=max(t - 1, 0) * B * h, c_offset=t * B * rank)
+                g.launch_sgemm(B, 3 * h, rank, bufs["top_down_all"], bufs["p_W_top_down_out"],
+                               bufs["Xg_all"], beta=1.0, a_offset=t * B * rank, c_offset=t * gate_stride)
+                forward_step(t, "")
+                g.launch_sgemm(B, 3 * h, h, bufs["S_all"], bufs["p_W_x2"], bufs["Xg2_all"],
+                               a_offset=t * B * h, c_offset=t * gate_stride)
+                forward_step(t, "2")
+        else:
+            for t in range(T):
+                forward_step(t, "")
+            if self.num_layers >= 2:
+                g.launch_sgemm(bt, 3 * h, h, bufs["S_all"], bufs["p_W_x2"], bufs["Xg2_all"])
+                for t in range(T):
+                    forward_step(t, "2")
 
         # 2c. Optional Layer-3 forward recurrent scan
         if self.num_layers >= 3:
@@ -833,6 +883,21 @@ class LearnableStateSpacePolicy:
                 g.launch_vec_add(bt * h, bufs["S_all"], bufs["M_out_all"], bufs["S_out_all"])
             s_out_buf = bufs["S_out_all"]
 
+        ffn_width = self.ffn_dim
+        if ffn_width:
+            ffn_input = s_out_buf
+            g.launch_sgemm(bt, 2 * ffn_width, h, ffn_input, bufs["p_W_ffn_in"], bufs["ffn_projected"])
+            g.launch_swiglu(bt, ffn_width, bufs["ffn_projected"], bufs["ffn_hidden"])
+            s_out_buf = bufs["ffn_readout"]
+            g.launch_sgemm(bt, h, ffn_width, bufs["ffn_hidden"], bufs["p_W_ffn_out"], s_out_buf)
+            g.launch_vec_add(bt * h, ffn_input, s_out_buf, s_out_buf)
+
+        if preview_logits:
+            g.launch_sgemm(B, v, h, s_out_buf, bufs["p_W_out"], bufs["logits"], a_offset=(T - 1) * B * h)
+            logits = g.read_buffer(bufs["logits"], np.empty((B, v), dtype=np.float32))
+            bias = g.read_buffer(bufs["p_b_out"], np.empty(v, dtype=np.float32))
+            return logits + bias
+
         # 3. Fused output logits + Softmax/CE/dL + output grad for ALL T*B tokens
         g.launch_sgemm(bt, v, h, s_out_buf, bufs["p_W_out"], bufs["logits"], beta=0.0)
         g.launch_softmax_ce_grad(bt, v, bufs["p_b_out"], bufs["tok_tgt"], bufs["logits"], bufs["losses"])
@@ -861,6 +926,14 @@ class LearnableStateSpacePolicy:
                     g.launch_sgemm(rows, h, width, residual, params, bufs["dS_future"],
                                    transB=True, beta=0.0, c_offset=first * h)
 
+        if ffn_width:
+            grad = bufs["dS_out_all"]
+            g.launch_sgemm(ffn_width, h, bt, bufs["ffn_hidden"], grad, bufs["g_W_ffn_out"], transA=True)
+            g.launch_sgemm(bt, ffn_width, h, grad, bufs["p_W_ffn_out"], bufs["dffn_hidden"], transB=True)
+            g.launch_swiglu(bt, ffn_width, bufs["ffn_projected"], bufs["dffn_projected"], gradient=bufs["dffn_hidden"])
+            g.launch_sgemm(h, 2 * ffn_width, bt, ffn_input, bufs["dffn_projected"], bufs["g_W_ffn_in"], transA=True)
+            g.launch_sgemm(bt, h, 2 * ffn_width, bufs["dffn_projected"], bufs["p_W_ffn_in"], grad, transB=True, beta=1.0)
+
         # 4a. Optional Layer-3 exact BPTT
         if self.num_layers >= 3:
             g.launch_zero_buf(B * h, bufs["dS_carry"])
@@ -885,24 +958,28 @@ class LearnableStateSpacePolicy:
         else:
             dS2_in_buf = bufs["dS_out_all"]
 
-        # 4b. Optional Layer-2 exact BPTT
-        if self.num_layers >= 2:
+        def backward_step(t, suffix, direct, carry):
+            dxg, dsg = bufs[f"dXg{suffix}_all"], bufs[f"dSg{suffix}_all"]
+            g.launch_gru_step_bwd(
+                B, h, t, direct, carry, bufs[f"cache{suffix}_zrh"],
+                bufs[f"S{suffix}_prev_all"], bufs[f"Sg{suffix}_all"],
+                bufs[f"p_b_s{suffix}"], dxg, dsg, carry,
+            )
+            g.launch_sgemm(B, h, 3 * h, dsg, bufs[f"p_U_s{suffix}"], carry,
+                           transB=True, beta=1.0, a_offset=t * gate_stride)
+
+        def upper_parameter_grads():
+            g.launch_sgemm(h, 3 * h, bt, bufs["S_all"], bufs["dXg2_all"], bufs["g_W_x2"], transA=True)
+            g.launch_col_sum(bt, 3 * h, bufs["dXg2_all"], bufs["g_b_x2"])
+            g.launch_sgemm(h, 3 * h, bt, bufs["S2_prev_all"], bufs["dSg2_all"], bufs["g_U_s2"], transA=True)
+            g.launch_col_sum(bt, 3 * h, bufs["dSg2_all"], bufs["g_b_s2"])
+
+        # A coupled scan computes Layer-2 gradients after fast-weight gradients are available.
+        if self.num_layers >= 2 and not rank:
             g.launch_zero_buf(B * h, bufs["dS_carry"])
             for t in range(T - 1, -1, -1):
-                g.launch_gru_step_bwd(
-                    B, h, t,
-                    dS2_in_buf, bufs["dS_carry"], bufs["cache2_zrh"],
-                    bufs["S2_prev_all"], bufs["Sg2_all"], bufs["p_b_s2"],
-                    bufs["dXg2_all"], bufs["dSg2_all"], bufs["dS_carry"],
-                )
-                g.launch_sgemm(
-                    B, h, 3 * h, bufs["dSg2_all"], bufs["p_U_s2"], bufs["dS_carry"],
-                    transB=True, beta=1.0, a_offset=t * gate_stride,
-                )
-            g.launch_sgemm(h, 3 * h, bt, bufs["S_all"], bufs["dXg2_all"], bufs["g_W_x2"], transA=True, beta=0.0)
-            g.launch_col_sum(bt, 3 * h, bufs["dXg2_all"], bufs["g_b_x2"])
-            g.launch_sgemm(h, 3 * h, bt, bufs["S2_prev_all"], bufs["dSg2_all"], bufs["g_U_s2"], transA=True, beta=0.0)
-            g.launch_col_sum(bt, 3 * h, bufs["dSg2_all"], bufs["g_b_s2"])
+                backward_step(t, "2", dS2_in_buf, bufs["dS_carry"])
+            upper_parameter_grads()
             g.launch_sgemm(bt, h, 3 * h, bufs["dXg2_all"], bufs["p_W_x2"], bufs["dS1_from_l2"], transB=True, beta=0.0)
             if getattr(self, "_future_state_scope", "none") == "layer2" and future is not None:
                 g.launch_zero_buf(B * h, bufs["dS_carry"])
@@ -961,17 +1038,26 @@ class LearnableStateSpacePolicy:
 
         # 4d. Layer-1 exact BPTT t = T-1..0
         g.launch_zero_buf(B * h, bufs["dS_carry"])
+        if rank:
+            g.launch_zero_buf(B * h, bufs["dS2_carry"])
         for t in range(T - 1, -1, -1):
-            g.launch_gru_step_bwd(
-                B, h, t,
-                dS1_buf, bufs["dS_carry"], bufs["cache_zrh"],
-                bufs["S_prev_all"], bufs["Sg_all"], bufs["p_b_s"],
-                bufs["dXg_all"], bufs["dSg_all"], bufs["dS_carry"],
-            )
-            g.launch_sgemm(
-                B, h, 3 * h, bufs["dSg_all"], bufs["p_U_s"], bufs["dS_carry"],
-                transB=True, beta=1.0, a_offset=t * gate_stride,
-            )
+            if rank:
+                backward_step(t, "2", dS2_in_buf, bufs["dS2_carry"])
+                g.launch_sgemm(B, h, 3 * h, bufs["dXg2_all"], bufs["p_W_x2"], bufs["dS_carry"],
+                               transB=True, beta=1.0, a_offset=t * gate_stride)
+            backward_step(t, "", dS1_buf, bufs["dS_carry"])
+            if rank:
+                g.launch_sgemm(B, rank, 3 * h, bufs["dXg_all"], bufs["p_W_top_down_out"],
+                               bufs["dtop_down_all"], transB=True, a_offset=t * gate_stride,
+                               c_offset=t * B * rank)
+                g.launch_sgemm(B, h, rank, bufs["dtop_down_all"], bufs["p_W_top_down_in"],
+                               bufs["dS2_carry"], transB=True, beta=1.0, a_offset=t * B * rank)
+        if rank:
+            upper_parameter_grads()
+            g.launch_sgemm(rank, 3 * h, bt, bufs["top_down_all"], bufs["dXg_all"],
+                           bufs["g_W_top_down_out"], transA=True)
+            g.launch_sgemm(h, rank, bt, bufs["S2_prev_all"], bufs["dtop_down_all"],
+                           bufs["g_W_top_down_in"], transA=True)
 
         # 5. Layer-1 weight & dual-stream embedding gradients
         g.launch_sgemm(d, 3 * h, bt, bufs["X_all"], bufs["dXg_all"], bufs["g_W_x"], transA=True, beta=0.0)
@@ -1039,6 +1125,68 @@ class LearnableStateSpacePolicy:
         if self.weight_decay > 0.0 and param.ndim == 2:
             param *= np.float32(1.0 - lr_cur * self.weight_decay)
         param -= step_size * (m / (np.sqrt(v) + np.float32(1e-7)))
+
+    @staticmethod
+    def _cpu_gru_step_fwd(xg, state, recurrent, bias):
+        sg = state @ recurrent
+        xz, xr, xh = np.split(xg, 3, axis=-1)
+        sz, sr, sh = np.split(sg + bias, 3, axis=-1)
+        z = _sigmoid(xz + sz)
+        r = _sigmoid(xr + sr)
+        ht = np.tanh(xh + r * sh)
+        return (1.0 - z) * state + z * ht, (state, sg, z, r, ht)
+
+    @staticmethod
+    def _cpu_gru_step_bwd(ds, recurrent, bias, cache):
+        sp, sg, z, r, ht = cache
+        h = sp.shape[-1]
+        sg_h = sg[:, 2 * h:] + bias[2 * h:]
+        dz = ds * (ht - sp) * z * (1.0 - z)
+        dh = ds * z * (1.0 - ht * ht)
+        dr = dh * sg_h * r * (1.0 - r)
+        dxg = np.concatenate((dz, dr, dh), axis=-1)
+        dsg = np.concatenate((dz, dr, dh * r), axis=-1)
+        return dxg, dsg, ds * (1.0 - z) + dsg @ recurrent.T
+
+    def _cpu_coupled_fwd(self, x, s1, s2):
+        T, B, d = x.shape
+        h = self.hidden_dim
+        xg = (x.reshape(T * B, d) @ self.W_x_ + self.b_x_).reshape(T, B, 3 * h)
+        states1, states2 = (np.empty((T, B, h), dtype=np.float32) for _ in range(2))
+        caches1, caches2 = [], []
+        for t in range(T):
+            feedback = (s2 @ self.W_top_down_in_) @ self.W_top_down_out_
+            s1, cache1 = self._cpu_gru_step_fwd(xg[t] + feedback, s1, self.U_s_, self.b_s_)
+            xg2 = s1 @ self.W_x2_ + self.b_x2_
+            s2, cache2 = self._cpu_gru_step_fwd(xg2, s2, self.U_s2_, self.b_s2_)
+            states1[t], states2[t] = s1, s2
+            caches1.append(cache1)
+            caches2.append(cache2)
+        return states1, states2, tuple(map(np.stack, zip(*caches1))), tuple(map(np.stack, zip(*caches2)))
+
+    def _cpu_coupled_bwd(self, x, states1, d1, d2, cache1, cache2):
+        T, B, h = states1.shape
+        bt = T * B
+        dx1, ds1, dx2, ds2 = (np.empty((T, B, 3 * h), dtype=np.float32) for _ in range(4))
+        carry1, carry2 = (np.zeros((B, h), dtype=np.float32) for _ in range(2))
+        for t in range(T - 1, -1, -1):
+            dx2[t], ds2[t], carry2 = self._cpu_gru_step_bwd(
+                d2[t] + carry2, self.U_s2_, self.b_s2_, tuple(c[t] for c in cache2),
+            )
+            dx1[t], ds1[t], carry1 = self._cpu_gru_step_bwd(
+                d1[t] + carry1 + dx2[t] @ self.W_x2_.T,
+                self.U_s_, self.b_s_, tuple(c[t] for c in cache1),
+            )
+            carry2 += (dx1[t] @ self.W_top_down_out_.T) @ self.W_top_down_in_.T
+        dx1, ds1, dx2, ds2 = (g.reshape(bt, 3 * h) for g in (dx1, ds1, dx2, ds2))
+        prev1, prev2 = cache1[0].reshape(bt, h), cache2[0].reshape(bt, h)
+        low = (
+            (dx1 @ self.W_x_.T).reshape(x.shape), x.reshape(bt, -1).T @ dx1,
+            dx1.sum(0), prev1.T @ ds1, ds1.sum(0),
+        )
+        high = (states1.reshape(bt, h).T @ dx2, dx2.sum(0), prev2.T @ ds2, ds2.sum(0))
+        feedback = (prev2.T @ (dx1 @ self.W_top_down_out_.T), (prev2 @ self.W_top_down_in_).T @ dx1)
+        return low, high, feedback
 
     @staticmethod
     def _cpu_gru_layer_fwd(
@@ -1257,6 +1405,19 @@ class LearnableStateSpacePolicy:
         dS1_prev_from_fw = (dK_flat @ W_k.T).reshape(T, streams, h)
         return dS1_from_fw, dS1_prev_from_fw, dW_k, db_k, dW_qvg, db_qvg, dW_fw_out
 
+    def _ffn_forward(self, state):
+        gate, value = np.split(state @ self.W_ffn_in_, 2, axis=-1)
+        sigmoid = _sigmoid(gate)
+        hidden = (gate * sigmoid) * value
+        return state + hidden @ self.W_ffn_out_, (gate, value, sigmoid, hidden)
+
+    def _ffn_backward(self, state, grad, cache):
+        gate, value, sigmoid, hidden = cache
+        d_hidden = grad @ self.W_ffn_out_.T
+        slope = sigmoid + (np.abs(gate) < 16.0) * gate * sigmoid * (1.0 - sigmoid)
+        d_projected = np.concatenate((d_hidden * value * slope, d_hidden * gate * sigmoid), axis=-1)
+        return grad + d_projected @ self.W_ffn_in_.T, state.T @ d_projected, hidden.T @ grad
+
     def _cpu_bptt_step(
         self,
         tok_in: np.ndarray,
@@ -1287,15 +1448,19 @@ class LearnableStateSpacePolicy:
         X_in = X_flat.reshape(T, B, d)
 
         s1_0 = np.zeros((B, h), dtype=np.float32) if s_init is None else s_init
-        S1_all, s1_cur, cache1 = self._cpu_gru_layer_fwd(X_in, self.W_x_, self.b_x_, self.U_s_, self.b_s_, s1_0)
-        S_out = S1_all.copy() if (self.num_layers >= 2 or self.fw_dim > 0) else S1_all
-
-        if self.num_layers >= 2:
+        if self.top_down_rank:
+            s2_0 = np.zeros_like(s1_0) if s2_init is None else s2_init
+            S1_all, S2_all, cache1, cache2 = self._cpu_coupled_fwd(X_in, s1_0, s2_0)
+            s1_cur, s2_cur = S1_all[-1], S2_all[-1]
+            S_out = S1_all + S2_all
+        else:
+            S1_all, s1_cur, cache1 = self._cpu_gru_layer_fwd(X_in, self.W_x_, self.b_x_, self.U_s_, self.b_s_, s1_0)
+            S_out = S1_all
+            S2_all, s2_cur, cache2 = None, None, None
+        if self.num_layers >= 2 and not self.top_down_rank:
             s2_0 = np.zeros((B, h), dtype=np.float32) if s2_init is None else s2_init
             S2_all, s2_cur, cache2 = self._cpu_gru_layer_fwd(S1_all, self.W_x2_, self.b_x2_, self.U_s2_, self.b_s2_, s2_0)
             S_out = S_out + S2_all
-        else:
-            S2_all, s2_cur, cache2 = None, None, None
 
         if self.num_layers >= 3:
             s3_0 = np.zeros((B, h), dtype=np.float32) if s3_init is None else s3_init
@@ -1314,6 +1479,9 @@ class LearnableStateSpacePolicy:
             M_cur, cache_fw = None, None
 
         S_flat = S_out.reshape(bt, h)
+        if self.ffn_dim:
+            ffn_input = S_flat
+            S_flat, ffn_cache = self._ffn_forward(ffn_input)
         logits = S_flat @ self.W_out_ + self.b_out_[None, :]
         logits[:, 0] = -1e4
         l_max = logits.max(axis=1, keepdims=True)
@@ -1356,6 +1524,10 @@ class LearnableStateSpacePolicy:
                 else:
                     future_state = None
 
+        if self.ffn_dim:
+            d_ffn_input, dW_ffn_in, dW_ffn_out = self._ffn_backward(ffn_input, dS_out.reshape(bt, h), ffn_cache)
+            dS_out = d_ffn_input.reshape(T, B, h)
+
         if self.num_layers >= 3:
             dS2_from_l3, dW_x3, db_x3, dU_s3, db_s3 = self._cpu_gru_layer_bwd(
                 S2_all, dS_out, self.W_x3_, self.U_s3_, self.b_s3_, cache3,
@@ -1364,7 +1536,7 @@ class LearnableStateSpacePolicy:
         else:
             dS2_in = dS_out
 
-        if self.num_layers >= 2:
+        if self.num_layers >= 2 and not self.top_down_rank:
             dS1_from_l2, dW_x2, db_x2, dU_s2, db_s2 = self._cpu_gru_layer_bwd(
                 S1_all, dS2_in, self.W_x2_, self.U_s2_, self.b_s2_, cache2,
             )
@@ -1388,9 +1560,14 @@ class LearnableStateSpacePolicy:
             if T > 1:
                 dS1_tot[:-1] = dS1_tot[:-1] + dS1_prev_from_fw[1:]
 
-        dX_in, dW_x, db_x, dU_s, db_s = self._cpu_gru_layer_bwd(
-            X_in, dS1_tot, self.W_x_, self.U_s_, self.b_s_, cache1,
-        )
+        if self.top_down_rank:
+            low, high, feedback = self._cpu_coupled_bwd(X_in, S1_all, dS1_tot, dS2_in, cache1, cache2)
+            dX_in, dW_x, db_x, dU_s, db_s = low
+            dW_x2, db_x2, dU_s2, db_s2 = high
+        else:
+            dX_in, dW_x, db_x, dU_s, db_s = self._cpu_gru_layer_bwd(
+                X_in, dS1_tot, self.W_x_, self.U_s_, self.b_s_, cache1,
+            )
         dE = np.zeros_like(self.E_)
         np.add.at(dE, tok_in.reshape(bt), dX_in.reshape(bt, d))
         dE[0] = 0.0
@@ -1407,6 +1584,9 @@ class LearnableStateSpacePolicy:
 
         self._adam_t += 1
         lr_cur = self._lr_for_step(self._adam_t, total_steps=total_steps)
+        if self.top_down_rank:
+            for name, grad in zip(("W_top_down_in", "W_top_down_out"), feedback):
+                self._adam_step_cpu(name, getattr(self, f"{name}_"), grad, lr_cur)
         if self.W_history_ is not None:
             grad = history.reshape(bt, -1).T @ dX_in.reshape(bt, d)
             self._adam_step_cpu("W_history", self.W_history_, grad, lr_cur)
@@ -1436,11 +1616,22 @@ class LearnableStateSpacePolicy:
             self._adam_step_cpu("W_fw_out", self.W_fw_out_, dW_fw_out, lr_cur)
         self._adam_step_cpu("W_out", self.W_out_, dW_out, lr_cur)
         self._adam_step_cpu("b_out", self.b_out_, db_out, lr_cur)
+        if self.ffn_dim:
+            self._adam_step_cpu("W_ffn_in", self.W_ffn_in_, dW_ffn_in, lr_cur)
+            self._adam_step_cpu("W_ffn_out", self.W_ffn_out_, dW_ffn_out, lr_cur)
         if self.W_future_ is not None:
             self._adam_step_cpu("W_future", self.W_future_, dW_future, lr_cur)
         self.E_[0] = 0.0
         self.total_tokens_trained += bt
         return loss_val, s1_cur, s2_cur, s3_cur, M_cur
+
+    def _init_stream_params(self, tokens, init_embeddings=None):
+        self.init_params(init_embeddings=init_embeddings)
+        counts = np.bincount(tokens, minlength=self.vocab_size).astype(np.float64)
+        counts[0] = 0.0
+        prior = (counts + 0.5) / (max(float(counts.sum()), 1.0) + 0.5 * self.vocab_size)
+        self.b_out_ = np.log(np.clip(prior, 1e-7, 1.0)).astype(np.float32)
+        self.b_out_[0] = -10.0
 
     def fit_stream(
         self,
@@ -1455,12 +1646,7 @@ class LearnableStateSpacePolicy:
         """Train across a raw token stream (and optional aligned chunk stream) via VRAM-resident BPTT."""
         arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
         if self.E_ is None:
-            self.init_params(init_embeddings=init_embeddings)
-            cnts = np.bincount(arr, minlength=self.vocab_size).astype(np.float64)
-            cnts[0] = 0.0
-            p_u = (cnts + 0.5) / (max(float(cnts.sum()), 1.0) + 0.5 * self.vocab_size)
-            self.b_out_ = np.log(np.clip(p_u, 1e-7, 1.0)).astype(np.float32)
-            self.b_out_[0] = -10.0
+            self._init_stream_params(arr, init_embeddings)
         return self.ingest_chunk(
             arr, chunk_ids=chunk_ids, epochs=epochs, log_every=log_every, total_steps_hint=total_steps_hint,
         )
@@ -1493,6 +1679,9 @@ class LearnableStateSpacePolicy:
             )
             state = state + memory
         flat_state = state.reshape(bt, h)
+        if self.ffn_dim:
+            ffn_input = flat_state
+            flat_state, ffn_cache = self._ffn_forward(ffn_input)
         logits = flat_state @ self.W_out_ + self.b_out_
         logits[:, 0] = -1e4
         shifted = logits - logits.max(axis=1, keepdims=True)
@@ -1514,6 +1703,8 @@ class LearnableStateSpacePolicy:
         interval_state.reshape(bt, h)[first:first + len(values)] = interval_origin
 
         def backward(signal):
+            if self.ffn_dim:
+                signal = self._ffn_backward(ffn_input, signal.reshape(bt, h), ffn_cache)[0].reshape(T, B, h)
             layer2 = self._cpu_gru_layer_bwd(s1, signal, self.W_x2_, self.U_s2_, self.b_s2_, cache2)
             carried = signal + layer2[0]
             layer1 = self._cpu_gru_layer_bwd(x, carried, self.W_x_, self.U_s_, self.b_s_, cache1)
@@ -1784,6 +1975,8 @@ class LearnableStateSpacePolicy:
 
         # Layer 1 in-place step (always 100% unconstrained for fluent syntax!)
         xg1 = x @ self.W_x_ + self.b_x_
+        if self.top_down_rank and st.s2 is not None:
+            xg1 += (st.s2 @ self.W_top_down_in_) @ self.W_top_down_out_
         sg1 = st.s @ self.U_s_ + self.b_s_
         z1 = _sigmoid(xg1[:h] + sg1[:h])
         r1 = _sigmoid(xg1[h : 2 * h] + sg1[h : 2 * h])
@@ -1924,7 +2117,7 @@ class LearnableStateSpacePolicy:
                 r_mix = (np.float32(1.0) - wb) * r_cur + wb * r_anc
                 r_use = (r_mix / np.sqrt(np.mean(r_mix * r_mix, axis=-1, keepdims=True) + 1.0)).ravel()
             out = (out + r_use @ self.W_fw_out_).astype(np.float32, copy=False)
-        return out
+        return self._ffn_forward(out)[0] if self.ffn_dim else out
 
     def predict_symbol_map(
         self,

@@ -86,7 +86,10 @@ def main():
     parser.add_argument("--corpus", type=Path, default=ROOT.parent / "data/wiki_zhihu/corpus.txt")
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--output", type=Path, default=OUT)
-    parser.add_argument("--resume-summary", type=Path, help="Load the last SSM snapshot from an earlier run")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume-summary", type=Path, help="Load the last SSM snapshot from an earlier run")
+    source.add_argument("--initial-model", type=Path, help="Load a standalone 64M SSM with the same symbol bundle")
+    source.add_argument("--replay-summary", type=Path, help="Start at corpus offset zero from a finished 256M run")
     parser.add_argument("--extend-m", type=int, default=SLAB * SLABS // 1_000_000)
     parser.add_argument("--eval-every-m", type=int, default=SLAB // 1_000_000)
     parser.add_argument("--dev-offsets", nargs="+", type=int, default=DEV_OFFSETS)
@@ -112,9 +115,32 @@ def main():
         raise ValueError("Expected a fitted 64M V=4096 bundle")
     start_offset = START
     resume_model = None
-    if args.resume_summary is not None:
+    replay_coverage = None
+    if args.replay_summary is not None:
+        prior = json.loads(args.replay_summary.read_text(encoding="utf-8"))
+        prior_cfg, record = prior["config"], prior["checkpoints"][-1]
+        replay_coverage = prior_cfg["base_coverage"] + record["added"]
+        if replay_coverage != 256_000_000 or extension != replay_coverage or record["added"] != prior_cfg["extension"]:
+            raise ValueError("Replay requires the final 256M snapshot and exactly one full corpus pass")
+        if Path(prior_cfg["checkpoint"]).resolve() != args.checkpoint.resolve():
+            raise ValueError("Replay snapshot was trained with a different symbol bundle")
+        resume_model = args.replay_summary.parent / "ssm_covered_256m.pkl.gz"
+        with gzip.open(resume_model, "rb") as stream:
+            model = pickle.load(stream)
+        previous_positions = prior_cfg["base_bptt_positions"] + record["train"]["added_bptt_positions"]
+        if not model._fitted or model.total_tokens_trained != previous_positions or model.ffn_dim != prior_cfg.get("ffn_dim", 0):
+            raise ValueError("Replay snapshot and summary disagree on architecture or training progress")
+        start_offset = 0
+    elif args.initial_model is not None:
+        with gzip.open(args.initial_model, "rb") as stream:
+            model = pickle.load(stream)
+        positions = ((START // model.batch_streams - 1) // model.bptt_len) * model.batch_streams * model.bptt_len
+        if not model._fitted or model.vocab_size != len(bundle.vocab) or model.total_tokens_trained != positions:
+            raise ValueError("Initial model must be a fitted single-pass 64M checkpoint with this vocabulary")
+    elif args.resume_summary is not None:
         prior = json.loads(args.resume_summary.read_text(encoding="utf-8"))
         prior_cfg = prior["config"]
+        replay_coverage = prior_cfg.get("replay_source_coverage")
         record = prior["checkpoints"][-1]
         start_offset = prior_cfg["base_coverage"] + record["added"]
         if not record["added"] or start_offset % SLAB:
@@ -128,8 +154,12 @@ def main():
         actual = (model.vocab_size, model.chunk_vocab_size, model.hidden_dim, model.num_layers, model.fw_heads)
         if not model._fitted or actual != expected:
             raise ValueError("Resume snapshot does not match the original model architecture")
+        if prior_cfg.get("ffn_dim", 0) != model.ffn_dim:
+            raise ValueError("Resume snapshot and summary disagree on the residual feedforward width")
         if model.total_tokens_trained != prior_cfg["base_bptt_positions"] + record["train"]["added_bptt_positions"]:
             raise ValueError("Resume snapshot and summary have different training progress")
+        if replay_coverage is not None and start_offset + extension > replay_coverage:
+            parser.error("The resumed replay must end within its original corpus coverage")
     if min(args.dev_offsets) < start_offset + extension or max(args.dev_offsets) + DEV_BLOCKS * BLOCK > 260_000_000:
         parser.error("Development windows must be after training and below the reserved @260M slice")
     if model.chunk_vocab_size != cm.n_multi_chunks + 1 or model.W_future_ is not None:
@@ -152,10 +182,13 @@ def main():
     cfg = {
         "checkpoint": str(args.checkpoint), "vocab": model.vocab_size, "chunk_vocab": model.chunk_vocab_size,
         "hidden_dim": model.hidden_dim, "layers": model.num_layers, "fw_heads": model.fw_heads,
+        "ffn_dim": model.ffn_dim, "initial_model": str(args.initial_model) if args.initial_model else None,
         "base_coverage": start_offset, "base_bptt_positions": original_positions, "slab": SLAB,
         "batch_streams": b, "bptt": t, "global_steps": total_steps, "peak_lr": args.peak_lr,
         "floor_lr": args.floor_lr, "dev_offsets": args.dev_offsets,
         "resume_model": str(resume_model) if resume_model else None, "adam_reset_at_start": True,
+        "resume_summary": str(args.resume_summary) if args.resume_summary else None,
+        "replay_source_coverage": replay_coverage,
         "extension": extension, "eval_every": eval_every,
         "wide_sgemm": args.wide_sgemm,
     }
@@ -188,6 +221,7 @@ def main():
     phase_start = perf_counter()
     try:
         with args.corpus.open(encoding="utf-8", errors="replace") as stream:
+            text = ""
             for _ in range(start_offset // SLAB):
                 text = stream.read(SLAB)
                 if len(text) != SLAB:

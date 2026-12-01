@@ -388,6 +388,96 @@ class ContextualIntegratorTests(unittest.TestCase):
         finally:
             gpu.close_gpu()
 
+    def test_residual_swiglu_matches_reference_gradients(self):
+        rng = np.random.default_rng(31)
+        settings = dict(vocab_size=45, embed_dim=16, hidden_dim=32, num_layers=2,
+                        fw_dim=16, chunk_vocab_size=6)
+        baseline = LearnableStateSpacePolicy(**settings, use_gpu=False)
+        cpu = LearnableStateSpacePolicy(**settings, ffn_dim=19, use_gpu=False)
+        gpu = LearnableStateSpacePolicy(**settings, ffn_dim=19, use_gpu=True)
+        for model in (baseline, cpu, gpu):
+            model.init_params()
+        probe = rng.normal(0, 0.5, (5, cpu.hidden_dim)).astype(np.float32)
+        np.testing.assert_array_equal(cpu._ffn_forward(probe)[0], probe)
+        for name in baseline._param_names:
+            np.testing.assert_array_equal(getattr(baseline, f"{name}_"), getattr(cpu, f"{name}_"))
+        cpu.W_ffn_out_[:] = gpu.W_ffn_out_[:] = rng.normal(0, 0.1, cpu.W_ffn_out_.shape)
+        for token in (1, 2, 3, 4):
+            old = baseline.observe(token, chunk_id=45)
+            state = cpu.observe(token, chunk_id=45)
+            expected, _ = cpu._ffn_forward(baseline._effective_readout_vec(old, self_mode=False))
+            np.testing.assert_allclose(cpu._effective_readout_vec(state, self_mode=False), expected, atol=1e-7)
+
+        steps, streams = 9, 8
+        if not gpu._ensure_gpu_trainer(streams, steps):
+            self.skipTest("No OpenCL GPU available on this host")
+        try:
+            tokens = rng.integers(0, cpu.vocab_size, size=(steps, streams), dtype=np.int32)
+            targets = rng.integers(0, cpu.vocab_size, size=tokens.shape, dtype=np.int32)
+            chunks = rng.integers(0, cpu.chunk_vocab_size, size=tokens.shape, dtype=np.int32)
+            gpu_loss = gpu._gpu_bptt_step(tokens, targets, chk_in=chunks, reset_hidden=True, read_loss=True)
+            cpu_loss, *_ = cpu._cpu_bptt_step(tokens, targets, chk_in=chunks)
+            self.assertAlmostEqual(cpu_loss, gpu_loss, places=5)
+            for name in ("W_ffn_in", "W_ffn_out", "W_out", "W_x", "W_x2", "W_fw_out"):
+                moment = cpu._adam_m[name]
+                self.assertGreater(float(np.linalg.norm(moment)), 0.0)
+                actual = gpu._gpu.read_buffer(gpu._gpu_bufs[f"g_{name}"], np.empty_like(moment))
+                np.testing.assert_allclose(actual, 10 * moment, atol=2e-6, rtol=2e-3)
+        finally:
+            gpu.close_gpu()
+
+    def test_top_down_feedback_matches_live_state_and_gpu_bptt(self):
+        rng = np.random.default_rng(17)
+        steps, streams = 9, 8
+        config = dict(vocab_size=64, embed_dim=16, hidden_dim=32, num_layers=2,
+                      top_down_rank=7, fw_dim=16, fw_heads=4, fw_slow_heads=2,
+                      chunk_vocab_size=5)
+        cpu = LearnableStateSpacePolicy(**config, use_gpu=False)
+        gpu = LearnableStateSpacePolicy(**config, use_gpu=True)
+        cpu.init_params()
+        gpu.init_params()
+        # With both factors active, a stale upper state changes the lower trajectory.
+        feedback = rng.normal(0, 0.09, cpu.W_top_down_out_.shape)
+        cpu.W_top_down_out_[:] = gpu.W_top_down_out_[:] = feedback
+        incoming = rng.integers(1, 64, size=(2, steps, streams), dtype=np.int32)
+        labels = rng.integers(1, 64, size=incoming.shape, dtype=np.int32)
+        chunks = rng.integers(0, 5, size=incoming.shape, dtype=np.int32)
+        x = cpu.E_[incoming[0]] + cpu.E_chunk_[chunks[0]]
+        zero = np.zeros((streams, cpu.hidden_dim), dtype=np.float32)
+        s1_seq, s2_seq, _, _ = cpu._cpu_coupled_fwd(x, zero, zero)
+        for t, (symbol, chunk) in enumerate(zip(incoming[0, :, 0], chunks[0, :, 0])):
+            chunk_id = cpu.vocab_size + int(chunk) - 1 if chunk else 0
+            fork = cpu.fork_step(cpu.state, int(symbol), chunk_id=chunk_id)
+            live = cpu.observe(int(symbol), chunk_id=chunk_id)
+            np.testing.assert_array_equal(fork.s, live.s)
+            np.testing.assert_array_equal(fork.s2, live.s2)
+            np.testing.assert_allclose(live.s, s1_seq[t, 0], atol=1e-6)
+            np.testing.assert_allclose(live.s2, s2_seq[t, 0], atol=1e-6)
+
+        if not gpu._ensure_gpu_trainer(streams, steps):
+            self.skipTest("No OpenCL GPU available on this host")
+        try:
+            s1 = s2 = memory = None
+            for step, (tokens, targets, chunk_ids) in enumerate(zip(incoming, labels, chunks)):
+                cpu_loss, s1, s2, _, memory = cpu._cpu_bptt_step(
+                    tokens, targets, s_init=s1, s2_init=s2, M_init=memory, chk_in=chunk_ids,
+                )
+                gpu_loss = gpu._gpu_bptt_step(
+                    tokens, targets, chk_in=chunk_ids, reset_hidden=(step == 0), read_loss=True,
+                )
+                self.assertAlmostEqual(cpu_loss, gpu_loss, places=5)
+                for name, expected in (("s_cur", s1), ("s2_cur", s2), ("M_cur", memory)):
+                    actual = gpu._gpu.read_buffer(gpu._gpu_bufs[name], np.empty_like(expected))
+                    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-3)
+                if step == 0:
+                    for name in ("W_top_down_in", "W_top_down_out", "W_x2", "U_s"):
+                        moment = cpu._adam_m[name]
+                        self.assertGreater(float(np.linalg.norm(moment)), 0.0)
+                        grad = gpu._gpu.read_buffer(gpu._gpu_bufs[f"g_{name}"], np.empty_like(moment))
+                        np.testing.assert_allclose(grad, 10 * moment, atol=2e-6, rtol=2e-3)
+        finally:
+            gpu.close_gpu()
+
     def test_fast_weight_gpu_cpu_parity_and_oneshot_associative_recall(self):
         rng = np.random.RandomState(29)
         V, D, H, B, T = 40, 16, 32, 16, 10

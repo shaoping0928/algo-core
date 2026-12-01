@@ -1,7 +1,7 @@
-"""S1 Reinforcement Experiment: From-scratch comparison of multi-head fast weights
-and extended BPTT horizon on [0, 16M) with identical V=4096 vocab & DualChunk.
+"""Compare fast-weight configurations from scratch with identical V=4096 vocab and DualChunk.
 
-Arms (all matched to 24,576 tokens/step, trained from fresh init on [0, 16M)):
+Arms match at 24,576 positions per step. Train on [0, 16M) by default or
+select [0, 64M) with --train-chars 64000000 and a separate --out-dir.
   - base_1x64_t96 : fw_heads=1, fw_dim=64,  fw_slow_heads=0, bptt_len=96,  batch_streams=256
   - s1_4x32_t192  : fw_heads=4, fw_dim=128, fw_slow_heads=2, bptt_len=192, batch_streams=128
   - s1_4x48_t192  : fw_heads=4, fw_dim=192, fw_slow_heads=2, bptt_len=192, batch_streams=128
@@ -55,6 +55,8 @@ ARMS = {
     "s1_4x32_t192": dict(fw_heads=4, fw_dim=128, fw_slow_heads=2, bptt_len=192, batch_streams=128),
     "s1_4x48_t96": dict(fw_heads=4, fw_dim=192, fw_slow_heads=2, bptt_len=96, batch_streams=256),
     "s1_4x48_t192": dict(fw_heads=4, fw_dim=192, fw_slow_heads=2, bptt_len=192, batch_streams=128),
+    "s1_4x48_t96_top_down": dict(fw_heads=4, fw_dim=192, fw_slow_heads=2, bptt_len=96, batch_streams=256, top_down_rank=32),
+    "base_1x64_t96_ffn1024": dict(fw_heads=1, fw_dim=64, fw_slow_heads=0, bptt_len=96, batch_streams=256, ffn_dim=1024),
 }
 
 
@@ -80,10 +82,16 @@ def encode_text(text: str, vocab: dict[str, int]) -> np.ndarray:
     return np.fromiter((vget(ch, 0) for ch in text), dtype=np.int32, count=len(text))
 
 
+def live_chunk_ids(aligned: np.ndarray, vocab_size: int) -> np.ndarray:
+    """Translate local embedding indices into unit IDs accepted by observe()."""
+    return np.where(aligned > 0, aligned + vocab_size - 1, 0)
+
+
 def evaluate_ssm_scopes(
     model: LearnableStateSpacePolicy,
     windows: list[tuple[int, np.ndarray, np.ndarray]],
     rare_tokens: set[int],
+    blocks: list | None = None,
 ) -> dict:
     total_n = 0
     total_nll = 0.0
@@ -96,38 +104,50 @@ def evaluate_ssm_scopes(
         "rare193_384": [0, 0.0, 0, 0],
     }
 
-    for _, toks, chks in windows:
+    for offset, toks, chks in windows:
         model.reset_state()
+        if chks is not None:
+            chks = live_chunk_ids(chks, model.vocab_size)
         last_seen: dict[int, int] = {}
         n = len(toks)
+        # Keep the recurrence sequential and score its readouts in small GEMMs.
+        readouts = np.empty((n - 1, model.hidden_dim), dtype=np.float32)
         for t in range(n - 1):
             tok = int(toks[t])
             chk = int(chks[t]) if chks is not None else 0
             st = model.observe(tok, chunk_id=chk, source="external")
+            readouts[t] = model._effective_readout_vec(st, self_mode=False)
+        scores = np.empty(n - 1, dtype=np.float64)
+        first = np.empty(n - 1, dtype=bool)
+        eight = np.empty(n - 1, dtype=bool)
+        for start in range(0, n - 1, 256):
+            stop = min(start + 256, n - 1)
+            targets = toks[start + 1:stop + 1]
+            logits = readouts[start:stop] @ model.W_out_ + model.b_out_
+            logits[:, 0] = -1e9
+            peaks = logits.max(axis=1, keepdims=True)
+            exps = np.exp(np.clip(logits - peaks, -30.0, 0.0))
+            probability = exps[np.arange(len(targets)), targets] / exps.sum(axis=1)
+            scores[start:stop] = -np.log(np.maximum(probability, 1e-12))
+            first[start:stop] = logits.argmax(axis=1) == targets
+            eight[start:stop] = np.any(np.argpartition(logits, -8, axis=1)[:, -8:] == targets[:, None], axis=1)
+        for t, tok in enumerate(toks[:-1]):
             tgt = int(toks[t + 1])
+            last_seen[int(tok)] = t
             if tgt <= 0 or tgt >= model.vocab_size:
-                last_seen[tok] = t
                 continue
-            vec = model._effective_readout_vec(st, self_mode=False)
-            logits = (vec @ model.W_out_ + model.b_out_).astype(np.float32)
-            logits[0] = -1e9
-            mx = float(np.max(logits))
-            exps = np.exp(np.clip(logits - mx, -30.0, 0.0))
-            denom = float(np.sum(exps))
-            prob = float(exps[tgt] / max(denom, 1e-12))
-            nll = -math.log(max(prob, 1e-12))
-            top8 = np.argpartition(logits, -8)[-8:]
-            t1 = int(int(np.argmax(logits)) == tgt)
-            t8 = int(tgt in top8)
+            nll, t1, t8 = float(scores[t]), int(first[t]), int(eight[t])
+            prev = last_seen.get(tgt)
+            gap = (t + 1) - prev if prev is not None else -1
+            if blocks is not None:
+                blocks.append((offset, t // 256, t, nll, gap, t8))
 
             total_n += 1
             total_nll += nll
             total_t1 += t1
             total_t8 += t8
 
-            prev = last_seen.get(tgt)
             if prev is not None:
-                gap = (t + 1) - prev
                 if 97 <= gap <= 192:
                     s = scopes["gap97_192"]
                     s[0] += 1; s[1] += nll; s[2] += t1; s[3] += t8
@@ -140,7 +160,6 @@ def evaluate_ssm_scopes(
                     if tgt in rare_tokens:
                         sr = scopes["rare193_384"]
                         sr[0] += 1; sr[1] += nll; sr[2] += t1; sr[3] += t8
-            last_seen[tok] = t
 
     out = {
         "all": {
@@ -167,6 +186,59 @@ def ngram_rep_rate(seq: list[int], n_g: int = 3) -> float:
         return 0.0
     grams = [tuple(seq[i : i + n_g]) for i in range(len(seq) - n_g + 1)]
     return 1.0 - (len(set(grams)) / float(max(len(grams), 1)))
+
+
+def compare_arms(out_dir: Path, baseline_name: str, candidate_name: str, report_name: str) -> None:
+    """Pair loss by position and resample 256-character blocks within each window."""
+    paths = [out_dir / f"{arm}_nll.npy" for arm in (baseline_name, candidate_name)]
+    if not all(path.exists() for path in paths):
+        return
+    baseline, candidate = (np.load(path) for path in paths)
+    if not np.array_equal(baseline[:, [0, 1, 2, 4]], candidate[:, [0, 1, 2, 4]]):
+        raise ValueError("Paired development positions differ between the two arms")
+    delta = candidate[:, 3] - baseline[:, 3]
+    delta_top8 = candidate[:, 5] - baseline[:, 5]
+    gap = baseline[:, 4]
+    rng = np.random.default_rng(42)
+    report = {}
+    for scope, selected in (("all", np.ones(len(gap), dtype=bool)),
+                            ("gap97_192", (97 <= gap) & (gap <= 192)),
+                            ("gap193_384", (193 <= gap) & (gap <= 384))):
+        sampled_sum = np.zeros(5000)
+        sampled_hits = np.zeros(5000)
+        sampled_n = np.zeros(5000)
+        windows = {}
+        for offset in np.unique(baseline[:, 0]):
+            within = baseline[:, 0] == offset
+            rows = within & selected
+            block = baseline[rows, 1].astype(int)
+            n_blocks = int(baseline[within, 1].max()) + 1
+            sums = np.bincount(block, weights=delta[rows], minlength=n_blocks)
+            hits = np.bincount(block, weights=delta_top8[rows], minlength=n_blocks)
+            counts = np.bincount(block, minlength=n_blocks)
+            draws = rng.integers(n_blocks, size=(len(sampled_sum), n_blocks))
+            sum_draws, n_draws = sums[draws].sum(1), counts[draws].sum(1)
+            hit_draws = hits[draws].sum(1)
+            sampled_sum += sum_draws
+            sampled_hits += hit_draws
+            sampled_n += n_draws
+            windows[str(int(offset))] = {
+                "delta_nll": float(delta[rows].mean()) if rows.any() else None,
+                "delta_top8": float(delta_top8[rows].mean()) if rows.any() else None,
+                "ci95": np.quantile(sum_draws[n_draws > 0] / n_draws[n_draws > 0], [0.025, 0.975]).tolist()
+                if np.any(n_draws) else None,
+            }
+        report[scope] = {
+            "n": int(selected.sum()),
+            "delta_nll": float(delta[selected].mean()) if selected.any() else None,
+            "ci95": np.quantile(sampled_sum[sampled_n > 0] / sampled_n[sampled_n > 0], [0.025, 0.975]).tolist()
+            if np.any(sampled_n) else None,
+            "delta_top8": float(delta_top8[selected].mean()) if selected.any() else None,
+            "top8_ci95": np.quantile(sampled_hits[sampled_n > 0] / sampled_n[sampled_n > 0], [0.025, 0.975]).tolist()
+            if np.any(sampled_n) else None,
+            "windows": windows,
+        }
+    (out_dir / report_name).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 def extract_episodic_prompts(text: str, n_prompts: int = 12) -> list[tuple[str, str]]:
@@ -199,13 +271,16 @@ def evaluate_ssm_rollouts(
     seeds: tuple[int, ...] = (101, 202),
     gen_len: int = 100,
     temp: float = 0.65,
+    outputs: list | None = None,
 ) -> dict:
     hits = 0
     total = 0
     rep_rates = []
+    symbols = {index: symbol for symbol, index in vocab.items()} if outputs is not None else {}
     for p_idx, (p_txt, target) in enumerate(prompts):
         p_toks = encode_text(p_txt, vocab)
-        p_chks = cm.match_stream_chunks(p_toks) if hasattr(cm, "match_stream_chunks") else None
+        p_chks = (live_chunk_ids(cm.match_stream_chunks(p_toks), model.vocab_size)
+                  if hasattr(cm, "match_stream_chunks") else None)
         for seed in seeds:
             rng = np.random.default_rng(seed + p_idx * 17)
             model.reset_state()
@@ -234,9 +309,15 @@ def evaluate_ssm_rollouts(
             rep_rates.append(ngram_rep_rate(gen, 3))
             # Check target match via token sequence
             tgt_toks = list(encode_text(target, vocab))
-            matched = any(gen[j : j + len(tgt_toks)] == tgt_toks for j in range(len(gen) - len(tgt_toks) + 1))
+            matched = bool(tgt_toks) and any(
+                gen[j : j + len(tgt_toks)] == tgt_toks for j in range(len(gen) - len(tgt_toks) + 1)
+            )
             hits += int(matched)
             total += 1
+            if outputs is not None:
+                outputs.append({"prompt": p_txt, "target": target, "seed": seed,
+                                "text": "".join(symbols.get(i, "�") for i in gen),
+                                "hit": matched, "repeat_3gram": rep_rates[-1]})
     return {
         "hits": hits,
         "total": total,
@@ -247,10 +328,20 @@ def evaluate_ssm_rollouts(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arms", nargs="+", default=list(ARMS.keys()))
+    default_arms = [name for name, cfg in ARMS.items() if "top_down_rank" not in cfg and "ffn_dim" not in cfg]
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=default_arms)
+    parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
+    parser.add_argument("--reuse", type=Path, help="Folder with existing arm checkpoints")
+    parser.add_argument("--custom-prompts", type=Path, help="Prior comparison JSON with examples[].prompt")
+    parser.add_argument("--require-gpu", action="store_true")
+    parser.add_argument("--train-chars", type=int, choices=(TRAIN_CHARS, 64_000_000), default=TRAIN_CHARS)
+    parser.add_argument("--wide-sgemm", action="store_true", help="Use the 64x64 OpenCL tile where supported")
     args = parser.parse_args()
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = args.out_dir.resolve()
+    if args.train_chars != TRAIN_CHARS and out_dir == OUT_DIR:
+        parser.error("64M experiments require a separate --out-dir")
+    out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
 
     print(f"Loading base vocab & HierarchicalChunkMemory from {BASE_BUNDLE} ...", flush=True)
@@ -264,13 +355,13 @@ def main():
     del bundle
     gc.collect()
 
-    spans = [(0, TRAIN_CHARS), (ROLLOUT_OFFSET, ROLLOUT_LEN)] + DEV_WINDOWS
+    spans = [(0, args.train_chars), (ROLLOUT_OFFSET, ROLLOUT_LEN)] + DEV_WINDOWS
     raw = read_corpus_slices(spans)
     train_toks = encode_text(raw[0], vocab)
     train_chks = cm.match_stream_chunks(train_toks)
     chunk_hit = float(np.mean(train_chks > 0)) * 100.0
 
-    # Rare tokens = bottom 50% by frequency in [0, 16M) among valid non-UNK tokens
+    # Rare tokens are the bottom half by training frequency among known tokens.
     counts = Counter(int(x) for x in train_toks if x > 0)
     sorted_toks = [tok for tok, _ in counts.most_common()]
     rare_tokens = set(sorted_toks[len(sorted_toks) // 2 :])
@@ -291,8 +382,12 @@ def main():
         flush=True,
     )
 
-    summary_path = OUT_DIR / "summary.json"
+    summary_path = out_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+    custom = []
+    if args.custom_prompts:
+        prior = json.loads(args.custom_prompts.read_text(encoding="utf-8"))
+        custom = [(example["prompt"], "") for example in prior["examples"]]
 
     for arm_name in args.arms:
         cfg = ARMS[arm_name]
@@ -305,6 +400,8 @@ def main():
             fw_dim=cfg["fw_dim"],
             fw_heads=cfg["fw_heads"],
             fw_slow_heads=cfg["fw_slow_heads"],
+            top_down_rank=cfg.get("top_down_rank", 0),
+            ffn_dim=cfg.get("ffn_dim", 0),
             chunk_vocab_size=c_vocab,
             bptt_len=cfg["bptt_len"],
             batch_streams=cfg["batch_streams"],
@@ -313,10 +410,31 @@ def main():
             use_gpu=True,
             seed=42,
         )
-        t_fit = time.perf_counter()
-        model.fit_stream(train_toks, chunk_ids=train_chks, epochs=1, log_every=50)
-        fit_sec = time.perf_counter() - t_fit
-        ktok_s = model.total_tokens_trained / max(fit_sec, 1e-6) / 1000.0
+        fit_sec = ktok_s = None
+        reusable = args.reuse / f"{arm_name}.pkl.gz" if args.reuse else None
+        if reusable and reusable.is_file():
+            with gzip.open(reusable, "rb") as f:
+                model = pickle.load(f)
+            tokens = cfg["bptt_len"] * cfg["batch_streams"]
+            expected = ((args.train_chars // cfg["batch_streams"] - 1) // cfg["bptt_len"]) * tokens
+            if model.total_tokens_trained != expected:
+                raise ValueError(f"{reusable} trained on a different number of positions")
+        else:
+            t_fit = time.perf_counter()
+            if args.require_gpu or args.wide_sgemm:
+                model._init_stream_params(train_toks)
+                if not model._ensure_gpu_trainer(model.batch_streams, model.bptt_len):
+                    raise RuntimeError("OpenCL training is required for this run")
+                if args.wide_sgemm and model._gpu._k_sgemm_wide is None:
+                    raise RuntimeError("OpenCL 64x64 SGEMM is unavailable")
+                model._gpu.wide_sgemm = args.wide_sgemm
+            log_every = 50 if args.train_chars == TRAIN_CHARS else 250
+            model.fit_stream(train_toks, chunk_ids=train_chks, epochs=1, log_every=log_every)
+            fit_sec = time.perf_counter() - t_fit
+            ktok_s = model.total_tokens_trained / max(fit_sec, 1e-6) / 1000.0
+            with gzip.open(out_dir / f"{arm_name}.pkl.gz", "wb", compresslevel=3) as f:
+                pickle.dump(model, f)
+            print(f"Trained {arm_name} in {fit_sec:.1f}s ({ktok_s:.1f} ktok/s)", flush=True)
         vram_mb = model.vram_allocated_mb
         model.close_gpu()
 
@@ -326,18 +444,25 @@ def main():
         sig = 1.0 / (1.0 + np.exp(-bq))
         lam_bias = (floor + span * sig[:, 0]).tolist()
 
-        print(f"Trained {arm_name} in {fit_sec:.1f}s ({ktok_s:.1f} ktok/s, VRAM={vram_mb} MB)", flush=True)
-        scopes = evaluate_ssm_scopes(model, dev_windows, rare_tokens)
-        rollouts = evaluate_ssm_rollouts(model, vocab, cm, prompts)
-
-        ckpt = OUT_DIR / f"{arm_name}.pkl.gz"
-        with gzip.open(ckpt, "wb", compresslevel=3) as f:
-            pickle.dump(model, f)
+        blocks, episodic, custom_outputs = [], [], []
+        scopes = evaluate_ssm_scopes(model, dev_windows, rare_tokens, blocks)
+        rollouts = evaluate_ssm_rollouts(model, vocab, cm, prompts, outputs=episodic)
+        if custom:
+            evaluate_ssm_rollouts(model, vocab, cm, custom, seeds=(101,), gen_len=80, outputs=custom_outputs)
+        np.save(out_dir / f"{arm_name}_nll.npy", np.asarray(blocks, dtype=np.float64))
+        (out_dir / f"{arm_name}_outputs.json").write_text(
+            json.dumps({"episodic": episodic, "custom": custom_outputs}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
         summary[arm_name] = {
             "config": cfg,
-            "train_sec": round(fit_sec, 2),
-            "ktok_s": round(ktok_s, 2),
+            "train_chars": args.train_chars,
+            "train_positions": model.total_tokens_trained,
+            "wide_sgemm": args.wide_sgemm if fit_sec is not None else None,
+            "train_sec": round(fit_sec, 2) if fit_sec is not None else None,
+            "ktok_s": round(ktok_s, 2) if ktok_s is not None else None,
+            "checkpoint": str(reusable) if reusable and reusable.is_file() else str(out_dir / f"{arm_name}.pkl.gz"),
             "vram_mb": vram_mb,
             "lam_bias": [round(x, 5) for x in lam_bias],
             "scopes": scopes,
@@ -351,6 +476,12 @@ def main():
             f"rollout_hits={rollouts['hits']}/{rollouts['total']} rep3={rollouts['mean_3gram_rep']*100:.2f}%",
             flush=True,
         )
+    if "s1_4x48_t96_top_down" in args.arms:
+        compare_arms(out_dir, "s1_4x48_t96", "s1_4x48_t96_top_down", "paired_top_down.json")
+    if "s1_4x48_t96" in args.arms or "base_1x64_t96" in args.arms:
+        compare_arms(out_dir, "base_1x64_t96", "s1_4x48_t96", "paired_multihead.json")
+    if "base_1x64_t96_ffn1024" in args.arms:
+        compare_arms(out_dir, "base_1x64_t96", "base_1x64_t96_ffn1024", "paired_ffn.json")
 
 
 if __name__ == "__main__":

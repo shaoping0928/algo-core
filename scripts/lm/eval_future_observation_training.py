@@ -89,6 +89,8 @@ def readout_states(model, blocks, aligned_chunks, *, history=None):
         fw, _, _ = model._cpu_fast_weight_fwd(c1[0], s1, model.W_k_, model.b_k_,
                                             model.W_qvg_, model.b_qvg_, model.W_fw_out_, fz)
         states += fw
+    if model.ffn_dim:
+        states = model._ffn_forward(states)[0]
     return states.transpose(1, 0, 2)
 
 
