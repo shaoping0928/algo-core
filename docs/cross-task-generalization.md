@@ -238,8 +238,13 @@ k-nearest neighbours.  Nothing in the module names a task or a geometry.
 Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left
 actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
-300/307/320 right actions and position ranges `-1.20..+0.50`.  A lag-2 screen
-is the next gate because the default control stack uses action delay.
+300/307/320 right actions and position ranges `-1.20..+0.50`.
+
+At lag 2 the swing still appears but the goal rate drops: seed 100 `1/5`,
+seed 101 `1/5`, seed 103 `0/5`, with 468/341/471 left and 308/392/318 right
+actions and ranges up to `+0.48`.  The 200-frame cap may truncate the delayed
+swing; a lag-2 `cap=400` screen and a six-seed lag-0 confirmation are the next
+gates.
 
 ## MountainCar verification plan
 
