@@ -156,6 +156,42 @@ gain, and a relaxed gate (`z=0`, `min_frames=200`, gain `0.005`) refits (7.6% /
 31.1%) without improving control (`58.6 -> 53.3`, `70.0 -> 70.8`).  Prediction
 gain is not control gain.
 
+### General learning: one stack, three modalities
+
+The same trainer, evaluator and planner, with no task branch in the learner,
+trained at increasing budgets on three structurally different adapters
+(`probes/cross_task_learning_curve.py`).  Three seeds, ten evaluation worlds,
+`epochs=5`, `max_nodes=5000`, `coverage=0.1`:
+
+| task | metric | random | 1500 | 5000 | 10000 | 20000 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CartPole | survival frames | 15.4 | 106.4 | 126.5 | 112.6 | - |
+| seq64 | matched tokens | 1.5 | 6.3 | 8.7 | - | 8.9 |
+| text | matched characters | 16.2 | 136.6 | 211.7 | - | 226.6 |
+
+Per-seed values:
+
+- CartPole: `85.7/81.6/151.9` at 1500, `93.5/123.0/162.9` at 5000,
+  `146.2/101.6/89.9` at 10000;
+- seq64: `7.7/5.2/6.0`, `8.9/8.1/9.0`, `10.0/7.5/9.1`;
+- text: `169.8/170.4/69.6`, `214.3/250.9/169.9`, `214.1/185.3/280.3`.
+
+Every task is far above its random baseline at the smallest budget.  The
+sequence and text tasks improve monotonically and then saturate; CartPole gains
+from 1500 to 5000 and is flat at 10000 within the seed spread (the three seeds
+move by tens of frames in opposite directions).  The decision mode is part of
+the task adapter: CartPole (two actions) uses the frame MPC search, while the
+64-way sequence and 256-way text use the chained beam, because an unpruned
+search over those action spaces is pathological at low budgets (a 200-step
+seq64 fit did not finish a single evaluation in minutes; the chained beam does
+it in seconds and reaches the documented level).
+
+This probe also exposed a real robustness bug: `_transition_table` sized its
+action counter from the actions observed so far, so a rare action first seen
+later raised `IndexError` (seq64 at 200 steps: action `63` against a `62`-wide
+counter).  The counter now grows to the observed maximum
+(`test_action_beyond_inferred_space_grows_the_counter`).
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
