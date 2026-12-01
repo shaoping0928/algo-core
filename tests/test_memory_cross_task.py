@@ -7,21 +7,22 @@ import numpy as np
 
 
 class DelayedCueMatchTests(unittest.TestCase):
-    def test_cue_is_visible_only_on_the_cue_frame(self):
+    def test_cue_is_hidden_during_the_delay_and_shown_at_result(self):
         from memory_env import DelayedCueMatchEnv
 
-        env = DelayedCueMatchEnv(seed=0, cues=4, delay=3, lag=0, cap=40)
+        env = DelayedCueMatchEnv(seed=0, cues=4, delay=3, lag=0, cap=60)
         cue = env.cue
         self.assertEqual(float(env.obs()[cue]), 1.0)
+        for _ in range(env.delay):
+            env.step(0)
+            self.assertTrue(np.all(env.obs()[:4] == 0.0))
+        # The next step is the response, then the result frame shows the cue.
         env.step(0)
-        # First hidden frame: all cue channels are zero.
-        self.assertTrue(np.all(env.obs()[:4] == 0.0))
+        self.assertAlmostEqual(float(env.obs()[8]), 4.0 / 5.0, places=5)
+        self.assertEqual(float(env.obs()[9]), 0.0)
         env.step(0)
-        env.step(0)
-        self.assertTrue(np.all(env.obs()[:4] == 0.0))
-        # One more frame is the response frame (phase delay + 1).
-        env.step(0)
-        self.assertEqual(float(env.obs()[4]), 1.0)
+        self.assertEqual(float(env.obs()[9]), 1.0)
+        self.assertEqual(float(env.obs()[cue]), 1.0)
 
     def test_correct_reproduction_increments_passed(self):
         from memory_env import DelayedCueMatchEnv
@@ -29,8 +30,8 @@ class DelayedCueMatchTests(unittest.TestCase):
         env = DelayedCueMatchEnv(seed=1, cues=4, delay=2, lag=0, cap=60)
         for _ in range(3):
             cue = env.cue
-            for frame in range(env.delay + 2):
-                action = cue if frame == env.delay + 1 else 0
+            for _frame in range(env.delay + 3):
+                action = cue if env.phase == env.delay + 1 else 0
                 env.step(action)
         self.assertEqual(env.passed, 3)
 
@@ -38,10 +39,10 @@ class DelayedCueMatchTests(unittest.TestCase):
         from memory_env import DelayedCueMatchEnv
 
         env = DelayedCueMatchEnv(
-            seed=2, cues=4, delay=3, lag=0, cap=40, visible=True,
+            seed=2, cues=4, delay=3, lag=0, cap=60, visible=True,
         )
         cue = env.cue
-        for _ in range(env.delay + 1):
+        for _ in range(env.delay + 2):
             env.step(0)
             self.assertEqual(float(env.obs()[cue]), 1.0)
 

@@ -252,6 +252,48 @@ action coefficient `0.06`, and the collapse disappears: seed 100 at
 and `201/149/168`.  The six-seed table above was measured before the fix and is
 being re-run; the pre-fix numbers are kept only to document the failure mode.
 
+### Memory: cue -> delay -> response
+
+The `memory` adapter tests the memory pillar directly.  A trial shows a cue for
+one frame, hides it for `delay=3` frames, asks the agent to reproduce it with
+the action, and then shows a result frame carrying the old cue and the issued
+action.  `memory_visible` keeps the cue on every frame as the no-memory
+control.  An episode is 120 frames (20 trials) and the score is the number of
+correct reproductions.
+
+Reference levels: a scripted oracle scores `20/20`, random actions `5.8/20`, and
+answering one fixed cue `5/20`.
+
+Same stack, 5000 steps, chained beam, three seeds and five worlds:
+
+| variant | passes | random |
+| --- | ---: | ---: |
+| `memory_visible` (control) | 4.93 | 5.8 |
+| `memory` (cue hidden) | 4.80 | 5.8 |
+
+Both variants sit at chance.  Replaying an episode shows the policy answers
+action `0` for every cue (one exception in twenty trials), so it never uses the
+visible cue.  Diagnostics at a response state:
+
+- the learned value readout does rank the correct action slightly higher
+  (`2.31` versus `2.08` dopamine), but the planner's first objective is the
+  learned risk (`pain 0.29` for action `0` versus `0.36` for the correct
+  action), so action `0` wins lexicographically;
+- setting `risk_weight=0` and using an exhaustive one-step search lifts the
+  control to `8.2/20`, still far from `20/20`; two-step search gives `5.7`;
+- disabling the value weight, curiosity and the action-edge term, or enabling
+  `action_edge_weight` up to `1.0`, does not change the result.
+
+The negative result isolates two missing pieces rather than a task bug (the
+oracle and random baselines behave correctly):
+
+1. **working memory** — during the delay every cue leaves the observation
+   identical, and the node state is a function of the current observation, so
+   the hidden variant cannot be solved by construction;
+2. **action-outcome readout** — the planner scores the *next state's* value,
+   but the answer's reward is in the transition, not in the next state's
+   return-to-go; with the visible cue the control still fails.
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
