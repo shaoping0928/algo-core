@@ -73,7 +73,7 @@ def _random_baseline(kind, cap, lag, worlds, seed=900):
     values = []
     for index in range(int(worlds)):
         env = factory(seed * 10000 + index)
-        actions = env.action_space
+        actions = tuple(getattr(env, "action_space", (0, 1)))
         while not env.dead and env.t < cap:
             env.step(int(actions[rng.randint(len(actions))]))
         values.append(
