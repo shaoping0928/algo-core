@@ -282,9 +282,18 @@ two stages are:
 2. **practise** `obs + action + next_obs` -> action-conditioned dynamics.
 
 The full demo pre-learns both; potential-only pre-learns stage 1 and acquires
-stage 2 by interaction.  The ablation (full 10/10 vs potential-only 9/10 on
-seeds 100/101) shows the demonstrator's controls are largely replaceable by
-practice; the valence is not.
+stage 2 by interaction.  The six-seed lag-0 ablation is:
+
+| condition | seed means | total |
+| --- | --- | ---: |
+| full demo | 5/5 on all six seeds | **30/30** |
+| potential-only | 5, 4, 5, 3, 3, 4 | **24/30** |
+
+All six potential-only seeds still reach the goal, with the same away/return
+pattern.  Watching the screen and score captures most of the behaviour; the
+demonstrator's controls add a modest margin, so the valence is the
+irreplaceable part.  The remaining generality gap is acquiring a
+valence-labelled trajectory without a scripted pump.
 
 Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left
