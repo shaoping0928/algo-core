@@ -43,6 +43,10 @@ TASKS = {
         env="text:results/text_smoke.txt", cap=400, lag=0,
         metric="passes", kind="text", decision="chained",
     ),
+    "pendulum": dict(
+        env="pendulum", cap=400, lag=1, metric="frames", kind="pendulum",
+        decision="search", horizon=8,
+    ),
 }
 
 CHAIN = dict(
@@ -58,6 +62,9 @@ def _factory(kind, cap, lag):
     if kind == "cartpole":
         from cartpole_env import make_cartpole_factory
         return make_cartpole_factory(lag=lag, cap=cap)
+    if kind == "pendulum":
+        from pendulum_env import make_pendulum_factory
+        return make_pendulum_factory(lag=lag, cap=cap)
     if kind == "seq":
         from symbolic_seq_env import make_symbolic_seq_factory
         return make_symbolic_seq_factory(vocab_size=64, lag=lag, cap=cap)
@@ -77,7 +84,8 @@ def _random_baseline(kind, cap, lag, worlds, seed=900):
         while not env.dead and env.t < cap:
             env.step(int(actions[rng.randint(len(actions))]))
         values.append(
-            int(getattr(env, "passed", 0)) if kind != "cartpole" else int(env.t)
+            int(getattr(env, "passed", 0))
+            if kind not in ("cartpole", "pendulum") else int(env.t)
         )
     return float(np.mean(values))
 
@@ -122,6 +130,7 @@ def main():
                     coverage=args.coverage,
                     cap=spec["cap"],
                     lag=spec["lag"],
+                    horizon=int(spec.get("horizon", 10)),
                     eval_seeds=eval_seeds,
                     eval_episodes=1,
                     decision=spec.get("decision", "search"),

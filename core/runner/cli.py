@@ -591,9 +591,9 @@ def main():
                              "1000 nodes, 400-frame evaluation")
     parser.add_argument("--env", default="flappy",
                         help="environment to run: 'flappy', 'cartpole', "
-                             "'mountaincar', 'seq[V]', 'text:<path>' (one "
-                             "character per frame), or 'gym:<env_id>' "
-                             "(default: flappy)")
+                             "'pendulum', 'mountaincar', 'seq[V]', "
+                             "'text:<path>' (one character per frame), or "
+                             "'gym:<env_id>' (default: flappy)")
     parser.add_argument("--mountaincar-progress", type=float, default=0.0,
                         help="diagnostic MountainCar task adapter: add a "
                              "dense valence bonus proportional to normalized "

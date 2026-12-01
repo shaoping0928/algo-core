@@ -25,6 +25,7 @@ import numpy as np
 TASK_METRICS = {
     "flappy": ("frames", "survival frames"),
     "cartpole": ("frames", "balance frames"),
+    "pendulum": ("frames", "upright frames"),
     "mountaincar": ("passes", "goal reaches"),
     "seq": ("passes", "matched tokens"),
     "text": ("passes", "matched characters"),
