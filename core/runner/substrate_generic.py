@@ -139,6 +139,13 @@ def collect(seed, steps=PRACTICE, coverage=0.0, lag=LAG, guide=None,
         env_actions = tuple(getattr(env, "action_space", (0, 1)))
         n_actions = len(env_actions)
         lp.hist = [0.0] * 8
+        # The world's action history must be the actions actually issued, for
+        # every action space.  ``lp.hist`` only exists for the 2-action
+        # behaviour heuristic (``lp.observe`` is gated on ``n_actions == 2``);
+        # using it here left the delayed action slots at zero for 3+-action
+        # environments, so the action-conditioned world could not see the
+        # acting action at ``lag >= 1``.
+        recent_actions = [0.0] * int(lag)
         while not env.dead and done < steps:
             obs = np.asarray(env.obs(), dtype=float)
             if n_actions == 2:
@@ -190,8 +197,11 @@ def collect(seed, steps=PRACTICE, coverage=0.0, lag=LAG, guide=None,
             key = tuple(np.round(obs, 1))
             action_counts.setdefault(key, [0] * n_actions)[action] += 1
             vy0 = getattr(env, "vy", float(obs[1]) if len(obs) > 1 else 0.0)
-            history = np.asarray([action] + lp.hist[:int(lag)], dtype=float)
+            history = np.asarray(
+                [action] + recent_actions[:int(lag)], dtype=float,
+            )
             env.step(action)
+            recent_actions = [float(action)] + recent_actions[:-1]
             next_obs = np.asarray(env.obs(), dtype=float)
             feedback = env.feedback()
             signals = np.asarray(

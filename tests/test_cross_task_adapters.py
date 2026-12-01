@@ -163,6 +163,35 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertEqual(plain.feedback()["dopamine"], 0.0)
 
 
+    def test_collect_keeps_the_acting_action_for_three_actions(self):
+        from pendulum_env import make_pendulum_factory
+        from substrate_generic import collect
+
+        factory = make_pendulum_factory(lag=1, cap=40)
+        rows, _counts = collect(
+            100, steps=300, coverage=0.1, lag=1, env_factory=factory,
+        )
+        history = np.asarray([row["history"] for row in rows], dtype=float)
+        self.assertEqual(history.shape[1], 2)
+        # The delayed slot must carry the previously issued action.  It was
+        # previously left at zero for every non-binary action space, which made
+        # the acting action invisible to the world model at lag >= 1.
+        self.assertGreater(len(np.unique(history[:, 1])), 1)
+        for previous, current in zip(rows, rows[1:]):
+            if previous["episode"] == current["episode"]:
+                self.assertEqual(
+                    float(current["history"][1]),
+                    float(previous["history"][0]),
+                )
+        # The acting action is history[lag]; it must move theta_dot.
+        observations = np.asarray([row["obs"] for row in rows], dtype=float)
+        next_observations = np.asarray(
+            [row["next_obs"] for row in rows], dtype=float,
+        )
+        delta = next_observations[:, 1] - observations[:, 1]
+        correlation = float(np.corrcoef(history[:, 1], delta)[0, 1])
+        self.assertGreater(correlation, 0.5)
+
     def test_run_seed_with_eval_physics(self):
         from evaluator import run_seed
 
