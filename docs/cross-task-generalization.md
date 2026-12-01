@@ -308,6 +308,23 @@ not as a live per-decision memory channel.  Making it a working memory means
 building it online per episode and feeding the attended parent summary (or its
 slots) into the frame-level decision.
 
+That online stage memory is now `core/memory/live_stage_memory.py`: it keeps an
+open stage (entry, running mean, length), closes it when the observation
+changes sharply relative to its long-run per-dimension scale, and appends the
+open entry plus the recent closed-node entries and means to the observation
+(`--live-memory-nodes`, `--live-memory-threshold`).  A replay of the memory
+task confirms the cue is now present in the observation during the hidden
+frames (the cue frame closes into a node and stays readable through the
+three-frame delay with two recent nodes).
+
+Even so, the score does not move: `memory_visible` `4.8/5.2/5.0` and `memory`
+`5.4/4.8/4.6` over seeds 100/101/103 (five worlds each), against random `5.8`
+and oracle `20`.  With the cue available in the state, the decision layer is
+the binding constraint: the planner's step score is risk-first and has no
+immediate-reward term, so it cannot convert a state feature into an action
+choice on a reward-only task.  The next change is an explicit action-outcome
+term in the plan score.
+
 ### MountainCar: `frames` rewards the wrong behaviour
 
 DelayedMountainCar, seed 100, 10 episodes, `cap=200`:
