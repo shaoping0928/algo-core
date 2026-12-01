@@ -33,6 +33,34 @@ class DemoPotentialTests(unittest.TestCase):
         penalties = potential.penalty(np.asarray([[1.0, 0.0, 0.0]]))
         self.assertLessEqual(float(penalties[0]), 0.0)
 
+    def test_actions_are_not_needed(self):
+        from demo_potential import DemoPotential
+
+        rows = []
+        for episode in range(3):
+            for step in range(5):
+                rows.append(dict(
+                    episode=episode,
+                    obs=np.asarray([float(step), float(step % 2)]),
+                    signals=np.asarray([1.0 if step == 4 else 0.0, 0.0]),
+                    history=np.asarray([float(step % 3)]),
+                    next_obs=np.asarray([float(step + 1), 0.0]),
+                    done=step == 4,
+                ))
+        full = DemoPotential.fit_rows(rows, gamma=0.9, k=3)
+        observation_only = DemoPotential.fit_rows(
+            [
+                {key: row[key] for key in ("episode", "obs", "signals")}
+                for row in rows
+            ],
+            gamma=0.9,
+            k=3,
+        )
+        states = np.asarray([row["obs"] for row in rows], dtype=float)
+        np.testing.assert_allclose(
+            full(states), observation_only(states), atol=0.0, rtol=0.0,
+        )
+
     def test_empty_demo_is_rejected(self):
         from demo_potential import DemoPotential
 
