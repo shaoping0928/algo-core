@@ -62,6 +62,28 @@ class TransitionTableAlignmentTest(unittest.TestCase):
         # history[lag] = 1 and 0 respectively.
         self.assertEqual(edge["actions"], {0: 1, 1: 1})
 
+    def test_action_beyond_inferred_space_grows_the_counter(self):
+        # The inferred action space can lag the stream: a rare action may first
+        # appear after `agent.action_space` was derived.  The table must grow
+        # its counter instead of indexing past the end.
+        agent = FakeAgent()
+        rows = [
+            dict(
+                obs=np.asarray([0.0]), next_obs=np.asarray([1.0]),
+                history=np.asarray([0.0, 3.0]),
+                signals=np.asarray([0.0, 0.0]), done=False, episode=5,
+            ),
+            dict(
+                obs=np.asarray([1.0]), next_obs=np.asarray([1.0]),
+                history=np.asarray([0.0, 0.0]),
+                signals=np.asarray([0.0, 0.0]), done=True, episode=5,
+            ),
+        ]
+        edges, _risk, _default = _transition_table(
+            rows, agent, min_support=1,
+        )
+        self.assertEqual(edges["s0"]["s1"]["actions"], {3: 1})
+
     def test_terminal_row_does_not_create_an_outgoing_graph_edge(self):
         agent = FakeAgent()
         rows = [

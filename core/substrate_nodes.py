@@ -209,6 +209,15 @@ def _transition_table(transitions, agent, min_support: int = 2):
             if history.size > int(agent.lag) else -1
             for history in histories
         ], dtype=int)
+        # ``agent.action_space`` is inferred from the actions seen so far, so a
+        # rare action can first appear after that inference.  Grow the counter
+        # instead of indexing past the end.
+        if actions.size:
+            width = int(actions.max()) + 1
+            if width > action_totals.size:
+                action_totals = np.pad(
+                    action_totals, (0, width - action_totals.size),
+                )
         nodes = []
         for state in encoded:
             node_id, _distance = agent._nearest(state)
