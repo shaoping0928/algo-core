@@ -259,6 +259,20 @@ not answer “what happens if I take action a”.  This separation matters for a
 later video/log adapter: the value side can watch, while the dynamics side
 gets actions from the agent's own interaction or an action-labeled stream.
 
+A compact analogy:
+
+| input channel | analogy | trains |
+| --- | --- | --- |
+| `obs` | screen | state representation, passive `P(s'\|s)` |
+| `obs + valence` | screen + score | potential (what is worth reaching) |
+| `obs + valence + action` | screen + score + demonstrator controls | potential + action-conditioned dynamics |
+| demo `obs + valence` + own `action` | watch, then practise with own controls | potential from the demo, dynamics from interaction |
+
+Potential-only is therefore “watch the screen and score, practise the controls
+yourself”; the full demo is “watch the screen, score and controls”.  A pure
+video without score has no return-to-go; a pure video without actions cannot
+teach counterfactual dynamics.
+
 Three-seed screen (seeds 100/101/103, five evaluation worlds each, lag 0,
 5k training): weight 0 gives `0/5` goals on every seed and 989-1000 left
 actions; weight 0.2 gives **15/15 goals**, with 201/227/289 left and
