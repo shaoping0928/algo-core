@@ -320,9 +320,10 @@ K 策略组合最小版（`--chain-portfolio`，池 stable 3/4、t1 4/6、t2 5/6
 
 下一验证方向：**MountainCar 的探索/覆盖**（已确认 goal 可达，训练流 0 个 goal transition）：
 
-1. **Stage 1（机制验证，受控输入）**：向训练流注入少量 goal-reaching transitions（演示，不进入 learner 规则），跑不变的全栈；检查 world/value 是否从少量正样本学到 goal 梯度、planner 在 `horizon 10/20/40` 下是否到达、`--portfolio-reward return` 是否选中 goal 臂而 `frames` 仍选超时臂。验收：seed 100 × 20 局至少 1 次 goal；`return` 选中臂的 goal rate 高于 `frames` 臂；Flappy/CartPole 不变。
-2. **Stage 2（去掉手工演示）**：用任务无关探索替换演示，重复 Stage 1。候选：基于观测桶的 count novelty + goal 方向内在奖励、world-model disagreement、reverse curriculum（从靠近 goal 的起点逐步回退，只用 `passed`/valence，不用 MountainCar 几何）、hindsight relabeling。手写“顺速度推”的策略不能进入最终机制，只能作为 Stage 1 的可达性对照。
-3. **Stage 3（确认）**：3-seed screen → 6-seed confirmation；MountainCar 单独报 goal rate/time-to-goal，不混入 `frames`；默认 Flappy 栈保持逐位不变。
+1. **Stage 1（机制验证，受控输入）首轮结果（2026-12-01）**：无 demo `0/20` goal；demo `1000` 步（`9` 个 goal transition）+ normal `5000` → `0/20`；demo `5000` 步（`41` 个 goal）+ normal `500` → `0/20`；demo `2000` + `feature_value_weight=0.5` + `value_trust_samples=20` → `0/20`。world 对 goal 邻域的预测很准（goal 步 `0.501` vs 实际 `0.504`），feature value 在 pre-goal 为 `8.06–8.30`、start 为 `7.14`，有梯度但不够深。**“少量 goal 数据”不是充分条件。**
+2. **Stage 1b（planner 深度）**：`--decision chained` 不读 `--horizon`，实际深度 = `chain_chunk_size × hops`，默认 `2×5=10` 帧；而能量泵轨迹需要 `~122` 帧。10 帧的 planner 无法为 100 帧后的 goal 选择第一步“向左”。下一步用 demo + 长链（`chunk_size=10, max_hops=15` → 150 帧）验证：若到达 goal，则**第一阻塞是 planner 深度**，探索/覆盖是独立的第二阶段问题。
+3. **Stage 2（去掉手工演示）**：用任务无关探索替换演示，重复 Stage 1。候选：基于观测桶的 count novelty + goal 方向内在奖励、world-model disagreement、reverse curriculum（从靠近 goal 的起点逐步回退，只用 `passed`/valence，不用 MountainCar 几何）、hindsight relabeling。手写“顺速度推”的策略不能进入最终机制，只能作为 Stage 1 的可达性对照。
+4. **Stage 3（确认）**：3-seed screen → 6-seed confirmation；MountainCar 单独报 goal rate/time-to-goal，不混入 `frames`；默认 Flappy 栈保持逐位不变。
 
 ##### 实验脉络与验收口径
 

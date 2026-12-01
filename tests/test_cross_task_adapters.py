@@ -126,6 +126,25 @@ class CrossTaskAdapterTests(unittest.TestCase):
         self.assertEqual(len(row["evals"]), 2)
         self.assertGreater(row["frames"], 0)
 
+    def test_trainer_appends_seed_transitions(self):
+        from mountaincar_env import make_mountaincar_factory
+        from substrate_generic import collect
+        from trainer import fit
+
+        factory = make_mountaincar_factory(lag=2, cap=20)
+        demo, _counts = collect(
+            100, steps=20, coverage=0.0, lag=2, env_factory=factory,
+        )
+        for transition in demo:
+            transition["episode"] = int(transition["episode"]) + 1000
+        _world, agent = fit(
+            100, steps=60, coverage=0.1, max_nodes=80, epochs=1, lag=2,
+            env_factory=factory, seed_transitions=demo,
+        )
+        self.assertGreaterEqual(
+            len(agent.milestone_training_rows), 60 + len(demo),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

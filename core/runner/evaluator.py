@@ -455,6 +455,7 @@ def run_seed(task):
     self_state = bool(task.get("self_state", False))
     steps = int(task.get("steps", 5000))
     coverage = float(task.get("coverage", 0.1))
+    seed_transitions = task.get("seed_transitions")
     cap = int(task.get("cap", 6000))
     max_nodes = int(task.get("max_nodes", 5000))
     birth_threshold = float(task.get("birth_threshold", 0.45))
@@ -702,6 +703,7 @@ def run_seed(task):
         online_feature_learning=online_feature_learning,
         online_feature_options=online_feature_options,
         env_factory=env_factory,
+        seed_transitions=seed_transitions,
     )
     explicit_eval = bool(eval_seeds)
     eval_world = world

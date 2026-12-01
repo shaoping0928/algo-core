@@ -114,8 +114,9 @@ separately:
 So the environment is solvable and lag-tolerant, but the behaviour stream never
 enters the goal region, so the world/value/planner never receives a positive
 goal label.  The `frames` selector then scores the timeout as the best outcome.
-MountainCar is an **exploration/coverage** problem first, and a utility problem
-second.
+MountainCar has three separate blockers: **coverage** (the stream never sees the
+goal), **utility** (`frames` rewards the timeout), and **planner depth** (the
+chained search sees at most 10 frames while the solution needs ~122).
 
 ## MountainCar verification plan
 
@@ -134,6 +135,33 @@ stack.  Questions:
 Acceptance for Stage 1: at least one goal in 20 evaluation episodes on seed
 100; the `return` selector's chosen arm has a higher goal rate than the
 `frames` arm; Flappy and CartPole results unchanged.
+
+#### Stage 1 result (2026-12-01): goal data alone is not enough
+
+| condition | demo goal transitions | eval goals |
+| --- | ---: | ---: |
+| no demo, `frames` | 0 | 0/20 |
+| demo 1000 + normal 5000 | 9 | 0/20 |
+| demo 5000 + normal 500 | 41 | 0/20 |
+| demo 2000, value weight 0.5, trust 20 | 17 | 0/20 |
+
+The world model is not the blocker: on goal-adjacent demo rows it predicts the
+next position to within `0.003` (`0.501` predicted vs `0.504` actual at the
+goal step).  The value readout does learn a small gradient (pre-goal feature
+value `8.06-8.30` vs start `7.14`), but it is too shallow to matter at the
+default plan depth.
+
+#### Planner depth: `--horizon` is not used by `--decision chained`
+
+The chained decision path calls `adaptive_chained_result` /
+`chained_shallow_result` with `chunk_size` and `hops`; it never reads
+`horizon`.  The default `chunk_size=2, hops=3, max_hops=5` therefore searches
+at most `10` frames.  The energy-pumping trajectory needs `~122` frames.  A
+10-frame planner cannot prefer the first left push that only pays off 100+
+frames later, no matter how good the value head is.  The next test is a
+long-chain planner (`chunk_size=10, max_hops=15` -> 150 frames) on the same
+seeded data; if that reaches the goal, the first blocker is planner depth, and
+exploration/coverage remains a separate Stage 2 problem.
 
 ### Stage 2: remove the demonstration
 

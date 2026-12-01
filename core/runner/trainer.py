@@ -833,7 +833,8 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         option_min_episodes=1,
         online_feature_learning=False,
         online_feature_options=None,
-        env_factory=None):
+        env_factory=None,
+        seed_transitions=None):
     """Collect transitions and train the node runtime on them.
 
     With `voi_fraction > 0` collection runs in two stages: the first stage
@@ -989,6 +990,14 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
             seed, steps, coverage=coverage, lag=lag,
             env_factory=env_factory,
         )
+    if seed_transitions:
+        # A task adapter may supply real transitions collected elsewhere (for
+        # example a demonstration stream).  They are training data only: no
+        # rule, reward term, or policy branch is derived from who produced
+        # them, so the learner stays task-agnostic.  Episode ids are expected
+        # to be offset by the caller when the ids must not merge with the
+        # behaviour stream.
+        transitions = list(transitions) + list(seed_transitions)
     if not transitions:
         raise ValueError("collection produced no transitions")
     rule_validation_x = None
