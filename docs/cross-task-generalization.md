@@ -1206,6 +1206,19 @@ to avoid the boundary.  The synthetic static scan (zero velocities, zero cart)
 has no cell support and returns the prior (hazard 0, valence ~0.70), so the
 readouts are keyed to the visited trajectory rather than to an absolute angle.
 
+**Prediction-time chain.**  Rolling the fitted world model from ``theta=0.02``
+with a fixed action tracks the real pole with RMSE 1e-4 to 2e-4 over nine to
+ten steps: both go 0.020 -> 0.190, then the real episode dies at 0.240.  On
+those *predicted* states the valence pain rises monotonically (0.870 -> 1.008),
+so the system does predict that the further it leans the more pain.  But the
+hazard readout stays 0.000 until the last predicted step and then jumps to
+1.000, and the value-cell support is 0 on **every predicted state**.  The
+failure is therefore neither the dynamics nor the graded valence: the planner's
+predicted states fall outside the value cells and the hazard is a step, so the
+approach to the boundary is not priced.  That is the concrete readout gap to
+close: give the predicted states support (or smooth the value/hazard over
+prototypes) and make the hazard graded in the distance to the boundary.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
