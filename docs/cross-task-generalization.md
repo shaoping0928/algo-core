@@ -349,8 +349,27 @@ with the existing k-nearest-neighbour soft weights instead of the single
 nearest prototype also fails (`3/4/8` on the visible control and `3/4/7` on the
 hidden variant, against `8/9/6` for the valence outcome): the neighbours mix
 different cues, so the averaged action values still do not separate the
-answers.  The default stack is unchanged: `--outcome-weight` and
-`--action-edge-weight` are both opt-in and zero.
+answers.
+
+The interaction experiment closes that line.  `pairwise_features` expands every
+observation with coordinate differences, so `cue_i - last_action_i = 0` marks a
+match, but the expansion is applied only in the value-cell readout
+(`node_readout`), not in the prototype space `_nearest` uses to key the Q table.
+Full 2x2 grid at 3000 steps, beam 8, three worlds:
+
+| variant | valence outcome | action-edge Q outcome |
+| --- | ---: | ---: |
+| visible, pairwise | 5/9/8 | 3/4/5 |
+| visible, no pairwise | 8/9/6 | 3/4/8 |
+| hidden, pairwise | 9/6/6 | 2/5/7 |
+| hidden, no pairwise | 9/6/6 | 3/5/7 |
+
+Pairwise features do not move the result (identical hidden numbers), and the Q
+outcome is consistently worse than the valence outcome.  The bottleneck is the
+state-action resolution itself: prototypes merge different cues, and the value
+cells have no support on the planner's predicted states.  The default stack is
+unchanged: `--outcome-weight`, `--action-edge-weight` and
+`--pairwise-features` are all opt-in and zero.
 
 ### MountainCar: `frames` rewards the wrong behaviour
 
