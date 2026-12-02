@@ -1006,6 +1006,85 @@ independent instance of the same finding as the memory task: the memory
 mechanism can put recent information into the state, but the current
 value/decision layer does not use it.
 
+### Why the stage memory does nothing on smooth control
+
+Two probes dissect the mechanism (`probes/live_memory_diagnosis.py` and
+`probes/live_memory_causal.py`).
+
+**The boundary detector never fires.**  A stage closes only when one coordinate
+moves ``threshold`` long-run standard deviations in a single frame
+(`live_stage_memory.py`).  On a stable 500-frame CartPole stream fed as
+``[x, theta, clock]`` there are two boundaries, both in the startup transient
+(steps 0-1, where the unit clock step meets a zero-variance reference), and the
+90th percentile surprise score is 0.12 against a threshold of 2.0.  The memory
+vector therefore degrades to ``[entry of the current stage, running mean, two
+start-up closed nodes, zero padding]``: the entry is frozen near frame 2 and the
+mean is a slow episode average.  There is no recent-frame component.  On the
+memory task the same detector fires about 92 times per episode because the cue
+is a one-hot flip, so it is an event detector, not a continuous-state memory.
+
+**The vector carries no velocity.**  A ridge readout from the observation to the
+hidden ``(x_dot, theta_dot)`` (nine episodes, fitted on two thirds and scored on
+the held-out third):
+
+| input | R^2 |
+| --- | ---: |
+| base ``[x, theta, clock]`` | -0.25 / -0.10 |
+| base + memory | -184 / -75 |
+| base + delta | 0.74 / 0.67 |
+| delta alone | 0.72 / 0.64 |
+
+The memory block adds no single-dimension correlation beyond the base (both peak
+at 0.666, the clock trend) and is collinear enough to destabilise the fit.
+
+**The decision layer ignores the block.**  The same trained model, scored with
+the memory block zeroed or overwritten with the true velocities (three seeds x
+ten worlds): live 11.3, zeroed 11.5, oracle-write 10.0 - no positive use.  On
+the memory task the same check gives live 5.07 and zeroed 6.13: removing the
+block is, if anything, better.
+
+**Appending the current velocity does work.**  Training with the true
+velocities appended to the partial observation reaches 100.2 frames (103.5 /
+129.2 / 68.0), against 11.3 for the stage memory and 15.4 for random.  So the
+learner can exploit an appended velocity coordinate; the stage memory simply
+never supplies one.
+
+**History-derived channels are one frame stale, and the learner cannot
+absorb that.**  Three seeds x ten worlds, 5000 steps, every adapter trained and
+scored on its own stream:
+
+| adapter | frames |
+| --- | ---: |
+| online stage memory | 11.3 |
+| raw difference | 14.9 |
+| scale-normalised difference | 13.6 |
+| linearly extrapolated difference | 15.3 |
+| aligned ``[obs_{t-1}, obs_t - obs_{t-1}]`` | 15.9 |
+| true velocity, one frame old | 20.2 |
+| true current velocity | **100.2** |
+
+The reason is visible directly: at 50 Hz the difference ``obs_t - obs_{t-1}`` is
+the velocity of frame ``t-1``.  Training on that one-frame-old velocity gives
+20.2 while training on the current velocity gives 100.2, and a model trained on
+the current velocity and evaluated with the lagged value still gives 86.5 - the
+lag is tolerable at execution but fatal during learning.  The learner is also
+extremely sensitive to *error* in the coordinate: adding Gaussian noise with
+the scale of a one-frame drift (sigma 0.2) to the true velocity drops the score
+to 19 (single seed, 500 steps), the same range as the stale signal.  A two-pass
+linear observer (fit a world model, then train on its one-step prediction of the
+temporal block) gives 16.4, and patching the collected rows with the smoothed
+look-ahead change gives 14-26 depending on how the terminal transition is
+handled.  Every causal estimate is one frame late, noisy, or both, and the
+decision layer rejects all of them.
+
+The practical requirement is therefore a *near-exact current-frame* state
+estimate, which an observation-history adapter cannot provide: it needs an
+explicit belief/state estimator (a forward model plus observation correction)
+and a decision layer that tolerates the residual error.  The terminal transition
+is a separate edge case - the change leaving the last state is unobservable, and
+including a one-frame-old value in the training target measurably corrupts the
+world model.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different

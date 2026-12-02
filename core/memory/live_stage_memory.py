@@ -51,6 +51,9 @@ class LiveStageMemory:
         self.ref_var = np.zeros(self.obs_dim, dtype=np.float64)
         self.seen = 0
         self.boundaries = 0
+        # Diagnostic: the score of the most recent frame.  It is written on
+        # every observation and read only by the probes, never by a decision.
+        self.last_score = 0.0
         if initial is not None:
             start = np.asarray(initial, dtype=np.float64).reshape(-1)
             self._start(start)
@@ -97,6 +100,7 @@ class LiveStageMemory:
         scale = np.maximum(np.sqrt(np.maximum(self.ref_var, 0.0)), 0.05) + self.eps
         surprise = delta / scale
         score = float(np.max(surprise)) if surprise.size else 0.0
+        self.last_score = score
         self.current_sum += current
         self.current_count += 1
         if score >= self.threshold and self.current_count >= self.min_dwell:
