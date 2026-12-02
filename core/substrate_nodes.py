@@ -1571,7 +1571,35 @@ def policy_result(env, world, agent, prefix, horizon, lag=LAG,
         result = _apply_margin_tiebreak(
             result, captured, previous_action, margin_eps
         )
-    return result
+    raw_value_evidence = _unweighted_value_evidence(
+        agent, result.final_state, result.actions, pending_prefix, lag=lag,
+    )
+    return replace(result, value_evidence=raw_value_evidence)
+
+
+def _unweighted_value_evidence(agent, final_state, actions, pending_prefix,
+                               *, lag: int = LAG) -> float:
+    """Compute unweighted endpoint value evidence (-trust * value) for one plan."""
+    obs_dim = int(agent.obs_dim)
+    scales = np.asarray(agent.scales, dtype=float)
+    seq = np.asarray(actions, dtype=float).reshape(1, -1)
+    state_arr = np.asarray(final_state, dtype=float).reshape(1, -1)
+    if state_arr.shape[1] < obs_dim or seq.shape[1] == 0:
+        return 0.0
+    history = history_features(
+        seq, seq.shape[1], pending_prefix, action_dim=int(lag) + 1,
+    )
+    pending = history[:, : int(lag)][:, ::-1]
+    encoded = np.concatenate([state_arr[:, :obs_dim], pending], axis=1) / scales
+    if not np.isfinite(encoded).all():
+        return 0.0
+    if getattr(agent, "value_readout", "cells") == "association":
+        value, support = association_value_batch(agent, encoded)
+    else:
+        value, support = agent.feature_value_batch(encoded, return_support=True)
+    trust = support / (support + getattr(agent, "value_trust_samples", 150.0))
+    raw_ev = float(-(trust[0] * value[0]))
+    return raw_ev if np.isfinite(raw_ev) else 0.0
 
 
 def stage_schedules(action_space, blocks: int, block_frames: int) -> np.ndarray:
@@ -1673,6 +1701,9 @@ def stage_result(env, world, agent, prefix, blocks=4, block_frames=4, lag=LAG,
         0.0,
         0.0,
     )
+    raw_ev = float(-(trust[index] * value[index]))
+    if not np.isfinite(raw_ev):
+        raw_ev = 0.0
     return SearchResult(
         actions=np.asarray(plans[index], dtype=float).copy(),
         score=score,
@@ -1681,6 +1712,7 @@ def stage_result(env, world, agent, prefix, blocks=4, block_frames=4, lag=LAG,
         candidate_count=count,
         first_state=np.asarray(states[index], dtype=float).copy(),
         final_state=np.asarray(states[index], dtype=float).copy(),
+        value_evidence=raw_ev,
     )
 
 
@@ -1835,7 +1867,8 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
         if ledger_out is not None:
             score = result.score
             ledger_out.append((
-                float(score[2]), float(score[3]),
+                float(score[2]),
+                float(getattr(result, "value_evidence", 0.0)),
             ))
         if plan_out is not None:
             # The search's own answer: the state it believes the chosen plan
@@ -1895,7 +1928,10 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
             )
         if ledger_out is not None:
             score = result.score
-            ledger_out.append((float(score[2]), float(score[3])))
+            ledger_out.append((
+                float(score[2]),
+                float(getattr(result, "value_evidence", 0.0)),
+            ))
         return int(result.actions[0])
     if decision == "stage":
         result = stage_result(
@@ -1905,7 +1941,10 @@ def decision_action(env, world, agent, prefix, horizon, lag=LAG,
         )
         if ledger_out is not None:
             score = result.score
-            ledger_out.append((float(score[2]), float(score[3])))
+            ledger_out.append((
+                float(score[2]),
+                float(getattr(result, "value_evidence", 0.0)),
+            ))
         return int(result.actions[0])
     if decision == "cellq":
         if ledger_out is not None:
@@ -2000,8 +2039,16 @@ def plan_score(initial_state, world, agent, prefix, plan, horizon, lag=LAG,
             float(pain[0]),
             float(agent.pain_signal_batch(encoded, mask_table)[0]),
         )
-    value = float(agent.feature_value_batch(encoded, mask_table)[0])
-    total += terminal - agent.feature_value_weight * value
+    if getattr(agent, "value_readout", "cells") == "association":
+        value, support = association_value_batch(agent, encoded)
+    else:
+        value, support = agent.feature_value_batch(
+            encoded, mask_table, return_support=True
+        )
+    trust = support[0] / (
+        support[0] + getattr(agent, "value_trust_samples", 150.0)
+    )
+    total += terminal - agent.feature_value_weight * trust * float(value[0])
     total += curiosity
     return (total, -float(dopamine[0]))
 

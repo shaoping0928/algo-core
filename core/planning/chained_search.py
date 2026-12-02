@@ -281,6 +281,9 @@ def chained_shallow_result(
         0.0,
         0.0,
     )
+    raw_ev = float(-(trust[best] * value[best]))
+    if not np.isfinite(raw_ev):
+        raw_ev = 0.0
     return SearchResult(
         actions=np.asarray(sequences[best], dtype=float).copy(),
         score=score,
@@ -289,6 +292,7 @@ def chained_shallow_result(
         candidate_count=int(candidate_count),
         first_state=np.asarray(first_states[best], dtype=float).copy(),
         final_state=np.asarray(states[best], dtype=float).copy(),
+        value_evidence=raw_ev,
     )
 
 

@@ -54,6 +54,10 @@ class SearchResult:
     # Cumulative search-order credit is diagnostic only; it is not part of
     # the objective score used to select the final retained plan.
     rank_priority: float = 0.0
+    # Unweighted value evidence (-trust * value) at the selected plan endpoint,
+    # kept separate from `score` so ledger-based weight learning never loses
+    # signal when `feature_value_weight == 0` and never alters score tie-breaks.
+    value_evidence: float = 0.0
 
 
 def _sequence_batches(

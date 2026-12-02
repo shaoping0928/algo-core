@@ -508,6 +508,9 @@ def run_seed(task):
     live_memory_nodes = int(task.get("live_memory_nodes", 0))
     live_memory_threshold = float(task.get("live_memory_threshold", 3.0))
     temporal_memory = bool(task.get("temporal_memory", False))
+    inline_node_transition = bool(task.get("inline_node_transition", False))
+    inline_pain_weight = float(task.get("inline_pain_weight", 0.0))
+    inline_value_weight = float(task.get("inline_value_weight", 0.5))
     outcome_weight = float(task.get("outcome_weight", 0.0))
     hazard_readout = str(task.get("hazard_readout", "calibrated"))
     value_readout = str(task.get("value_readout", "cells"))
@@ -582,6 +585,7 @@ def run_seed(task):
     rule_validation_seed = int(task.get("rule_validation_seed", 0))
     rule_validation_frames = int(task.get("rule_validation_frames", 600))
     pairwise_features = bool(task.get("pairwise_features", False))
+    transition_features = bool(task.get("transition_features", False))
     branch_transitions = bool(task.get("branch_transitions", False))
     feature_backfit = bool(task.get("feature_backfit", False))
     action_edge_weight = float(task.get("action_edge_weight", 0.0))
@@ -593,7 +597,7 @@ def run_seed(task):
     risk_decay = float(task.get("risk_decay", 1.0))
     risk_error_weight = bool(task.get("risk_error_weight", False))
     memory_feature_backfill = bool(
-        task.get("memory_feature_backfill", False)
+        task.get("memory_feature_backfill", True)
     )
     death_rule_compose = bool(task.get("death_rule_compose", False))
     death_rule_max_thresholds = int(
@@ -756,6 +760,7 @@ def run_seed(task):
         rule_validation_seed=rule_validation_seed,
         rule_validation_frames=rule_validation_frames,
         pairwise_features=pairwise_features,
+        transition_features=transition_features,
         branch_transitions=branch_transitions,
         feature_backfit=feature_backfit,
         risk_weight=risk_weight,
@@ -786,6 +791,7 @@ def run_seed(task):
             None if demo_potential_only else seed_transitions
         ),
         world_drop_terminal=temporal_memory,
+        inline_node_transition=inline_node_transition,
     )
     explicit_eval = bool(eval_seeds)
     eval_world = world
@@ -825,6 +831,14 @@ def run_seed(task):
     online_episode_id = 0
     tree_stage_value = None
     demo_stage_value = None
+    inline_stage_value = None
+    if inline_node_transition and getattr(agent, "inline_node_model", None) is not None:
+        from inline_node_transition import make_inline_node_stage_value
+        inline_stage_value = make_inline_node_stage_value(
+            agent.inline_node_model,
+            pain_weight=inline_pain_weight,
+            value_weight=inline_value_weight,
+        )
     if demo_potential_weight > 0.0:
         if not seed_transitions:
             raise ValueError(
@@ -1050,7 +1064,11 @@ def run_seed(task):
                         else (
                             tree_stage_value
                             if tree_stage_value is not None
-                            else regime_stage_value
+                            else (
+                                inline_stage_value
+                                if inline_stage_value is not None
+                                else regime_stage_value
+                            )
                         )
                     ),
                     stage_value_weight=(
@@ -1059,7 +1077,11 @@ def run_seed(task):
                         else (
                             stage_tree_value_weight
                             if tree_stage_value is not None
-                            else regime_value_weight
+                            else (
+                                1.0
+                                if inline_stage_value is not None
+                                else regime_value_weight
+                            )
                         )
                     ),
                     chain_chunk_size=chain_chunk_size,
@@ -1232,6 +1254,9 @@ def run_seed(task):
         frames=rows[0]["frames"],
         action_rate=rows[0]["action_rate"],
         readouts=dict(value=value_readout, hazard=hazard_readout),
+        transition_features=getattr(agent, "transition_feature_report", None),
+        feature_transition_backfill=getattr(agent, "feature_transition_backfill", 0),
+        memory_feature_backfill_count=getattr(agent, "memory_feature_backfill_count", 0),
         evals=rows,
         graph=agent.snapshot(),
         prediction=agent.prediction_summary(),
