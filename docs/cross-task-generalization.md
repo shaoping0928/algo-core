@@ -1159,6 +1159,26 @@ failure.  This is the clearest read of the numbers: the memory comparison is
 mostly measuring how long a bias keeps the pole up, and even the successful
 policy solves only half of the task.
 
+### Base CartPole without delay
+
+The same learner, full observation, three seeds x ten worlds, 5000 steps:
+
+| lag | frames | per seed |
+| --- | ---: | --- |
+| 0 | 56.1 | 110.3 / 26.5 / 31.4 |
+| 1 | 66.7 | 42.2 / 77.0 / 80.8 |
+| 2 | 126.5 | 93.5 / 123.0 / 162.9 |
+
+Replaying the lag-zero actions shows a bimodal outcome.  Seed 100 keeps the
+pole up for 111 frames and dies at the cart boundary (mean ``|x|`` 0.70, mean
+``|theta|`` 0.124); seed 101 drops the pole at 27 frames (mean ``|x|`` 0.05).
+Doubling the budget does not change the modes (10k steps: 107.7 / 30.7 / 24.3,
+mean 54.2).  The base learner therefore learns pole balancing only in some
+seeds, and even then never centres the cart.  The delay is not the primary
+limiter - the 126.5 at lag 2 is a favourable seed set, not an effect of the
+delay - and the partially observed task adds a second, independent limiter:
+with no delay at all it still only reaches 26.7.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
