@@ -1196,16 +1196,34 @@ def policy_result(env, world, agent, prefix, horizon, lag=LAG,
             zeros = np.zeros(len(states))
             outcome = zeros
             if float(outcome_weight) > 0.0:
-                # Immediate outcome: the learned valence of the state this step
-                # leads to.  The endpoint value cannot see a reward that is
-                # booked by the transition itself (a correct answer, a token
-                # match), so this term is what lets such tasks steer the plan.
-                _outcome_pain, outcome_dopamine = agent.valence_state_batch(
-                    encoded
+                use_q = (
+                    float(getattr(agent, "action_edge_weight", 0.0)) > 0.0
+                    and int(getattr(agent, "lag", 0)) == 0
                 )
-                outcome = -float(outcome_weight) * np.asarray(
-                    outcome_dopamine, dtype=float
-                )
+                if use_q:
+                    q_table = agent.action_edge_q_table()
+                    q_pain, q_count = agent.action_edge_q_states(
+                        agent_view(states) / agent.scales[:agent.obs_dim],
+                        sequences[:, step], q_table,
+                    )
+                    trust = q_count / (
+                        q_count + float(getattr(
+                            agent, "action_edge_trust_samples", 50.0,
+                        ))
+                    )
+                    outcome = float(outcome_weight) * (
+                        trust * np.asarray(q_pain, dtype=float)
+                    )
+                else:
+                    # Immediate outcome: the learned valence of the state this
+                    # step leads to.  The endpoint value cannot see a reward
+                    # booked by the transition itself.
+                    _outcome_pain, outcome_dopamine = agent.valence_state_batch(
+                        encoded
+                    )
+                    outcome = -float(outcome_weight) * np.asarray(
+                        outcome_dopamine, dtype=float
+                    )
             return (
                 np.column_stack([
                     risk + q_cost + outcome, zeros, risk, zeros, zeros, q_cost,

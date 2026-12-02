@@ -153,15 +153,36 @@ def chained_shallow_result(
                     agent.pain_signal_batch(encoded), dtype=float
                 ) * risk_weight
                 if outcome_weight > 0.0:
-                    # Immediate outcome of the transition this step takes: the
-                    # learned valence of the state it lands in.  Reward-only
-                    # tasks book their signal here, not in the endpoint value.
-                    _outcome_pain, outcome_dopamine = agent.valence_state_batch(
-                        encoded
+                    # Immediate outcome of the transition this step takes.
+                    # Prefer the action-edge Q table when the task explicitly
+                    # enables it and has no delay: it is built from realized
+                    # transitions, while the predicted state's valence often
+                    # has zero support off-distribution.
+                    use_q = (
+                        float(getattr(agent, "action_edge_weight", 0.0)) > 0.0
+                        and int(getattr(agent, "lag", 0)) == 0
                     )
-                    next_outcome = next_outcome - outcome_weight * np.asarray(
-                        outcome_dopamine, dtype=float
-                    )
+                    if use_q:
+                        q_table = agent.action_edge_q_table()
+                        q_pain, q_count = agent.action_edge_q_states(
+                            next_states[:, :obs_dim] / scales[:obs_dim],
+                            next_seqs[:, step], q_table,
+                        )
+                        trust = q_count / (
+                            q_count + float(getattr(
+                                agent, "action_edge_trust_samples", 50.0,
+                            ))
+                        )
+                        next_outcome = next_outcome + outcome_weight * (
+                            trust * np.asarray(q_pain, dtype=float)
+                        )
+                    else:
+                        _outcome_pain, outcome_dopamine = (
+                            agent.valence_state_batch(encoded)
+                        )
+                        next_outcome = next_outcome - outcome_weight * np.asarray(
+                            outcome_dopamine, dtype=float
+                        )
             states = next_states
             sequences = next_seqs
             cum_risk = next_risk

@@ -322,8 +322,30 @@ Even so, the score does not move: `memory_visible` `4.8/5.2/5.0` and `memory`
 and oracle `20`.  With the cue available in the state, the decision layer is
 the binding constraint: the planner's step score is risk-first and has no
 immediate-reward term, so it cannot convert a state feature into an action
-choice on a reward-only task.  The next change is an explicit action-outcome
-term in the plan score.
+choice on a reward-only task.
+
+The value-readout diagnosis (`probes/value_readout_diagnosis.py`) explains why
+adding that term is not enough:
+
+- on the memory task the value readout has **zero support** on the predicted
+  next states (`0/80` with the cells readout, `0/80` with association, and
+  `0/80` with and without the live memory channels), so `trust = 0` and the
+  value term is structurally inert;
+- CartPole has support (`12/38` nonzero, mean `44`) but its **one-step** value
+  spread is `0.0000`, because the planner there relies on the ten-step endpoint;
+- the action-edge Q table *does* have coverage (565 nodes x 4 actions,
+  `2029/2260` nonzero, `q_pain` in `0..2.59`), but its original read assumes a
+  pending action column and therefore returns zeros at `lag = 0`.  An explicit
+  action read (`action_edge_q_states`) was added and used as the outcome term,
+  and it makes the task *worse* (`6/4/7` versus `8/9/6`): at a cue-2 response
+  state the table's row is `[2.06, 1.68, 1.25, 0.76]`, so it favours action `3`
+  over the correct action `2`.  The `(node, action)` resolution is too coarse
+  for this task.
+
+So the current value evidence is either absent (predicted states, cells) or too
+coarse (action-edge Q), and the next step is a finer state-action outcome
+readout rather than more search tuning.  The default stack is unchanged:
+`--outcome-weight` and `--action-edge-weight` are both opt-in and zero.
 
 ### MountainCar: `frames` rewards the wrong behaviour
 

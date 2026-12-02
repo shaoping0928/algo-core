@@ -1159,6 +1159,41 @@ class NodeLearningMixin:
             counts[row] = q_counts[nearest[row], column]
         return result, counts
 
+    def action_edge_q_states(self, states, actions, table=None):
+        """Q read with an explicit acting action per row.
+
+        ``action_edge_q_batch`` reads the acting action from the pending column,
+        which only exists when ``lag >= 1``; at ``lag == 0`` that read returns
+        zeros.  This variant takes the action directly, so the same evidence is
+        available for undelayed tasks too.
+        """
+        states = np.asarray(states, dtype=float)
+        actions = np.asarray(actions, dtype=float).reshape(-1)
+        result = np.zeros(len(actions), dtype=float)
+        counts = np.zeros(len(actions), dtype=float)
+        if len(actions) == 0 or states.shape[0] != len(actions) or len(
+            self._prototype_ids
+        ) == 0:
+            return result, counts
+        if table is None:
+            table = self.action_edge_q_table()
+        q_table, q_counts = table
+        indices, _weights, _nearest = self._soft_weights_batch(states)
+        if indices is None:
+            return result, counts
+        nearest = indices[:, 0].astype(int)
+        columns = {
+            int(action): column
+            for column, action in enumerate(self.action_space)
+        }
+        for row, action in enumerate(actions):
+            column = columns.get(int(round(float(action))))
+            if column is None:
+                continue
+            result[row] = q_table[nearest[row], column]
+            counts[row] = q_counts[nearest[row], column]
+        return result, counts
+
     def action_edge_transition_table(self):
         """Exact (previous prototype, next prototype, action) Q table."""
         index = {
