@@ -1112,6 +1112,13 @@ rates land at 28.1 and 34.1.  The temporal block is a real gain over the stage
 memory (about three times), and the privileged current velocity is still worth
 another factor of two.
 
+Doubling the budget answers the "not enough adaptation time" hypothesis:
+at 10,000 steps the same seeds give no memory `13.1`, stage memory `10.8`,
+temporal `20.6`, teacher natural `91.2` and teacher causal `58.7` - flat or
+slightly lower than 5,000.  The 5,000-step budget was already past the
+adaptation point; the temporal variant's drop points to overfitting or
+instability, not under-training.
+
 The smoothed signal is real - with the terminal targets supplied from the
 simulator it reaches 91.7 - but the terminal transition is exactly the part the
 observation stream cannot label, and the remaining mismatch keeps the component
