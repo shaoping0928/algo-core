@@ -765,7 +765,8 @@ class NodeReadoutMixin:
                 self.valence_state_batch(states)[1], dtype=float,
             )
             if return_support:
-                return dopamine, np.ones(len(dopamine), dtype=float)
+                pseudo = float(getattr(self, "value_trust_samples", 150.0))
+                return dopamine, np.full(len(dopamine), pseudo, dtype=float)
             return dopamine
         baseline = float(self.value_baseline)
         result = np.full(len(states), baseline)

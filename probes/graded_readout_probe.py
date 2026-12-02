@@ -26,6 +26,9 @@ def main():
     parser.add_argument("--hazard-readout", default="calibrated")
     parser.add_argument("--precursor-labels", action="store_true")
     parser.add_argument("--pain-horizon", type=int, default=0)
+    parser.add_argument("--horizon", type=int, default=10)
+    parser.add_argument("--beam-width", type=int, default=0)
+    parser.add_argument("--feature-value-weight", type=float, default=0.02)
     args = parser.parse_args()
 
     seeds = [int(v) for v in args.seeds.split(",") if v.strip()]
@@ -36,11 +39,13 @@ def main():
         row = run_seed(dict(
             env=args.env, seed=seed, steps=args.steps, epochs=5,
             max_nodes=5000, coverage=0.1, cap=args.cap, lag=args.lag,
-            horizon=10, eval_seeds=eval_seeds, eval_episodes=1,
+            horizon=args.horizon, eval_seeds=eval_seeds, eval_episodes=1,
             value_readout=args.value_readout,
             hazard_readout=args.hazard_readout,
             precursor_labels=args.precursor_labels,
             pain_horizon=args.pain_horizon,
+            feature_value_weight=args.feature_value_weight,
+            beam_width=args.beam_width,
         ))
         frames = [float(item["frames"]) for item in row["evals"]]
         means.append(float(np.mean(frames)))

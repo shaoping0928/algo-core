@@ -1240,6 +1240,18 @@ signal (the valence is high across the whole trajectory) and precursor labels
 do not help.  The seed-100 policy is already balanced by the step hazard; the
 unpriced cart drift is a separate term, outside the ten-step horizon.
 
+**Horizon and beam.**  The exhaustive search is exponential in the horizon:
+20 steps needs a ``2^19 x 892`` matrix at one decision and dies with an
+allocation error.  A 12-step exhaustive plan scores 109.2 (base 110.3); the
+beam variant at 40 steps and width 8 collapses to 14.0 (80 steps, width 4:
+13.5), because intermediate beam pruning discards the balancing plans.
+Opening the value term (soft dopamine, support 150, weight 0.5) gives 105.4.
+None of the local readout or horizon changes lifts the cart-drift ceiling: the
+base policy already balances the pole, and a centering signal has to come from
+a return value at predicted states (soft-kNN over the return cells, or
+Dyna-style labels on the world model's rollouts), not from the immediate
+valence.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
