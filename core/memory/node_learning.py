@@ -1178,10 +1178,9 @@ class NodeLearningMixin:
         if table is None:
             table = self.action_edge_q_table()
         q_table, q_counts = table
-        indices, _weights, _nearest = self._soft_weights_batch(states)
+        indices, weights, _nearest = self._soft_weights_batch(states)
         if indices is None:
             return result, counts
-        nearest = indices[:, 0].astype(int)
         columns = {
             int(action): column
             for column, action in enumerate(self.action_space)
@@ -1190,8 +1189,19 @@ class NodeLearningMixin:
             column = columns.get(int(round(float(action))))
             if column is None:
                 continue
-            result[row] = q_table[nearest[row], column]
-            counts[row] = q_counts[nearest[row], column]
+            neighbours = indices[row]
+            neighbour_weights = np.asarray(weights[row], dtype=float)
+            values = q_table[neighbours, column]
+            counts_row = q_counts[neighbours, column]
+            supported = counts_row > 0.0
+            if not supported.any():
+                continue
+            take = neighbour_weights * supported
+            total = float(take.sum())
+            if total <= 0.0:
+                continue
+            result[row] = float((take * values).sum() / total)
+            counts[row] = float((take * counts_row).sum() / total)
         return result, counts
 
     def action_edge_transition_table(self):

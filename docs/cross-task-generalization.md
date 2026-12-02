@@ -344,8 +344,13 @@ adding that term is not enough:
 
 So the current value evidence is either absent (predicted states, cells) or too
 coarse (action-edge Q), and the next step is a finer state-action outcome
-readout rather than more search tuning.  The default stack is unchanged:
-`--outcome-weight` and `--action-edge-weight` are both opt-in and zero.
+readout rather than more search tuning.  A first attempt at reading the Q table
+with the existing k-nearest-neighbour soft weights instead of the single
+nearest prototype also fails (`3/4/8` on the visible control and `3/4/7` on the
+hidden variant, against `8/9/6` for the valence outcome): the neighbours mix
+different cues, so the averaged action values still do not separate the
+answers.  The default stack is unchanged: `--outcome-weight` and
+`--action-edge-weight` are both opt-in and zero.
 
 ### MountainCar: `frames` rewards the wrong behaviour
 
