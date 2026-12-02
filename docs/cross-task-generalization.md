@@ -1118,6 +1118,19 @@ observation stream cannot label, and the remaining mismatch keeps the component
 at 28-34 frames, well below the privileged teacher.  The remaining gap is
 therefore a labelling/state-estimation problem, not a search problem.
 
+**Observation delay is worse than action delay.**  A one-frame action delay on
+the current state keeps `86.5` frames (single seed, 500 steps), while the
+aligned one-frame-old observation representation - which is what consuming the
+look-ahead change at decision time would require - stays at `15.9` (three
+seeds, full budget).  The learner can absorb a late action; it cannot absorb a
+late observation.  The look-ahead value therefore cannot be obtained by waiting
+one frame: the memory has to *predict* the current latent state from causal
+inputs.  The valid terminal comparison points the same way: with the rows
+smoothed and the terminal targets taken from the same stream (coverage 0), the
+causal score is `38.9`, essentially the privileged teacher's `40.1` there; the
+earlier terminal-oracle numbers at coverage 0.1 were invalid because the two
+collection streams diverge.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different

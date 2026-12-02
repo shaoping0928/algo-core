@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--mode", default="lookahead",
                         choices=("lookahead", "causal"))
     parser.add_argument("--eval-mode", default="causal",
-                        choices=("causal", "oracle"))
+                        choices=("causal", "oracle", "aligned_delayed"))
     args = parser.parse_args()
 
     low, high = args.eval_seeds.split("-") if "-" in args.eval_seeds else (
@@ -137,7 +137,7 @@ def main():
         world, agent = trainer.fit(
             args.seed, steps=args.steps, coverage=args.coverage, max_nodes=5000,
             epochs=5, lag=args.lag, env_factory=delta,
-            world_drop_terminal=True,
+            world_drop_terminal=not args.terminal_oracle,
         )
     finally:
         trainer.collect = original
@@ -146,6 +146,14 @@ def main():
     if args.eval_mode == "oracle":
         from live_memory_causal import OracleConstAppend
         eval_factory = _wrap(base, OracleConstAppend)
+    elif args.eval_mode == "aligned_delayed":
+        from live_memory_causal import AlignedDeltaView, DelayedAction
+
+        def aligned_delayed(seed, spacing=None, gravity=None, flap=None,
+                            speed=None):
+            return DelayedAction(AlignedDeltaView(base(seed)))
+
+        eval_factory = aligned_delayed
     values = []
     for eval_seed in eval_seeds:
         value = evaluate(
