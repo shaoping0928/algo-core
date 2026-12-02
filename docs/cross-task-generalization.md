@@ -1179,6 +1179,33 @@ limiter - the 126.5 at lag 2 is a favourable seed set, not an effect of the
 delay - and the partially observed task adds a second, independent limiter:
 with no delay at all it still only reaches 26.7.
 
+### What the model knows about the pole
+
+`probes/cartpole_dynamics_probe.py` reads the fitted world model and the
+hazard/valence readouts without changing them (full observation, lag 0).
+
+The one-step angular acceleration has a theta slope of **+0.297 per rad**:
+all 16 scan points move in the gravity direction and the correlation between
+``theta`` and ``dtheta_dot`` is 1.000.  The per-action offset (about +-0.29) is
+the action torque, so the model has learned both the passive one-way fall and
+the action effect.  A rollout from ``theta=+0.05`` crosses the 0.209 threshold
+at step 8, i.e. the predicted pole falls in the right direction.
+
+The learned signals differ in shape:
+
+| readout | near vertical | at the edge | shape |
+| --- | ---: | ---: | --- |
+| hazard (`pain_signal_batch`) | 0.000 | 1.000 at ``|theta|`` 0.15-0.19 | step |
+| valence pain | ~0.90 | ~0.99 | graded, uncalibrated |
+
+So the system does predict the pole's direction and does fire pain before the
+0.209 boundary, but the *hazard* is a step rather than a gradient: the planner
+gets a near-binary danger signal only close to the edge, and "the further it
+leans the worse" exists only in the valence readout, not in the hazard it uses
+to avoid the boundary.  The synthetic static scan (zero velocities, zero cart)
+has no cell support and returns the prior (hazard 0, valence ~0.70), so the
+readouts are keyed to the visited trajectory rather than to an absolute angle.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
