@@ -757,6 +757,16 @@ class NodeReadoutMixin:
         a flat prior exactly where nothing was learned.
         """
         states = np.asarray(states, dtype=float)
+        if getattr(self, "value_readout", "cells") == "valence":
+            # Opt-in: the soft-neighbour dopamine readout.  It interpolates
+            # over prototypes, so predicted states between cells still get a
+            # graded value instead of the flat baseline.
+            dopamine = np.asarray(
+                self.valence_state_batch(states)[1], dtype=float,
+            )
+            if return_support:
+                return dopamine, np.ones(len(dopamine), dtype=float)
+            return dopamine
         baseline = float(self.value_baseline)
         result = np.full(len(states), baseline)
         roots = self._all_value_roots()

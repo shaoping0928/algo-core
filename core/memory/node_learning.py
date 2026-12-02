@@ -810,6 +810,12 @@ class NodeLearningMixin:
         states = np.asarray(states, dtype=float)
         if len(states) == 0:
             return np.zeros(0)
+        if getattr(self, "hazard_readout", "calibrated") == "valence":
+            # Opt-in: use the soft-neighbour valence pain instead of the cell
+            # hazard.  The valence readout interpolates over prototypes, so a
+            # predicted state that falls between cells still gets a graded
+            # risk instead of the calibrated step.
+            return np.asarray(self.valence_state_batch(states)[0], dtype=float)
         composition = self.hazard_composition
         if composition:
             # Only the channels with positive learned weight are read; a

@@ -1219,6 +1219,27 @@ approach to the boundary is not priced.  That is the concrete readout gap to
 close: give the predicted states support (or smooth the value/hazard over
 prototypes) and make the hazard graded in the distance to the boundary.
 
+**Readout-shape experiments (negative).**  Full observation, lag 0, seed 100,
+ten worlds:
+
+| readout | frames |
+| --- | ---: |
+| cells + calibrated (base) | 110.3 |
+| value = soft-neighbour dopamine | 110.3 |
+| hazard = valence pain | 59.6 |
+| hazard = raw composition | 113.7 |
+| precursor labels, pain horizon 5 | 48.7 |
+| precursor labels, pain horizon 10 | 110.3 |
+
+The graded readout is real but it does not move the search.  The value
+replacement is inert because the search trusts a value by
+``support / (support + 150)`` and weights it ``0.02``: the cells have zero
+support on predicted states, and the soft replacement reports support 1, so
+its trust is 0.007.  Replacing the hazard with the valence loses the edge
+signal (the valence is high across the whole trajectory) and precursor labels
+do not help.  The seed-100 policy is already balanced by the step hazard; the
+unpriced cart drift is a separate term, outside the ten-step horizon.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
