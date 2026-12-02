@@ -1131,6 +1131,27 @@ causal score is `38.9`, essentially the privileged teacher's `40.1` there; the
 earlier terminal-oracle numbers at coverage 0.1 were invalid because the two
 collection streams diverge.
 
+**What the learned decision looks like.**  Replaying the executed actions on
+the raw adapter (seed 100, five worlds) shows a qualitative split:
+
+| config | frames | left push | mean run | P(push right \| pole right) | dies at |
+| --- | ---: | ---: | ---: | ---: | --- |
+| no memory | 12.6 | 0.73 | 2.1 | 0.25 | pole |
+| stage memory | 10.2 | 0.88 | 3.6 | 0.13 | pole |
+| temporal | 41.0 | 0.28 | 2.7 | n/a | pole |
+| teacher (current) | 104.2 | 0.42 | 1.4 | 0.59 | cart |
+
+Without a current velocity the policy is a near-constant push: the action has
+little relation to the pole angle and the episode ends when the pole falls.
+The stage-memory block makes the bias stronger, not the control better.  The
+temporal block flips the bias and lengthens the episode without turning it into
+a feedback law.  The current-velocity teacher switches almost every frame and
+balances the pole, but it never centres the cart: its 104 frames end at the
+cart boundary, so the score is a cart-drift limit rather than a balancing
+failure.  This is the clearest read of the numbers: the memory comparison is
+mostly measuring how long a bias keeps the pole up, and even the successful
+policy solves only half of the task.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
