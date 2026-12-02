@@ -157,14 +157,22 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
         readout_propagation_steps: int = 1,
         readout_propagation_edges: str = "transition",
         online_feature_learning: bool = False,
-        online_feature_options=None):
+        online_feature_options=None,
+        world_drop_terminal: bool = False):
     """Fit the world model and the node runtime on a transition stream."""
     obs_dim = len(transitions[0]["obs"])
     action_dim = lag + 1
+    world_rows = transitions
+    if world_drop_terminal:
+        # A terminal transition has no successor: its next observation is an
+        # absorbing state, so a temporal feature of that state is not a target
+        # the one-step model can learn.  The runtime still trains on every row.
+        kept = [row for row in transitions if not bool(row.get("done", False))]
+        world_rows = kept or transitions
     world = LinearObservationModel(obs_dim, action_dim).fit(
-        [row["obs"] for row in transitions],
-        [row["history"] for row in transitions],
-        [row["next_obs"] for row in transitions],
+        [row["obs"] for row in world_rows],
+        [row["history"] for row in world_rows],
+        [row["next_obs"] for row in world_rows],
     )
     observations = np.asarray(
         [row["obs"] for row in transitions], dtype=float
@@ -834,7 +842,8 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         online_feature_learning=False,
         online_feature_options=None,
         env_factory=None,
-        seed_transitions=None):
+        seed_transitions=None,
+        world_drop_terminal=False):
     """Collect transitions and train the node runtime on them.
 
     With `voi_fraction > 0` collection runs in two stages: the first stage
@@ -1073,6 +1082,7 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         readout_propagation_edges=readout_propagation_edges,
         online_feature_learning=online_feature_learning,
         online_feature_options=online_feature_options,
+        world_drop_terminal=world_drop_terminal,
     )
     world, agent = _train(transitions, **train_kwargs)
     dagger_log = []

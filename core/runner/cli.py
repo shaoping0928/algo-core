@@ -619,6 +619,11 @@ def main():
     parser.add_argument("--live-memory-threshold", type=float, default=3.0,
                         help="surprise threshold (in units of the running "
                              "per-dimension delta scale) that closes a stage")
+    parser.add_argument("--temporal-memory", action="store_true",
+                        help="append the frame-to-frame change to the "
+                             "observation and fit the world model on the "
+                             "look-ahead (smoothed) change; deployment stays "
+                             "causal")
     parser.add_argument("--outcome-weight", type=float, default=0.0,
                         help="weight on the learned valence of the state each "
                              "plan step lands in (immediate-outcome term; "
@@ -849,6 +854,7 @@ def main():
             mountaincar_progress=args.mountaincar_progress,
             live_memory_nodes=args.live_memory_nodes,
             live_memory_threshold=args.live_memory_threshold,
+            temporal_memory=args.temporal_memory,
             outcome_weight=args.outcome_weight,
             physics=_cartpole_physics(
                 args.cartpole_gravity, args.cartpole_masspole,

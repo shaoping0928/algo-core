@@ -228,6 +228,11 @@ def collect(seed, steps=PRACTICE, coverage=0.0, lag=LAG, guide=None,
             ))
             done += 1
         episode += 1
+    smoother = getattr(env, "smooth_observations", None)
+    if smoother is not None:
+        # The temporal memory rewrites the collected rows to the change that
+        # leaves each frame; the deployed policy still runs causally.
+        smoother(transitions)
     return transitions, action_counts
 
 

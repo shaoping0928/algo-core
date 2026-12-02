@@ -67,10 +67,10 @@ def patch_lookahead(rows, base_dim, gain=1.0):
                 )
                 nxt[base_dim + 2] = gain
             else:
-                # No following frame exists, so the terminal state's change is
-                # unobservable; mask the motion coordinates instead of feeding
-                # the one-frame-old value to the transition model.
-                nxt[base_dim:base_dim + 2] = 0.0
+                # No following frame exists, so the smoothed target is not
+                # observable; keep the causal value and let the world-model
+                # fit skip terminal rows (world_drop_terminal).
+                nxt[base_dim + 2] = gain
             # The last row keeps its causal block, which equals the smoothed
             # one there (there is no following frame to change into).
             out.append(dict(row, obs=obs, next_obs=nxt))
@@ -88,6 +88,9 @@ def main():
     parser.add_argument("--base-dim", type=int, default=3)
     parser.add_argument("--gain", type=float, default=50.0)
     parser.add_argument("--coverage", type=float, default=0.1)
+    parser.add_argument("--terminal-oracle", action="store_true",
+                        help="diagnostic: take terminal targets from the "
+                             "true-velocity stream")
     parser.add_argument("--mode", default="lookahead",
                         choices=("lookahead", "causal"))
     parser.add_argument("--eval-mode", default="causal",
@@ -103,12 +106,29 @@ def main():
 
     original = trainer.collect
     dropped = [0]
+    oracle_rows = [None]
+
+    if args.terminal_oracle:
+        from live_memory_causal import OracleConstAppend
+        oracle_factory = _wrap(base, OracleConstAppend)
+        oracle_rows[0], _ = original(
+            args.seed, args.steps, coverage=args.coverage,
+            lag=args.lag, env_factory=oracle_factory,
+        )
 
     def patched(seed, steps, **kwargs):
         rows, counts = original(seed, steps, **kwargs)
         if args.mode == "causal":
             return rows, counts
         rows, count = patch_lookahead(rows, args.base_dim, args.gain)
+        if oracle_rows[0] is not None:
+            source = oracle_rows[0]
+            if len(source) == len(rows):
+                for index, row in enumerate(rows):
+                    if bool(row.get("done", False)):
+                        row["next_obs"] = np.asarray(
+                            source[index]["next_obs"], dtype=float,
+                        ).copy()
         dropped[0] += count
         return rows, counts
 
@@ -117,6 +137,7 @@ def main():
         world, agent = trainer.fit(
             args.seed, steps=args.steps, coverage=args.coverage, max_nodes=5000,
             epochs=5, lag=args.lag, env_factory=delta,
+            world_drop_terminal=True,
         )
     finally:
         trainer.collect = original

@@ -404,7 +404,8 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
                          mountaincar_progress: float = 0.0,
                          physics=None,
                          live_memory_nodes: int = 0,
-                         live_memory_threshold: float = 3.0):
+                         live_memory_threshold: float = 3.0,
+                         temporal_memory: bool = False):
     """Resolve a CLI ``--env`` name into an ``env_factory`` (or ``None`` for Flappy).
 
     ``physics`` is an optional adapter-level override of the task's physical
@@ -475,6 +476,9 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
             recent_nodes=int(live_memory_nodes),
             threshold=float(live_memory_threshold),
         )
+    if temporal_memory:
+        from temporal_memory import wrap_env_factory_with_temporal_memory
+        factory = wrap_env_factory_with_temporal_memory(factory)
     return factory
 
 
@@ -503,6 +507,7 @@ def run_seed(task):
     physics = task.get("physics") or None
     live_memory_nodes = int(task.get("live_memory_nodes", 0))
     live_memory_threshold = float(task.get("live_memory_threshold", 3.0))
+    temporal_memory = bool(task.get("temporal_memory", False))
     outcome_weight = float(task.get("outcome_weight", 0.0))
     hazard_readout = str(task.get("hazard_readout", "calibrated"))
     value_readout = str(task.get("value_readout", "cells"))
@@ -512,6 +517,7 @@ def run_seed(task):
         physics=physics,
         live_memory_nodes=live_memory_nodes,
         live_memory_threshold=live_memory_threshold,
+        temporal_memory=temporal_memory,
     )
     # The model is trained on the nominal adapter.  An optional separate eval
     # adapter scores the same model on a shifted world (variable-physics
@@ -525,6 +531,7 @@ def run_seed(task):
             physics=eval_physics,
             live_memory_nodes=live_memory_nodes,
             live_memory_threshold=live_memory_threshold,
+            temporal_memory=temporal_memory,
         )
     component_kinds = tuple(task.get("component_kinds", ()))
     component_min_count = int(task.get("component_min_count", 8))
@@ -778,6 +785,7 @@ def run_seed(task):
         seed_transitions=(
             None if demo_potential_only else seed_transitions
         ),
+        world_drop_terminal=temporal_memory,
     )
     explicit_eval = bool(eval_seeds)
     eval_world = world

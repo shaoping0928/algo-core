@@ -1085,6 +1085,33 @@ is a separate edge case - the change leaving the last state is unobservable, and
 including a one-frame-old value in the training target measurably corrupts the
 world model.
 
+### Temporal memory: causal deployment, smoothed training
+
+`core/memory/temporal_memory.py` (opt-in `--temporal-memory`) implements the
+first half of that idea.  It appends the frame difference to every observation;
+the deployed block is causal (`obs_t - obs_{t-1}`), while the *collected rows*
+are rewritten to the change leaving the frame (`obs_{t+1} - obs_t`), which the
+offline stream already holds.  The policy still runs causally; only the training
+data is smoothed.  The one-step world model additionally skips terminal rows
+(`world_drop_terminal`, opt-in), because the change leaving an absorbing state
+has no observable target.
+
+Single seed, 500 steps, ten evaluation worlds unless noted:
+
+| training signal | deployment | protocol | frames |
+| --- | --- | --- | ---: |
+| online stage memory | causal | 3 seeds, 5000 steps | 11.3 |
+| temporal memory, coverage 0.1 | causal | 1 seed, 500 steps | 17.6 |
+| temporal memory, coverage 0.0 | causal | 1 seed, 500 steps | 53.1 |
+| privileged current velocity | causal | 3 seeds, 5000 steps | 63.3 |
+| smoothed rows + true terminal targets (diagnostic) | causal | 1 seed, 500 steps | 91.7 |
+
+The smoothed signal is real - with the terminal targets supplied from the
+simulator it reaches 91.7 - but the terminal transition is exactly the part the
+observation stream cannot label, and at the standard coverage the mismatch
+leaves the component at the random level.  The remaining gap is therefore a
+labelling/state-estimation problem, not a search problem.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different
