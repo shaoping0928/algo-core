@@ -192,6 +192,26 @@ class CrossTaskAdapterTests(unittest.TestCase):
         correlation = float(np.corrcoef(history[:, 1], delta)[0, 1])
         self.assertGreater(correlation, 0.5)
 
+    def test_run_seed_forwards_the_readout_flags(self):
+        from evaluator import run_seed
+
+        row = run_seed(dict(
+            env="cartpole",
+            seed=100,
+            steps=200,
+            coverage=0.1,
+            cap=60,
+            max_nodes=200,
+            epochs=1,
+            lag=2,
+            value_readout="association",
+            hazard_readout="calibrated",
+            eval_seeds=[200],
+            eval_episodes=1,
+        ))
+        self.assertEqual(row["readouts"]["value"], "association")
+        self.assertEqual(row["readouts"]["hazard"], "calibrated")
+
     def test_run_seed_with_outcome_weight(self):
         from evaluator import run_seed
 

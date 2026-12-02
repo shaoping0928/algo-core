@@ -499,6 +499,8 @@ def run_seed(task):
     live_memory_nodes = int(task.get("live_memory_nodes", 0))
     live_memory_threshold = float(task.get("live_memory_threshold", 3.0))
     outcome_weight = float(task.get("outcome_weight", 0.0))
+    hazard_readout = str(task.get("hazard_readout", "calibrated"))
+    value_readout = str(task.get("value_readout", "cells"))
     env_factory = _resolve_env_factory(
         env_name, lag=lag, cap=cap, self_state=self_state,
         mountaincar_progress=mountaincar_progress,
@@ -765,6 +767,8 @@ def run_seed(task):
         stage_memory_feature_source=stage_memory_feature_source,
         online_feature_learning=online_feature_learning,
         online_feature_options=online_feature_options,
+        hazard_readout=hazard_readout,
+        value_readout=value_readout,
         env_factory=env_factory,
         seed_transitions=(
             None if demo_potential_only else seed_transitions
@@ -1214,6 +1218,7 @@ def run_seed(task):
         seed=seed,
         frames=rows[0]["frames"],
         action_rate=rows[0]["action_rate"],
+        readouts=dict(value=value_readout, hazard=hazard_readout),
         evals=rows,
         graph=agent.snapshot(),
         prediction=agent.prediction_summary(),
