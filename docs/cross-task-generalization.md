@@ -1096,21 +1096,27 @@ data is smoothed.  The one-step world model additionally skips terminal rows
 (`world_drop_terminal`, opt-in), because the change leaving an absorbing state
 has no observable target.
 
-Single seed, 500 steps, ten evaluation worlds unless noted:
+Ten evaluation worlds; the protocol is noted per row:
 
 | training signal | deployment | protocol | frames |
 | --- | --- | --- | ---: |
 | online stage memory | causal | 3 seeds, 5000 steps | 11.3 |
-| temporal memory, coverage 0.1 | causal | 1 seed, 500 steps | 17.6 |
-| temporal memory, coverage 0.0 | causal | 1 seed, 500 steps | 53.1 |
+| temporal memory, coverage 0.02 | causal | 3 seeds, 5000 steps | 28.1 |
+| temporal memory, coverage 0.1 | causal | 3 seeds, 5000 steps | 34.1 |
 | privileged current velocity | causal | 3 seeds, 5000 steps | 63.3 |
 | smoothed rows + true terminal targets (diagnostic) | causal | 1 seed, 500 steps | 91.7 |
 
+A 500-step sweep suggested a strong coverage interaction (83.7 at 0.02 vs
+17.6 at 0.1), but it does not survive the full budget: at 5000 steps the two
+rates land at 28.1 and 34.1.  The temporal block is a real gain over the stage
+memory (about three times), and the privileged current velocity is still worth
+another factor of two.
+
 The smoothed signal is real - with the terminal targets supplied from the
 simulator it reaches 91.7 - but the terminal transition is exactly the part the
-observation stream cannot label, and at the standard coverage the mismatch
-leaves the component at the random level.  The remaining gap is therefore a
-labelling/state-estimation problem, not a search problem.
+observation stream cannot label, and the remaining mismatch keeps the component
+at 28-34 frames, well below the privileged teacher.  The remaining gap is
+therefore a labelling/state-estimation problem, not a search problem.
 
 ## Open questions
 
