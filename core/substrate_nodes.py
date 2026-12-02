@@ -1201,10 +1201,10 @@ def policy_result(env, world, agent, prefix, horizon, lag=LAG,
                     and int(getattr(agent, "lag", 0)) == 0
                 )
                 if use_q:
-                    q_table = agent.action_edge_q_table()
+                    edge_table = agent.action_edge_q_table()
                     q_pain, q_count = agent.action_edge_q_states(
                         agent_view(states) / agent.scales[:agent.obs_dim],
-                        sequences[:, step], q_table,
+                        sequences[:, step], edge_table,
                     )
                     trust = q_count / (
                         q_count + float(getattr(
