@@ -29,6 +29,7 @@ class DelayedCartPole:
         dt: float = 0.02,
         x_threshold: float = 2.4,
         theta_threshold: float = 12.0 * 2.0 * math.pi / 360.0,
+        partial: bool = False,
         cap: int = 1200,
     ):
         self.seed = int(seed)
@@ -43,6 +44,7 @@ class DelayedCartPole:
         self.dt = float(dt)
         self.x_threshold = float(x_threshold)
         self.theta_threshold = float(theta_threshold)
+        self.partial = bool(partial)
         self.max_t = int(cap)
         self.reset()
 
@@ -67,6 +69,11 @@ class DelayedCartPole:
 
     def obs(self) -> np.ndarray:
         x, x_dot, theta, theta_dot = self.state
+        if self.partial:
+            # Hidden velocities: the current observation alone does not
+            # determine the next state, so a working memory must supply the
+            # recent trajectory.
+            return np.asarray([x, theta, self._alive], dtype=np.float32)
         return np.asarray(
             [x, x_dot, theta, theta_dot, self._alive], dtype=np.float32
         )

@@ -424,6 +424,11 @@ def _resolve_env_factory(env_name: str, lag: int, cap: int,
     elif low == "cartpole":
         from cartpole_env import make_cartpole_factory
         factory = make_cartpole_factory(lag=lag, cap=cap, **physics)
+    elif low == "cartpole_pomdp":
+        from cartpole_env import make_cartpole_factory
+        factory = make_cartpole_factory(
+            lag=lag, cap=cap, partial=True, **physics,
+        )
     elif low == "pendulum":
         from pendulum_env import make_pendulum_factory
         factory = make_pendulum_factory(lag=lag, cap=cap)

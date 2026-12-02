@@ -591,6 +591,7 @@ def main():
                              "1000 nodes, 400-frame evaluation")
     parser.add_argument("--env", default="flappy",
                         help="environment to run: 'flappy', 'cartpole', "
+                             "'cartpole_pomdp' (hidden velocities), "
                              "'pendulum', 'mountaincar', 'seq[V]', "
                              "'memory' / 'memory_visible', "
                              "'text:<path>' (one character per frame), or "
