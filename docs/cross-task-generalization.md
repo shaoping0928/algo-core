@@ -1252,6 +1252,21 @@ a return value at predicted states (soft-kNN over the return cells, or
 Dyna-style labels on the world model's rollouts), not from the immediate
 valence.
 
+**Soft-kNN value and the empty lag-zero readout.**  The feature-value cell is
+keyed by ``(feature, pending[0])``.  With ``lag=0`` there is no pending action,
+so the cells are empty everywhere - support 0 on 20/20 real rows and on all
+prototypes - and the value term is identically zero.  At ``lag=2`` the cells
+are populated (prototype support mean 3.3) and the channel is live.  Every
+value-readout experiment at lag 0 (valence, soft, weight) was therefore a
+no-op.  A soft-kNN interpolation of the return cells (``value_readout="soft"``)
+was implemented and tested at lag 2: 51.5 at seed 100 against 115.9 for the
+cells at the same weight, so averaging the neighbouring cells mixes
+incompatible neighbourhoods and hurts.  Raising ``feature_value_weight`` from
+0.02 to 0.5 gives 132.7 over three seeds (115.9 / 82.1 / 200.1) against 126.5
+(93.5 / 123.0 / 162.9): a small, mixed change, not a confirmed gain.  The
+useful find is structural: at lag 0 the value channel is empty, so the
+cart-centering question cannot be answered there.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different

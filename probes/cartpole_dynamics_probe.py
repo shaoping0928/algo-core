@@ -42,12 +42,13 @@ def main():
     parser.add_argument("--cap", type=int, default=500)
     parser.add_argument("--alive", type=float, default=50.0)
     parser.add_argument("--points", type=int, default=17)
+    parser.add_argument("--value-readout", default="cells")
     args = parser.parse_args()
 
     base = make_cartpole_factory(lag=args.lag, cap=args.cap)
     world, agent = fit(
         args.seed, steps=args.steps, coverage=0.1, max_nodes=5000, epochs=5,
-        lag=args.lag, env_factory=base,
+        lag=args.lag, env_factory=base, value_readout=args.value_readout,
     )
     threshold = float(base(0).theta_threshold)
     print("theta_threshold=%.4f lag=%d" % (threshold, args.lag))

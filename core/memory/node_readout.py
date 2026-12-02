@@ -739,6 +739,63 @@ class NodeReadoutMixin:
             / self._value_baseline_count
         )
 
+    def _soft_cell_value_batch(self, states: np.ndarray,
+                               return_support: bool = False):
+        """Soft-neighbour average of the feature-value cells.
+
+        A predicted state often falls between cells and gets zero support.
+        This read interpolates the *return* cells of the nearest prototypes,
+        so the planner sees a value and an evidence count instead of the flat
+        baseline.  The prototype cells are cached per acting action; the cache
+        assumes the value cells are frozen, which holds for search-time reads.
+        """
+        states = np.asarray(states, dtype=float)
+        indices, weights, _nearest = self._soft_weights_batch(states)
+        baseline = float(getattr(self, "value_baseline", 0.0))
+        if indices is None:
+            result = np.full(len(states), baseline)
+            if return_support:
+                return result, np.zeros(len(states), dtype=float)
+            return result
+        proto = np.asarray(self._prototype_matrix, dtype=float)
+        count = len(states)
+        values = np.full(count, baseline)
+        support = np.zeros(count, dtype=float)
+        if states.shape[1] > self.obs_dim:
+            acting = np.rint(states[:, self.obs_dim]).astype(int)
+        else:
+            acting = np.zeros(count, dtype=int)
+        cache = self.__dict__.setdefault("_soft_cell_cache", {})
+        for action in np.unique(acting):
+            rows = acting == int(action)
+            key = int(action)
+            entry = cache.get(key)
+            if entry is None:
+                proto_states = proto.copy()
+                if proto_states.shape[1] > self.obs_dim:
+                    proto_states[:, self.obs_dim] = float(action)
+                saved = getattr(self, "value_readout", "cells")
+                self.value_readout = "cells"
+                try:
+                    proto_values, proto_support = self.feature_value_batch(
+                        proto_states, return_support=True,
+                    )
+                finally:
+                    self.value_readout = saved
+                entry = (
+                    np.asarray(proto_values, dtype=float),
+                    np.asarray(proto_support, dtype=float),
+                )
+                cache[key] = entry
+            proto_values, proto_support = entry
+            idx = indices[rows]
+            w = weights[rows]
+            values[rows] = (w * proto_values[idx]).sum(axis=1)
+            support[rows] = (w * proto_support[idx]).sum(axis=1)
+        if return_support:
+            return values, support
+        return values
+
     def feature_value_batch(self, states: np.ndarray,
                             mask_table: Optional[List] = None,
                             return_support: bool = False):
@@ -757,6 +814,8 @@ class NodeReadoutMixin:
         a flat prior exactly where nothing was learned.
         """
         states = np.asarray(states, dtype=float)
+        if getattr(self, "value_readout", "cells") == "soft":
+            return self._soft_cell_value_batch(states, return_support)
         if getattr(self, "value_readout", "cells") == "valence":
             # Opt-in: the soft-neighbour dopamine readout.  It interpolates
             # over prototypes, so predicted states between cells still get a
