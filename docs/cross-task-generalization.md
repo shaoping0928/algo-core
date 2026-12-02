@@ -963,6 +963,49 @@ python run_algo_cli.py --env text:results/text_smoke.txt --lag 0 --fast `
   --report results/xtext_smoke_lag0.json
 ```
 
+## Unified cross-task benchmark
+
+`probes/cross_task_benchmark.py` runs the same stack on every validated task,
+reports each task's own metric next to a random-policy baseline, writes a JSON
+baseline and can compare a fresh run against it (`--check`, with a per-task
+tolerance).  Three seeds (100/101/103); ten worlds for CartPole, seq64, text
+and pendulum, five for memory and MountainCar:
+
+| task | metric | random | benchmark | per-seed |
+| --- | --- | ---: | ---: | --- |
+| CartPole | survival frames | 15.4 | **126.5** | 93.5 / 123.0 / 162.9 |
+| seq64 | matched tokens | 1.5 | **8.7** | 8.9 / 8.1 / 9.0 |
+| text | matched characters | 17.1 | **211.7** | 214.3 / 250.9 / 169.9 |
+| pendulum | upright frames | 58.0 | **371.2** | 342.7 / 400.0 / 370.8 |
+| memory | matched cues | 4.4 | 4.9 | 7.0 / 3.4 / 4.4 |
+| MountainCar | goal rate | 0.00 | **1.00** | 1.0 / 1.0 / 1.0 |
+
+The memory row uses the online stage memory and the outcome term; MountainCar
+uses the task-adapter demonstration potential.  Memory stays at the random
+level, matching the readout diagnosis above; the other four are far above
+their baselines.  `results/cross_task_benchmark.json` is the stored baseline
+for the regression gate.
+
+### Partially observed CartPole
+
+`cartpole_pomdp` hides the two velocity channels with identical dynamics,
+actions and delay, so the current observation alone cannot determine the next
+state.  Three seeds x ten worlds, 5000 steps, `search`, `cap=500`:
+
+| variant | frames |
+| --- | ---: |
+| random | 15.4 |
+| no memory | 12.6 (12.6 / 12.3 / 13.0) |
+| live memory, 2 nodes | 11.5 (10.1 / 10.4 / 13.9) |
+| live memory, 4 nodes | 11.5 (10.1 / 10.4 / 13.9) |
+
+Without the velocities the planner is worse than random, and the online stage
+memory does not recover it; two and four memory nodes produce the identical
+frame lists, so the extra channels carry no decision weight.  This is a second,
+independent instance of the same finding as the memory task: the memory
+mechanism can put recent information into the state, but the current
+value/decision layer does not use it.
+
 ## Open questions
 
 - Was the archived `369.3` produced with a different chain depth, a different

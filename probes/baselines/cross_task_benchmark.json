@@ -1,0 +1,104 @@
+{
+  "cartpole": {
+    "metric": "frames",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 10,
+    "seed_means": [
+      93.5,
+      123.0,
+      162.9
+    ],
+    "mean": 126.467,
+    "random": 15.4,
+    "elapsed_s": 155.5
+  },
+  "seq64": {
+    "metric": "passes",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 10,
+    "seed_means": [
+      8.9,
+      8.1,
+      9.0
+    ],
+    "mean": 8.667,
+    "random": 1.5,
+    "elapsed_s": 74.1
+  },
+  "text": {
+    "metric": "passes",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 10,
+    "seed_means": [
+      214.3,
+      250.9,
+      169.9
+    ],
+    "mean": 211.7,
+    "random": 17.1,
+    "elapsed_s": 77.5
+  },
+  "pendulum": {
+    "metric": "frames",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 10,
+    "seed_means": [
+      342.7,
+      400.0,
+      370.8
+    ],
+    "mean": 371.167,
+    "random": 58.0,
+    "elapsed_s": 925.3
+  },
+  "memory": {
+    "metric": "passes",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 5,
+    "seed_means": [
+      7.0,
+      3.4,
+      4.4
+    ],
+    "mean": 4.933,
+    "random": 4.4,
+    "elapsed_s": 175.9
+  },
+  "mountaincar": {
+    "metric": "passes",
+    "seeds": [
+      100,
+      101,
+      103
+    ],
+    "worlds": 5,
+    "seed_means": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "mean": 1.0,
+    "random": 0.0,
+    "elapsed_s": 68.1
+  }
+}

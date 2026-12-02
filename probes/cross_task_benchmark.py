@@ -128,6 +128,9 @@ def _random_baseline(spec, worlds, seed=900):
         factory = make_pendulum_factory(lag=lag, cap=cap)
     elif env_name == "memory":
         factory = make_memory_factory(cues=4, delay=3, lag=lag, cap=cap)
+    elif env_name == "mountaincar":
+        from mountaincar_env import make_mountaincar_factory
+        factory = make_mountaincar_factory(lag=lag, cap=cap)
     elif env_name == "seq64":
         factory = make_symbolic_seq_factory(vocab_size=64, lag=lag, cap=cap)
     elif env_name.startswith("text:"):
