@@ -211,6 +211,156 @@ class MonteCarloValue:
         return float(np.clip(pain, 0.0, 1.0)), max(0.0, value)
 
 
+class FittedQ:
+    """Per-action least-squares Bellman backup (fitted Q iteration).
+
+    ``Q_a(φ)`` is fitted to ``r + γ max_a' Q_a'(φ')`` with a target network
+    (the previous inner iterate).  Unlike the Monte-Carlo value, this targets
+    the Bellman fixed point of the current data policy, which is what the
+    convergence loop needs.
+    """
+
+    def __init__(self, state_dim: int, action_space: Sequence[int],
+                 gamma: float = 0.99, ridge: float = 1e-4,
+                 quadratic: bool = False, inner_iters: int = 8,
+                 tau: float = 0.5):
+        self._state_dim = int(state_dim)
+        self.action_space = tuple(int(a) for a in action_space)
+        self.gamma = float(gamma)
+        self.ridge = float(ridge)
+        self.quadratic = bool(quadratic)
+        self.inner_iters = max(int(inner_iters), 1)
+        self.tau = float(np.clip(tau, 0.0, 1.0))
+        self.weights = None
+        self.target_weights = None
+        self.pain_weights = None
+
+    @property
+    def state_dim(self) -> int:
+        return self._state_dim
+
+    def _design(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float).reshape(len(states), -1)
+        parts = [states]
+        if self.quadratic:
+            width = states.shape[1]
+            for first in range(width):
+                for second in range(first, width):
+                    parts.append(
+                        (states[:, first] * states[:, second])[:, None]
+                    )
+        parts.append(np.ones((len(states), 1)))
+        return np.concatenate(parts, axis=1)
+
+    def _q_batch(self, states: np.ndarray, weights=None) -> np.ndarray:
+        design = self._design(states)
+        weights = self.weights if weights is None else weights
+        return np.stack(
+            [design @ column for column in weights], axis=1,
+        )
+
+    def fit(self, transitions: Sequence[StateTransition],
+            imagined: Sequence[StateTransition] = ()) -> None:
+        rows = list(transitions) + list(imagined)
+        if not rows:
+            return
+        states = np.asarray(
+            [row.state.as_array() for row in rows], dtype=float,
+        )
+        next_states = np.asarray(
+            [row.next_state.as_array() for row in rows], dtype=float,
+        )
+        actions = np.asarray([row.action for row in rows], dtype=int)
+        rewards = np.asarray(
+            [float(row.signal.dopamine) for row in rows], dtype=float,
+        )
+        done = np.asarray([bool(row.signal.done) for row in rows])
+        pains = np.asarray(
+            [float(row.signal.pain) for row in rows], dtype=float,
+        )
+        design = self._design(states)
+        next_design = self._design(next_states)
+        if self.weights is None:
+            self.weights = [
+                np.zeros(design.shape[1], dtype=float)
+                for _ in self.action_space
+            ]
+            self.target_weights = [column.copy() for column in self.weights]
+        gram_pain = (
+            next_design.T @ next_design
+            + self.ridge * np.eye(next_design.shape[1])
+        )
+        self.pain_weights = np.linalg.solve(
+            gram_pain, next_design.T @ pains,
+        )
+        for _ in range(self.inner_iters):
+            next_values = np.max(
+                self._q_batch(next_states, self.target_weights), axis=1,
+            )
+            targets = rewards + np.where(
+                done, 0.0, self.gamma * next_values,
+            )
+            for index, action in enumerate(self.action_space):
+                mask = actions == action
+                if not np.any(mask):
+                    continue
+                subset = design[mask]
+                gram = (
+                    subset.T @ subset
+                    + self.ridge * np.eye(subset.shape[1])
+                )
+                self.weights[index] = np.linalg.solve(
+                    gram, subset.T @ targets[mask],
+                )
+            self.target_weights = [
+                (1.0 - self.tau) * target + self.tau * column
+                for target, column in zip(
+                    self.target_weights, self.weights,
+                )
+            ]
+
+    def q_values(self, state: State) -> np.ndarray:
+        if self.weights is None:
+            return np.zeros(len(self.action_space), dtype=float)
+        design = self._design(state.as_array()[None])
+        return np.asarray(
+            [float((design @ weights).reshape(-1)[0])
+             for weights in self.weights],
+            dtype=float,
+        )
+
+    def intensities(self, state: State) -> Tuple[float, float]:
+        q_values = self.q_values(state)
+        value = max(0.0, float(np.max(q_values)))
+        if self.pain_weights is None:
+            return 0.0, value
+        design = self._design(state.as_array()[None])
+        pain = float((design @ self.pain_weights).reshape(-1)[0])
+        return float(np.clip(pain, 0.0, 1.0)), value
+
+
+class QPlanner:
+    """Greedy action from the fitted Q values."""
+
+    def plan(
+        self,
+        state: State,
+        world,
+        value,
+        objective,
+        action_space: Sequence[int],
+        history: np.ndarray,
+    ) -> Plan:
+        action_space = tuple(int(a) for a in action_space)
+        if hasattr(value, "q_values"):
+            q_values = np.asarray(value.q_values(state), dtype=float)
+            index = int(np.argmax(q_values))
+            action = int(action_space[index])
+            return Plan([action], [state], float(-q_values[index]))
+        action = int(action_space[0])
+        return Plan([action], [state], 0.0)
+
+
 class ScalarObjective:
     """``score = sum_t gamma^t * (risk * pain - value_weight * value)``."""
 

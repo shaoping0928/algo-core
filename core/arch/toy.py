@@ -15,10 +15,11 @@ from .types import Signal
 class LineWalk:
     """One-hot position, two actions (left/right), goal and cliff terminals."""
 
-    def __init__(self, length: int = 5, seed: int = 0):
+    def __init__(self, length: int = 5, seed: int = 0, scalar: bool = False):
         self.length = max(int(length), 3)
+        self.scalar = bool(scalar)
         self.action_space = (0, 1)
-        self.obs_dim = self.length
+        self.obs_dim = 1 if self.scalar else self.length
         self.goal = self.length - 1
         self.cliff = 0
         self.seed = int(seed)
@@ -31,6 +32,10 @@ class LineWalk:
         return self.obs()
 
     def obs(self) -> np.ndarray:
+        if self.scalar:
+            return np.asarray(
+                [self.pos / float(self.length - 1)], dtype=float,
+            )
         vector = np.zeros(self.length, dtype=float)
         vector[self.pos] = 1.0
         return vector
@@ -60,6 +65,32 @@ class LineWalk:
 
     def optimal_action(self, pos: int) -> int:
         return 1 if 0 < pos < self.goal else 0
+
+    def analytic_q(self, gamma: float = 0.99):
+        """Optimal action values and state values by value iteration."""
+        values = np.zeros(self.length, dtype=float)
+        q_values = np.zeros((self.length, 2), dtype=float)
+        for _ in range(1000):
+            for pos in range(1, self.goal):
+                for action in (0, 1):
+                    nxt = pos + (1 if action == 1 else -1)
+                    if nxt == self.goal:
+                        reward, done = 1.0, True
+                    elif nxt == self.cliff:
+                        reward, done = 0.0, True
+                    else:
+                        reward, done = 0.0, False
+                    q_values[pos, action] = reward + (
+                        0.0 if done else float(gamma) * values[nxt]
+                    )
+            updated = values.copy()
+            for pos in range(1, self.goal):
+                updated[pos] = float(np.max(q_values[pos]))
+            if float(np.max(np.abs(updated - values))) < 1e-12:
+                values = updated
+                break
+            values = updated
+        return q_values, values
 
 
 class CueWalk:

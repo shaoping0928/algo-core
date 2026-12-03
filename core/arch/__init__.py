@@ -1,5 +1,5 @@
 """Architecture layer: one state space, one objective, one closed loop."""
-from .factory import build_reference_system
+from .factory import build_reference_q_system, build_reference_system
 from .interfaces import (
     BehaviorPolicy,
     Encoder,
@@ -13,10 +13,12 @@ from .interfaces import (
 from .loop import System, SystemConfig
 from .reference import (
     EpsilonGreedy,
+    FittedQ,
     IdentityEncoder,
     MonteCarloValue,
     NullMemory,
     PlannerPolicy,
+    QPlanner,
     RidgeWorldModel,
     RolloutPlanner,
     ScalarObjective,
@@ -31,6 +33,7 @@ __all__ = [
     "Encoder",
     "Environment",
     "EpsilonGreedy",
+    "FittedQ",
     "IdentityEncoder",
     "LineWalk",
     "Memory",
@@ -41,6 +44,7 @@ __all__ = [
     "Planner",
     "PlannerPolicy",
     "PointMass",
+    "QPlanner",
     "RidgeWorldModel",
     "RolloutPlanner",
     "ScalarObjective",
@@ -53,5 +57,6 @@ __all__ = [
     "ValueModel",
     "WindowMemory",
     "WorldModel",
+    "build_reference_q_system",
     "build_reference_system",
 ]

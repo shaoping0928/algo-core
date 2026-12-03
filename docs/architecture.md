@@ -121,12 +121,33 @@ the window exposes the finite difference, and a quadratic value field can rank
 braking actions.  The reference loop is not yet tuned on it; it is there to
 exercise the same contract on a control task.
 
+### Convergence: fitted Q with a target network
+
+The Monte-Carlo value is a policy evaluation of the behavior policy, not a
+Bellman fixed point.  `FittedQ` adds the missing operator: per-action
+least-squares backups to ``r + γ max_a' Q(φ', a')`` with a soft target network
+and ridge.  On the analytic LineWalk (scalar state, quadratic features, 100
+steps per round):
+
+```text
+round        0     1     2     3     4     5     6     7
+RMSE      0.728 0.558 0.322 0.164 0.076 0.032 0.013 0.006
+success   0.95  1.00  1.00  1.00  1.00  1.00  1.00  1.00
+```
+
+The one-hot state is a table in disguise and reaches 0 after one round.
+Removing the target network and the ridge (``tau=1``, ridge 1e-4) makes the
+same loop diverge (0.219 -> 75.7) and the success oscillate.  So the contracts
+are not the issue: convergence needs a contraction-shaped operator and a
+stabilised target; the reference now has both.
+
 Run:
 
 ```powershell
 python -m unittest tests.test_architecture -v
 python probes/architecture_smoke.py
 python probes/architecture_memory_smoke.py
+python probes/architecture_convergence.py
 ```
 
 ## 6. Mapping from the legacy stack

@@ -18,6 +18,7 @@ from core.arch import (  # noqa: E402
     State,
     SystemConfig,
     WindowMemory,
+    build_reference_q_system,
     build_reference_system,
 )
 
@@ -116,6 +117,50 @@ class ArchitectureMemoryTests(unittest.TestCase):
         window_history = self._system(WindowMemory(4, 3)).run()
         self.assertLessEqual(null_history[-1]["success_rate"], 0.7)
         self.assertGreaterEqual(window_history[-1]["success_rate"], 0.9)
+
+
+class ArchitectureConvergenceTests(unittest.TestCase):
+    def test_fitted_q_converges_with_a_target_network(self):
+        config = SystemConfig(
+            rounds=8,
+            steps_per_round=100,
+            max_episode_steps=20,
+            horizon=3,
+            epsilon=0.5,
+            epsilon_decay=0.6,
+            seed=0,
+        )
+        system = build_reference_q_system(
+            lambda seed: LineWalk(7, seed, scalar=True), config,
+            quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
+        )
+        reference = LineWalk(7, 0, scalar=True)
+        _q_star, value_star = reference.analytic_q(config.gamma)
+        errors = []
+        metrics = {}
+        for round_index in range(8):
+            if round_index > 0:
+                system.behavior.epsilon = max(
+                    0.05, 0.5 * (0.6 ** round_index),
+                )
+            system.fit(system.collect_round())
+            metrics = system.evaluate()
+            values = []
+            for pos in range(1, reference.goal):
+                state = system.state(
+                    np.asarray([pos / 6.0]), np.zeros(0),
+                )
+                values.append(
+                    float(np.max(system.value.q_values(state)))
+                )
+            errors.append(float(np.sqrt(np.mean(
+                (np.asarray(values) - value_star[1:reference.goal]) ** 2
+            ))))
+        self.assertLess(errors[-1], 0.05)
+        self.assertLess(errors[-1], errors[0])
+        for previous, current in zip(errors, errors[1:]):
+            self.assertLessEqual(current, previous + 0.05)
+        self.assertGreaterEqual(metrics["success_rate"], 0.9)
 
 
 if __name__ == "__main__":
