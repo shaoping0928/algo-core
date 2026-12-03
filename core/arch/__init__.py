@@ -27,6 +27,7 @@ from .reference import (
     ScalarObjective,
     WindowMemory,
 )
+from .termination import TerminationModel
 from .toy import CueWalk, LineWalk, PointMass
 from .types import Plan, Signal, State, StateTransition, Transition
 
@@ -59,6 +60,7 @@ __all__ = [
     "StateTransition",
     "System",
     "SystemConfig",
+    "TerminationModel",
     "Transition",
     "ValueModel",
     "WindowMemory",

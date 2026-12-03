@@ -19,10 +19,12 @@ from core.arch import (  # noqa: E402
     NullMemory,
     PointMass,
     RBFFeatureMap,
+    RidgeWorldModel,
     RiskAwareQPlanner,
     ScalarObjective,
     State,
     SystemConfig,
+    TerminationModel,
     WindowMemory,
     build_reference_q_system,
     build_reference_system,
@@ -306,6 +308,114 @@ class ArchitectureFeatureTests(unittest.TestCase):
         )
         history = system.run()
         self.assertGreater(history[-1]["training_rows"], 50)
+
+
+class ArchitectureOutcomeTests(unittest.TestCase):
+    def _transition(self, state, action, signal, next_state=None):
+        state = np.asarray(state, dtype=float)
+        return StateTransition(
+            state=State(state),
+            action=int(action),
+            next_state=State(
+                state if next_state is None else np.asarray(next_state, dtype=float)
+            ),
+            signal=signal,
+        )
+
+    def test_world_model_predicts_terminal_outcomes(self):
+        rows = []
+        cliff = [1.0, 0.0]
+        goal = [0.0, 1.0]
+        for _ in range(8):
+            rows.append(self._transition(
+                cliff, 0, Signal(pain=1.0, done=True),
+            ))
+            rows.append(self._transition(
+                cliff, 1, Signal(),
+            ))
+            rows.append(self._transition(
+                goal, 0, Signal(),
+            ))
+            rows.append(self._transition(
+                goal, 1, Signal(dopamine=1.0, done=True),
+            ))
+        world = RidgeWorldModel(
+            2, (0, 1), outcomes=True,
+            outcome_ridge=1e-6, positive_weight=1.0,
+        )
+        world.fit(rows)
+        cliff_pain = world.predict_signal(State(np.asarray(cliff)), 0, np.zeros(0))
+        cliff_safe = world.predict_signal(State(np.asarray(cliff)), 1, np.zeros(0))
+        goal_safe = world.predict_signal(State(np.asarray(goal)), 0, np.zeros(0))
+        goal_hit = world.predict_signal(State(np.asarray(goal)), 1, np.zeros(0))
+        self.assertGreater(cliff_pain.pain, 0.9)
+        self.assertTrue(cliff_pain.done)
+        self.assertLess(cliff_safe.pain, 0.1)
+        self.assertFalse(cliff_safe.done)
+        self.assertLess(goal_safe.dopamine, 0.1)
+        self.assertFalse(goal_safe.done)
+        self.assertGreater(goal_hit.dopamine, 0.9)
+        self.assertTrue(goal_hit.done)
+
+    def test_termination_model_predicts_horizon_risk(self):
+        signals = [Signal(), Signal(), Signal(), Signal(pain=1.0, done=True)]
+        rows = []
+        for step in range(4):
+            state = np.zeros(4, dtype=float)
+            state[step] = 1.0
+            rows.append(StateTransition(
+                state=State(state),
+                action=0,
+                next_state=State(state.copy()),
+                signal=signals[step],
+                episode=0,
+                step=step,
+            ))
+        model = TerminationModel(
+            4, (0,), horizons=(1, 2, 4),
+            ridge=1e-6, positive_weight=1.0,
+        )
+        model.fit(rows)
+        first = model.predict(State(np.asarray([1.0, 0.0, 0.0, 0.0])), 0)
+        before_end = model.predict(State(np.asarray([0.0, 0.0, 1.0, 0.0])), 0)
+        at_end = model.predict(State(np.asarray([0.0, 0.0, 0.0, 1.0])), 0)
+        self.assertLess(first[1]["done"], 0.1)
+        self.assertGreater(first[4]["done"], 0.9)
+        self.assertLess(before_end[1]["done"], 0.1)
+        self.assertGreater(before_end[2]["done"], 0.9)
+        self.assertGreater(at_end[1]["pain"], 0.9)
+
+    def test_outcome_planner_prefers_a_predicted_goal(self):
+        class _World:
+            outcomes = True
+            signal_weights = np.ones((1, 3))
+
+            def predict(self, state, action, history):
+                return State(np.asarray([1.0 if action == 0 else 2.0]))
+
+            def predict_signal(self, state, action, history):
+                if action == 0:
+                    return Signal(pain=1.0, done=True)
+                return Signal(dopamine=1.0, done=True)
+
+        class _Value:
+            def q_values(self, state):
+                if float(state.as_array()[0]) == 0.0:
+                    return np.asarray([1.0, 0.0])
+                return np.zeros(2)
+
+            def intensities(self, state):
+                return 0.0, 0.0
+
+        planner = RiskAwareQPlanner(
+            blend=0.5, risk_weight=0.0, veto_threshold=0.5,
+            goal_bonus=10.0,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), _World(), _Value(),
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
 
 
 if __name__ == "__main__":

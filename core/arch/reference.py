@@ -148,11 +148,18 @@ class RidgeWorldModel:
         state_dim: int,
         action_space: Sequence[int],
         ridge: float = 1e-6,
+        outcomes: bool = False,
+        outcome_ridge: float = 1e-3,
+        positive_weight: float = 5.0,
     ):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.ridge = float(ridge)
+        self.outcomes = bool(outcomes)
+        self.outcome_ridge = float(outcome_ridge)
+        self.positive_weight = float(positive_weight)
         self.weights = None
+        self.signal_weights = None
 
     @property
     def state_dim(self) -> int:
@@ -168,6 +175,23 @@ class RidgeWorldModel:
             [states, onehot, np.ones((len(states), 1))], axis=1,
         )
 
+    def _signal_features(self, states: np.ndarray,
+                         actions: np.ndarray) -> np.ndarray:
+        """State, action and their interaction; outcomes are not additive."""
+        states = np.asarray(states, dtype=float).reshape(len(states), -1)
+        actions = np.asarray(actions, dtype=int).reshape(-1)
+        onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
+        for column, action in enumerate(self.action_space):
+            onehot[actions == action, column] = 1.0
+        interactions = (
+            states[:, :, None] * onehot[:, None, :]
+        ).reshape(len(states), -1)
+        return np.concatenate(
+            [states, onehot, interactions,
+             np.ones((len(states), 1))],
+            axis=1,
+        )
+
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         if not transitions:
             return
@@ -181,6 +205,57 @@ class RidgeWorldModel:
         features = self._features(states, actions)
         gram = features.T @ features + self.ridge * np.eye(features.shape[1])
         self.weights = np.linalg.solve(gram, features.T @ targets)
+        if self.outcomes:
+            signals = np.asarray(
+                [
+                    [
+                        float(row.signal.dopamine),
+                        float(row.signal.pain),
+                        float(bool(row.signal.done)),
+                    ]
+                    for row in transitions
+                ],
+                dtype=float,
+            )
+            weights = np.ones_like(signals)
+            weights[:, 1] = np.where(
+                signals[:, 1] > 0.5, self.positive_weight, 1.0,
+            )
+            weights[:, 2] = np.where(
+                signals[:, 2] > 0.5, self.positive_weight, 1.0,
+            )
+            signal_features = self._signal_features(states, actions)
+            self.signal_weights = np.zeros(
+                (signal_features.shape[1], 3), dtype=float,
+            )
+            for column in range(3):
+                column_weights = weights[:, column]
+                weighted = signal_features * column_weights[:, None]
+                gram = (
+                    signal_features.T @ weighted
+                    + self.outcome_ridge
+                    * np.eye(signal_features.shape[1])
+                )
+                self.signal_weights[:, column] = np.linalg.solve(
+                    gram,
+                    signal_features.T
+                    @ (column_weights * signals[:, column]),
+                )
+
+    def predict_signal(
+        self, state: State, action: int, history: np.ndarray,
+    ) -> Signal:
+        if not self.outcomes or self.signal_weights is None:
+            return Signal()
+        features = self._signal_features(
+            state.as_array()[None], np.asarray([int(action)]),
+        )
+        raw = (features @ self.signal_weights).reshape(-1)
+        return Signal(
+            dopamine=max(0.0, float(raw[0])),
+            pain=float(np.clip(raw[1], 0.0, 1.0)),
+            done=bool(raw[2] >= 0.5),
+        )
 
     def predict(
         self, state: State, action: int, history: np.ndarray,
@@ -282,6 +357,7 @@ class FittedQ:
                  gamma: float = 0.99, ridge: float = 1e-4,
                  quadratic: bool = False, inner_iters: int = 8,
                  tau: float = 0.5, risk_weight: float = 0.0,
+                 goal_bonus: float = 0.0,
                  normalize: bool = False, feature_map=None,
                  error_weighting: bool = False):
         self._state_dim = int(state_dim)
@@ -292,6 +368,7 @@ class FittedQ:
         self.inner_iters = max(int(inner_iters), 1)
         self.tau = float(np.clip(tau, 0.0, 1.0))
         self.risk_weight = float(risk_weight)
+        self.goal_bonus = float(goal_bonus)
         self.normalize = bool(normalize)
         self.feature_map = feature_map
         self.error_weighting = bool(error_weighting)
@@ -358,6 +435,9 @@ class FittedQ:
             [
                 float(row.signal.dopamine)
                 - self.risk_weight * float(row.signal.pain)
+                + self.goal_bonus * float(
+                    row.signal.done and row.signal.dopamine > 0.5
+                )
                 for row in rows
             ],
             dtype=float,
@@ -477,11 +557,13 @@ class RiskAwareQPlanner:
         risk_weight: float = 0.0,
         veto_threshold: float = 1.1,
         veto_penalty: float = 1e3,
+        goal_bonus: float = 0.0,
     ):
         self.blend = float(np.clip(blend, 0.0, 1.0))
         self.risk_weight = float(risk_weight)
         self.veto_threshold = float(veto_threshold)
         self.veto_penalty = float(veto_penalty)
+        self.goal_bonus = float(goal_bonus)
 
     def plan(
         self,
@@ -503,10 +585,26 @@ class RiskAwareQPlanner:
         for index, action in enumerate(actions):
             next_state = world.predict(state, action, history)
             q_next = np.asarray(value.q_values(next_state), dtype=float)
-            pain_next, _ = value.intensities(next_state)
+            predicted = (
+                world.predict_signal(state, action, history)
+                if getattr(world, "outcomes", False)
+                and getattr(world, "signal_weights", None) is not None
+                else None
+            )
+            if predicted is not None:
+                pain_next = float(predicted.pain)
+                goal = (
+                    self.goal_bonus
+                    if predicted.done and predicted.dopamine > 0.5
+                    else 0.0
+                )
+            else:
+                pain_next, _ = value.intensities(next_state)
+                goal = 0.0
             lookahead = (
                 gamma * float(np.max(q_next))
                 - self.risk_weight * float(pain_next)
+                + goal
             )
             score = (
                 (1.0 - self.blend) * float(q_current[index])

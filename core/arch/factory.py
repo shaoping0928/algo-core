@@ -25,6 +25,9 @@ def build_reference_system(
     config: SystemConfig | None = None,
     memory=None,
     quadratic: bool = False,
+    outcomes: bool = False,
+    outcome_ridge: float = 1e-3,
+    positive_weight: float = 5.0,
 ) -> System:
     """Build the minimal stack: identity state, ridge model, MC value, rollout."""
     config = config or SystemConfig()
@@ -32,7 +35,10 @@ def build_reference_system(
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
     state_dim = encoder.dim + memory.dim
-    world = RidgeWorldModel(state_dim, env.action_space)
+    world = RidgeWorldModel(
+        state_dim, env.action_space, outcomes=outcomes,
+        outcome_ridge=outcome_ridge, positive_weight=positive_weight,
+    )
     value = MonteCarloValue(
         state_dim, gamma=config.gamma, quadratic=quadratic,
     )
@@ -59,6 +65,7 @@ def build_reference_q_system(
     inner_iters: int = 8,
     tau: float = 0.5,
     risk_weight: float = 0.0,
+    goal_bonus: float = 0.0,
     normalize: bool = False,
     feature_map: str = "quadratic",
     rbf_centers: int = 64,
@@ -69,6 +76,10 @@ def build_reference_q_system(
     lookahead_blend: float = 0.5,
     lookahead_risk: float = 0.0,
     veto_threshold: float = 1.1,
+    outcomes: bool = False,
+    outcome_ridge: float = 1e-3,
+    positive_weight: float = 5.0,
+    outcome_goal_bonus: float = 0.0,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -78,7 +89,11 @@ def build_reference_q_system(
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
     state_dim = encoder.dim + memory.dim
-    world = RidgeWorldModel(state_dim, env.action_space)
+    world = RidgeWorldModel(
+        state_dim, env.action_space,
+        outcomes=outcomes, outcome_ridge=outcome_ridge,
+        positive_weight=positive_weight,
+    )
     basis = (
         RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
         if feature_map == "rbf"
@@ -88,14 +103,16 @@ def build_reference_q_system(
         state_dim, env.action_space, gamma=config.gamma,
         quadratic=quadratic, ridge=ridge,
         inner_iters=inner_iters, tau=tau,
-        risk_weight=risk_weight, normalize=normalize,
-        feature_map=basis, error_weighting=error_weighting,
+        risk_weight=risk_weight, goal_bonus=goal_bonus,
+        normalize=normalize, feature_map=basis,
+        error_weighting=error_weighting,
     )
     planner = (
         RiskAwareQPlanner(
             blend=lookahead_blend,
             risk_weight=lookahead_risk,
             veto_threshold=veto_threshold,
+            goal_bonus=outcome_goal_bonus,
         )
         if lookahead
         else QPlanner()

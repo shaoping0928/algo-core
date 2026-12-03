@@ -102,7 +102,10 @@ the middle of an episode.
 - `IdentityEncoder` — state = observation;
 - `NullMemory` / `WindowMemory` / `BeliefFilter` — zero-width, window and
   predict-correct belief channels;
-- `RidgeWorldModel` — one-step ridge over `[state, action one-hot, 1]`;
+- `RidgeWorldModel` — one-step ridge over `[state, action one-hot, 1]`, with
+  an optional `T1` signal head over state/action interactions;
+- `TerminationModel` — `Tk` risk heads for `done`/`pain`/`goal` within a set of
+  horizons;
 - `MonteCarloValue` — linear pain/value field fitted to episode returns;
 - `FittedQ` — per-action Bellman backups with a target network, optional risk
   cost, normalisation and prediction-error weighting;
@@ -215,6 +218,33 @@ question; it is not evidence that the belief or brake representation failed.
 The prediction-error weighting is a real feedback hook but did not improve the
 3-seed PointMass result (seed 0 collapsed to return 0), so it stays default-off.
 
+### Termination and outcome heads (P1)
+
+`RidgeWorldModel(outcomes=True)` adds a one-step (`T1`) signal head: it fits
+`dopamine`, `pain` and `done` on state/action interaction features, with
+positive terminal rows upweighted, and exposes
+`predict_signal(state, action) -> Signal`.  `TerminationModel` adds the `Tk`
+layer: for horizons `1, 2, 4, 8` it predicts whether `done`, `pain` or a
+positive `goal` occurs within `k` steps under the behavior policy.
+
+`RiskAwareQPlanner` reads the `T1` signal when available: predicted pain vetoes
+the action, and a predicted positive `done` adds `goal_bonus`.  `FittedQ` has a
+matching opt-in `goal_bonus` for the terminal reward.  Both default to off.
+
+LineWalk (one-hot state, 3 rounds x 300 steps): `T1` terminal-class match is
+`6/6` (cliff: pain/done=1; goal: dopamine/done=1; neutral states: 0).  `Tk`
+gives done/pain ~`1` at the cliff action, goal ~`1` at the goal action, and at
+a neutral action three steps from the cliff it predicts pain/done only at
+`k=4` - the horizon sees the terminal that the one-step model cannot.
+
+The PointMass goal limitation is the objective, not the outcome head.  An oracle
+MPC using the true dense reward stops at `p=-0.10, v=0.00` at step 30, just
+outside `|p|<0.1, |v|<0.2`: entering the goal would end the episode and lose
+the remaining dense reward.  The learner-side `goal_bonus` can make positive
+termination valuable, but a 3-seed PointMass screen remains at `0-0.17` success.
+The next step is a goal-dominant toy or goal-directed exploration/competence
+gating, not another readout.
+
 Run:
 
 ```powershell
@@ -225,6 +255,7 @@ python probes/architecture_convergence.py
 python probes/architecture_belief_smoke.py
 python probes/architecture_belief_control.py --seeds 3
 python probes/architecture_belief_control.py --seeds 6
+python probes/architecture_outcome_smoke.py
 ```
 
 ## 6. Mapping from the legacy stack
@@ -245,9 +276,12 @@ python probes/architecture_belief_control.py --seeds 6
 - **Node-intensity field**: the value should be a kernel/field over node
   intensities, `V(φ) = Σ_i w_i(φ) v_i`, so nodes remain the basis rather than
   the lookup key.
-- **Termination/outcome model**: the world model predicts `φ'` but not `pain` or
-  `done`; a terminal head (or a learned risk field) is needed for long-horizon
-  vetoes.  The current lookahead uses the value field's pain readout.
+- **Tk action-sequence model**: `TerminationModel` predicts `done`/`pain`/`goal`
+  under the behavior policy; a jump model conditioned on candidate action
+  sequences is still missing.
+- **Goal-directed exploration**: positive terminal outcomes are rare, and there
+  is no count/uncertainty bonus yet; a narrow goal can remain unreachable before
+  the value field propagates to it.
 - **Dyna**: `ValueModel.fit(imagined=...)` is the hook; the planner's rollouts
   should become value targets.
 - **Uncertainty**: `WorldModel` can expose an uncertainty; the planner can use
