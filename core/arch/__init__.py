@@ -1,5 +1,6 @@
 """Architecture layer: one state space, one objective, one closed loop."""
 from .factory import build_reference_q_system, build_reference_system
+from .features import RBFFeatureMap
 from .interfaces import (
     BehaviorPolicy,
     Encoder,
@@ -21,6 +22,7 @@ from .reference import (
     PlannerPolicy,
     QPlanner,
     RidgeWorldModel,
+    RiskAwareQPlanner,
     RolloutPlanner,
     ScalarObjective,
     WindowMemory,
@@ -47,7 +49,9 @@ __all__ = [
     "PlannerPolicy",
     "PointMass",
     "QPlanner",
+    "RBFFeatureMap",
     "RidgeWorldModel",
+    "RiskAwareQPlanner",
     "RolloutPlanner",
     "ScalarObjective",
     "Signal",

@@ -1,8 +1,10 @@
 """Reference construction of the architecture layer."""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
+from .features import RBFFeatureMap
 from .interfaces import Environment
 from .loop import System, SystemConfig
 from .reference import (
@@ -12,6 +14,7 @@ from .reference import (
     NullMemory,
     QPlanner,
     RidgeWorldModel,
+    RiskAwareQPlanner,
     RolloutPlanner,
     ScalarObjective,
 )
@@ -55,20 +58,48 @@ def build_reference_q_system(
     ridge: float = 1e-4,
     inner_iters: int = 8,
     tau: float = 0.5,
+    risk_weight: float = 0.0,
+    normalize: bool = False,
+    feature_map: str = "quadratic",
+    rbf_centers: int = 64,
+    rbf_seed: int = 0,
+    error_weighting: bool = False,
+    replay_size: int = 0,
+    lookahead: bool = False,
+    lookahead_blend: float = 0.5,
+    lookahead_risk: float = 0.0,
+    veto_threshold: float = 1.1,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
+    if replay_size > 0:
+        config = replace(config, replay_size=int(replay_size))
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
     state_dim = encoder.dim + memory.dim
     world = RidgeWorldModel(state_dim, env.action_space)
+    basis = (
+        RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
+        if feature_map == "rbf"
+        else None
+    )
     value = FittedQ(
         state_dim, env.action_space, gamma=config.gamma,
         quadratic=quadratic, ridge=ridge,
         inner_iters=inner_iters, tau=tau,
+        risk_weight=risk_weight, normalize=normalize,
+        feature_map=basis, error_weighting=error_weighting,
     )
-    planner = QPlanner()
+    planner = (
+        RiskAwareQPlanner(
+            blend=lookahead_blend,
+            risk_weight=lookahead_risk,
+            veto_threshold=veto_threshold,
+        )
+        if lookahead
+        else QPlanner()
+    )
     objective = ScalarObjective(config.gamma)
     return System(
         env_factory=env_factory,

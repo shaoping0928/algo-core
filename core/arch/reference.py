@@ -281,7 +281,9 @@ class FittedQ:
     def __init__(self, state_dim: int, action_space: Sequence[int],
                  gamma: float = 0.99, ridge: float = 1e-4,
                  quadratic: bool = False, inner_iters: int = 8,
-                 tau: float = 0.5):
+                 tau: float = 0.5, risk_weight: float = 0.0,
+                 normalize: bool = False, feature_map=None,
+                 error_weighting: bool = False):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.gamma = float(gamma)
@@ -289,6 +291,12 @@ class FittedQ:
         self.quadratic = bool(quadratic)
         self.inner_iters = max(int(inner_iters), 1)
         self.tau = float(np.clip(tau, 0.0, 1.0))
+        self.risk_weight = float(risk_weight)
+        self.normalize = bool(normalize)
+        self.feature_map = feature_map
+        self.error_weighting = bool(error_weighting)
+        self.state_mean = None
+        self.state_std = None
         self.weights = None
         self.target_weights = None
         self.pain_weights = None
@@ -297,8 +305,16 @@ class FittedQ:
     def state_dim(self) -> int:
         return self._state_dim
 
-    def _design(self, states: np.ndarray) -> np.ndarray:
+    def _prepare(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
+        if self.normalize and self.state_mean is not None:
+            states = (states - self.state_mean) / self.state_std
+        return states
+
+    def _design(self, states: np.ndarray) -> np.ndarray:
+        states = self._prepare(states)
+        if self.feature_map is not None:
+            return self.feature_map.transform(states)
         parts = [states]
         if self.quadratic:
             width = states.shape[1]
@@ -328,14 +344,38 @@ class FittedQ:
         next_states = np.asarray(
             [row.next_state.as_array() for row in rows], dtype=float,
         )
+        if self.normalize:
+            combined = np.concatenate([states, next_states], axis=0)
+            self.state_mean = combined.mean(axis=0)
+            self.state_std = combined.std(axis=0) + 1e-6
+        if self.feature_map is not None:
+            centers = getattr(self.feature_map, "centers", None)
+            if centers is None:
+                combined = np.concatenate([states, next_states], axis=0)
+                self.feature_map.fit(self._prepare(combined))
         actions = np.asarray([row.action for row in rows], dtype=int)
         rewards = np.asarray(
-            [float(row.signal.dopamine) for row in rows], dtype=float,
+            [
+                float(row.signal.dopamine)
+                - self.risk_weight * float(row.signal.pain)
+                for row in rows
+            ],
+            dtype=float,
         )
         done = np.asarray([bool(row.signal.done) for row in rows])
         pains = np.asarray(
             [float(row.signal.pain) for row in rows], dtype=float,
         )
+        if self.error_weighting:
+            errors = np.asarray(
+                [float(row.prediction_error) for row in rows], dtype=float,
+            )
+            sample_weights = 1.0 / (1.0 + errors)
+            sample_weights = sample_weights / max(
+                float(sample_weights.mean()), 1e-12,
+            )
+        else:
+            sample_weights = np.ones(len(rows), dtype=float)
         design = self._design(states)
         next_design = self._design(next_states)
         if self.weights is None:
@@ -344,12 +384,13 @@ class FittedQ:
                 for _ in self.action_space
             ]
             self.target_weights = [column.copy() for column in self.weights]
+        weighted_next = next_design * sample_weights[:, None]
         gram_pain = (
-            next_design.T @ next_design
+            next_design.T @ weighted_next
             + self.ridge * np.eye(next_design.shape[1])
         )
         self.pain_weights = np.linalg.solve(
-            gram_pain, next_design.T @ pains,
+            gram_pain, next_design.T @ (sample_weights * pains),
         )
         for _ in range(self.inner_iters):
             next_values = np.max(
@@ -363,12 +404,13 @@ class FittedQ:
                 if not np.any(mask):
                     continue
                 subset = design[mask]
+                weights = sample_weights[mask]
                 gram = (
-                    subset.T @ subset
+                    subset.T @ (subset * weights[:, None])
                     + self.ridge * np.eye(subset.shape[1])
                 )
                 self.weights[index] = np.linalg.solve(
-                    gram, subset.T @ targets[mask],
+                    gram, subset.T @ (weights * targets[mask]),
                 )
             self.target_weights = [
                 (1.0 - self.tau) * target + self.tau * column
@@ -417,6 +459,66 @@ class QPlanner:
             return Plan([action], [state], float(-q_values[index]))
         action = int(action_space[0])
         return Plan([action], [state], 0.0)
+
+
+class RiskAwareQPlanner:
+    """One-step world lookahead over a Q prior, with a risk veto.
+
+    The Q field proposes the action values.  The world model predicts the next
+    state for each candidate, the predicted Q is blended with the prior, and
+    the predicted pain is subtracted.  If the predicted pain crosses
+    ``veto_threshold`` the action is vetoed: this is the rule edge between the
+    transition model and the policy.
+    """
+
+    def __init__(
+        self,
+        blend: float = 0.5,
+        risk_weight: float = 0.0,
+        veto_threshold: float = 1.1,
+        veto_penalty: float = 1e3,
+    ):
+        self.blend = float(np.clip(blend, 0.0, 1.0))
+        self.risk_weight = float(risk_weight)
+        self.veto_threshold = float(veto_threshold)
+        self.veto_penalty = float(veto_penalty)
+
+    def plan(
+        self,
+        state: State,
+        world,
+        value,
+        objective,
+        action_space: Sequence[int],
+        history: np.ndarray,
+    ) -> Plan:
+        actions = tuple(int(a) for a in action_space)
+        if not hasattr(value, "q_values"):
+            return Plan([actions[0]], [state], 0.0)
+        gamma = float(getattr(objective, "gamma", 0.99))
+        q_current = np.asarray(value.q_values(state), dtype=float)
+        best_action = actions[0]
+        best_state = state
+        best_score = -np.inf
+        for index, action in enumerate(actions):
+            next_state = world.predict(state, action, history)
+            q_next = np.asarray(value.q_values(next_state), dtype=float)
+            pain_next, _ = value.intensities(next_state)
+            lookahead = (
+                gamma * float(np.max(q_next))
+                - self.risk_weight * float(pain_next)
+            )
+            score = (
+                (1.0 - self.blend) * float(q_current[index])
+                + self.blend * lookahead
+            )
+            if float(pain_next) >= self.veto_threshold:
+                score -= self.veto_penalty
+            if score > best_score:
+                best_score = score
+                best_action = action
+                best_state = next_state
+        return Plan([best_action], [best_state], float(-best_score))
 
 
 class ScalarObjective:

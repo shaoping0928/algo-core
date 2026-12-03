@@ -36,6 +36,7 @@ class SystemConfig:
     min_epsilon: float = 0.05
     seed: int = 0
     max_history: int = 4
+    replay_size: int = 0
 
 
 class System:
@@ -70,6 +71,7 @@ class System:
             self.policy, self.action_space,
             self.config.epsilon, seed=self.config.seed,
         )
+        self._episode_counter = 0
 
     # ---- state composition -------------------------------------------------
     def _observed(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
@@ -93,9 +95,11 @@ class System:
     def collect_round(self, steps: int | None = None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
         transitions: List[Transition] = []
-        episode = 0
+        episode_index = 0
         while len(transitions) < budget:
-            env = self.env_factory(self.config.seed + episode)
+            env = self.env_factory(self.config.seed + episode_index)
+            episode = self._episode_counter
+            self._episode_counter += 1
             obs = np.asarray(env.reset(), dtype=float)
             self.encoder.reset()
             self.memory.reset()
@@ -141,7 +145,7 @@ class System:
                 obs = next_obs
                 if done or len(transitions) >= budget:
                     break
-            episode += 1
+            episode_index += 1
         return transitions
 
     # ---- abstraction of collected rows ------------------------------------
@@ -264,6 +268,7 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def run(self) -> List[Dict[str, float]]:
         history: List[Dict[str, float]] = []
+        replay: List[Transition] = []
         for round_index in range(int(self.config.rounds)):
             if round_index > 0:
                 self.behavior.epsilon = max(
@@ -272,9 +277,24 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
-            self.fit(transitions)
+            if self.config.replay_size > 0:
+                replay.extend(transitions)
+                while len(replay) > self.config.replay_size:
+                    first_episode = int(replay[0].episode)
+                    trimmed = [
+                        row for row in replay
+                        if int(row.episode) != first_episode
+                    ]
+                    if not trimmed:
+                        break
+                    replay = trimmed
+                training = replay
+            else:
+                training = transitions
+            self.fit(training)
             metrics = self.evaluate()
             metrics["round"] = round_index
             metrics["transitions"] = len(transitions)
+            metrics["training_rows"] = len(training)
             history.append(metrics)
         return history

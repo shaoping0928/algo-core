@@ -36,7 +36,6 @@ class Transition:
     history: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=float)
     )
-    prediction_error: float = 0.0
     info: Dict[str, Any] = field(default_factory=dict)
 
 

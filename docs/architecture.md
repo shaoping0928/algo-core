@@ -15,9 +15,9 @@ value to be a field defined on that representation.
 | type | fields | meaning |
 | --- | --- | --- |
 | `Signal` | `dopamine`, `pain`, `done` | the environment's feedback for one transition |
-| `Transition` | `obs`, `action`, `next_obs`, `signal`, `episode`, `step`, `history` | one real interaction, before abstraction |
+| `Transition` | `obs`, `action`, `next_obs`, `signal`, `episode`, `step`, `history`, `prediction_error` | one real interaction, before abstraction |
 | `State` | `vector`, `info` | the single shared state `φ` |
-| `StateTransition` | `state`, `action`, `next_state`, `signal`, `episode`, `step` | the same interaction after abstraction |
+| `StateTransition` | `state`, `action`, `next_state`, `signal`, `episode`, `step`, `prediction_error` | the same interaction after abstraction |
 | `Plan` | `actions`, `states`, `cost`, `components` | a candidate plan and its predicted states |
 
 `State` is a flat vector on purpose: every component must be able to name the
@@ -52,10 +52,13 @@ for round in rounds:
             loop:
                 state = encoder.encode(obs) + memory.vector()
                 action = behavior.act(state)
+                predicted = world.predict(state, action, history)
                 next_obs, signal, done = env.step(action)
                 memory.update(next_obs, signal)
+                prediction_error = |obs(next) - predicted_observed|
                 store Transition
-    encoded = re-encode(transitions)          # replay memory per episode
+    replay.extend(transitions)                # opt-in, whole episodes
+    encoded = re-encode(replay)               # replay memory per episode
     world.fit(encoded)
     value.fit(encoded)                        # + imagined rollouts (Dyna)
     metrics = evaluate(greedy policy)
@@ -67,7 +70,9 @@ separate data generator.
 
 `System.encode_transitions` replays the encoder/memory per episode so the
 training rows carry the same `φ` the collector produced; no cross-episode
-leakage.
+leakage.  With `replay_size > 0`, episode ids are global across rounds and the
+buffer is trimmed at whole-episode boundaries, so a replay row never starts in
+the middle of an episode.
 
 ## 4. Invariants
 
@@ -95,11 +100,17 @@ leakage.
 `core/arch/reference.py` provides the minimal stack used by the tests:
 
 - `IdentityEncoder` — state = observation;
-- `NullMemory` — zero-width belief;
+- `NullMemory` / `WindowMemory` / `BeliefFilter` — zero-width, window and
+  predict-correct belief channels;
 - `RidgeWorldModel` — one-step ridge over `[state, action one-hot, 1]`;
 - `MonteCarloValue` — linear pain/value field fitted to episode returns;
+- `FittedQ` — per-action Bellman backups with a target network, optional risk
+  cost, normalisation and prediction-error weighting;
+- `RBFFeatureMap` — local Gaussian basis over the shared state;
 - `ScalarObjective` — `Σ γ^t (risk·pain − value)`;
 - `RolloutPlanner` — exhaustive short-horizon rollout;
+- `RiskAwareQPlanner` — Q prior plus one-step world lookahead and a predicted
+  pain veto;
 - `EpsilonGreedy` + `PlannerPolicy` — collection and greedy evaluation.
 
 `core/arch/toy.py` contains `LineWalk`, a one-hot corridor with a goal and a
@@ -116,10 +127,12 @@ value field learns the cue-side interaction (1.00 success, 0.00 pain).  This is
 the first component in the new layer that changes *learnability* rather than
 just accuracy: the state carries information the current observation does not.
 
-`PointMass` is the continuous counterpart (position observed, velocity hidden):
-the window exposes the finite difference, and a quadratic value field can rank
-braking actions.  The reference loop is not yet tuned on it; it is there to
-exercise the same contract on a control task.
+`PointMass` is the continuous counterpart (position observed, velocity hidden).
+The belief filter tracks the hidden velocity, but a global quadratic value field
+does not turn that belief into braking: at high speed it extrapolates the value
+of continuing to accelerate.  The local RBF basis and the lookahead planner
+below are the first fix; the toy is also the regression case for the feature
+stage.
 
 ### Convergence: fitted Q with a target network
 
@@ -152,9 +165,55 @@ transition as the `prediction_error` feedback channel.
 
 On PointMass (position observed, velocity hidden) the belief velocity tracks
 the true velocity within 0.01-0.02 and the one-step prediction error falls to
-6.5e-4 after one round.  The control policy on the belief is not yet better
-than the window reference; the next task is the value/feature scaling on the
-belief state, not the filter itself.
+6.5e-4 after one round.
+
+### Belief control: local basis, risk and lookahead
+
+The first belief-state controller used the same global quadratic basis as the
+analytic walk.  It is accurate on the sweep through the origin but extrapolates
+positively at high speed: at `p=+0.09, v=-1.3` it still prefers action `0`
+(accelerate left) over action `2` (brake).  The missing piece is the **feature
+stage**, not the filter.
+
+`RBFFeatureMap` places Gaussian centers on observed states and uses the median
+center distance as the width.  `FittedQ` accepts a feature map and adds three
+opt-in feedback mechanisms:
+
+- `risk_weight`: the Bellman reward is `dopamine - risk_weight * pain`, so a
+  terminal pain is a negative target rather than an unpenalised `done`;
+- `error_weighting`: Bellman rows are weighted by `1 / (1 + prediction_error)`,
+  so a transition the world model could not predict contributes less to the
+  value fit;
+- `replay_size`: transitions accumulate across rounds (whole episodes only).
+
+`RiskAwareQPlanner` adds the prediction/rule edge: it asks the world model for
+the next state of each candidate action, blends the predicted Q with the Q
+prior, and vetoes a candidate if the value field predicts pain above
+`veto_threshold`.  It is opt-in; the default planner is still greedy `QPlanner`.
+
+Paired 6-seed screen on PointMass (4 rounds x 300 steps, 20 evaluation worlds,
+same budget, 3 actions, `gamma=0.99`):
+
+| stack | return | pain | success |
+| --- | --- | --- | --- |
+| global quadratic | 4.77 | 0.33 | 0.00 |
+| RBF basis | 11.27 | 0.00 | 0.17 |
+| RBF + lookahead | 12.98 | 0.00 | 0.00 |
+
+Both RBF stacks beat the quadratic stack on return in 6/6 seeds; pain falls
+from 2/6 seeds to 0/6.  At `p=+0.09, v=-1.3` the learned Q now ranks the brake
+action first (`[0.84, 1.25, 1.75]`) and the policy chooses action `2`; the
+lookahead also corrects states where the one-step Q ranking is still wrong.
+
+The remaining limitation is goal precision, not braking: the PointMass dense
+reward pays for hovering near the origin, so the policy collects a high return
+without entering the narrow `|p|<0.1, |v|<0.2` goal.  `success_rate` therefore
+stays at 0-0.17.  Making termination an explicit value/rule target (or making
+the toy's goal bonus dominate the dense reward) is the next environment/objective
+question; it is not evidence that the belief or brake representation failed.
+
+The prediction-error weighting is a real feedback hook but did not improve the
+3-seed PointMass result (seed 0 collapsed to return 0), so it stays default-off.
 
 Run:
 
@@ -164,6 +223,8 @@ python probes/architecture_smoke.py
 python probes/architecture_memory_smoke.py
 python probes/architecture_convergence.py
 python probes/architecture_belief_smoke.py
+python probes/architecture_belief_control.py --seeds 3
+python probes/architecture_belief_control.py --seeds 6
 ```
 
 ## 6. Mapping from the legacy stack
@@ -181,11 +242,12 @@ python probes/architecture_belief_smoke.py
 
 ## 7. Intentionally missing (next layers)
 
-- **Belief**: `Memory` can host a filter/recurrent state; the current reference
-  uses a zero-width channel.
 - **Node-intensity field**: the value should be a kernel/field over node
   intensities, `V(φ) = Σ_i w_i(φ) v_i`, so nodes remain the basis rather than
   the lookup key.
+- **Termination/outcome model**: the world model predicts `φ'` but not `pain` or
+  `done`; a terminal head (or a learned risk field) is needed for long-horizon
+  vetoes.  The current lookahead uses the value field's pain readout.
 - **Dyna**: `ValueModel.fit(imagined=...)` is the hook; the planner's rollouts
   should become value targets.
 - **Uncertainty**: `WorldModel` can expose an uncertainty; the planner can use

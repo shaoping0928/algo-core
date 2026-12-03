@@ -14,15 +14,20 @@ if str(_ROOT) not in sys.path:
 from core.arch import (  # noqa: E402
     BeliefFilter,
     CueWalk,
+    FittedQ,
     LineWalk,
     NullMemory,
     PointMass,
+    RBFFeatureMap,
+    RiskAwareQPlanner,
+    ScalarObjective,
     State,
     SystemConfig,
     WindowMemory,
     build_reference_q_system,
     build_reference_system,
 )
+from core.arch.types import Signal, StateTransition  # noqa: E402
 
 
 def _system(rounds: int = 4, steps: int = 400) -> object:
@@ -208,6 +213,99 @@ class ArchitectureBeliefTests(unittest.TestCase):
             if done:
                 break
         self.assertLess(float(np.mean(errors)), 0.25)
+
+
+class ArchitectureFeatureTests(unittest.TestCase):
+    def test_rbf_features_are_local(self):
+        features = RBFFeatureMap(n_centers=2, seed=0)
+        features.fit(np.asarray([[0.0], [0.0], [1.0], [1.0]]))
+        near = features.transform(np.asarray([[0.0]]))[0]
+        far = features.transform(np.asarray([[100.0]]))[0]
+        self.assertGreater(float(np.max(near[:-1])), 0.9)
+        self.assertLess(float(np.max(far[:-1])), 1e-6)
+        self.assertEqual(float(far[-1]), 1.0)
+
+    def test_fitted_q_downweights_prediction_errors(self):
+        clean = StateTransition(
+            state=State(np.asarray([1.0])),
+            action=0,
+            next_state=State(np.asarray([1.0])),
+            signal=Signal(dopamine=1.0, done=True),
+            prediction_error=0.0,
+        )
+        noisy = StateTransition(
+            state=State(np.asarray([1.0])),
+            action=0,
+            next_state=State(np.asarray([1.0])),
+            signal=Signal(dopamine=-1.0, done=True),
+            prediction_error=100.0,
+        )
+        plain = FittedQ(
+            1, (0,), gamma=0.9, ridge=1e-6,
+            inner_iters=1, tau=0.5,
+        )
+        plain.fit([clean, noisy])
+        weighted = FittedQ(
+            1, (0,), gamma=0.9, ridge=1e-6,
+            inner_iters=1, tau=0.5, error_weighting=True,
+        )
+        weighted.fit([clean, noisy])
+        plain_q = float(plain.q_values(State(np.asarray([1.0])))[0])
+        weighted_q = float(weighted.q_values(State(np.asarray([1.0])))[0])
+        self.assertGreater(weighted_q, plain_q + 0.2)
+
+    def test_risk_aware_planner_vetoes_predicted_pain(self):
+        class _World:
+            def predict(self, state, action, history):
+                return State(np.asarray([1.0 if action == 0 else 2.0]))
+
+        class _Value:
+            def q_values(self, state):
+                if float(state.as_array()[0]) == 0.0:
+                    return np.asarray([1.0, 2.0])
+                return np.zeros(2)
+
+            def intensities(self, state):
+                pain = 1.0 if float(state.as_array()[0]) == 2.0 else 0.0
+                return pain, 0.0
+
+        planner = RiskAwareQPlanner(
+            blend=0.5, risk_weight=0.0, veto_threshold=0.5,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), _World(), _Value(),
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 0)
+
+    def test_rbf_q_ranks_braking_above_continuation(self):
+        config = SystemConfig(
+            rounds=4, steps_per_round=300, max_episode_steps=30,
+            horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=0,
+        )
+        memory = BeliefFilter(1, 1, gain=10.0, alpha=0.5)
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config, memory=memory,
+            quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
+            feature_map="rbf", normalize=True, risk_weight=1.0,
+            replay_size=1500,
+        )
+        system.run()
+        state = State(np.asarray([0.09, -1.3]))
+        q_values = system.value.q_values(state)
+        self.assertEqual(int(np.argmax(q_values)), 2)
+
+    def test_replay_grows_the_training_set(self):
+        config = SystemConfig(
+            rounds=2, steps_per_round=50, max_episode_steps=10,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+            replay_size=80,
+        )
+        system = build_reference_system(
+            lambda seed: LineWalk(length=5, seed=seed), config,
+        )
+        history = system.run()
+        self.assertGreater(history[-1]["training_rows"], 50)
 
 
 if __name__ == "__main__":
