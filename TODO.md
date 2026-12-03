@@ -392,8 +392,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **预算加倍对照（10k，2026-12-02）**：同一组 3 seeds × 10 worlds，步数 5000 → 10000：无记忆 `12.6 → 13.1`、阶段记忆 `11.3 → 10.8`、时序记忆 `34.1 → 20.6`、teacher natural `100.2 → 91.2`、teacher 因果部署 `63.3 → 58.7`。**全部持平或略降**，排除“适应时间不够”；时序的下降更像过拟合/不稳定，而不是欠训练。
 - **基座无延迟对照（2026-12-02）**：完整观测、3 seeds × 10 worlds、5000 步：lag=0 `56.1`（110.3/26.5/31.4）、lag=1 `66.7`、lag=2 `126.5`。行为重放显示**双峰**：seed 100 立杆 111 帧后撞小车边界（mean|x|=0.70、mean|θ|=0.124），seed 101 在 27 帧杆倒（mean|x|=0.05）。10k 步仍是双峰（107.7/30.7/24.3，mean 54.2）。**结论**：基座只在部分 seed 学会立杆，且从不回中；延迟不是主要限制（lag=2 的 126.5 是好 seed 组合），部分可观在 lag=0 也只有 `26.7`——隐藏速度是第二层独立限制。`probes/cartpole_delay_sweep.py`、`probes/cartpole_full_behavior.py`。
 - **行为表象诊断（2026-12-02）**：`probes/pomdp_behavior_probe.py` 重放执行动作（seed 100、5 worlds）。**无记忆**：左推 `73%`、平均 run `2.1`、`P(右推|θ>0)=0.25`，≈ 恒定推力，杆倒而亡（`12.6` 帧）；**阶段记忆**更极端（左推 `88%`、run `3.6`、`P=0.13`，`10.2` 帧）——记忆块加强了偏置而不是控制。**时序记忆**把偏置翻到右侧（左推 `28%`），存活 `41` 帧但仍非反馈律，同样杆倒。**teacher（当前速度）**：左推 `42%`、run `1.4`、`P(右推|θ>0)=0.59`，杆保持 `104` 帧后**撞小车边界**（death_x=1.0）——学会了平衡杆，但不会回中。结论：分数差异主要是“偏置能撑多久”，teacher 的 `104` 是**小车漂移上限**，不是平衡失败。
-- **基建架构层 `core/arch/`（2026-12-03）**：新增独立的契约层与闭环骨架，与旧栈解耦。
-  - **数据契约**：`Signal(dopamine,pain,done)`、`Transition`、`State(φ)`、`StateTransition`、`Plan`。
+- **基建架构层 `core/arch/`（2026-12-03）**：新增独立的契约层与闭环骨架，与旧栈解耦。  - **数据契约**：`Signal(dopamine,pain,done)`、`Transition`、`State(φ)`、`StateTransition`、`Plan`。
   - **组件接口**：`Environment`、`Encoder`、`Memory`、`WorldModel`、`ValueModel`、`Objective`、`Planner`、`BehaviorPolicy`。
   - **闭环**：`System.run()` = collect（epsilon-greedy）→ 按 episode 回放 encoder/memory 编码 `StateTransition` → fit world + value → greedy evaluate；epsilon 按轮退火。
   - **参考实现**：`IdentityEncoder`、`NullMemory`、`RidgeWorldModel`、`MonteCarloValue`（φ 上的 pain/value 场）、`ScalarObjective`、`RolloutPlanner`。
@@ -401,6 +400,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - **验证**：`LineWalk`（one-hot 走廊 + goal/cliff + 解析价值），`tests/test_architecture.py` 4 条通过；`probes/architecture_smoke.py` 输出 round 表与 value/analytic 对照（learned `0.970/0.964/0.989` vs analytic `0.970/0.980/0.990`）。
   - **文档**：`docs/architecture.md`（契约、数据流、不变量、旧栈映射、缺失层：belief、节点强度场、Dyna、不确定性、可学习 objective）。
   - **默认栈不变**：新包未接入 `run_seed`；旧实验/基准不受影响。
+- **架构层记忆验证（2026-12-03）**：`core/arch/reference.py::WindowMemory` + `toy.py::CueWalk`（cue→delay→side choice，cue 在选择帧隐藏）。`NullMemory` 成功率 `0.4–0.6`（随机水平）；`WindowMemory(3)` **`1.00` 成功、`0.00` pain**（3 轮 × 400 步，quadratic value 学 cue×side 交互）。5 条架构单测通过；`probes/architecture_memory_smoke.py` 可复现。意义：Memory 契约能承载“当前观测没有、必须记住”的信息，且 value 场在 window 上可学——这是基建层第一次改变**可学习性**而不只是精度。下一步：把 window 换成 predictive belief（filter），让速度/方向由预测-校正得到，而不是滞后差分。`PointMass` 连续 POMDP toy 已加入（观测位置、隐藏速度），参考栈尚未调稳。
 - **架构级诊断：转移是抽象的，价值仍是查表（2026-12-02）**：把这一轮所有现象串起来，问题不在单个组件，而在**状态/价值节点没有进入转移抽象**。
   - **转移侧是公式**：世界模型 `next_obs = W·[obs, history, 1]` 学到了 `dθ_dot/dθ = +0.297/rad`（真实重力项约 0.30）、`dθ_dot/da = ±0.29`；θ 扫描 16/16 方向正确，rollout RMSE `1e-4`。它确实能对没见过的状态算下一步——这是“加法逻辑”的那一半。
   - **价值/痛觉侧是表**：`pain_signal_batch` / `feature_value_batch` 都是“经历态 / 特征 cell”的查表；节点强度是节点上的常数，不是状态坐标。预测态 support=0（lag=0：20/20 行、原型均值 0；lag=2：原型均值 3.3），hazard 是边界阶跃；soft-kNN 插值 `51.5` vs cells `115.9`（lag=2、seed 100、fvw=0.5）——邻域混合反而误导。**系统能想象未来的 obs，却不能在想象态上评价痛觉/价值。**

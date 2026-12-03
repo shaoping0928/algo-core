@@ -150,6 +150,7 @@ class System:
         pain = 0
         timeout = 0
         lengths = []
+        returns = []
         for world in range(int(worlds)):
             env = self.env_factory(seed_base + world)
             obs = np.asarray(env.reset(), dtype=float)
@@ -158,17 +159,19 @@ class System:
             self.memory.update(obs)
             history = np.zeros(0, dtype=float)
             steps = 0
+            episode_return = 0.0
             for _ in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
                 action = int(self.policy.act(state))
                 next_obs, signal, done = env.step(action)
                 next_obs = np.asarray(next_obs, dtype=float)
                 steps += 1
-                if signal.dopamine > 0.5:
-                    success += 1
-                    break
+                episode_return += float(signal.dopamine)
                 if signal.pain > 0.5:
                     pain += 1
+                    break
+                if done and signal.dopamine > 0.5:
+                    success += 1
                     break
                 history = np.concatenate(
                     [[float(action)], history]
@@ -180,12 +183,14 @@ class System:
             else:
                 timeout += 1
             lengths.append(steps)
+            returns.append(episode_return)
         total = max(int(worlds), 1)
         return dict(
             success_rate=success / total,
             pain_rate=pain / total,
             timeout_rate=timeout / total,
             mean_steps=float(np.mean(lengths)),
+            mean_return=float(np.mean(returns)),
         )
 
     # ---- the loop ----------------------------------------------------------

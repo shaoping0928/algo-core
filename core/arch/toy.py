@@ -60,3 +60,92 @@ class LineWalk:
 
     def optimal_action(self, pos: int) -> int:
         return 1 if 0 < pos < self.goal else 0
+
+
+class CueWalk:
+    """Cue -> delay -> side choice, with the cue hidden after the first frame.
+
+    The observation is ``[cue0, cue1, phase, side]``; the cue is only visible
+    at phase 0.  At phase 1 the agent chooses a side (action 1 = right); the
+    cued side gives dopamine, the other gives pain.  A memory of the first
+    frame is therefore necessary: without it the two cues are indistinguishable
+    at the choice frame.
+    """
+
+    def __init__(self, seed: int = 0):
+        self.action_space = (0, 1)
+        self.obs_dim = 4
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.cue = int(rng.randint(2))
+        self.phase = 0
+        self.side = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        vector = np.zeros(4, dtype=float)
+        if self.phase == 0:
+            vector[self.cue] = 1.0
+        vector[2] = float(self.phase)
+        vector[3] = float(self.side)
+        return vector
+
+    def step(self, action: int):
+        if self.phase == 0:
+            self.phase = 1
+            return self.obs(), Signal(), False
+        if self.phase == 1:
+            self.side = 1 if int(action) == 1 else -1
+            correct = (
+                (self.cue == 1 and self.side == 1)
+                or (self.cue == 0 and self.side == -1)
+            )
+            self.phase = 2
+            if correct:
+                return self.obs(), Signal(dopamine=1.0, done=True), True
+            return self.obs(), Signal(pain=1.0, done=True), True
+        return self.obs(), Signal(done=True), True
+
+
+class PointMass:
+    """A one-dimensional point mass with a hidden velocity.
+
+    The observation is the position only; the action is a force.  The dense
+    signal rewards being close to the origin with a small velocity, so the
+    optimal policy has to infer the velocity from the recent positions - the
+    minimal test for the memory/belief channel.
+    """
+
+    def __init__(self, seed: int = 0, dt: float = 0.1, cap: int = 30):
+        self.action_space = (0, 1, 2)
+        self.obs_dim = 1
+        self.dt = float(dt)
+        self.cap = int(cap)
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        self.p = 1.0
+        self.v = 0.0
+        self.t = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        return np.asarray([self.p], dtype=float)
+
+    def step(self, action: int):
+        force = (-1.0, 0.0, 1.0)[int(action)]
+        self.v += force * self.dt
+        self.p += self.v * self.dt
+        self.t += 1
+        if abs(self.p) > 2.0:
+            return self.obs(), Signal(pain=1.0, done=True), True
+        if abs(self.p) < 0.1 and abs(self.v) < 0.2:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        if self.t >= self.cap:
+            return self.obs(), Signal(done=True), True
+        reward = max(0.0, 1.0 - abs(self.p) - 0.2 * abs(self.v))
+        return self.obs(), Signal(dopamine=reward), False

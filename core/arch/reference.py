@@ -9,6 +9,7 @@ short exhaustive rollout against the scalar objective.
 from __future__ import annotations
 
 import itertools
+from collections import deque
 from typing import Iterable, List, Sequence, Tuple
 
 import numpy as np
@@ -54,6 +55,31 @@ class NullMemory:
 
     def vector(self) -> np.ndarray:
         return np.zeros(0, dtype=float)
+
+
+class WindowMemory:
+    """The last ``history`` observations, newest first, zero padded."""
+
+    def __init__(self, obs_dim: int, history: int = 2):
+        self.obs_dim = int(obs_dim)
+        self.history = max(int(history), 1)
+        self.frames = deque(maxlen=self.history)
+
+    @property
+    def dim(self) -> int:
+        return self.obs_dim * self.history
+
+    def reset(self) -> None:
+        self.frames.clear()
+
+    def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
+        self.frames.append(np.asarray(obs, dtype=float).reshape(-1).copy())
+
+    def vector(self) -> np.ndarray:
+        parts = list(reversed(self.frames))
+        while len(parts) < self.history:
+            parts.append(np.zeros(self.obs_dim, dtype=float))
+        return np.concatenate(parts).astype(float)
 
 
 class RidgeWorldModel:
@@ -119,10 +145,11 @@ class MonteCarloValue:
     """
 
     def __init__(self, state_dim: int, gamma: float = 0.99,
-                 ridge: float = 1e-4):
+                 ridge: float = 1e-4, quadratic: bool = False):
         self._state_dim = int(state_dim)
         self.gamma = float(gamma)
         self.ridge = float(ridge)
+        self.quadratic = bool(quadratic)
         self.value_weights = None
         self.pain_weights = None
         self.pain_bias = 0.0
@@ -133,9 +160,16 @@ class MonteCarloValue:
 
     def _design(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
-        return np.concatenate(
-            [states, np.ones((len(states), 1))], axis=1,
-        )
+        parts = [states]
+        if self.quadratic:
+            width = states.shape[1]
+            for first in range(width):
+                for second in range(first, width):
+                    parts.append(
+                        (states[:, first] * states[:, second])[:, None]
+                    )
+        parts.append(np.ones((len(states), 1)))
+        return np.concatenate(parts, axis=1)
 
     def fit(self, transitions: Sequence[StateTransition],
             imagined: Sequence[StateTransition] = ()) -> None:

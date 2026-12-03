@@ -20,12 +20,14 @@ from .reference import (
     RidgeWorldModel,
     RolloutPlanner,
     ScalarObjective,
+    WindowMemory,
 )
-from .toy import LineWalk
+from .toy import CueWalk, LineWalk, PointMass
 from .types import Plan, Signal, State, StateTransition, Transition
 
 __all__ = [
     "BehaviorPolicy",
+    "CueWalk",
     "Encoder",
     "Environment",
     "EpsilonGreedy",
@@ -38,6 +40,7 @@ __all__ = [
     "Plan",
     "Planner",
     "PlannerPolicy",
+    "PointMass",
     "RidgeWorldModel",
     "RolloutPlanner",
     "ScalarObjective",
@@ -48,6 +51,7 @@ __all__ = [
     "SystemConfig",
     "Transition",
     "ValueModel",
+    "WindowMemory",
     "WorldModel",
     "build_reference_system",
 ]

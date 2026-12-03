@@ -106,11 +106,27 @@ leakage.
 cliff and analytic values.  The tests verify the contracts and that the loop
 recovers the analytic value field on this toy.
 
+### Memory layer demo
+
+`WindowMemory` appends the last ``k`` observations; `CueWalk` shows a cue for
+one frame and hides it at the choice frame.  With `NullMemory` the two cues are
+indistinguishable at the choice and the loop stays at chance (0.4-0.6
+success); with `WindowMemory(3)` the cue is still in `φ` and the quadratic
+value field learns the cue-side interaction (1.00 success, 0.00 pain).  This is
+the first component in the new layer that changes *learnability* rather than
+just accuracy: the state carries information the current observation does not.
+
+`PointMass` is the continuous counterpart (position observed, velocity hidden):
+the window exposes the finite difference, and a quadratic value field can rank
+braking actions.  The reference loop is not yet tuned on it; it is there to
+exercise the same contract on a control task.
+
 Run:
 
 ```powershell
 python -m unittest tests.test_architecture -v
 python probes/architecture_smoke.py
+python probes/architecture_memory_smoke.py
 ```
 
 ## 6. Mapping from the legacy stack

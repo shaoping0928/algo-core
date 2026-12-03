@@ -12,9 +12,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core.arch import (  # noqa: E402
+    CueWalk,
     LineWalk,
+    NullMemory,
     State,
     SystemConfig,
+    WindowMemory,
     build_reference_system,
 )
 
@@ -90,6 +93,29 @@ class ArchitectureLoopTests(unittest.TestCase):
         self.assertGreater(learned[2], 0.8)
         self.assertGreater(learned[1], 0.8)
         self.assertTrue(np.allclose(learned[1:4], analytic[1:4], atol=0.1))
+
+
+class ArchitectureMemoryTests(unittest.TestCase):
+    def _system(self, memory, rounds: int = 2, steps: int = 300):
+        config = SystemConfig(
+            rounds=rounds,
+            steps_per_round=steps,
+            max_episode_steps=3,
+            horizon=2,
+            epsilon=0.3,
+            epsilon_decay=0.5,
+            seed=0,
+        )
+        return build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=memory, quadratic=True,
+        )
+
+    def test_window_memory_recovers_the_hidden_cue(self):
+        null_history = self._system(NullMemory()).run()
+        window_history = self._system(WindowMemory(4, 3)).run()
+        self.assertLessEqual(null_history[-1]["success_rate"], 0.7)
+        self.assertGreaterEqual(window_history[-1]["success_rate"], 0.9)
 
 
 if __name__ == "__main__":

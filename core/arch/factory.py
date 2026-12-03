@@ -18,15 +18,19 @@ from .reference import (
 def build_reference_system(
     env_factory: Callable[[int], Environment],
     config: SystemConfig | None = None,
+    memory=None,
+    quadratic: bool = False,
 ) -> System:
     """Build the minimal stack: identity state, ridge model, MC value, rollout."""
     config = config or SystemConfig()
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
-    memory = NullMemory()
+    memory = memory if memory is not None else NullMemory()
     state_dim = encoder.dim + memory.dim
     world = RidgeWorldModel(state_dim, env.action_space)
-    value = MonteCarloValue(state_dim, gamma=config.gamma)
+    value = MonteCarloValue(
+        state_dim, gamma=config.gamma, quadratic=quadratic,
+    )
     planner = RolloutPlanner(config.horizon)
     objective = ScalarObjective(config.gamma)
     return System(
