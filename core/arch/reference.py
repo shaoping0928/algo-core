@@ -1,0 +1,265 @@
+"""A minimal reference stack for the architecture layer.
+
+These implementations are deliberately simple: they exist to make the loop
+runnable and the contracts testable, not to compete with the research stack.
+The world model is a ridge one-step predictor over the shared state, the value
+model is a Monte-Carlo regression over the same state, and the planner is a
+short exhaustive rollout against the scalar objective.
+"""
+from __future__ import annotations
+
+import itertools
+from typing import Iterable, List, Sequence, Tuple
+
+import numpy as np
+
+from .types import Plan, Signal, State, StateTransition, Transition
+
+
+class IdentityEncoder:
+    """State = observation.  A valid encoder with no learned content."""
+
+    def __init__(self, obs_dim: int):
+        self.obs_dim = int(obs_dim)
+
+    @property
+    def dim(self) -> int:
+        return self.obs_dim
+
+    def reset(self) -> None:
+        pass
+
+    def encode(self, obs: np.ndarray, history: np.ndarray) -> State:
+        return State(np.asarray(obs, dtype=float).reshape(-1))
+
+    def observe(self, transition: Transition) -> None:
+        pass
+
+    def fit(self, transitions: Sequence[Transition]) -> None:
+        pass
+
+
+class NullMemory:
+    """No working memory: the belief channel has width zero."""
+
+    @property
+    def dim(self) -> int:
+        return 0
+
+    def reset(self) -> None:
+        pass
+
+    def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
+        pass
+
+    def vector(self) -> np.ndarray:
+        return np.zeros(0, dtype=float)
+
+
+class RidgeWorldModel:
+    """One-step least-squares predictor over ``[state, action one-hot, 1]``."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_space: Sequence[int],
+        ridge: float = 1e-6,
+    ):
+        self._state_dim = int(state_dim)
+        self.action_space = tuple(int(a) for a in action_space)
+        self.ridge = float(ridge)
+        self.weights = None
+
+    @property
+    def state_dim(self) -> int:
+        return self._state_dim
+
+    def _features(self, states: np.ndarray, actions: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float).reshape(len(states), -1)
+        actions = np.asarray(actions, dtype=int).reshape(-1)
+        onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
+        for column, action in enumerate(self.action_space):
+            onehot[actions == action, column] = 1.0
+        return np.concatenate(
+            [states, onehot, np.ones((len(states), 1))], axis=1,
+        )
+
+    def fit(self, transitions: Sequence[StateTransition]) -> None:
+        if not transitions:
+            return
+        states = np.asarray(
+            [row.state.as_array() for row in transitions], dtype=float,
+        )
+        actions = np.asarray([row.action for row in transitions], dtype=int)
+        targets = np.asarray(
+            [row.next_state.as_array() for row in transitions], dtype=float,
+        )
+        features = self._features(states, actions)
+        gram = features.T @ features + self.ridge * np.eye(features.shape[1])
+        self.weights = np.linalg.solve(gram, features.T @ targets)
+
+    def predict(
+        self, state: State, action: int, history: np.ndarray,
+    ) -> State:
+        if self.weights is None:
+            return State(state.as_array().copy())
+        features = self._features(
+            state.as_array()[None], np.asarray([int(action)]),
+        )
+        return State(features @ self.weights)
+
+
+class MonteCarloValue:
+    """Monte-Carlo ``(pain, value)`` regression over the shared state.
+
+    ``value`` is the discounted dopamine return including the signal of the
+    entered state; ``pain`` is the pain of that entry.  Both are fitted as
+    linear fields over the state, so a state the planner imagines still gets
+    an intensity instead of a support miss.
+    """
+
+    def __init__(self, state_dim: int, gamma: float = 0.99,
+                 ridge: float = 1e-4):
+        self._state_dim = int(state_dim)
+        self.gamma = float(gamma)
+        self.ridge = float(ridge)
+        self.value_weights = None
+        self.pain_weights = None
+        self.pain_bias = 0.0
+
+    @property
+    def state_dim(self) -> int:
+        return self._state_dim
+
+    def _design(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float).reshape(len(states), -1)
+        return np.concatenate(
+            [states, np.ones((len(states), 1))], axis=1,
+        )
+
+    def fit(self, transitions: Sequence[StateTransition],
+            imagined: Sequence[StateTransition] = ()) -> None:
+        rows = list(transitions) + list(imagined)
+        if not rows:
+            return
+        returns = self._episode_returns(rows)
+        states = np.asarray(
+            [row.next_state.as_array() for row in rows], dtype=float,
+        )
+        design = self._design(states)
+        values = np.asarray(returns, dtype=float)
+        pains = np.asarray(
+            [float(row.signal.pain) for row in rows], dtype=float,
+        )
+        gram = design.T @ design + self.ridge * np.eye(design.shape[1])
+        self.value_weights = np.linalg.solve(gram, design.T @ values)
+        self.pain_weights = np.linalg.solve(gram, design.T @ pains)
+
+    def _episode_returns(self, rows: List[StateTransition]) -> List[float]:
+        returns = [0.0] * len(rows)
+        running = 0.0
+        previous_episode = None
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
+            if previous_episode is not None and row.episode != previous_episode:
+                running = 0.0
+            running = float(row.signal.dopamine) + self.gamma * running
+            returns[index] = running
+            previous_episode = row.episode
+        return returns
+
+    def intensities(self, state: State) -> Tuple[float, float]:
+        if self.value_weights is None:
+            return 0.0, 0.0
+        design = self._design(state.as_array()[None])
+        value = float((design @ self.value_weights).reshape(-1)[0])
+        pain = float((design @ self.pain_weights).reshape(-1)[0])
+        return float(np.clip(pain, 0.0, 1.0)), max(0.0, value)
+
+
+class ScalarObjective:
+    """``score = sum_t gamma^t * (risk * pain - value_weight * value)``."""
+
+    def __init__(self, gamma: float = 0.99, risk_weight: float = 1.0,
+                 value_weight: float = 1.0):
+        self.gamma = float(gamma)
+        self.risk_weight = float(risk_weight)
+        self.value_weight = float(value_weight)
+
+    def step_cost(self, pain: float, value: float, step: int) -> float:
+        return (self.gamma ** int(step)) * (
+            self.risk_weight * float(pain)
+            - self.value_weight * float(value)
+        )
+
+    def score(self, plan: Plan) -> float:
+        return float(plan.cost)
+
+
+class RolloutPlanner:
+    """Exhaustive short-horizon rollout against the world/value field."""
+
+    def __init__(self, horizon: int = 3):
+        self.horizon = max(int(horizon), 1)
+
+    def plan(
+        self,
+        state: State,
+        world,
+        value,
+        objective,
+        action_space: Sequence[int],
+        history: np.ndarray,
+    ) -> Plan:
+        actions = tuple(int(a) for a in action_space)
+        best = None
+        for sequence in itertools.product(actions, repeat=self.horizon):
+            current = state
+            states = []
+            cost = 0.0
+            for step, action in enumerate(sequence):
+                current = world.predict(current, action, history)
+                pain, val = value.intensities(current)
+                cost += objective.step_cost(pain, val, step)
+                states.append(current)
+            plan = Plan(list(sequence), states, float(cost))
+            if best is None or plan.cost < best.cost:
+                best = plan
+        assert best is not None
+        return best
+
+
+class PlannerPolicy:
+    """Deterministic policy: the first action of the planner's plan."""
+
+    def __init__(self, planner, world, value, objective,
+                 action_space: Sequence[int]):
+        self.planner = planner
+        self.world = world
+        self.value = value
+        self.objective = objective
+        self.action_space = tuple(int(a) for a in action_space)
+        self.history = np.zeros(0, dtype=float)
+
+    def act(self, state: State) -> int:
+        plan = self.planner.plan(
+            state, self.world, self.value, self.objective,
+            self.action_space, self.history,
+        )
+        return plan.first_action
+
+
+class EpsilonGreedy:
+    """Exploration wrapper around a deterministic policy."""
+
+    def __init__(self, policy, action_space: Sequence[int], epsilon: float,
+                 seed: int = 0):
+        self.policy = policy
+        self.action_space = tuple(int(a) for a in action_space)
+        self.epsilon = float(np.clip(epsilon, 0.0, 1.0))
+        self.rng = np.random.RandomState(int(seed))
+
+    def act(self, state: State) -> int:
+        if self.rng.rand() < self.epsilon:
+            return int(self.action_space[self.rng.randint(len(self.action_space))])
+        return int(self.policy.act(state))
