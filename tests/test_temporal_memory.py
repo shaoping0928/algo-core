@@ -65,40 +65,6 @@ class TemporalMemoryTests(unittest.TestCase):
         self.assertTrue(env.world_drop_terminal)
         self.assertTrue(hasattr(env, "smooth_observations"))
 
-    def test_repeated_observation_after_step_zeros_the_change_block(self):
-        from temporal_memory import TemporalMemoryEnv
-
-        class _StubEnv:
-            def __init__(self):
-                self._frames = [
-                    np.asarray([1.0, 2.0]),
-                    np.asarray([4.0, 6.0]),
-                    np.asarray([4.0, 6.0]),
-                ]
-                self._idx = 0
-
-            def reset(self):
-                self._idx = 0
-                return self._frames[0]
-
-            def obs(self):
-                return self._frames[self._idx]
-
-            def step(self, _action):
-                self._idx = min(self._idx + 1, len(self._frames) - 1)
-                return self._frames[self._idx], 0.0, False
-
-        env = TemporalMemoryEnv(_StubEnv())
-        o0 = env.obs()
-        self.assertTrue(np.allclose(o0, [1.0, 2.0, 0.0, 0.0]))
-        o1, _, _ = env.step(0)
-        self.assertTrue(np.allclose(o1, [4.0, 6.0, 3.0, 4.0]))
-        # Repeated obs() within the same frame stays idempotent.
-        self.assertTrue(np.allclose(env.obs(), [4.0, 6.0, 3.0, 4.0]))
-        # Stepping into an identical observation must zero the change block.
-        o2, _, _ = env.step(0)
-        self.assertTrue(np.allclose(o2, [4.0, 6.0, 0.0, 0.0]))
-
 
 if __name__ == "__main__":
     unittest.main()

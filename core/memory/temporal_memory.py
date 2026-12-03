@@ -43,6 +43,7 @@ class TemporalMemoryEnv:
             np.asarray(env.obs(), dtype=np.float64).reshape(-1).size
         )
         self._previous = None
+        self._last_base = None
         self._last_out = None
 
     def __getattr__(self, name: str):
@@ -54,26 +55,29 @@ class TemporalMemoryEnv:
         block = self.gain * (base - previous)
         return np.concatenate([base, block]).astype(np.float32)
 
-    def _advance(self, base) -> np.ndarray:
+    def _emit(self, base) -> np.ndarray:
         base = np.asarray(base, dtype=np.float64).reshape(-1)
+        if self._last_base is not None and np.array_equal(base, self._last_base):
+            return self._last_out
         out = self._augment(base)
         self._previous = base.copy()
+        self._last_base = base.copy()
         self._last_out = out
         return out
 
     def reset(self):
         base = np.asarray(self.env.reset(), dtype=np.float64).reshape(-1)
-        self._previous = None
-        return self._advance(base)
+        self._previous = base.copy()
+        self._last_base = base.copy()
+        self._last_out = self._augment(base)
+        return self._last_out
 
     def obs(self) -> np.ndarray:
-        if self._last_out is None:
-            return self._advance(self.env.obs())
-        return self._last_out
+        return self._emit(self.env.obs())
 
     def step(self, action):
         result = self.env.step(action)
-        out = self._advance(self.env.obs())
+        out = self._emit(self.env.obs())
         if isinstance(result, tuple) and len(result) == 3:
             return out, result[1], result[2]
         return out

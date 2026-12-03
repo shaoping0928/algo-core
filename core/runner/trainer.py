@@ -143,7 +143,7 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
         action_edge_weight: float = 0.0,
         feature_backfit: bool = False,
         risk_error_weight: bool = False,
-        memory_feature_backfill: bool = True,
+        memory_feature_backfill: bool = False,
         pain_gamma: float = None,
         action_edge_trust_samples: float = 50.0,
         death_rules: bool = False,
@@ -158,9 +158,7 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
         readout_propagation_edges: str = "transition",
         online_feature_learning: bool = False,
         online_feature_options=None,
-        world_drop_terminal: bool = False,
-        inline_node_transition: bool = False,
-        transition_features: bool = False):
+        world_drop_terminal: bool = False):
     """Fit the world model and the node runtime on a transition stream."""
     obs_dim = len(transitions[0]["obs"])
     action_dim = lag + 1
@@ -302,69 +300,12 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
     episode_index = np.searchsorted(order, groups)
     test = (episode_index % 5 == 4)
     train = ~test
-    agent.transition_feature_report = dict(
-        enabled=bool(transition_features and induce_features),
-        targets=0,
-        selected_rules=0,
-        installed_roots=0,
-    )
-    if transition_features and induce_features:
-        # Fit thresholds on training episodes only, then retain a composed
-        # state predicate only when its transition label also holds out.
-        next_states = np.asarray(
-            [row["next_obs"] for row in transitions], dtype=float
-        ) / scales[:obs_dim]
-        deltas = next_states - states
-        transition_rules = []
-        target_count = 0
-        for dim in range(obs_dim):
-            magnitude = np.abs(deltas[train, dim])
-            if not len(magnitude):
-                continue
-            cutoff = float(np.quantile(magnitude, 0.75))
-            if not np.isfinite(cutoff) or cutoff <= 1e-8:
-                continue
-            for direction in (1, -1):
-                labels = (
-                    deltas[:, dim] >= cutoff
-                    if direction > 0
-                    else deltas[:, dim] <= -cutoff
-                ).astype(float)
-                if labels[train].sum() < 2:
-                    continue
-                target_count += 1
-                bank = FeatureRuleBank(
-                    max_rules=4, min_support=5, min_z=1.5,
-                    min_lift=1.5,
-                    pairwise_features=pairwise_features,
-                )
-                bank.induce(
-                    states[train], labels[train],
-                    states[test], labels[test],
-                    coverage_x=coverage_scaled,
-                )
-                transition_rules.extend(bank.rules)
-        before = set(agent.transition_feature_ids)
-        if transition_rules:
-            agent.install_feature_rules(
-                transition_rules, channel="transition"
-            )
-        agent.transition_feature_report = dict(
-            enabled=True,
-            targets=int(target_count),
-            selected_rules=int(len(transition_rules)),
-            installed_roots=int(
-                len(set(agent.transition_feature_ids) - before)
-            ),
-        )
     # Structure generations pending their held-out backfit (P3): the roots
     # a gap generation installed, tested against the exact counterfactual
     # at the next generation and rolled back if they made the held-out
     # readout worse.
     pending_roots: List[str] = []
     agent.generation_log = []
-    agent.feature_transition_backfill = 0
-    agent.memory_feature_backfill_count = 0
 
     for epoch in range(epochs):
         for episode in ordered:
@@ -377,8 +318,6 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
                     episode, learn_online=(epoch == 0),
                 )
         if induce_features and epoch == 0:
-            previous_features = set(agent._feature_all)
-            previous_roots = agent._structural_feature_ids()
             primary = pain_short if long_window is not None else pain
             agent.induce_rules(
                 states[train], primary[train], states[test], primary[test],
@@ -442,21 +381,10 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
                         agent.install_feature_rules(
                             value_bank.rules, channel="value"
                         )
-            # A single epoch ends before new predicates have seen any
-            # outcomes. Reuse the same episodes for their statistics only.
-            new_features = set(agent._feature_all) - previous_features
-            if epochs == 1 and new_features:
-                for episode in ordered:
-                    agent.replay_features(episode, feature_ids=new_features)
-            if epochs == 1 or feature_backfit:
-                new_roots = agent._structural_feature_ids() - previous_roots
-                agent.feature_transition_backfill = (
-                    agent.backfill_feature_transitions(transitions, new_roots)
-                )
             if memory_feature_backfill:
-                agent.memory_feature_backfill_count = (
-                    agent.backfill_memory_features()
-                )
+                # Memories predate the induced features; link them so the
+                # memory risk channel has a feature-membership read path.
+                agent.backfill_memory_features()
         elif induce_features and iterative_induction and (
             1 <= epoch < epochs - 1
         ):
@@ -642,13 +570,6 @@ def _train(transitions, seed, epochs, lag, max_nodes, birth_threshold,
             ),
             coverage=rule_set.coverage_,
         )
-    if inline_node_transition:
-        from inline_node_transition import InlineNodeTransitionModel
-        agent.inline_node_model = InlineNodeTransitionModel(
-            agent.obs_dim, len(agent.action_space), agent.scales,
-        ).fit(transitions)
-    else:
-        agent.inline_node_model = None
     return world, agent
 
 
@@ -760,27 +681,19 @@ def learn_objective_weight(rows, min_decisions: int = 8) -> Optional[float]:
     hazards = np.asarray(hazards, dtype=float)
     values = np.asarray(values, dtype=float)
     outcomes = np.asarray(outcomes, dtype=float)
-    nonzero_values = np.abs(values) > 1e-12
-    if int(np.sum(nonzero_values)) < min_decisions or float(np.ptp(values)) <= 1e-12:
-        # Insufficient unweighted value evidence: abstain so the caller keeps
-        # its current feature_value_weight instead of locking it at 0.
-        return None
-    nonzero_hazards = np.abs(hazards) > 1e-12
-    hazard_scale = (
-        float(np.median(np.abs(hazards[nonzero_hazards])))
-        if np.any(nonzero_hazards) else 1.0
-    )
-    value_scale = float(np.median(np.abs(values[nonzero_values])))
+    hazard_scale = float(np.median(np.abs(hazards)))
+    value_scale = float(np.median(np.abs(values)))
     center = hazard_scale / max(value_scale, 1e-9)
     grid = [0.0] + [center * factor for factor in (0.25, 0.5, 1.0, 2.0, 4.0)]
-    agreements = []
+    best_weight = None
+    best_agreement = -np.inf
     for weight in grid:
         rebuilt = -(hazards + weight * values)
-        agreements.append(_spearman(rebuilt, outcomes))
-    if max(agreements) - min(agreements) <= 1e-12:
-        return None
-    best_idx = int(np.argmax(agreements))
-    return float(grid[best_idx])
+        agreement = _spearman(rebuilt, outcomes)
+        if agreement > best_agreement:
+            best_agreement = agreement
+            best_weight = float(weight)
+    return best_weight
 
 
 def ledger_survival_report(rows, weight: float,
@@ -905,7 +818,7 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         risk_weight=1.0,
         risk_decay=1.0,
         risk_error_weight=False,
-        memory_feature_backfill=True,
+        memory_feature_backfill=False,
         pain_gamma=None,
         death_rules=False, death_rule_compose=False,
         death_rule_max_thresholds=256, death_rule_max_rules=24,
@@ -930,9 +843,7 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         online_feature_options=None,
         env_factory=None,
         seed_transitions=None,
-        world_drop_terminal=False,
-        inline_node_transition=False,
-        transition_features=False):
+        world_drop_terminal=False):
     """Collect transitions and train the node runtime on them.
 
     With `voi_fraction > 0` collection runs in two stages: the first stage
@@ -1063,13 +974,11 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
             # and the bootstrap agent never plans, so the flag costs
             # nothing beyond the calibration fit.
             contrast_objective=True,
-            memory_feature_backfill=memory_feature_backfill,
             branch_transitions=branch_transitions,
             action_edge_weight=action_edge_weight,
             action_edge_trust_samples=action_edge_trust_samples,
             online_feature_learning=online_feature_learning,
             online_feature_options=online_feature_options,
-            transition_features=transition_features,
         )
         propensities = []
         # Re-collect the whole stream with the guide instead of splicing
@@ -1174,8 +1083,6 @@ def fit(seed, steps=5000, coverage=0.1, max_nodes=5000,
         online_feature_learning=online_feature_learning,
         online_feature_options=online_feature_options,
         world_drop_terminal=world_drop_terminal,
-        inline_node_transition=inline_node_transition,
-        transition_features=transition_features,
     )
     world, agent = _train(transitions, **train_kwargs)
     dagger_log = []

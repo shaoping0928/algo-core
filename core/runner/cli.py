@@ -90,16 +90,11 @@ def main():
                         help="down-weight the hazard read at steps where "
                              "the world model's measured rollout error is "
                              "large (default off)")
-    parser.add_argument("--memory-feature-backfill",
-                        dest="memory_feature_backfill",
-                        action="store_true",
-                        help="link event memories to induced state features "
-                             "after induction (enabled by default)")
-    parser.add_argument("--no-memory-feature-backfill",
-                        dest="memory_feature_backfill",
-                        action="store_false",
-                        help="leave induced feature roots unlinked from "
-                             "existing event memories")
+    parser.add_argument("--memory-feature-backfill", action="store_true",
+                        help="after induction, link event memories to the "
+                             "feature roots active at their members (the "
+                             "memory risk channel is otherwise empty under "
+                             "epochs=1)")
     parser.add_argument("--eval-seeds", default="",
                         help="held-out seed spec, e.g. 120-139; empty keeps "
                              "the legacy self-evaluation")
@@ -336,9 +331,8 @@ def main():
     parser.add_argument("--memory-credit", action="store_true",
                         help="on a pain event, correct earlier memories' "
                              "risk rates by an eligibility trace and link "
-                             "the event memory to preceding context; during "
-                             "episode replay, learn discounted pain and "
-                             "reward on memories linked to visited states")
+                             "the event memory back to the preceding "
+                             "context; the pain itself stays a point event")
     parser.add_argument("--rule-min-coverage", type=float, default=0.0,
                         help="induction gate: minimum fraction of the "
                              "validation states a candidate rule must "
@@ -368,14 +362,9 @@ def main():
     parser.add_argument("--feature-backfit", action="store_true",
                         help="replay the stream with features only after "
                              "induction: feature cells, value cells and the "
-                             "prediction ledger learn; prototype statistics "
-                             "do not receive another episode pass")
-    parser.add_argument("--transition-features", action="store_true",
-                        help="induce held-out-validated composed state "
-                             "features that predict generic next-state "
-                             "changes; off by default")
+                             "prediction ledger learn; prototypes, edges and "
+                             "memories keep their single-pass statistics")
     parser.set_defaults(pairwise_features=False)
-    parser.set_defaults(memory_feature_backfill=True)
     parser.add_argument("--branch-transitions", action="store_true",
                         help="add decayed recent branch sources to "
                              "action-edge evidence (structure-only: the "
@@ -635,13 +624,6 @@ def main():
                              "observation and fit the world model on the "
                              "look-ahead (smoothed) change; deployment stays "
                              "causal")
-    parser.add_argument("--inline-node-transition", action="store_true",
-                        help="fit task-agnostic inline value/pain node "
-                             "transitions and score predicted endpoints with them")
-    parser.add_argument("--inline-pain-weight", type=float, default=0.0,
-                        help="weight on predicted inline pain node value")
-    parser.add_argument("--inline-value-weight", type=float, default=0.5,
-                        help="weight on predicted inline return node value")
     parser.add_argument("--outcome-weight", type=float, default=0.0,
                         help="weight on the learned valence of the state each "
                              "plan step lands in (immediate-outcome term; "
@@ -873,9 +855,6 @@ def main():
             live_memory_nodes=args.live_memory_nodes,
             live_memory_threshold=args.live_memory_threshold,
             temporal_memory=args.temporal_memory,
-            inline_node_transition=args.inline_node_transition,
-            inline_pain_weight=args.inline_pain_weight,
-            inline_value_weight=args.inline_value_weight,
             outcome_weight=args.outcome_weight,
             physics=_cartpole_physics(
                 args.cartpole_gravity, args.cartpole_masspole,
@@ -943,7 +922,6 @@ def main():
             rule_validation_seed=args.rule_validation_seed,
             rule_validation_frames=args.rule_validation_frames,
             pairwise_features=args.pairwise_features,
-            transition_features=args.transition_features,
             branch_transitions=args.branch_transitions,
             feature_backfit=args.feature_backfit,
             risk_weight=args.risk_weight,
