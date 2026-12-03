@@ -141,6 +141,21 @@ same loop diverge (0.219 -> 75.7) and the success oscillate.  So the contracts
 are not the issue: convergence needs a contraction-shaped operator and a
 stabilised target; the reference now has both.
 
+### Belief filter: predict-correct latent
+
+`BeliefFilter` makes the latent a state variable rather than an appended
+window.  The world model predicts the next latent, the finite difference of the
+observed part gives an observation-based latent (``gain`` is the inverse time
+step), and ``alpha`` blends the two.  `System` predicts before stepping,
+corrects after the observation, and records the observation error on the
+transition as the `prediction_error` feedback channel.
+
+On PointMass (position observed, velocity hidden) the belief velocity tracks
+the true velocity within 0.01-0.02 and the one-step prediction error falls to
+6.5e-4 after one round.  The control policy on the belief is not yet better
+than the window reference; the next task is the value/feature scaling on the
+belief state, not the filter itself.
+
 Run:
 
 ```powershell
@@ -148,6 +163,7 @@ python -m unittest tests.test_architecture -v
 python probes/architecture_smoke.py
 python probes/architecture_memory_smoke.py
 python probes/architecture_convergence.py
+python probes/architecture_belief_smoke.py
 ```
 
 ## 6. Mapping from the legacy stack

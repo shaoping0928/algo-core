@@ -12,6 +12,7 @@ from .interfaces import (
 )
 from .loop import System, SystemConfig
 from .reference import (
+    BeliefFilter,
     EpsilonGreedy,
     FittedQ,
     IdentityEncoder,
@@ -29,6 +30,7 @@ from .types import Plan, Signal, State, StateTransition, Transition
 
 __all__ = [
     "BehaviorPolicy",
+    "BeliefFilter",
     "CueWalk",
     "Encoder",
     "Environment",

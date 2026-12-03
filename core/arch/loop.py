@@ -5,6 +5,12 @@ The orchestrator is intentionally thin.  It owns the state composition
 updates; it owns no learning rule of its own.  Swapping any component for a
 different implementation is therefore a constructor change, not a rewrite of
 the loop.
+
+Memory can be a plain appended vector (`update`/`vector`) or a predictive
+filter (`update` plus `correct`).  With a filter the loop predicts the next
+state with the world model, steps the environment, and corrects the latent with
+the observation error before composing the next state; the error is recorded on
+the transition as the prediction-error feedback channel.
 """
 from __future__ import annotations
 
@@ -54,6 +60,7 @@ class System:
         self.planner = planner
         self.objective = objective
         self.config = config or SystemConfig()
+        self.predictive_memory = hasattr(memory, "correct")
         env = env_factory(self.config.seed)
         self.action_space = tuple(int(a) for a in env.action_space)
         self.policy = PlannerPolicy(
@@ -65,6 +72,9 @@ class System:
         )
 
     # ---- state composition -------------------------------------------------
+    def _observed(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
+        return self.encoder.encode(obs, history).as_array()
+
     def state(self, obs: np.ndarray, history: np.ndarray) -> State:
         encoded = self.encoder.encode(obs, history)
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
@@ -72,6 +82,12 @@ class System:
         if belief.size:
             vector = np.concatenate([vector, belief])
         return State(vector)
+
+    def _compose(self, observed: np.ndarray) -> State:
+        belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
+        if belief.size:
+            return State(np.concatenate([observed, belief]))
+        return State(observed)
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -88,9 +104,28 @@ class System:
             for step in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
                 action = int(self.behavior.act(state))
+                predicted = (
+                    self.world.predict(state, action, history)
+                    if self.predictive_memory else None
+                )
                 next_obs, signal, done = env.step(action)
                 next_obs = np.asarray(next_obs, dtype=float)
-                transitions.append(Transition(
+                next_history = np.concatenate(
+                    [[float(action)], history]
+                )[:self.config.max_history]
+                observed_next = self._observed(next_obs, next_history)
+                prediction_error = 0.0
+                if self.predictive_memory:
+                    self.memory.correct(predicted, observed_next)
+                    predicted_observed = predicted.as_array()[
+                        :self.encoder.dim
+                    ]
+                    prediction_error = float(np.linalg.norm(
+                        observed_next - predicted_observed
+                    ))
+                else:
+                    self.memory.update(next_obs, signal)
+                transition = Transition(
                     obs=obs.copy(),
                     action=action,
                     next_obs=next_obs.copy(),
@@ -98,12 +133,11 @@ class System:
                     episode=episode,
                     step=step,
                     history=history.copy(),
-                ))
-                self.encoder.observe(transitions[-1])
-                history = np.concatenate(
-                    [[float(action)], history]
-                )[:self.config.max_history]
-                self.memory.update(next_obs, signal)
+                    prediction_error=prediction_error,
+                )
+                transitions.append(transition)
+                self.encoder.observe(transition)
+                history = next_history
                 obs = next_obs
                 if done or len(transitions) >= budget:
                     break
@@ -125,15 +159,32 @@ class System:
             self.memory.update(rows[0].obs)
             for row in rows:
                 state = self.state(row.obs, row.history)
-                self.memory.update(row.next_obs, row.signal)
-                next_state = self.state(row.next_obs, row.history)
+                next_history = np.concatenate(
+                    [[float(row.action)], row.history]
+                )[:self.config.max_history]
+                observed_next = self._observed(row.next_obs, next_history)
+                prediction_error = 0.0
+                if self.predictive_memory:
+                    predicted = self.world.predict(
+                        state, int(row.action), row.history,
+                    )
+                    self.memory.correct(predicted, observed_next)
+                    predicted_observed = predicted.as_array()[
+                        :self.encoder.dim
+                    ]
+                    prediction_error = float(np.linalg.norm(
+                        observed_next - predicted_observed
+                    ))
+                else:
+                    self.memory.update(row.next_obs, row.signal)
                 encoded.append(StateTransition(
                     state=state,
                     action=int(row.action),
-                    next_state=next_state,
+                    next_state=self._compose(observed_next),
                     signal=row.signal,
                     episode=int(row.episode),
                     step=int(row.step),
+                    prediction_error=prediction_error,
                 ))
         return encoded
 
@@ -151,6 +202,7 @@ class System:
         timeout = 0
         lengths = []
         returns = []
+        errors = []
         for world in range(int(worlds)):
             env = self.env_factory(seed_base + world)
             obs = np.asarray(env.reset(), dtype=float)
@@ -163,6 +215,10 @@ class System:
             for _ in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
                 action = int(self.policy.act(state))
+                predicted = (
+                    self.world.predict(state, action, history)
+                    if self.predictive_memory else None
+                )
                 next_obs, signal, done = env.step(action)
                 next_obs = np.asarray(next_obs, dtype=float)
                 steps += 1
@@ -173,10 +229,19 @@ class System:
                 if done and signal.dopamine > 0.5:
                     success += 1
                     break
-                history = np.concatenate(
+                next_history = np.concatenate(
                     [[float(action)], history]
                 )[:self.config.max_history]
-                self.memory.update(next_obs, signal)
+                observed_next = self._observed(next_obs, next_history)
+                if self.predictive_memory:
+                    self.memory.correct(predicted, observed_next)
+                    errors.append(float(np.linalg.norm(
+                        observed_next
+                        - predicted.as_array()[:self.encoder.dim]
+                    )))
+                else:
+                    self.memory.update(next_obs, signal)
+                history = next_history
                 obs = next_obs
                 if done:
                     break
@@ -191,6 +256,9 @@ class System:
             timeout_rate=timeout / total,
             mean_steps=float(np.mean(lengths)),
             mean_return=float(np.mean(returns)),
+            mean_prediction_error=(
+                float(np.mean(errors)) if errors else 0.0
+            ),
         )
 
     # ---- the loop ----------------------------------------------------------

@@ -57,6 +57,64 @@ class NullMemory:
         return np.zeros(0, dtype=float)
 
 
+class BeliefFilter:
+    """Alpha-beta working memory: model prediction blended with the difference.
+
+    The observed part is differentiated to get an observation-based latent
+    estimate (``gain`` is the inverse time step), and the world model predicts
+    the next latent; ``alpha`` blends the two.  Unlike a plain window, the
+    latent is a state variable the world model carries forward.
+    """
+
+    def __init__(self, obs_dim: int, latent_dim: int, gain: float = 1.0,
+                 alpha: float = 0.5):
+        self.obs_dim = int(obs_dim)
+        self.latent_dim = int(latent_dim)
+        self.gain = float(gain)
+        self.alpha = float(np.clip(alpha, 0.0, 1.0))
+        self.belief = np.zeros(self.latent_dim, dtype=float)
+        self.prev_obs = None
+
+    @property
+    def dim(self) -> int:
+        return self.latent_dim
+
+    def reset(self) -> None:
+        self.belief = np.zeros(self.latent_dim, dtype=float)
+        self.prev_obs = None
+
+    def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
+        observed = np.asarray(obs, dtype=float).reshape(-1)
+        if self.prev_obs is None:
+            self.prev_obs = observed[:self.obs_dim].copy()
+
+    def vector(self) -> np.ndarray:
+        return self.belief.copy()
+
+    def correct(self, predicted_state: State, actual_obs: np.ndarray) -> None:
+        actual = np.asarray(actual_obs, dtype=float).reshape(-1)
+        if self.prev_obs is None:
+            self.prev_obs = actual[:self.obs_dim].copy()
+        observed_change = (
+            actual[:self.obs_dim] - self.prev_obs[:self.obs_dim]
+        ) * self.gain
+        if self.latent_dim == self.obs_dim:
+            observed_latent = observed_change
+        elif self.latent_dim == 1:
+            observed_latent = np.asarray([float(np.mean(observed_change))])
+        else:
+            observed_latent = np.resize(observed_change, self.latent_dim)
+        predicted = predicted_state.as_array()
+        predicted_latent = predicted[
+            self.obs_dim:self.obs_dim + self.latent_dim
+        ]
+        self.belief = (
+            (1.0 - self.alpha) * predicted_latent
+            + self.alpha * observed_latent
+        )
+        self.prev_obs = actual[:self.obs_dim].copy()
+
+
 class WindowMemory:
     """The last ``history`` observations, newest first, zero padded."""
 

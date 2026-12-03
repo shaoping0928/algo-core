@@ -12,9 +12,11 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core.arch import (  # noqa: E402
+    BeliefFilter,
     CueWalk,
     LineWalk,
     NullMemory,
+    PointMass,
     State,
     SystemConfig,
     WindowMemory,
@@ -161,6 +163,51 @@ class ArchitectureConvergenceTests(unittest.TestCase):
         for previous, current in zip(errors, errors[1:]):
             self.assertLessEqual(current, previous + 0.05)
         self.assertGreaterEqual(metrics["success_rate"], 0.9)
+
+
+class ArchitectureBeliefTests(unittest.TestCase):
+    def test_belief_filter_tracks_the_hidden_velocity(self):
+        config = SystemConfig(
+            rounds=2,
+            steps_per_round=300,
+            max_episode_steps=30,
+            horizon=3,
+            epsilon=0.5,
+            epsilon_decay=0.5,
+            seed=0,
+        )
+        memory = BeliefFilter(1, 1, gain=10.0, alpha=0.5)
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config,
+            memory=memory, quadratic=True,
+            ridge=1e-2, inner_iters=4, tau=0.3,
+        )
+        system.fit(system.collect_round())
+        metrics = system.evaluate(worlds=4)
+        self.assertLess(metrics["mean_prediction_error"], 0.02)
+
+        env = PointMass(seed=0)
+        obs = np.asarray(env.reset(), dtype=float)
+        system.encoder.reset()
+        memory.reset()
+        memory.update(obs)
+        history = np.zeros(0, dtype=float)
+        errors = []
+        for _ in range(10):
+            state = system.state(obs, history)
+            action = int(system.policy.act(state))
+            predicted = system.world.predict(state, action, history)
+            next_obs, signal, done = env.step(action)
+            next_obs = np.asarray(next_obs, dtype=float)
+            next_history = np.concatenate([[float(action)], history])[:4]
+            observed = system._observed(next_obs, next_history)
+            memory.correct(predicted, observed)
+            errors.append(abs(float(memory.vector()[0]) - float(env.v)))
+            history = next_history
+            obs = next_obs
+            if done:
+                break
+        self.assertLess(float(np.mean(errors)), 0.25)
 
 
 if __name__ == "__main__":
