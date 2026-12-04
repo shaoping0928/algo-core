@@ -831,6 +831,7 @@ class ArchitectureNodeTests(unittest.TestCase):
         )
         self.assertTrue(system.config.slot_growth)
         self.assertTrue(system.config.slot_gate)
+        self.assertTrue(system.config.slot_post_validate)
         self.assertEqual(system.config.slot_gate_mode, "control")
 
     def test_belief_filter_uses_observed_mask(self):

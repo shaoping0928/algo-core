@@ -51,8 +51,12 @@ class SystemConfig:
     slot_gate_ridge: float = 1e-3
     slot_control_worlds: int = 10
     slot_control_min_return: float = 0.01
+    slot_control_min_prediction_gain: float = 0.02
+    slot_control_min_wins: float = 0.6
+    slot_control_world_tolerance: float = 1e-9
     slot_control_pain_tolerance: float = 0.0
     slot_control_max_group: int = 2
+    slot_post_validate: bool = False
 
 
 class System:
@@ -328,7 +332,7 @@ class System:
         self.world, self.value = world, value
         self.policy.world, self.policy.value = world, value
         try:
-            return self.evaluate(worlds=worlds)
+            return self.evaluate(worlds=worlds, details=True)
         finally:
             self.world, self.value = old_world, old_value
             self.policy.world = old_policy_world
@@ -349,6 +353,12 @@ class System:
         base_metrics = self._evaluate_models(
             base_world, base_value, worlds,
         )
+        prediction_gate = SlotUtilityGate(
+            ridge=float(self.config.slot_gate_ridge),
+            min_gain=float(
+                self.config.slot_control_min_prediction_gain
+            ),
+        )
         slots = [int(item["slot"]) for item in candidates]
         max_group = max(
             1, min(int(self.config.slot_control_max_group), len(slots)),
@@ -359,6 +369,17 @@ class System:
         results = []
         best = None
         for group in groups:
+            prediction = prediction_gate.evaluate_group(
+                self.node_bank, group, base_encoded,
+            )
+            if not prediction["accepted"]:
+                results.append(dict(
+                    slots=list(group),
+                    accepted=False,
+                    reason="prediction gain below threshold",
+                    prediction=prediction,
+                ))
+                continue
             for slot in group:
                 self.node_bank.activate(slot)
             candidate_encoded = self.encode_transitions(
@@ -379,8 +400,34 @@ class System:
             )
             for slot in group:
                 self.node_bank.deactivate(slot)
+            base_returns = list(base_metrics.get("world_returns", []))
+            candidate_returns = list(metrics.get("world_returns", []))
+            paired_rows = min(len(base_returns), len(candidate_returns))
+            tolerance = float(
+                self.config.slot_control_world_tolerance
+            )
+            wins = sum(
+                candidate_returns[index]
+                >= base_returns[index] - tolerance
+                for index in range(paired_rows)
+            )
+            required = max(
+                1,
+                int(np.ceil(
+                    float(self.config.slot_control_min_wins)
+                    * paired_rows
+                )),
+            )
+            non_inferior = bool(
+                paired_rows > 0 and wins >= paired_rows
+            )
+            paired = bool(
+                paired_rows > 0 and wins >= required
+            )
             accepted = bool(
-                metrics["mean_return"]
+                non_inferior
+                and paired
+                and metrics["mean_return"]
                 >= base_metrics["mean_return"]
                 + float(self.config.slot_control_min_return)
                 and metrics["pain_rate"]
@@ -394,6 +441,12 @@ class System:
                 candidate_return=float(metrics["mean_return"]),
                 base_pain=float(base_metrics["pain_rate"]),
                 candidate_pain=float(metrics["pain_rate"]),
+                wins=int(wins),
+                paired_rows=int(paired_rows),
+                required_wins=int(required),
+                prediction=prediction,
+                base_world_returns=base_returns,
+                candidate_world_returns=candidate_returns,
             )
             results.append(result)
             if accepted and (
@@ -524,13 +577,18 @@ class System:
         return encoded
 
     # ---- evaluation --------------------------------------------------------
-    def evaluate(self, worlds: int = 20, seed_base: int = 10_000) -> Dict[str, float]:
+    def evaluate(
+        self, worlds: int = 20, seed_base: int = 10_000,
+        details: bool = False,
+    ) -> Dict[str, object]:
         success = 0
         pain = 0
         timeout = 0
         lengths = []
         returns = []
         errors = []
+        world_returns = []
+        world_pains = []
         for world in range(int(worlds)):
             env = self.env_factory(seed_base + world)
             obs = np.asarray(env.reset(), dtype=float)
@@ -578,8 +636,10 @@ class System:
                 timeout += 1
             lengths.append(steps)
             returns.append(episode_return)
+            world_returns.append(float(episode_return))
+            world_pains.append(1.0 if pain > 0 else 0.0)
         total = max(int(worlds), 1)
-        return dict(
+        result = dict(
             success_rate=success / total,
             pain_rate=pain / total,
             timeout_rate=timeout / total,
@@ -589,6 +649,10 @@ class System:
                 float(np.mean(errors)) if errors else 0.0
             ),
         )
+        if details:
+            result["world_returns"] = world_returns
+            result["world_pains"] = world_pains
+        return result
 
     # ---- the loop ----------------------------------------------------------
     def run(self) -> List[Dict[str, float]]:
@@ -602,7 +666,6 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
-            self.grow_slots(transitions)
             if self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:
@@ -617,8 +680,49 @@ class System:
                 training = replay
             else:
                 training = transitions
+            pre_metrics = history[-1] if history else None
+            if self.config.slot_post_validate and pre_metrics is None:
+                pre_metrics = self.evaluate(
+                    worlds=int(self.config.slot_control_worlds),
+                )
+            base_world = None
+            base_value = None
+            active_before = []
+            if self.config.slot_post_validate:
+                base_world = copy.deepcopy(self.world)
+                base_value = copy.deepcopy(self.value)
+                if self.node_bank is not None:
+                    active_before = [
+                        int(node.id) for node in self.node_bank.nodes
+                    ]
+            node = self.grow_slots(training)
             self.fit(training)
             metrics = self.evaluate()
+            if (
+                self.config.slot_post_validate
+                and node is not None
+                and pre_metrics is not None
+            ):
+                worse = bool(
+                    metrics["mean_return"] < pre_metrics["mean_return"]
+                    or metrics["pain_rate"]
+                    > pre_metrics["pain_rate"]
+                    + float(self.config.slot_control_pain_tolerance)
+                )
+                if worse:
+                    if hasattr(self.node_bank, "deactivate"):
+                        for active in list(self.node_bank.nodes):
+                            if int(active.id) not in active_before:
+                                self.node_bank.deactivate(int(active.id))
+                    if base_world is not None and base_value is not None:
+                        self.world = base_world
+                        self.value = base_value
+                        self.policy.world = base_world
+                        self.policy.value = base_value
+                        self._bind_state_map(self.value)
+                    self.fit(training)
+                    metrics = self.evaluate()
+                    metrics["post_growth_rejected"] = 1.0
             metrics["round"] = round_index
             metrics["transitions"] = len(transitions)
             metrics["training_rows"] = len(training)

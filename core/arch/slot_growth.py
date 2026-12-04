@@ -58,30 +58,32 @@ class SlotUtilityGate:
     def _reward(row: StateTransition) -> float:
         return float(row.signal.dopamine) - float(row.signal.pain)
 
-    def _matrix(self, bank, candidate: int, rows: Sequence[StateTransition]):
+    def _matrix(self, bank, candidates, rows: Sequence[StateTransition]):
+        candidates = [int(item) for item in candidates]
         actions = sorted({int(row.action) for row in rows})
         action_index = {
             action: index for index, action in enumerate(actions)
         }
-        slot = bank.slots[int(candidate)]
+        slots = [bank.slots[item] for item in candidates]
         base_rows = []
         candidate_rows = []
         targets = []
         for row in rows:
             state = row.state.as_array()
             raw = bank.raw_vector(row.state)
-            values = raw[slot.slice]
             onehot = np.zeros(len(actions), dtype=float)
             if int(row.action) in action_index:
                 onehot[action_index[int(row.action)]] = 1.0
             base = np.concatenate([state, onehot, np.ones(1)])
-            interaction = (
-                values[:, None] * onehot[None, :]
-            ).reshape(-1)
+            parts = [base]
+            for slot in slots:
+                values = raw[slot.slice]
+                interaction = (
+                    values[:, None] * onehot[None, :]
+                ).reshape(-1)
+                parts.extend([values, interaction])
             base_rows.append(base)
-            candidate_rows.append(np.concatenate([
-                base, values, interaction,
-            ]))
+            candidate_rows.append(np.concatenate(parts))
             targets.append(self._reward(row))
         return (
             np.asarray(base_rows, dtype=float),
@@ -102,6 +104,13 @@ class SlotUtilityGate:
         self, bank, candidate: int,
         transitions: Sequence[StateTransition],
     ) -> Dict[str, object]:
+        return self.evaluate_group(bank, [candidate], transitions)
+
+    def evaluate_group(
+        self, bank, candidates,
+        transitions: Sequence[StateTransition],
+    ) -> Dict[str, object]:
+        candidates = [int(item) for item in candidates]
         train, valid = self._split_episodes(transitions)
         if (
             train is None
@@ -114,10 +123,10 @@ class SlotUtilityGate:
                 train_rows=0, validation_rows=0,
             )
         base_train, cand_train, target_train = self._matrix(
-            bank, candidate, train,
+            bank, candidates, train,
         )
         base_valid, cand_valid, target_valid = self._matrix(
-            bank, candidate, valid,
+            bank, candidates, valid,
         )
         base_mse = self._ridge_mse(base_valid, target_valid)
         candidate_mse = self._ridge_mse(cand_valid, target_valid)
@@ -130,6 +139,7 @@ class SlotUtilityGate:
             and candidate_mse <= base_mse
         )
         return dict(
+            slots=candidates,
             accepted=accepted,
             reason="accepted" if accepted else "gain below threshold",
             gain=float(gain),
