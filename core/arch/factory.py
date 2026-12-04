@@ -28,6 +28,7 @@ def build_reference_system(
     outcomes: bool = False,
     outcome_ridge: float = 1e-3,
     positive_weight: float = 5.0,
+    node_bank=None,
 ) -> System:
     """Build the minimal stack: identity state, ridge model, MC value, rollout."""
     config = config or SystemConfig()
@@ -53,6 +54,7 @@ def build_reference_system(
         planner=planner,
         objective=objective,
         config=config,
+        node_bank=node_bank,
     )
 
 
@@ -80,6 +82,7 @@ def build_reference_q_system(
     outcome_ridge: float = 1e-3,
     positive_weight: float = 5.0,
     outcome_goal_bonus: float = 0.0,
+    node_bank=None,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -127,4 +130,5 @@ def build_reference_q_system(
         planner=planner,
         objective=objective,
         config=config,
+        node_bank=node_bank,
     )

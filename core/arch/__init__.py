@@ -12,6 +12,7 @@ from .interfaces import (
     WorldModel,
 )
 from .loop import System, SystemConfig
+from .nodes import Node, NodeBank
 from .reference import (
     BeliefFilter,
     EpsilonGreedy,
@@ -43,6 +44,8 @@ __all__ = [
     "LineWalk",
     "Memory",
     "MonteCarloValue",
+    "Node",
+    "NodeBank",
     "NullMemory",
     "Objective",
     "Plan",

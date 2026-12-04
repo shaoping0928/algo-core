@@ -16,6 +16,8 @@ from core.arch import (  # noqa: E402
     CueWalk,
     FittedQ,
     LineWalk,
+    Node,
+    NodeBank,
     NullMemory,
     PointMass,
     RBFFeatureMap,
@@ -416,6 +418,82 @@ class ArchitectureOutcomeTests(unittest.TestCase):
             ScalarObjective(0.9), (0, 1), np.zeros(0),
         )
         self.assertEqual(plan.first_action, 1)
+
+
+class ArchitectureNodeTests(unittest.TestCase):
+    def _point_mass_bank(self):
+        return NodeBank([
+            Node(
+                id=0, name="position", kind="observed",
+                start=0, stop=1, observed=True,
+            ),
+            Node(
+                id=1, name="velocity", kind="latent",
+                start=1, stop=2, observed=False,
+            ),
+        ])
+
+    def test_state_node_metadata_roundtrip(self):
+        state = State(
+            np.asarray([0.5, -0.2]),
+            node_ids=np.asarray([0, 1]),
+            observed_mask=np.asarray([True, False]),
+        )
+        self.assertEqual(state.node_ids.tolist(), [0, 1])
+        self.assertEqual(state.observed_mask.tolist(), [True, False])
+        self.assertEqual(state.dim, 2)
+        with self.assertRaises(ValueError):
+            State(
+                np.asarray([0.5, -0.2]),
+                node_ids=np.asarray([0]),
+                observed_mask=np.asarray([True, False]),
+            )
+
+    def test_node_bank_annotates_the_flat_state(self):
+        bank = self._point_mass_bank()
+        state = bank.annotate(State(np.asarray([0.5, -0.2])))
+        self.assertEqual(state.node_ids.tolist(), [0, 1])
+        self.assertEqual(state.observed_mask.tolist(), [True, False])
+        self.assertEqual(bank.summary()["observed_dim"], 1)
+        self.assertEqual(bank.summary()["latent_dim"], 1)
+        self.assertEqual(bank.node_for(0).name, "position")
+
+    def test_belief_filter_uses_observed_mask(self):
+        memory = BeliefFilter(
+            2, 1, gain=1.0, alpha=1.0,
+            observed_mask=np.asarray([True, False, True]),
+        )
+        memory.update(np.asarray([1.0, 3.0]))
+        predicted = State(
+            np.asarray([1.0, 2.0, 3.0]),
+            node_ids=np.asarray([0, 1, 2]),
+            observed_mask=np.asarray([True, False, True]),
+        )
+        memory.correct(predicted, np.asarray([1.5, 3.5]))
+        self.assertAlmostEqual(float(memory.vector()[0]), 0.5, places=6)
+
+    def test_node_aware_point_mass_keeps_belief_and_reports_node_error(self):
+        config = SystemConfig(
+            rounds=2, steps_per_round=300, max_episode_steps=30,
+            horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=0,
+        )
+        memory = BeliefFilter(1, 1, gain=10.0, alpha=0.5)
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config, memory=memory,
+            quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
+            node_bank=self._point_mass_bank(),
+        )
+        encoded = system.fit(system.collect_round())
+        self.assertEqual(encoded[0].state.node_ids.tolist(), [0, 1])
+        self.assertEqual(
+            encoded[0].state.observed_mask.tolist(), [True, False],
+        )
+        self.assertEqual(encoded[0].node_error.size, 2)
+        metrics = system.evaluate(worlds=4)
+        self.assertLess(metrics["mean_prediction_error"], 0.02)
+        state = system.state(np.asarray([0.5]), np.zeros(0))
+        self.assertEqual(state.node_ids.tolist(), [0, 1])
+        self.assertEqual(state.observed_mask.tolist(), [True, False])
 
 
 if __name__ == "__main__":

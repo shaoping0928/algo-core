@@ -52,6 +52,7 @@ class System:
         planner,
         objective,
         config: SystemConfig | None = None,
+        node_bank=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -61,6 +62,14 @@ class System:
         self.planner = planner
         self.objective = objective
         self.config = config or SystemConfig()
+        self.node_bank = node_bank
+        if node_bank is not None:
+            expected = int(encoder.dim) + int(memory.dim)
+            if int(node_bank.dim) != expected:
+                raise ValueError(
+                    "node bank dim %d does not match encoder + memory dim %d"
+                    % (int(node_bank.dim), expected)
+                )
         self.predictive_memory = hasattr(memory, "correct")
         env = env_factory(self.config.seed)
         self.action_space = tuple(int(a) for a in env.action_space)
@@ -77,19 +86,30 @@ class System:
     def _observed(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
         return self.encoder.encode(obs, history).as_array()
 
+    def _predicted_observed(self, predicted: State) -> np.ndarray:
+        mask = predicted.observed_mask
+        if mask.size:
+            return predicted.as_array()[mask]
+        return predicted.as_array()[:self.encoder.dim]
+
+    def _annotate(self, state: State) -> State:
+        if self.node_bank is None:
+            return state
+        return self.node_bank.annotate(state)
+
     def state(self, obs: np.ndarray, history: np.ndarray) -> State:
         encoded = self.encoder.encode(obs, history)
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
         vector = encoded.as_array()
         if belief.size:
             vector = np.concatenate([vector, belief])
-        return State(vector)
+        return self._annotate(State(vector))
 
     def _compose(self, observed: np.ndarray) -> State:
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
         if belief.size:
-            return State(np.concatenate([observed, belief]))
-        return State(observed)
+            return self._annotate(State(np.concatenate([observed, belief])))
+        return self._annotate(State(observed))
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -121,9 +141,7 @@ class System:
                 prediction_error = 0.0
                 if self.predictive_memory:
                     self.memory.correct(predicted, observed_next)
-                    predicted_observed = predicted.as_array()[
-                        :self.encoder.dim
-                    ]
+                    predicted_observed = self._predicted_observed(predicted)
                     prediction_error = float(np.linalg.norm(
                         observed_next - predicted_observed
                     ))
@@ -168,27 +186,33 @@ class System:
                 )[:self.config.max_history]
                 observed_next = self._observed(row.next_obs, next_history)
                 prediction_error = 0.0
+                predicted = None
                 if self.predictive_memory:
                     predicted = self.world.predict(
                         state, int(row.action), row.history,
                     )
                     self.memory.correct(predicted, observed_next)
-                    predicted_observed = predicted.as_array()[
-                        :self.encoder.dim
-                    ]
+                    predicted_observed = self._predicted_observed(predicted)
                     prediction_error = float(np.linalg.norm(
                         observed_next - predicted_observed
                     ))
                 else:
                     self.memory.update(row.next_obs, row.signal)
+                next_state = self._compose(observed_next)
+                node_error = (
+                    self.node_bank.errors(predicted, next_state)
+                    if self.node_bank is not None and predicted is not None
+                    else np.zeros(0, dtype=float)
+                )
                 encoded.append(StateTransition(
                     state=state,
                     action=int(row.action),
-                    next_state=self._compose(observed_next),
+                    next_state=next_state,
                     signal=row.signal,
                     episode=int(row.episode),
                     step=int(row.step),
                     prediction_error=prediction_error,
+                    node_error=node_error,
                 ))
         return encoded
 

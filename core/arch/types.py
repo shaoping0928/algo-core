@@ -41,10 +41,35 @@ class Transition:
 
 @dataclass
 class State:
-    """The single state representation every component shares."""
+    """The single state representation every component shares.
+
+    ``node_ids`` and ``observed_mask`` are optional metadata over the same flat
+    vector.  A component that does not use nodes can keep both arrays empty;
+    a node-aware component can then map every coordinate to its owning node and
+    decide whether that coordinate is observed or latent.
+    """
 
     vector: np.ndarray
     info: Dict[str, Any] = field(default_factory=dict)
+    node_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    observed_mask: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=bool)
+    )
+
+    def __post_init__(self) -> None:
+        self.vector = np.asarray(self.vector, dtype=float).reshape(-1)
+        self.node_ids = np.asarray(self.node_ids, dtype=int).reshape(-1)
+        self.observed_mask = np.asarray(
+            self.observed_mask, dtype=bool
+        ).reshape(-1)
+        if self.node_ids.size == 0 and self.observed_mask.size == 0:
+            return
+        if self.node_ids.size != self.vector.size:
+            raise ValueError("node_ids must have one entry per state coordinate")
+        if self.observed_mask.size != self.vector.size:
+            raise ValueError(
+                "observed_mask must have one entry per state coordinate"
+            )
 
     @property
     def dim(self) -> int:
@@ -65,6 +90,9 @@ class StateTransition:
     episode: int = 0
     step: int = 0
     prediction_error: float = 0.0
+    node_error: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=float)
+    )
 
 
 @dataclass

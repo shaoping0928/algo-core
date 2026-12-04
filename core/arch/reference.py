@@ -67,11 +67,29 @@ class BeliefFilter:
     """
 
     def __init__(self, obs_dim: int, latent_dim: int, gain: float = 1.0,
-                 alpha: float = 0.5):
+                 alpha: float = 0.5, observed_mask=None):
         self.obs_dim = int(obs_dim)
         self.latent_dim = int(latent_dim)
         self.gain = float(gain)
         self.alpha = float(np.clip(alpha, 0.0, 1.0))
+        self.observed_mask = (
+            None
+            if observed_mask is None
+            else np.asarray(observed_mask, dtype=bool).reshape(-1)
+        )
+        if self.observed_mask is not None:
+            if self.observed_mask.size != self.obs_dim + self.latent_dim:
+                raise ValueError(
+                    "observed_mask must cover the full observed + latent state"
+                )
+            if int(self.observed_mask.sum()) != self.obs_dim:
+                raise ValueError(
+                    "observed_mask count must match obs_dim"
+                )
+            if int((~self.observed_mask).sum()) != self.latent_dim:
+                raise ValueError(
+                    "observed_mask latent count must match latent_dim"
+                )
         self.belief = np.zeros(self.latent_dim, dtype=float)
         self.prev_obs = None
 
@@ -83,20 +101,61 @@ class BeliefFilter:
         self.belief = np.zeros(self.latent_dim, dtype=float)
         self.prev_obs = None
 
+    def _observed(self, values: np.ndarray, mask=None) -> np.ndarray:
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if mask is not None:
+            if values.size == mask.size:
+                return values[mask]
+            if values.size == int(mask.sum()):
+                return values
+            raise ValueError(
+                "observed values size %d does not match mask"
+                % values.size
+            )
+        return values[:self.obs_dim]
+
     def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
-        observed = np.asarray(obs, dtype=float).reshape(-1)
-        if self.prev_obs is None:
-            self.prev_obs = observed[:self.obs_dim].copy()
+        observed = self._observed(obs, self.observed_mask)
+        if self.prev_obs is None or self.prev_obs.size != observed.size:
+            self.prev_obs = observed.copy()
 
     def vector(self) -> np.ndarray:
         return self.belief.copy()
 
     def correct(self, predicted_state: State, actual_obs: np.ndarray) -> None:
-        actual = np.asarray(actual_obs, dtype=float).reshape(-1)
-        if self.prev_obs is None:
-            self.prev_obs = actual[:self.obs_dim].copy()
+        predicted = predicted_state.as_array()
+        mask = (
+            predicted_state.observed_mask
+            if predicted_state.observed_mask.size
+            else self.observed_mask
+        )
+        if mask is not None:
+            if mask.size != predicted.size:
+                raise ValueError(
+                    "observed_mask must cover the predicted state"
+                )
+            latent_indices = np.flatnonzero(~mask)
+            predicted_latent = predicted[latent_indices]
+        else:
+            latent_indices = np.arange(
+                self.obs_dim, self.obs_dim + self.latent_dim,
+            )
+            predicted_latent = predicted[latent_indices]
+        actual_observed = self._observed(actual_obs, mask)
+        if actual_observed.size != self.obs_dim:
+            raise ValueError(
+                "observed values size %d does not match obs_dim %d"
+                % (actual_observed.size, self.obs_dim)
+            )
+        if predicted_latent.size != self.latent_dim:
+            raise ValueError(
+                "predicted latent size %d does not match latent_dim %d"
+                % (predicted_latent.size, self.latent_dim)
+            )
+        if self.prev_obs is None or self.prev_obs.size != actual_observed.size:
+            self.prev_obs = actual_observed.copy()
         observed_change = (
-            actual[:self.obs_dim] - self.prev_obs[:self.obs_dim]
+            actual_observed - self.prev_obs
         ) * self.gain
         if self.latent_dim == self.obs_dim:
             observed_latent = observed_change
@@ -104,15 +163,11 @@ class BeliefFilter:
             observed_latent = np.asarray([float(np.mean(observed_change))])
         else:
             observed_latent = np.resize(observed_change, self.latent_dim)
-        predicted = predicted_state.as_array()
-        predicted_latent = predicted[
-            self.obs_dim:self.obs_dim + self.latent_dim
-        ]
         self.belief = (
             (1.0 - self.alpha) * predicted_latent
             + self.alpha * observed_latent
         )
-        self.prev_obs = actual[:self.obs_dim].copy()
+        self.prev_obs = actual_observed.copy()
 
 
 class WindowMemory:
@@ -261,11 +316,18 @@ class RidgeWorldModel:
         self, state: State, action: int, history: np.ndarray,
     ) -> State:
         if self.weights is None:
-            return State(state.as_array().copy())
-        features = self._features(
-            state.as_array()[None], np.asarray([int(action)]),
+            vector = state.as_array().copy()
+        else:
+            features = self._features(
+                state.as_array()[None], np.asarray([int(action)]),
+            )
+            vector = np.asarray(features @ self.weights).reshape(-1)
+        return State(
+            vector,
+            info=dict(state.info),
+            node_ids=state.node_ids.copy(),
+            observed_mask=state.observed_mask.copy(),
         )
-        return State(features @ self.weights)
 
 
 class MonteCarloValue:
