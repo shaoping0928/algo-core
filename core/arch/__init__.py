@@ -34,12 +34,13 @@ from .reference import (
     WindowMemory,
 )
 from .termination import TerminationModel
-from .toy import CueWalk, LineWalk, PointMass
+from .toy import CueDelayWalk, CueWalk, LineWalk, PointMass
 from .types import Plan, Signal, State, StateTransition, Transition
 
 __all__ = [
     "BehaviorPolicy",
     "BeliefFilter",
+    "CueDelayWalk",
     "CueWalk",
     "Edge",
     "EdgeAwareQPlanner",

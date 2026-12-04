@@ -141,6 +141,51 @@ class CueWalk:
         return self.obs(), Signal(done=True), True
 
 
+class CueDelayWalk:
+    """Cue -> variable delay -> side choice, with the cue hidden after frame 0.
+
+    Same observation layout as :class:`CueWalk`, but the choice is delayed by
+    ``delay`` frames.  A longer history is required to carry the cue to the
+    choice frame and one frame beyond it.
+    """
+
+    def __init__(self, seed: int = 0, delay: int = 3):
+        self.action_space = (0, 1)
+        self.obs_dim = 4
+        self.delay = max(int(delay), 1)
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.cue = int(rng.randint(2))
+        self.phase = 0
+        self.side = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        vector = np.zeros(4, dtype=float)
+        if self.phase == 0:
+            vector[self.cue] = 1.0
+        vector[2] = float(self.phase)
+        vector[3] = float(self.side)
+        return vector
+
+    def step(self, action: int):
+        if self.phase < self.delay:
+            self.phase += 1
+            return self.obs(), Signal(), False
+        self.side = 1 if int(action) == 1 else -1
+        correct = (
+            (self.cue == 1 and self.side == 1)
+            or (self.cue == 0 and self.side == -1)
+        )
+        self.phase += 1
+        if correct:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        return self.obs(), Signal(pain=1.0, done=True), True
+
+
 class PointMass:
     """A one-dimensional point mass with a hidden velocity.
 
