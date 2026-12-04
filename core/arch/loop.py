@@ -307,6 +307,20 @@ class System:
                 self.edge_bank.retain_regions(live)
         return encoded
 
+    def _request_feature_refit(self) -> None:
+        request = getattr(self.value, "request_feature_refit", None)
+        if callable(request):
+            request()
+
+    def _bind_state_map(self, value) -> None:
+        state_map = getattr(value, "state_map", None)
+        if state_map is None:
+            return
+        if hasattr(state_map, "node_bank"):
+            state_map.node_bank = self.node_bank
+        if hasattr(state_map, "edge_bank"):
+            state_map.edge_bank = self.edge_bank
+
     def _evaluate_models(self, world, value, worlds: int):
         old_world, old_value = self.world, self.value
         old_policy_world = self.policy.world
@@ -329,6 +343,7 @@ class System:
         )
         base_world = copy.deepcopy(self.world)
         base_value = copy.deepcopy(self.value)
+        self._bind_state_map(base_value)
         base_world.fit(base_encoded)
         base_value.fit(base_encoded)
         base_metrics = self._evaluate_models(
@@ -351,6 +366,12 @@ class System:
             )
             candidate_world = copy.deepcopy(base_world)
             candidate_value = copy.deepcopy(base_value)
+            self._bind_state_map(candidate_value)
+            request = getattr(
+                candidate_value, "request_feature_refit", None,
+            )
+            if callable(request):
+                request()
             candidate_world.fit(candidate_encoded)
             candidate_value.fit(candidate_encoded)
             metrics = self._evaluate_models(
@@ -407,6 +428,7 @@ class System:
         self.value = best["value"]
         self.policy.world = best["world"]
         self.policy.value = best["value"]
+        self._request_feature_refit()
         return activated
 
     def grow_slots(self, transitions: Sequence[Transition] | None = None):
@@ -432,11 +454,14 @@ class System:
             )
         ]
         if not self.config.slot_gate:
-            return grow(
+            node = grow(
                 min_count=int(self.config.slot_growth_min_count),
                 min_variance=float(self.config.slot_growth_min_variance),
                 min_diff=float(self.config.slot_growth_min_diff),
             )
+            if node is not None:
+                self._request_feature_refit()
+            return node
         if transitions is None or not candidates:
             return None
         if self.config.slot_gate_mode == "control":

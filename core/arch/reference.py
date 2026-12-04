@@ -440,6 +440,11 @@ class FittedQ:
         self.weights = None
         self.target_weights = None
         self.pain_weights = None
+        self._refit_features = False
+
+    def request_feature_refit(self) -> None:
+        """Ask the next fit to rebuild basis centers for new slots."""
+        self._refit_features = True
 
     @property
     def state_dim(self) -> int:
@@ -487,6 +492,7 @@ class FittedQ:
             return
         if self.state_map is not None:
             self.state_map.fit(rows)
+            self._refit_features = False
             design = np.stack(
                 [self.state_map.transform(row.state) for row in rows]
             )
@@ -506,11 +512,12 @@ class FittedQ:
                 self.state_std = combined.std(axis=0) + 1e-6
             if self.feature_map is not None:
                 centers = getattr(self.feature_map, "centers", None)
-                if centers is None:
+                if centers is None or self._refit_features:
                     combined = np.concatenate(
                         [states, next_states], axis=0,
                     )
                     self.feature_map.fit(self._prepare(combined))
+                    self._refit_features = False
             design = self._design(states)
             next_design = self._design(next_states)
         actions = np.asarray([row.action for row in rows], dtype=int)

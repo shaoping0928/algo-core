@@ -724,6 +724,96 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(system.last_growth["accepted"], [2, 3])
         self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
 
+    def test_node_feature_map_refits_rbf_when_a_slot_activates(self):
+        bank = SlotNodeBank(
+            max_nodes=2,
+            slot_dim=1,
+            active=[0],
+            kinds=["observed", "latent"],
+        )
+        feature_map = NodeFeatureMap(
+            bank, include_rbf=True, normalize=False, rbf_centers=8,
+        )
+        rows = [
+            StateTransition(
+                state=State(np.asarray([float(index), 0.0])),
+                action=0,
+                next_state=State(np.asarray([float(index), 0.0])),
+                signal=Signal(),
+                episode=0,
+                step=index,
+            )
+            for index in range(12)
+        ]
+        feature_map.fit(rows)
+        before = feature_map.rbf.centers.copy()
+        bank.activate(1, kind="latent")
+        rows = [
+            StateTransition(
+                state=State(np.asarray([float(index), float(index % 3)])),
+                action=0,
+                next_state=State(np.asarray([
+                    float(index), float(index % 3),
+                ])),
+                signal=Signal(),
+                episode=0,
+                step=index,
+            )
+            for index in range(24)
+        ]
+        feature_map.fit(rows)
+        after = feature_map.rbf.centers
+        self.assertIsNotNone(after)
+        self.assertFalse(np.allclose(before, after))
+
+    def test_fitted_q_refits_rbf_on_request(self):
+        feature_map = RBFFeatureMap(n_centers=8)
+        value = FittedQ(
+            2, (0, 1), feature_map=feature_map, inner_iters=2,
+        )
+        def rows(offset):
+            return [
+                StateTransition(
+                    state=State(np.asarray([
+                        float(index) + offset, float(index % 2),
+                    ])),
+                    action=index % 2,
+                    next_state=State(np.asarray([
+                        float(index) + offset, float(index % 2),
+                    ])),
+                    signal=Signal(),
+                    episode=0,
+                    step=index,
+                )
+                for index in range(20)
+            ]
+        value.fit(rows(0.0))
+        before = value.feature_map.centers.copy()
+        value.request_feature_refit()
+        value.fit(rows(10.0))
+        self.assertFalse(np.allclose(before, value.feature_map.centers))
+
+    def test_rbf_slot_profile_grows_and_keeps_control(self):
+        config = SystemConfig(
+            rounds=3, steps_per_round=300, max_episode_steps=3,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+            slot_control_worlds=5,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4,
+            slot_dim=4,
+            active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_slot_growth_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, 3), node_bank=bank,
+            feature_map="rbf",
+        )
+        history = system.run()
+        self.assertEqual([node.id for node in bank.nodes], [0, 2])
+        self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
+
     def test_slot_growth_profile_is_opt_in(self):
         config = SystemConfig(
             rounds=1, steps_per_round=10, max_episode_steps=3,

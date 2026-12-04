@@ -55,6 +55,7 @@ class NodeFeatureMap:
         self._sigma = {
             node.id: 1.0 for node in self.feature_nodes
         }
+        self._active_signature = None
         self._mean = None
         self._std = None
 
@@ -175,6 +176,13 @@ class NodeFeatureMap:
         return np.concatenate(parts, axis=0)
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
+        signature = tuple(
+            bool(node.active) for node in self.feature_nodes
+        )
+        if signature != self._active_signature:
+            self._active_signature = signature
+            if self.rbf is not None:
+                self.rbf.centers = None
         self._fit_sigma()
         rows = list(transitions)
         if not rows:

@@ -29,12 +29,13 @@ def build_slot_growth_system(
     memory=None,
     **kwargs,
 ) -> System:
-    """Opt-in profile: quadratic fitted-Q plus control-gated slot growth.
+    """Opt-in profile: fitted-Q plus control-gated slot growth.
 
-    This is not the default stack.  RBF centers in the reference stack are
-    fitted before growth and do not represent the new slot; the quadratic basis
-    does.  The profile keeps the normal fitted-Q/world-lookahead machinery and
-    only enables the fixed-slot growth/gate path.
+    This is not the default stack.  After growth the value model is asked to
+    refit its basis centers, so RBF and NodeFeatureMap can represent the new
+    slot.  A replay window is enabled by default to retain coverage while the
+    behavior policy changes.  The profile keeps the normal fitted-Q/world-
+    lookahead machinery and only enables the fixed-slot growth/gate path.
     """
     config = replace(
         config or SystemConfig(),
@@ -44,6 +45,7 @@ def build_slot_growth_system(
     )
     kwargs.setdefault("feature_map", "quadratic")
     kwargs.setdefault("lookahead", True)
+    kwargs.setdefault("replay_size", 1500)
     return build_reference_q_system(
         env_factory, config, memory=memory, **kwargs,
     )
