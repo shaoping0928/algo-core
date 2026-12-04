@@ -42,6 +42,7 @@ class SystemConfig:
     replay_size: int = 0
     edge_refresh: bool = False
     slot_growth: bool = False
+    slot_growth_start_round: int = 0
     slot_growth_min_count: int = 20
     slot_growth_min_variance: float = 1e-4
     slot_growth_min_diff: float = 1e-4
@@ -338,13 +339,16 @@ class System:
             self.policy.world = old_policy_world
             self.policy.value = old_policy_value
 
-    def _grow_slots_control(self, transitions, candidates):
+    def _grow_slots_control(
+        self, transitions, candidates, base_encoded=None,
+    ):
         if not transitions or not candidates:
             return None
         worlds = max(int(self.config.slot_control_worlds), 1)
-        base_encoded = self.encode_transitions(
-            transitions, observe_regions=False, observe_edges=False,
-        )
+        if base_encoded is None:
+            base_encoded = self.encode_transitions(
+                transitions, observe_regions=False, observe_edges=False,
+            )
         base_world = copy.deepcopy(self.world)
         base_value = copy.deepcopy(self.value)
         self._bind_state_map(base_value)
@@ -449,17 +453,21 @@ class System:
                 candidate_world_returns=candidate_returns,
             )
             results.append(result)
-            if accepted and (
-                best is None
-                or result["candidate_return"]
-                > best["result"]["candidate_return"]
-                or (
-                    result["candidate_return"]
-                    == best["result"]["candidate_return"]
-                    and len(result["slots"])
-                    < len(best["result"]["slots"])
+            candidate_key = (
+                result["candidate_return"],
+                float(result["prediction"].get("gain", 0.0)),
+                len(result["slots"]),
+            )
+            best_key = (
+                None if best is None else (
+                    best["result"]["candidate_return"],
+                    float(
+                        best["result"]["prediction"].get("gain", 0.0)
+                    ),
+                    len(best["result"]["slots"]),
                 )
-            ):
+            )
+            if accepted and (best_key is None or candidate_key > best_key):
                 best = dict(
                     result=result,
                     world=candidate_world,
@@ -492,6 +500,20 @@ class System:
         stats = getattr(self.node_bank, "candidate_stats", None)
         if grow is None or stats is None:
             return None
+        if not self.config.slot_gate:
+            node = grow(
+                min_count=int(self.config.slot_growth_min_count),
+                min_variance=float(self.config.slot_growth_min_variance),
+                min_diff=float(self.config.slot_growth_min_diff),
+            )
+            if node is not None:
+                self._request_feature_refit()
+            return node
+        if transitions is None:
+            return None
+        encoded = self.encode_transitions(
+            transitions, observe_regions=False, observe_edges=False,
+        )
         candidates = [
             item for item in stats()
             if (
@@ -506,22 +528,12 @@ class System:
                 )
             )
         ]
-        if not self.config.slot_gate:
-            node = grow(
-                min_count=int(self.config.slot_growth_min_count),
-                min_variance=float(self.config.slot_growth_min_variance),
-                min_diff=float(self.config.slot_growth_min_diff),
-            )
-            if node is not None:
-                self._request_feature_refit()
-            return node
-        if transitions is None or not candidates:
+        if not candidates:
             return None
         if self.config.slot_gate_mode == "control":
-            return self._grow_slots_control(transitions, candidates)
-        encoded = self.encode_transitions(
-            transitions, observe_regions=False, observe_edges=False,
-        )
+            return self._grow_slots_control(
+                transitions, candidates, base_encoded=encoded,
+            )
         gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
             min_gain=float(self.config.slot_gate_min_gain),
@@ -695,7 +707,9 @@ class System:
                     active_before = [
                         int(node.id) for node in self.node_bank.nodes
                     ]
-            node = self.grow_slots(training)
+            node = None
+            if round_index >= self.config.slot_growth_start_round:
+                node = self.grow_slots(training)
             self.fit(training)
             metrics = self.evaluate()
             if (

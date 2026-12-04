@@ -27,28 +27,26 @@ from core.arch import (  # noqa: E402
 )
 
 
-DELAY = 3
-HISTORY = 5
-
-
-def make_bank(mode):
-    active = [0, 4, 5] if mode == "all" else [0]
+def make_bank(mode, delay):
+    history = delay + 2
+    active = [0, delay + 1, delay + 2] if mode == "all" else [0]
     return SlotNodeBank(
-        max_nodes=1 + HISTORY,
+        max_nodes=1 + history,
         slot_dim=4,
         active=active,
-        kinds=["observed"] + ["latent"] * HISTORY,
+        kinds=["observed"] + ["latent"] * history,
         names=["current"] + [
-            "history%d" % index for index in range(HISTORY)
+            "history%d" % index for index in range(history)
         ],
     )
 
 
-def run(mode, seed=0, rounds=4, steps=400):
+def run(mode, seed=0, rounds=4, steps=400, delay=3, max_group=2):
+    history = delay + 2
     config = SystemConfig(
         rounds=rounds,
         steps_per_round=steps,
-        max_episode_steps=DELAY + 2,
+        max_episode_steps=delay + 2,
         horizon=3,
         epsilon=0.3,
         epsilon_decay=0.5,
@@ -57,12 +55,12 @@ def run(mode, seed=0, rounds=4, steps=400):
         slot_gate=(mode == "control"),
         slot_gate_mode="control",
         slot_control_worlds=5,
-        slot_control_max_group=2,
+        slot_control_max_group=max_group,
     )
-    bank = make_bank(mode)
+    bank = make_bank(mode, delay)
     system = build_reference_system(
-        lambda value: CueDelayWalk(seed=value, delay=DELAY), config,
-        memory=WindowMemory(4, HISTORY),
+        lambda value: CueDelayWalk(seed=value, delay=delay), config,
+        memory=WindowMemory(4, history),
         quadratic=True,
         node_bank=bank,
     )
@@ -91,15 +89,28 @@ def main():
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--seeds", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=-1)
+    parser.add_argument("--delay", type=int, default=3)
+    parser.add_argument("--max-group", type=int, default=2)
+    parser.add_argument(
+        "--modes", type=str, default="none,control,all",
+    )
     args = parser.parse_args()
-    for mode in ("none", "control", "all"):
-        print("\n== %s==" % mode)
+    seeds = (
+        [args.seed] if args.seed >= 0 else list(range(args.seeds))
+    )
+    modes = [
+        item.strip() for item in args.modes.split(",") if item.strip()
+    ]
+    for mode in modes:
+        print("\n== %s delay=%d==" % (mode, args.delay))
         finals = []
         bank = None
-        for seed in range(args.seeds):
+        for seed in seeds:
             history, bank = run(
                 mode, seed=seed, rounds=args.rounds,
-                steps=args.steps,
+                steps=args.steps, delay=args.delay,
+                max_group=args.max_group,
             )
             final = history[-1]
             finals.append(final)

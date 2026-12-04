@@ -38,7 +38,13 @@ from .reference import (
     WindowMemory,
 )
 from .termination import TerminationModel
-from .toy import CueDelayWalk, CueWalk, LineWalk, PointMass
+from .toy import (
+    CueDelayWalk,
+    CueWalk,
+    LineWalk,
+    MultiCueWalk,
+    PointMass,
+)
 from .types import Plan, Signal, State, StateTransition, Transition
 
 __all__ = [
@@ -56,6 +62,7 @@ __all__ = [
     "FittedQ",
     "IdentityEncoder",
     "LineWalk",
+    "MultiCueWalk",
     "Memory",
     "MonteCarloValue",
     "Node",

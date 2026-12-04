@@ -40,6 +40,7 @@ def build_slot_growth_system(
     config = replace(
         config or SystemConfig(),
         slot_growth=True,
+        slot_growth_start_round=1,
         slot_gate=True,
         slot_gate_mode="control",
         slot_post_validate=True,

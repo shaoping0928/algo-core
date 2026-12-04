@@ -186,6 +186,52 @@ class CueDelayWalk:
         return self.obs(), Signal(pain=1.0, done=True), True
 
 
+class MultiCueWalk:
+    """Several sequential cue bits, then a parity choice.
+
+    Each cue is visible for one frame only, so the choice needs every cue in
+    history.  The reward depends on the majority of all cue bits, not on any
+    single cue.
+    """
+
+    def __init__(self, seed: int = 0, cues: int = 3):
+        self.action_space = (0, 1)
+        self.cues = max(int(cues), 2)
+        self.obs_dim = self.cues + 2
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.cue = rng.randint(0, 2, size=self.cues)
+        self.phase = 0
+        self.side = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        vector = np.zeros(self.obs_dim, dtype=float)
+        if self.phase < self.cues:
+            vector[self.phase] = float(self.cue[self.phase])
+        vector[self.cues] = float(self.phase)
+        vector[self.cues + 1] = float(self.side)
+        return vector
+
+    def step(self, action: int):
+        if self.phase < self.cues:
+            self.phase += 1
+            return self.obs(), Signal(), False
+        target = int(np.sum(self.cue) >= (self.cues // 2 + 1))
+        self.side = 1 if int(action) == 1 else -1
+        correct = (
+            (target == 1 and self.side == 1)
+            or (target == 0 and self.side == -1)
+        )
+        self.phase += 1
+        if correct:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        return self.obs(), Signal(pain=1.0, done=True), True
+
+
 class PointMass:
     """A one-dimensional point mass with a hidden velocity.
 
