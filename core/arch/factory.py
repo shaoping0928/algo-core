@@ -23,6 +23,32 @@ from .reference import (
 )
 
 
+def build_slot_growth_system(
+    env_factory: Callable[[int], Environment],
+    config: SystemConfig | None = None,
+    memory=None,
+    **kwargs,
+) -> System:
+    """Opt-in profile: quadratic fitted-Q plus control-gated slot growth.
+
+    This is not the default stack.  RBF centers in the reference stack are
+    fitted before growth and do not represent the new slot; the quadratic basis
+    does.  The profile keeps the normal fitted-Q/world-lookahead machinery and
+    only enables the fixed-slot growth/gate path.
+    """
+    config = replace(
+        config or SystemConfig(),
+        slot_growth=True,
+        slot_gate=True,
+        slot_gate_mode="control",
+    )
+    kwargs.setdefault("feature_map", "quadratic")
+    kwargs.setdefault("lookahead", True)
+    return build_reference_q_system(
+        env_factory, config, memory=memory, **kwargs,
+    )
+
+
 def build_reference_system(
     env_factory: Callable[[int], Environment],
     config: SystemConfig | None = None,

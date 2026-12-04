@@ -1,6 +1,10 @@
 """Architecture layer: one state space, one objective, one closed loop."""
 from .edges import Edge, EdgeBank
-from .factory import build_reference_q_system, build_reference_system
+from .factory import (
+    build_reference_q_system,
+    build_reference_system,
+    build_slot_growth_system,
+)
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .interfaces import (
@@ -85,4 +89,5 @@ __all__ = [
     "WorldModel",
     "build_reference_q_system",
     "build_reference_system",
+    "build_slot_growth_system",
 ]

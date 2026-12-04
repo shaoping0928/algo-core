@@ -35,6 +35,7 @@ from core.arch import (  # noqa: E402
     WindowMemory,
     build_reference_q_system,
     build_reference_system,
+    build_slot_growth_system,
 )
 from core.arch.types import Signal, StateTransition  # noqa: E402
 
@@ -722,6 +723,25 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual([node.id for node in bank.nodes], [0, 2, 3])
         self.assertEqual(system.last_growth["accepted"], [2, 3])
         self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
+
+    def test_slot_growth_profile_is_opt_in(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=10, max_episode_steps=3,
+            horizon=2, seed=0,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4,
+            slot_dim=4,
+            active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_slot_growth_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, 3), node_bank=bank,
+        )
+        self.assertTrue(system.config.slot_growth)
+        self.assertTrue(system.config.slot_gate)
+        self.assertEqual(system.config.slot_gate_mode, "control")
 
     def test_belief_filter_uses_observed_mask(self):
         memory = BeliefFilter(
