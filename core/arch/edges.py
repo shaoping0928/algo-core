@@ -297,6 +297,20 @@ class EdgeBank:
             result.append(edge)
         return result
 
+    def reset(self) -> int:
+        """Clear all edges and dedup state.
+
+        ``System.fit`` can call this before re-encoding the replay so edge
+        statistics are rebuilt from the current regions/world model instead of
+        accumulating across drifting centers and model changes.
+        """
+        removed = len(self.edges)
+        self.edges.clear()
+        self._groups.clear()
+        self._seen.clear()
+        self._seen_order.clear()
+        return removed
+
     def retain_regions(self, live_region_ids) -> int:
         """Drop region-conditioned edges whose region no longer exists.
 

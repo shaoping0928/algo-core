@@ -710,6 +710,57 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertAlmostEqual(group[0].weight, 0.5, places=6)
         self.assertAlmostEqual(group[1].weight, 0.5, places=6)
 
+    def test_edge_bank_reset_clears_edges_and_dedup(self):
+        edges = EdgeBank()
+        edges.observe_state_transition(
+            self._point_mass_bank(),
+            State(np.asarray([0.0, 0.0])),
+            State(np.asarray([0.1, 0.2])),
+            1,
+            Signal(),
+            key=(0, 0),
+        )
+        self.assertGreater(edges.summary()["edges"], 0)
+        removed = edges.reset()
+        self.assertGreater(removed, 0)
+        self.assertEqual(edges.summary()["edges"], 0)
+        edges.observe_state_transition(
+            self._point_mass_bank(),
+            State(np.asarray([0.0, 0.0])),
+            State(np.asarray([0.1, 0.2])),
+            1,
+            Signal(),
+            key=(0, 0),
+        )
+        self.assertGreater(edges.summary()["edges"], 0)
+
+    def test_fit_can_refresh_edges_from_the_current_replay(self):
+        class _CountingEdges(EdgeBank):
+            def __init__(self):
+                super().__init__()
+                self.resets = 0
+
+            def reset(self):
+                self.resets += 1
+                return super().reset()
+
+        config = SystemConfig(
+            rounds=2, steps_per_round=40, max_episode_steps=10,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+            edge_refresh=True,
+        )
+        edges = _CountingEdges()
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config,
+            memory=BeliefFilter(1, 1, gain=10.0, alpha=0.5),
+            quadratic=True, ridge=1e-2, inner_iters=2, tau=0.3,
+            node_bank=self._point_mass_bank(), edge_bank=edges,
+        )
+        system.fit(system.collect_round())
+        system.fit(system.collect_round())
+        self.assertEqual(edges.resets, 2)
+        self.assertGreater(edges.summary()["edges"], 0)
+
     def test_edge_bank_typed_support_and_probability(self):
         edges = EdgeBank()
         edges.observe_association(0, 1)

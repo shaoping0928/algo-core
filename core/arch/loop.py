@@ -37,6 +37,7 @@ class SystemConfig:
     seed: int = 0
     max_history: int = 4
     replay_size: int = 0
+    edge_refresh: bool = False
 
 
 class System:
@@ -170,7 +171,10 @@ class System:
 
     # ---- abstraction of collected rows ------------------------------------
     def encode_transitions(
-        self, transitions: Sequence[Transition],
+        self,
+        transitions: Sequence[Transition],
+        observe_regions: bool = True,
+        observe_edges: bool = True,
     ) -> List[StateTransition]:
         grouped: Dict[int, List[Transition]] = {}
         for row in transitions:
@@ -207,12 +211,20 @@ class System:
                     else np.zeros(0, dtype=float)
                 )
                 transition_key = (int(row.episode), int(row.step))
-                if self.node_bank is not None and node_error.size:
+                if (
+                    observe_regions
+                    and self.node_bank is not None
+                    and node_error.size
+                ):
                     self.node_bank.observe_regions(
                         state, node_error, row.signal,
                         key=transition_key,
                     )
-                if self.edge_bank is not None and self.node_bank is not None:
+                if (
+                    observe_edges
+                    and self.edge_bank is not None
+                    and self.node_bank is not None
+                ):
                     self.edge_bank.observe_state_transition(
                         self.node_bank, state, next_state,
                         int(row.action), row.signal,
@@ -228,7 +240,11 @@ class System:
                     prediction_error=prediction_error,
                     node_error=node_error,
                 ))
-        if self.edge_bank is not None and self.node_bank is not None:
+        if (
+            observe_edges
+            and self.edge_bank is not None
+            and self.node_bank is not None
+        ):
             region_bank = getattr(self.node_bank, "region_bank", None)
             if region_bank is not None:
                 live = {
@@ -241,9 +257,37 @@ class System:
 
     # ---- learning ----------------------------------------------------------
     def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:
-        encoded = self.encode_transitions(transitions)
+        refresh_edges = bool(
+            self.config.edge_refresh
+            and self.edge_bank is not None
+            and self.node_bank is not None
+        )
+        encoded = self.encode_transitions(
+            transitions, observe_edges=not refresh_edges,
+        )
         self.world.fit(encoded)
         self.value.fit(encoded)
+        if refresh_edges:
+            fresh = self.encode_transitions(
+                transitions,
+                observe_regions=False,
+                observe_edges=False,
+            )
+            self.edge_bank.reset()
+            for row in fresh:
+                self.edge_bank.observe_state_transition(
+                    self.node_bank, row.state, row.next_state,
+                    int(row.action), row.signal,
+                    key=(int(row.episode), int(row.step)),
+                )
+            region_bank = getattr(self.node_bank, "region_bank", None)
+            if region_bank is not None:
+                live = {
+                    int(region.id)
+                    for regions in region_bank.regions.values()
+                    for region in regions
+                }
+                self.edge_bank.retain_regions(live)
         return encoded
 
     # ---- evaluation --------------------------------------------------------

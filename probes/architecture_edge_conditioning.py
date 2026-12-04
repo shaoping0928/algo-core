@@ -44,7 +44,7 @@ from core.arch import (  # noqa: E402
 )
 
 
-def build(seed):
+def build(seed, adaptive=False, refresh=False):
     bank = NodeBank(
         [
             Node(id=0, name="position", kind="observed",
@@ -52,7 +52,15 @@ def build(seed):
             Node(id=1, name="velocity", kind="latent",
                  start=1, stop=2, observed=False),
         ],
-        region_growth=True, max_per_node=6, max_terminal=2,
+        region_growth=True, region_adaptive=adaptive,
+        region_options=dict(
+            recency_decay=0.99,
+            split_min_count=16,
+            terminal_min_hits=2,
+            terminal_min_rate=0.2,
+            terminal_ttl=200,
+        ),
+        max_per_node=6, max_terminal=2,
         birth_distance=0.6, birth_error=0.05, min_count=3,
         birth_cooldown=12,
     )
@@ -60,6 +68,7 @@ def build(seed):
     config = SystemConfig(
         rounds=4, steps_per_round=300, max_episode_steps=30,
         horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=seed,
+        edge_refresh=refresh,
     )
     system = build_reference_q_system(
         lambda value: PointMass(seed=value), config,
@@ -97,10 +106,14 @@ def assign(bank, state):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", type=int, default=3)
+    parser.add_argument("--adaptive", action="store_true")
+    parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
     for seed in range(args.seeds):
         print("\n######## seed=%d" % seed)
-        system, bank, edges = build(seed)
+        system, bank, edges = build(
+            seed, adaptive=args.adaptive, refresh=args.refresh,
+        )
         replay = []
         for round_index in range(system.config.rounds):
             if round_index > 0:
