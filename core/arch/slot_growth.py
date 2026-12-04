@@ -26,6 +26,8 @@ class SlotUtilityGate:
         min_rows: int = 20,
         validation_fraction: float = 0.25,
         seed: int = 0,
+        risk_weight: float = 1.0,
+        goal_bonus: float = 0.0,
     ):
         self.ridge = max(float(ridge), 1e-12)
         self.min_gain = float(min_gain)
@@ -34,6 +36,8 @@ class SlotUtilityGate:
             np.clip(validation_fraction, 0.0, 0.9)
         )
         self.seed = int(seed)
+        self.risk_weight = float(risk_weight)
+        self.goal_bonus = float(goal_bonus)
 
     def _split_episodes(self, rows: Sequence[StateTransition]):
         episodes = sorted({int(row.episode) for row in rows})
@@ -54,16 +58,25 @@ class SlotUtilityGate:
         ]
         return train, valid
 
-    @staticmethod
-    def _reward(row: StateTransition) -> float:
-        return float(row.signal.dopamine) - float(row.signal.pain)
+    def _reward(self, row: StateTransition) -> float:
+        return (
+            float(row.signal.dopamine)
+            - self.risk_weight * float(row.signal.pain)
+            + self.goal_bonus * float(
+                row.signal.done and row.signal.dopamine > 0.5
+            )
+        )
 
     def _matrix(
         self, bank, candidates, rows: Sequence[StateTransition],
-        target: str = "reward",
+        target: str = "reward", action_space=None,
     ):
         candidates = [int(item) for item in candidates]
-        actions = sorted({int(row.action) for row in rows})
+        actions = (
+            sorted({int(row.action) for row in rows})
+            if action_space is None
+            else tuple(int(action) for action in action_space)
+        )
         action_index = {
             action: index for index, action in enumerate(actions)
         }
@@ -97,17 +110,19 @@ class SlotUtilityGate:
             np.asarray(targets, dtype=float),
         )
 
-    def _ridge_mse(self, features: np.ndarray, target: np.ndarray) -> float:
+    def _ridge_fit(self, features: np.ndarray, target: np.ndarray) -> np.ndarray:
         if features.size == 0:
-            return np.inf
+            raise ValueError("cannot fit ridge regression without features")
         gram = features.T @ features
         gram += self.ridge * np.eye(gram.shape[0])
-        if target.ndim == 1:
-            weights = np.linalg.solve(gram, features.T @ target)
-            residual = features @ weights - target
-        else:
-            weights = np.linalg.solve(gram, features.T @ target)
-            residual = features @ weights - target
+        return np.linalg.solve(gram, features.T @ target)
+
+    @staticmethod
+    def _mse(features: np.ndarray, target: np.ndarray,
+             weights: np.ndarray) -> float:
+        if features.size == 0:
+            return np.inf
+        residual = features @ weights - target
         return float(np.mean(residual * residual))
 
     def evaluate(
@@ -133,14 +148,23 @@ class SlotUtilityGate:
                 gain=0.0, base_mse=np.inf, candidate_mse=np.inf,
                 train_rows=0, validation_rows=0,
             )
+        action_space = tuple(sorted({
+            int(row.action) for row in transitions
+        }))
         base_train, cand_train, target_train = self._matrix(
             bank, candidates, train, target=target,
+            action_space=action_space,
         )
         base_valid, cand_valid, target_valid = self._matrix(
             bank, candidates, valid, target=target,
+            action_space=action_space,
         )
-        base_mse = self._ridge_mse(base_valid, target_valid)
-        candidate_mse = self._ridge_mse(cand_valid, target_valid)
+        base_weights = self._ridge_fit(base_train, target_train)
+        candidate_weights = self._ridge_fit(cand_train, target_train)
+        base_mse = self._mse(base_valid, target_valid, base_weights)
+        candidate_mse = self._mse(
+            cand_valid, target_valid, candidate_weights,
+        )
         gain = (
             1.0 - candidate_mse / base_mse
             if base_mse > 1e-12 else 0.0

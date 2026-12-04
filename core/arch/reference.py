@@ -490,6 +490,31 @@ class FittedQ:
         rows = list(transitions) + list(imagined)
         if not rows:
             return
+        states = np.asarray(
+            [row.state.as_array() for row in rows], dtype=float,
+        )
+        next_states = np.asarray(
+            [row.next_state.as_array() for row in rows], dtype=float,
+        )
+        combined = np.concatenate([states, next_states], axis=0)
+        old_design = None
+        if self.weights is not None:
+            try:
+                if self.state_map is not None:
+                    old_design = np.stack([
+                        self.state_map.transform(row.state)
+                        for row in rows
+                    ] + [
+                        self.state_map.transform(row.next_state)
+                        for row in rows
+                    ])
+                elif (
+                    self.feature_map is None
+                    or getattr(self.feature_map, "centers", None) is not None
+                ):
+                    old_design = self._design(combined)
+            except (RuntimeError, ValueError):
+                old_design = None
         if self.state_map is not None:
             self.state_map.fit(rows)
             self._refit_features = False
@@ -500,26 +525,33 @@ class FittedQ:
                 [self.state_map.transform(row.next_state) for row in rows]
             )
         else:
-            states = np.asarray(
-                [row.state.as_array() for row in rows], dtype=float,
-            )
-            next_states = np.asarray(
-                [row.next_state.as_array() for row in rows], dtype=float,
-            )
             if self.normalize:
-                combined = np.concatenate([states, next_states], axis=0)
                 self.state_mean = combined.mean(axis=0)
                 self.state_std = combined.std(axis=0) + 1e-6
             if self.feature_map is not None:
                 centers = getattr(self.feature_map, "centers", None)
                 if centers is None or self._refit_features:
-                    combined = np.concatenate(
-                        [states, next_states], axis=0,
-                    )
                     self.feature_map.fit(self._prepare(combined))
                     self._refit_features = False
             design = self._design(states)
             next_design = self._design(next_states)
+        new_design = np.concatenate([design, next_design], axis=0)
+        basis_changed = (
+            old_design is None
+            or old_design.shape != new_design.shape
+            or not np.allclose(old_design, new_design, rtol=1e-8, atol=1e-10)
+        )
+        if self.weights is not None and basis_changed:
+            # Coefficients belong to a particular feature basis. Reusing them
+            # after RBF centers, node normalization, or state normalization
+            # changes silently assigns old weights to different features.
+            self.weights = [
+                np.zeros(design.shape[1], dtype=float)
+                for _ in self.action_space
+            ]
+            self.target_weights = [
+                column.copy() for column in self.weights
+            ]
         actions = np.asarray([row.action for row in rows], dtype=int)
         rewards = np.asarray(
             [

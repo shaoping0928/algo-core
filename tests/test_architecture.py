@@ -23,6 +23,7 @@ from core.arch import (  # noqa: E402
     NodeFeatureMap,
     NullMemory,
     PointMass,
+    PointMassGoal,
     RBFFeatureMap,
     RidgeWorldModel,
     RiskAwareQPlanner,
@@ -111,6 +112,72 @@ class ArchitectureLoopTests(unittest.TestCase):
         self.assertGreater(learned[2], 0.8)
         self.assertGreater(learned[1], 0.8)
         self.assertTrue(np.allclose(learned[1:4], analytic[1:4], atol=0.1))
+
+    def test_collection_normalizes_environment_done_into_training_signal(self):
+        class MismatchedTerminal:
+            action_space = (0, 1)
+            obs_dim = 1
+
+            def __init__(self, _seed):
+                self.t = 0
+
+            def reset(self):
+                self.t = 0
+                return np.asarray([0.0])
+
+            def step(self, _action):
+                self.t += 1
+                return np.asarray([1.0]), Signal(), True
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=1, max_episode_steps=2,
+        )
+        system = build_reference_system(
+            MismatchedTerminal, config,
+        )
+        transition = system.collect_round(steps=1)[0]
+        self.assertTrue(transition.signal.done)
+
+    def test_world_pain_details_are_scoped_to_each_world(self):
+        class FirstWorldPain:
+            action_space = (0, 1)
+            obs_dim = 1
+
+            def __init__(self, seed):
+                self.pain = int(seed) == 10
+
+            def reset(self):
+                return np.asarray([0.0])
+
+            def step(self, _action):
+                signal = Signal(pain=1.0) if self.pain else Signal()
+                return np.asarray([1.0]), signal, True
+
+        config = SystemConfig(rounds=1, steps_per_round=1, max_episode_steps=1)
+        system = build_reference_system(FirstWorldPain, config)
+        result = system.evaluate(worlds=2, seed_base=10, details=True)
+        self.assertEqual(result["world_pains"], [1.0, 0.0])
+        self.assertEqual(result["pain_rate"], 0.5)
+
+    def test_point_mass_goal_terminal_bonus_and_timeout_feedback(self):
+        env = PointMassGoal(seed=7, cap=1)
+        obs = env.reset()
+        self.assertGreaterEqual(float(obs[0]), 0.8)
+        self.assertLessEqual(float(obs[0]), 1.2)
+        _next, timeout, done = env.step(1)
+        self.assertTrue(done)
+        self.assertTrue(timeout.done)
+        self.assertEqual(timeout.dopamine, 0.0)
+        self.assertEqual(timeout.pain, 0.0)
+
+        env.p = 0.0
+        env.v = 0.0
+        env.t = 0
+        _next, success, done = env.step(1)
+        self.assertTrue(done)
+        self.assertTrue(success.done)
+        self.assertEqual(success.dopamine, 10.0)
+        self.assertEqual(success.pain, 0.0)
 
 
 class ArchitectureMemoryTests(unittest.TestCase):
@@ -612,6 +679,78 @@ class ArchitectureNodeTests(unittest.TestCase):
         noise = gate.evaluate(bank, 1, rows(False))
         self.assertFalse(noise["accepted"])
 
+    def test_slot_gate_fits_on_train_episodes_and_scores_heldout_episodes(self):
+        bank = SlotNodeBank(
+            max_nodes=2, slot_dim=1, active=1,
+            kinds=["observed", "latent"],
+        )
+        rows = []
+        for episode in range(8):
+            for step in range(20):
+                y = 1.0 if step % 2 else -1.0
+                action = step % 2
+                reward = (
+                    float(action == 1 and y > 0.0)
+                    if episode >= 6 else 0.0
+                )
+                state = State(
+                    np.asarray([0.0]),
+                    info={"_slot_raw": np.asarray([0.0, y])},
+                )
+                rows.append(StateTransition(
+                    state=state, action=action, next_state=state,
+                    signal=Signal(dopamine=reward),
+                    episode=episode, step=step,
+                ))
+        result = SlotUtilityGate(
+            min_gain=0.1, validation_fraction=0.25,
+        ).evaluate(bank, 1, rows)
+        self.assertFalse(result["accepted"])
+        self.assertAlmostEqual(
+            float(result["candidate_mse"]), float(result["base_mse"]),
+            places=8,
+        )
+
+    def test_slot_control_uses_configured_selection_world_seed_range(self):
+        seed_base = 23_000
+        config = SystemConfig(
+            rounds=1, steps_per_round=120, max_episode_steps=3,
+            horizon=2, seed=0, slot_growth=True, slot_gate=True,
+            slot_gate_mode="control", slot_control_worlds=2,
+            slot_control_seed_base=seed_base,
+            slot_control_max_group=1,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4, slot_dim=4, active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, history=3), quadratic=True,
+            node_bank=bank,
+        )
+        transitions = system.collect_round()
+        used_seed_bases = []
+        original_evaluate_models = system._evaluate_models
+
+        def recording_evaluate_models(
+            world, value, worlds, seed_base,
+        ):
+            used_seed_bases.append(int(seed_base))
+            return original_evaluate_models(
+                world, value, worlds, seed_base,
+            )
+
+        system._evaluate_models = recording_evaluate_models
+        system.grow_slots(transitions)
+
+        self.assertTrue(used_seed_bases)
+        self.assertEqual(set(used_seed_bases), {seed_base})
+        self.assertEqual(
+            system.last_growth["control_seed_base"], seed_base,
+        )
+        self.assertEqual(system.last_growth["control_worlds"], 2)
+
     def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
         bank = SlotNodeBank(
             max_nodes=3,
@@ -809,6 +948,15 @@ class ArchitectureNodeTests(unittest.TestCase):
         value.request_feature_refit()
         value.fit(rows(10.0))
         self.assertFalse(np.allclose(before, value.feature_map.centers))
+
+        fresh = FittedQ(
+            2, (0, 1),
+            feature_map=RBFFeatureMap(n_centers=8),
+            inner_iters=2,
+        )
+        fresh.fit(rows(10.0))
+        for reused, initialized in zip(value.weights, fresh.weights):
+            self.assertTrue(np.allclose(reused, initialized, atol=1e-10))
 
     def test_rbf_slot_profile_grows_and_keeps_control(self):
         config = SystemConfig(

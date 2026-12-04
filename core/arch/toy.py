@@ -383,3 +383,35 @@ class PointMass:
             return self.obs(), Signal(done=True), True
         reward = max(0.0, 1.0 - abs(self.p) - 0.2 * abs(self.v))
         return self.obs(), Signal(dopamine=reward), False
+
+
+class PointMassGoal(PointMass):
+    """Point mass with a terminal goal bonus that dominates dense reward.
+
+    This changes only the environment objective: position remains the sole
+    observation, velocity remains hidden, and actions/dynamics are inherited
+    from :class:`PointMass`. Initial states vary by seed. Reaching the goal
+    emits a large dopamine bonus; intermediate reward retains the base task's
+    smooth state feedback. Crossing the state boundary emits pain.
+    """
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.p = float(rng.uniform(0.8, 1.2))
+        self.v = float(rng.uniform(-0.05, 0.05))
+        self.t = 0
+        return self.obs()
+
+    def step(self, action: int):
+        force = (-1.0, 0.0, 1.0)[int(action)]
+        self.v += force * self.dt
+        self.p += self.v * self.dt
+        self.t += 1
+        if abs(self.p) > 2.0:
+            return self.obs(), Signal(pain=1.0, done=True), True
+        if abs(self.p) < 0.1 and abs(self.v) < 0.2:
+            return self.obs(), Signal(dopamine=10.0, done=True), True
+        if self.t >= self.cap:
+            return self.obs(), Signal(done=True), True
+        reward = max(0.0, 1.0 - abs(self.p) - 0.2 * abs(self.v))
+        return self.obs(), Signal(dopamine=reward), False

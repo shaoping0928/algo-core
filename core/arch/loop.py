@@ -15,7 +15,7 @@ the transition as the prediction-error feedback channel.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Callable, Dict, List, Sequence
 
@@ -25,6 +25,14 @@ from .interfaces import BehaviorPolicy, Environment
 from .reference import EpsilonGreedy, PlannerPolicy
 from .slot_growth import SlotUtilityGate
 from .types import Plan, State, StateTransition, Transition
+
+
+def _with_terminal_signal(signal, done: bool):
+    """Keep the explicit done flag and the learning signal in agreement."""
+    terminal = bool(done or signal.done)
+    if bool(signal.done) == terminal:
+        return signal, terminal
+    return replace(signal, done=terminal), terminal
 
 
 @dataclass
@@ -51,6 +59,7 @@ class SystemConfig:
     slot_gate_min_gain: float = 0.02
     slot_gate_ridge: float = 1e-3
     slot_control_worlds: int = 10
+    slot_control_seed_base: int = 20_000
     slot_control_min_return: float = 0.01
     slot_control_min_prediction_gain: float = 0.02
     slot_control_min_wins: float = 0.6
@@ -172,10 +181,11 @@ class System:
     def collect_round(self, steps: int | None = None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
         transitions: List[Transition] = []
-        episode_index = 0
         while len(transitions) < budget:
-            env = self.env_factory(self.config.seed + episode_index)
             episode = self._episode_counter
+            # Keep training worlds distinct across rounds.  Episode IDs are
+            # already globally increasing and also provide reproducible seeds.
+            env = self.env_factory(self.config.seed + episode)
             self._episode_counter += 1
             obs = np.asarray(env.reset(), dtype=float)
             self.encoder.reset()
@@ -190,6 +200,7 @@ class System:
                     if self.predictive_memory else None
                 )
                 next_obs, signal, done = env.step(action)
+                signal, done = _with_terminal_signal(signal, done)
                 next_obs = np.asarray(next_obs, dtype=float)
                 next_history = np.concatenate(
                     [[float(action)], history]
@@ -222,7 +233,6 @@ class System:
                 obs = next_obs
                 if done or len(transitions) >= budget:
                     break
-            episode_index += 1
         return transitions
 
     # ---- abstraction of collected rows ------------------------------------
@@ -327,14 +337,18 @@ class System:
         if hasattr(state_map, "edge_bank"):
             state_map.edge_bank = self.edge_bank
 
-    def _evaluate_models(self, world, value, worlds: int):
+    def _evaluate_models(
+        self, world, value, worlds: int, seed_base: int,
+    ):
         old_world, old_value = self.world, self.value
         old_policy_world = self.policy.world
         old_policy_value = self.policy.value
         self.world, self.value = world, value
         self.policy.world, self.policy.value = world, value
         try:
-            return self.evaluate(worlds=worlds, details=True)
+            return self.evaluate(
+                worlds=worlds, seed_base=seed_base, details=True,
+            )
         finally:
             self.world, self.value = old_world, old_value
             self.policy.world = old_policy_world
@@ -357,12 +371,18 @@ class System:
         base_value.fit(base_encoded)
         base_metrics = self._evaluate_models(
             base_world, base_value, worlds,
+            seed_base=int(self.config.slot_control_seed_base),
         )
         prediction_gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
             min_gain=float(
                 self.config.slot_control_min_prediction_gain
             ),
+            risk_weight=float(getattr(
+                self.value, "risk_weight",
+                getattr(self.objective, "risk_weight", 1.0),
+            )),
+            goal_bonus=float(getattr(self.value, "goal_bonus", 0.0)),
         )
         slots = [int(item["slot"]) for item in candidates]
         max_group = max(
@@ -419,6 +439,7 @@ class System:
             candidate_value.fit(candidate_encoded)
             metrics = self._evaluate_models(
                 candidate_world, candidate_value, worlds,
+                seed_base=int(self.config.slot_control_seed_base),
             )
             for slot in group:
                 self.node_bank.deactivate(slot)
@@ -440,15 +461,11 @@ class System:
                     * paired_rows
                 )),
             )
-            non_inferior = bool(
-                paired_rows > 0 and wins >= paired_rows
-            )
             paired = bool(
                 paired_rows > 0 and wins >= required
             )
             accepted = bool(
-                non_inferior
-                and paired
+                paired
                 and metrics["mean_return"]
                 >= base_metrics["mean_return"]
                 + float(self.config.slot_control_min_return)
@@ -493,6 +510,10 @@ class System:
                 )
         self.last_growth = {
             "base": dict(base_metrics),
+            "control_seed_base": int(
+                self.config.slot_control_seed_base
+            ),
+            "control_worlds": int(worlds),
             "groups": results,
             "prediction_rejected": int(prediction_rejected),
             "evaluated_groups": int(len(prepared)),
@@ -557,6 +578,11 @@ class System:
         gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
             min_gain=float(self.config.slot_gate_min_gain),
+            risk_weight=float(getattr(
+                self.value, "risk_weight",
+                getattr(self.objective, "risk_weight", 1.0),
+            )),
+            goal_bonus=float(getattr(self.value, "goal_bonus", 0.0)),
         )
         accepted, results = gate.select(
             self.node_bank,
@@ -630,6 +656,7 @@ class System:
             history = np.zeros(0, dtype=float)
             steps = 0
             episode_return = 0.0
+            world_pain = False
             for _ in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
                 action = int(self.policy.act(state))
@@ -638,11 +665,13 @@ class System:
                     if self.predictive_memory else None
                 )
                 next_obs, signal, done = env.step(action)
+                signal, done = _with_terminal_signal(signal, done)
                 next_obs = np.asarray(next_obs, dtype=float)
                 steps += 1
                 episode_return += float(signal.dopamine)
                 if signal.pain > 0.5:
                     pain += 1
+                    world_pain = True
                     break
                 if done and signal.dopamine > 0.5:
                     success += 1
@@ -663,13 +692,17 @@ class System:
                 history = next_history
                 obs = next_obs
                 if done:
+                    # The environment contract exposes only `done`, not a
+                    # termination reason.  A neutral terminal is therefore
+                    # counted as an unsuccessful terminal/timeout.
+                    timeout += 1
                     break
             else:
                 timeout += 1
             lengths.append(steps)
             returns.append(episode_return)
             world_returns.append(float(episode_return))
-            world_pains.append(1.0 if pain > 0 else 0.0)
+            world_pains.append(1.0 if world_pain else 0.0)
         total = max(int(worlds), 1)
         result = dict(
             success_rate=success / total,

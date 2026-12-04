@@ -115,12 +115,12 @@ def build_reference_q_system(
     replay_size: int = 0,
     lookahead: bool = False,
     lookahead_blend: float = 0.5,
-    lookahead_risk: float = 0.0,
+    lookahead_risk: float | None = None,
     veto_threshold: float = 1.1,
     outcomes: bool = False,
     outcome_ridge: float = 1e-3,
     positive_weight: float = 5.0,
-    outcome_goal_bonus: float = 0.0,
+    outcome_goal_bonus: float | None = None,
     node_bank=None,
     edge_bank=None,
     node_values: bool = True,
@@ -212,13 +212,23 @@ def build_reference_q_system(
     elif lookahead:
         planner = RiskAwareQPlanner(
             blend=lookahead_blend,
-            risk_weight=lookahead_risk,
+            risk_weight=(
+                float(risk_weight)
+                if lookahead_risk is None
+                else float(lookahead_risk)
+            ),
             veto_threshold=veto_threshold,
-            goal_bonus=outcome_goal_bonus,
+            goal_bonus=(
+                float(goal_bonus)
+                if outcome_goal_bonus is None
+                else float(outcome_goal_bonus)
+            ),
         )
     else:
         planner = QPlanner()
-    objective = ScalarObjective(config.gamma)
+    objective = ScalarObjective(
+        config.gamma, risk_weight=float(risk_weight),
+    )
     return System(
         env_factory=env_factory,
         encoder=encoder,
