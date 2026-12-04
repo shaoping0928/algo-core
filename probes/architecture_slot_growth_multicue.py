@@ -24,6 +24,7 @@ from core.arch import (  # noqa: E402
     SystemConfig,
     WindowMemory,
     build_reference_system,
+    build_slot_growth_system,
 )
 
 
@@ -41,7 +42,8 @@ def make_bank(mode):
     )
 
 
-def run(mode, seed=0, rounds=3, steps=400, max_group=2):
+def run(mode, seed=0, rounds=3, steps=400, max_group=2,
+        builder="mc"):
     config = SystemConfig(
         rounds=rounds,
         steps_per_round=steps,
@@ -51,18 +53,31 @@ def run(mode, seed=0, rounds=3, steps=400, max_group=2):
         epsilon_decay=0.5,
         seed=seed,
         slot_growth=(mode == "control"),
+        slot_growth_start_round=1,
         slot_gate=(mode == "control"),
         slot_gate_mode="control",
         slot_control_worlds=5,
         slot_control_max_group=max_group,
     )
     bank = make_bank(mode)
-    system = build_reference_system(
-        lambda value: MultiCueWalk(seed=value, cues=CUES), config,
-        memory=WindowMemory(CUES + 2, HISTORY),
-        quadratic=True,
-        node_bank=bank,
-    )
+    if builder == "q":
+        system = build_slot_growth_system(
+            lambda value: MultiCueWalk(seed=value, cues=CUES),
+            config,
+            memory=WindowMemory(CUES + 2, HISTORY),
+            quadratic=True,
+            lookahead=True,
+            feature_map="rbf",
+            replay_size=2000,
+            node_bank=bank,
+        )
+    else:
+        system = build_reference_system(
+            lambda value: MultiCueWalk(seed=value, cues=CUES), config,
+            memory=WindowMemory(CUES + 2, HISTORY),
+            quadratic=True,
+            node_bank=bank,
+        )
     history = []
     replay = []
     for round_index in range(rounds):
@@ -93,6 +108,7 @@ def main():
     parser.add_argument("--seeds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--max-group", type=int, default=2)
+    parser.add_argument("--builder", type=str, default="mc")
     parser.add_argument(
         "--modes", type=str, default="none,control,all",
     )
@@ -111,6 +127,7 @@ def main():
             history, bank = run(
                 mode, seed=seed, rounds=args.rounds,
                 steps=args.steps, max_group=args.max_group,
+                builder=args.builder,
             )
             final = history[-1]
             finals.append(final)

@@ -57,6 +57,7 @@ class SystemConfig:
     slot_control_world_tolerance: float = 1e-9
     slot_control_pain_tolerance: float = 0.0
     slot_control_max_group: int = 2
+    slot_control_top_groups: int = 0
     slot_post_validate: bool = False
 
 
@@ -370,20 +371,23 @@ class System:
         groups = []
         for size in range(1, max_group + 1):
             groups.extend(combinations(slots, size))
-        results = []
-        best = None
+        prepared = []
+        prediction_rejected = 0
         for group in groups:
             prediction = prediction_gate.evaluate_group(
                 self.node_bank, group, base_encoded,
             )
             if not prediction["accepted"]:
-                results.append(dict(
-                    slots=list(group),
-                    accepted=False,
-                    reason="prediction gain below threshold",
-                    prediction=prediction,
-                ))
+                prediction_rejected += 1
                 continue
+            prepared.append((float(prediction["gain"]), group, prediction))
+        prepared.sort(key=lambda item: item[0], reverse=True)
+        top_groups = int(self.config.slot_control_top_groups)
+        if top_groups > 0:
+            prepared = prepared[:top_groups]
+        results = []
+        best = None
+        for gain, group, prediction in prepared:
             for slot in group:
                 self.node_bank.activate(slot)
             candidate_encoded = self.encode_transitions(
@@ -476,6 +480,8 @@ class System:
         self.last_growth = {
             "base": dict(base_metrics),
             "groups": results,
+            "prediction_rejected": int(prediction_rejected),
+            "evaluated_groups": int(len(prepared)),
             "accepted": (
                 None if best is None else list(best["result"]["slots"])
             ),

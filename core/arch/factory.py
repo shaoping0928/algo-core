@@ -43,6 +43,7 @@ def build_slot_growth_system(
         slot_growth_start_round=1,
         slot_gate=True,
         slot_gate_mode="control",
+        slot_control_top_groups=8,
         slot_post_validate=True,
     )
     kwargs.setdefault("feature_map", "quadratic")
