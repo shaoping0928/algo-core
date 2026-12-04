@@ -957,6 +957,8 @@ class SlotNodeBank:
         self.active_mask = np.zeros(self.dim, dtype=bool)
         self.observed_mask = np.zeros(self.dim, dtype=bool)
         self._refresh_masks()
+        self._candidate_stats: Dict[int, Dict[str, object]] = {}
+        self._reset_candidate_stats()
         region_config = dict(
             max_per_node=max_per_node,
             max_terminal=max_terminal,
@@ -1006,6 +1008,112 @@ class SlotNodeBank:
             self.active_mask[node.slice] = True
             self.observed_mask[node.slice] = bool(node.observed)
 
+    def _empty_candidate(self) -> Dict[str, object]:
+        return {
+            "count": 0,
+            "sum": np.zeros(self.slot_dim, dtype=float),
+            "sum_sq": np.zeros(self.slot_dim, dtype=float),
+            "diff_count": {},
+            "diff_sum": {},
+            "diff_sq": {},
+        }
+
+    def _reset_candidate_diffs(self) -> None:
+        active = self.nodes
+        for stats in self._candidate_stats.values():
+            stats["diff_count"] = {node.id: 0 for node in active}
+            stats["diff_sum"] = {
+                node.id: np.zeros(self.slot_dim, dtype=float)
+                for node in active
+            }
+            stats["diff_sq"] = {
+                node.id: np.zeros(self.slot_dim, dtype=float)
+                for node in active
+            }
+
+    def _reset_candidate_stats(self) -> None:
+        self._candidate_stats = {
+            node.id: self._empty_candidate()
+            for node in self.slots if not node.active
+        }
+        self._reset_candidate_diffs()
+
+    def candidate_stats(self) -> List[Dict[str, object]]:
+        """Variance/redundancy statistics for every inactive slot."""
+        active = self.nodes
+        result = []
+        for slot in self.slots:
+            if slot.active:
+                continue
+            stats = self._candidate_stats.get(slot.id)
+            if stats is None:
+                continue
+            count = int(stats["count"])
+            if count <= 0:
+                variance = np.zeros(self.slot_dim)
+            else:
+                mean = np.asarray(stats["sum"]) / float(count)
+                variance = np.maximum(
+                    np.asarray(stats["sum_sq"]) / float(count)
+                    - mean * mean,
+                    0.0,
+                )
+            diff_variance = []
+            for node in active:
+                diff_count = int(
+                    stats["diff_count"].get(node.id, 0)
+                )
+                if diff_count <= 0:
+                    continue
+                diff_mean = (
+                    np.asarray(stats["diff_sum"][node.id])
+                    / float(diff_count)
+                )
+                diff_var = np.maximum(
+                    np.asarray(stats["diff_sq"][node.id])
+                    / float(diff_count)
+                    - diff_mean * diff_mean,
+                    0.0,
+                )
+                diff_variance.append(float(np.mean(diff_var)))
+            min_diff = (
+                min(diff_variance) if diff_variance else 0.0
+            )
+            result.append(dict(
+                slot=int(slot.id),
+                count=count,
+                variance=float(np.mean(variance)),
+                diff_variance=float(min_diff),
+                score=float(
+                    np.sqrt(max(float(np.mean(variance)), 0.0))
+                    * np.sqrt(max(float(min_diff), 0.0))
+                ),
+            ))
+        result.sort(key=lambda item: item["score"], reverse=True)
+        return result
+
+    def grow_best(
+        self,
+        min_count: int = 20,
+        min_variance: float = 1e-4,
+        min_diff: float = 1e-4,
+        name: str | None = None,
+        kind: str | None = None,
+        observed: bool | None = None,
+    ):
+        for item in self.candidate_stats():
+            if int(item["count"]) < int(min_count):
+                continue
+            if float(item["variance"]) < float(min_variance):
+                continue
+            if float(item["diff_variance"]) < float(min_diff):
+                continue
+            return self.activate(
+                int(item["slot"]), name=name, kind=kind,
+                observed=observed,
+            )
+        return None
+
     def activate(
         self,
         slot_id: int,
@@ -1035,6 +1143,8 @@ class SlotNodeBank:
         )
         self.slots[slot_id] = node
         self._refresh_masks()
+        self._candidate_stats.pop(slot_id, None)
+        self._reset_candidate_diffs()
         if self.region_bank is not None:
             self.region_bank.ensure_node(slot_id)
         return node
@@ -1056,6 +1166,8 @@ class SlotNodeBank:
             active=False,
         )
         self._refresh_masks()
+        self._candidate_stats[slot_id] = self._empty_candidate()
+        self._reset_candidate_diffs()
         if self.region_bank is not None:
             self.region_bank.drop_node(slot_id)
         return True
@@ -1079,7 +1191,32 @@ class SlotNodeBank:
                 "state dim %d does not match slot bank dim %d"
                 % (state.dim, self.dim)
             )
-        vector = state.as_array().copy()
+        raw = state.as_array()
+        active = self.nodes
+        for slot in self.slots:
+            if slot.active:
+                continue
+            stats = self._candidate_stats.get(slot.id)
+            if stats is None:
+                continue
+            values = raw[slot.slice]
+            stats["count"] = int(stats["count"]) + 1
+            stats["sum"] = np.asarray(stats["sum"]) + values
+            stats["sum_sq"] = (
+                np.asarray(stats["sum_sq"]) + values * values
+            )
+            for node in active:
+                diff = values - raw[node.slice]
+                stats["diff_count"][node.id] = (
+                    int(stats["diff_count"].get(node.id, 0)) + 1
+                )
+                stats["diff_sum"][node.id] = (
+                    np.asarray(stats["diff_sum"][node.id]) + diff
+                )
+                stats["diff_sq"][node.id] = (
+                    np.asarray(stats["diff_sq"][node.id]) + diff * diff
+                )
+        vector = raw.copy()
         vector[~self.active_mask] = 0.0
         return State(
             vector,

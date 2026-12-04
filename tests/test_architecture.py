@@ -512,6 +512,45 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(bank.active_count, 3)
         self.assertIsNone(bank.grow(kind="latent"))
 
+    def test_slot_node_bank_grows_on_unique_candidate_variance(self):
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=1,
+            kinds=["observed", "latent", "latent"],
+        )
+        for index in range(30):
+            bank.annotate(State(np.asarray([
+                0.0, float(index % 2), 0.0,
+            ])))
+        stats = bank.candidate_stats()
+        self.assertEqual(stats[0]["slot"], 1)
+        self.assertGreater(stats[0]["variance"], 0.1)
+        self.assertGreater(stats[0]["diff_variance"], 0.1)
+        node = bank.grow_best(
+            min_count=10, min_variance=0.01, min_diff=0.01,
+        )
+        self.assertIsNotNone(node)
+        self.assertEqual(node.id, 1)
+        self.assertEqual(bank.active_count, 2)
+
+    def test_slot_node_bank_rejects_redundant_candidate(self):
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=1,
+            kinds=["observed", "latent", "latent"],
+        )
+        for index in range(30):
+            value = float(index % 2)
+            bank.annotate(State(np.asarray([value, value, 0.0])))
+        stats = bank.candidate_stats()
+        self.assertGreater(stats[0]["variance"], 0.1)
+        self.assertLess(stats[0]["diff_variance"], 1e-6)
+        self.assertIsNone(bank.grow_best(
+            min_count=10, min_variance=0.01, min_diff=0.01,
+        ))
+
     def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
         bank = SlotNodeBank(
             max_nodes=3,
