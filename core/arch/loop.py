@@ -38,6 +38,10 @@ class SystemConfig:
     max_history: int = 4
     replay_size: int = 0
     edge_refresh: bool = False
+    slot_growth: bool = False
+    slot_growth_min_count: int = 20
+    slot_growth_min_variance: float = 1e-4
+    slot_growth_min_diff: float = 1e-4
 
 
 class System:
@@ -287,6 +291,19 @@ class System:
                 self.edge_bank.retain_regions(live)
         return encoded
 
+    def grow_slots(self):
+        """Activate a fixed slot when its candidate statistics are usable."""
+        if not self.config.slot_growth or self.node_bank is None:
+            return None
+        grow = getattr(self.node_bank, "grow_best", None)
+        if grow is None:
+            return None
+        return grow(
+            min_count=int(self.config.slot_growth_min_count),
+            min_variance=float(self.config.slot_growth_min_variance),
+            min_diff=float(self.config.slot_growth_min_diff),
+        )
+
     # ---- learning ----------------------------------------------------------
     def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:
         refresh_edges = bool(
@@ -401,6 +418,7 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
+            self.grow_slots()
             if self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:
@@ -420,5 +438,7 @@ class System:
             metrics["round"] = round_index
             metrics["transitions"] = len(transitions)
             metrics["training_rows"] = len(training)
+            if self.node_bank is not None:
+                metrics["active_nodes"] = len(self.node_bank.nodes)
             history.append(metrics)
         return history

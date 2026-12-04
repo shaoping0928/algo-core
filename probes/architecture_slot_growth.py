@@ -16,6 +16,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
+
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -52,6 +54,7 @@ def run(mode, seed=0, rounds=4, steps=400):
         epsilon=0.3,
         epsilon_decay=0.5,
         seed=seed,
+        slot_growth=(mode == "auto"),
     )
     bank = make_bank(mode)
     system = build_reference_system(
@@ -63,13 +66,16 @@ def run(mode, seed=0, rounds=4, steps=400):
     history = []
     for round_index in range(rounds):
         transitions = system.collect_round()
-        if mode == "grow" and round_index < 2:
+        if mode in ("grow", "auto") and round_index < 2:
             print(
                 "round %d candidates: %s"
                 % (round_index, bank.candidate_stats())
             )
-            node = bank.grow_best(
-                min_count=20, min_variance=1e-4, min_diff=1e-4,
+            node = (
+                bank.grow_best(
+                    min_count=20, min_variance=1e-4, min_diff=1e-4,
+                )
+                if mode == "grow" else system.grow_slots()
             )
             print(
                 "round %d grown: %s"
@@ -85,23 +91,37 @@ def run(mode, seed=0, rounds=4, steps=400):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=4)
-    parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--steps", type=int, default=400)
+    parser.add_argument("--seeds", type=int, default=1)
     args = parser.parse_args()
-    for mode in ("none", "grow", "all"):
-        history, bank, encoded = run(
-            mode, rounds=args.rounds, steps=args.steps,
-        )
+    for mode in ("none", "grow", "auto", "all"):
         print("\n== %s==" % mode)
-        print("  layout:", bank.summary()["layout"])
-        print("  active:", [node.id for node in bank.nodes])
-        for row in history:
+        finals = []
+        bank = None
+        for seed in range(args.seeds):
+            history, bank, encoded = run(
+                mode, seed=seed, rounds=args.rounds,
+                steps=args.steps,
+            )
+            final = history[-1]
+            finals.append(final)
             print(
-                "  round=%d success=%.2f pain=%.2f return=%.2f"
+                "  seed=%d success=%.2f pain=%.2f return=%.2f"
                 % (
-                    row["round"], row["success_rate"],
-                    row["pain_rate"], row["mean_return"],
+                    seed, final["success_rate"], final["pain_rate"],
+                    final["mean_return"],
                 )
             )
+        print(
+            "  mean success=%.2f pain=%.2f return=%.2f"
+            % (
+                np.mean([row["success_rate"] for row in finals]),
+                np.mean([row["pain_rate"] for row in finals]),
+                np.mean([row["mean_return"] for row in finals]),
+            )
+        )
+        print("  layout:", bank.summary()["layout"])
+        print("  active:", [node.id for node in bank.nodes])
 
 
 if __name__ == "__main__":

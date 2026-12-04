@@ -634,6 +634,29 @@ class ArchitectureNodeTests(unittest.TestCase):
         metrics = system.evaluate(worlds=2)
         self.assertTrue(np.isfinite(metrics["mean_return"]))
 
+    def test_system_grows_slots_on_unique_history(self):
+        config = SystemConfig(
+            rounds=2, steps_per_round=200, max_episode_steps=3,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+            slot_growth=True,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4,
+            slot_dim=4,
+            active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, 3), quadratic=True,
+            node_bank=bank,
+        )
+        history = system.run()
+        self.assertEqual(bank.active_count, 3)
+        self.assertEqual([node.id for node in bank.nodes], [0, 2, 3])
+        self.assertEqual(history[-1]["active_nodes"], 3)
+        self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
+
     def test_belief_filter_uses_observed_mask(self):
         memory = BeliefFilter(
             2, 1, gain=1.0, alpha=1.0,
