@@ -129,11 +129,13 @@ def main():
     print("top edges:")
     for edge in EDGES.summary()["top"][:6]:
         print(
-            "  %s %s->%s a=%s lag=%s support=%d weight=%.3f unc=%.3f"
+            "  %s %s->%s a=%s lag=%s support=%d weight=%.3f "
+            "unc=%.3f delta=%s"
             % (
                 edge["kind"], edge["source"], edge["target"],
                 edge["action"], edge["lag"], edge["support"],
                 edge["weight"], edge["uncertainty"],
+                edge["mean_delta"],
             )
         )
     print("elapsed_seconds=%.2f" % (time.perf_counter() - start))

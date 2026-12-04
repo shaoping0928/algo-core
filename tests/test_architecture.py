@@ -450,6 +450,18 @@ class ArchitectureNodeTests(unittest.TestCase):
                 observed_mask=np.asarray([True, False]),
             )
 
+    def test_node_kind_and_observed_must_agree(self):
+        with self.assertRaises(ValueError):
+            Node(
+                id=0, name="bad", kind="latent",
+                start=0, stop=1, observed=True,
+            )
+        with self.assertRaises(ValueError):
+            Node(
+                id=0, name="bad", kind="observed",
+                start=0, stop=1, observed=False,
+            )
+
     def test_node_bank_annotates_the_flat_state(self):
         bank = self._point_mass_bank()
         state = bank.annotate(State(np.asarray([0.5, -0.2])))
@@ -551,6 +563,30 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertAlmostEqual(action_edges[1].weight, 2.0 / 3.0, places=6)
         self.assertAlmostEqual(action_edges[2].weight, 1.0 / 3.0, places=6)
 
+    def test_edge_bank_hard_capacity_and_recording_flags(self):
+        edges = EdgeBank(max_edges=2)
+        for target in (0, 1, 2):
+            edges.observe_transition(0, target, action=0)
+        self.assertLessEqual(edges.summary()["edges"], 2)
+
+        node_bank = self._point_mass_bank()
+        action_only = EdgeBank(
+            record_association=False,
+            record_transition=False,
+            record_action=True,
+        )
+        action_only.observe_state_transition(
+            node_bank,
+            State(np.asarray([0.0, 0.0])),
+            State(np.asarray([0.1, 0.2])),
+            1,
+            Signal(),
+        )
+        by_kind = action_only.summary()["by_kind"]
+        self.assertEqual(by_kind.get("action"), 2)
+        self.assertNotIn("transition", by_kind)
+        self.assertNotIn("association", by_kind)
+
     def test_edge_bank_state_transition_dedup(self):
         node_bank = self._point_mass_bank()
         edges = EdgeBank()
@@ -573,6 +609,35 @@ class ArchitectureNodeTests(unittest.TestCase):
         )
         transition = edges.edges_of("transition", source=0)[0]
         self.assertEqual(transition.support, 2)
+        self.assertIsNotNone(transition.mean_delta)
+        self.assertAlmostEqual(float(transition.mean_delta[0]), 0.1)
+
+    def test_non_predictive_memory_skips_region_growth(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=50, max_episode_steps=10,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+        )
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="position", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            region_growth=True,
+            max_per_node=2,
+            birth_distance=0.1,
+            birth_error=0.01,
+            min_count=1,
+        )
+        system = build_reference_system(
+            lambda seed: PointMass(seed=seed), config,
+            memory=NullMemory(), node_bank=bank,
+        )
+        system.fit(system.collect_round())
+        summary = bank.summary()["regions"]
+        self.assertEqual(summary["region_births"], 0)
+        self.assertEqual(summary["regions"][0], 0)
 
     def test_node_aware_point_mass_keeps_belief_and_reports_node_error(self):
         config = SystemConfig(
@@ -580,10 +645,11 @@ class ArchitectureNodeTests(unittest.TestCase):
             horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=0,
         )
         memory = BeliefFilter(1, 1, gain=10.0, alpha=0.5)
+        edges = EdgeBank()
         system = build_reference_q_system(
             lambda seed: PointMass(seed=seed), config, memory=memory,
             quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
-            node_bank=self._point_mass_bank(),
+            node_bank=self._point_mass_bank(), edge_bank=edges,
         )
         encoded = system.fit(system.collect_round())
         self.assertEqual(encoded[0].state.node_ids.tolist(), [0, 1])
@@ -591,6 +657,7 @@ class ArchitectureNodeTests(unittest.TestCase):
             encoded[0].state.observed_mask.tolist(), [True, False],
         )
         self.assertEqual(encoded[0].node_error.size, 2)
+        self.assertGreater(edges.summary()["edges"], 0)
         metrics = system.evaluate(worlds=4)
         self.assertLess(metrics["mean_prediction_error"], 0.02)
         state = system.state(np.asarray([0.5]), np.zeros(0))

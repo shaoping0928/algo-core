@@ -42,6 +42,7 @@ class Edge:
     uncertainty: float = 1.0
     sign: int = 1
     outcome: Dict[str, float] = field(default_factory=dict)
+    mean_delta: Optional[np.ndarray] = None
 
 
 class EdgeBank:
@@ -53,11 +54,22 @@ class EdgeBank:
     confidence ``support / (support + 1)``.
     """
 
-    def __init__(self, max_edges: int = 20_000,
-                 seen_limit: int = 100_000):
+    def __init__(
+        self,
+        max_edges: int = 20_000,
+        seen_limit: int = 100_000,
+        record_association: bool = True,
+        record_transition: bool = True,
+        record_action: bool = True,
+        change_eps: float = 1e-8,
+    ):
         self.edges: Dict[Tuple[int, int, str, Optional[int], int], Edge] = {}
         self.max_edges = max(int(max_edges), 1)
         self.seen_limit = max(int(seen_limit), 0)
+        self.record_association = bool(record_association)
+        self.record_transition = bool(record_transition)
+        self.record_action = bool(record_action)
+        self.change_eps = max(float(change_eps), 0.0)
         self._seen = set()
         self._seen_order = deque()
         self._groups: Dict[
@@ -89,6 +101,30 @@ class EdgeBank:
             edge.uncertainty = 1.0 / (1.0 + float(edge.support))
             edge.weight = float(edge.support) / (1.0 + float(edge.support))
 
+    def _evict_one(self) -> bool:
+        if not self.edges:
+            return False
+        nonterminal = [
+            edge for edge in self.edges.values()
+            if not (
+                float(edge.outcome.get("pain", 0.0)) > 0.5
+                or float(edge.outcome.get("dopamine", 0.0)) > 0.5
+            )
+        ]
+        pool = nonterminal or list(self.edges.values())
+        victim = min(pool, key=lambda edge: edge.support)
+        key = self._key(
+            victim.source, victim.target, victim.kind,
+            victim.action, victim.lag,
+        )
+        edge = self.edges.pop(key)
+        group = self._groups.get(self._group_key(edge))
+        if group is not None and edge in group:
+            group.remove(edge)
+        if group is not None and not group:
+            self._groups.pop(self._group_key(edge), None)
+        return True
+
     def observe(
         self,
         source: int,
@@ -98,6 +134,7 @@ class EdgeBank:
         lag: int = 0,
         amount: int = 1,
         outcome: Optional[Dict[str, float]] = None,
+        delta: Optional[np.ndarray] = None,
         sign: int = 1,
     ) -> Edge:
         if kind not in EDGE_KINDS:
@@ -107,6 +144,9 @@ class EdgeBank:
         if edge is None:
             if len(self.edges) >= self.max_edges:
                 self.prune(min_support=2)
+            while len(self.edges) >= self.max_edges:
+                if not self._evict_one():
+                    break
             edge = Edge(
                 source=int(source), target=int(target), kind=str(kind),
                 action=action, lag=int(lag), sign=int(sign),
@@ -123,6 +163,14 @@ class EdgeBank:
                 edge.outcome[name] = previous + (
                     float(value) - previous
                 ) / float(max(edge.support, 1))
+        if delta is not None:
+            vector = np.asarray(delta, dtype=float).reshape(-1)
+            if edge.mean_delta is None:
+                edge.mean_delta = vector.copy()
+            else:
+                edge.mean_delta += (
+                    vector - edge.mean_delta
+                ) / float(max(edge.support, 1))
         self._refresh(edge)
         return edge
 
@@ -138,11 +186,12 @@ class EdgeBank:
     def observe_transition(
         self, source: int, target: int, action: Optional[int] = None,
         lag: int = 1, outcome: Optional[Dict[str, float]] = None,
+        delta: Optional[np.ndarray] = None,
     ) -> Edge:
         kind = "action" if action is not None else "transition"
         return self.observe(
             source, target, kind, action=action, lag=lag,
-            outcome=outcome,
+            outcome=outcome, delta=delta,
         )
 
     def observe_derivation(self, source: int, target: int,
@@ -184,19 +233,23 @@ class EdgeBank:
         changed = []
         for node in node_bank.nodes:
             delta = next_values[node.slice] - values[node.slice]
-            if float(np.linalg.norm(delta)) > 1e-8:
-                changed.append(int(node.id))
-            self.observe_transition(
-                node.id, node.id, action=int(action), lag=1,
-                outcome=outcome,
-            )
-            self.observe_transition(
-                node.id, node.id, action=None, lag=1,
-                outcome=outcome,
-            )
-        for index, first in enumerate(changed):
-            for second in changed[index + 1:]:
-                self.observe_association(first, second)
+            if float(np.linalg.norm(delta)) <= self.change_eps:
+                continue
+            changed.append(int(node.id))
+            if self.record_action:
+                self.observe_transition(
+                    node.id, node.id, action=int(action), lag=1,
+                    outcome=outcome, delta=delta,
+                )
+            if self.record_transition:
+                self.observe_transition(
+                    node.id, node.id, action=None, lag=1,
+                    outcome=outcome, delta=delta,
+                )
+        if self.record_association:
+            for index, first in enumerate(changed):
+                for second in changed[index + 1:]:
+                    self.observe_association(first, second)
 
     def edges_of(self, kind: Optional[str] = None,
                  source: Optional[int] = None) -> List[Edge]:
@@ -250,6 +303,7 @@ class EdgeBank:
         )[:10]
         return {
             "edges": len(self.edges),
+            "max_edges": int(self.max_edges),
             "by_kind": by_kind,
             "mean_support": (
                 float(np.mean(supports)) if supports else 0.0
@@ -259,6 +313,11 @@ class EdgeBank:
                 if self.edges else 0.0
             ),
             "seen": int(len(self._seen)),
+            "recording": {
+                "association": self.record_association,
+                "transition": self.record_transition,
+                "action": self.record_action,
+            },
             "top": [
                 dict(
                     source=edge.source,
@@ -269,6 +328,10 @@ class EdgeBank:
                     support=edge.support,
                     weight=edge.weight,
                     uncertainty=edge.uncertainty,
+                    mean_delta=(
+                        None if edge.mean_delta is None
+                        else edge.mean_delta.tolist()
+                    ),
                 )
                 for edge in top
             ],

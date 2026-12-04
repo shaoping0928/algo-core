@@ -32,14 +32,14 @@ class Node:
     start: int
     stop: int
     observed: bool
-    value: float = 0.0
-    pain: float = 0.0
-    uncertainty: float = 0.0
-    count: int = 0
 
     def __post_init__(self) -> None:
         if self.kind not in ("observed", "latent", "derived", "event"):
             raise ValueError("unknown node kind: %s" % self.kind)
+        if self.kind == "observed" and not self.observed:
+            raise ValueError("kind='observed' requires observed=True")
+        if self.kind == "latent" and self.observed:
+            raise ValueError("kind='latent' requires observed=False")
         if int(self.start) < 0 or int(self.stop) <= int(self.start):
             raise ValueError("node slice must satisfy 0 <= start < stop")
         self.start = int(self.start)
@@ -368,18 +368,6 @@ class NodeBank:
             if node.id == node_id:
                 return node
         raise KeyError(node_id)
-
-    def intensities(self, state: State) -> np.ndarray:
-        """Per-node ``(pain, value)`` placeholders.
-
-        P2.0 keeps the existing scalar value/planner path alive; this method
-        establishes the read contract that P2.2/P2.3 will fill with node-level
-        fields.
-        """
-        return np.asarray(
-            [[float(node.pain), float(node.value)] for node in self.nodes],
-            dtype=float,
-        )
 
     def errors(self, predicted: State, actual: State) -> np.ndarray:
         """Mean absolute error per node between a prediction and a state."""
