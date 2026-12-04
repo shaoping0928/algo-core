@@ -547,6 +547,116 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertLessEqual(summary["terminal_regions"], 2)
         self.assertLessEqual(summary["regions"][0], 2)
 
+    def test_adaptive_regions_split_and_stay_bounded(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="state", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            region_growth=True,
+            region_adaptive=True,
+            region_options=dict(
+                split_min_count=4,
+                split_spread=0.1,
+                merge_distance=0.01,
+            ),
+            max_per_node=4,
+            max_terminal=1,
+            birth_distance=0.5,
+            birth_error=0.05,
+            min_count=2,
+            birth_cooldown=1,
+        )
+        for index in range(60):
+            bank.observe_regions(
+                State(np.asarray([float(index % 12) / 3.0])),
+                np.asarray([0.5]),
+                Signal(),
+            )
+        summary = bank.summary()["regions"]
+        self.assertTrue(summary["adaptive"])
+        self.assertGreater(summary["splits"], 0)
+        self.assertLessEqual(summary["regions"][0], 4)
+        for region in bank.region_bank.regions[0]:
+            self.assertTrue(np.all(np.isfinite(region.center)))
+
+    def test_adaptive_terminal_protection_requires_evidence(self):
+        def make_bank():
+            return NodeBank(
+                [
+                    Node(
+                        id=0, name="state", kind="observed",
+                        start=0, stop=1, observed=True,
+                    )
+                ],
+                region_growth=True,
+                region_adaptive=True,
+                region_options=dict(
+                    terminal_min_hits=2,
+                    terminal_min_rate=0.5,
+                ),
+                max_per_node=4,
+                max_terminal=1,
+                birth_distance=0.5,
+                birth_error=0.05,
+                min_count=2,
+                birth_cooldown=1,
+            )
+
+        bank = make_bank()
+        bank.observe_regions(
+            State(np.asarray([0.0])), np.asarray([0.1]),
+            Signal(pain=1.0),
+        )
+        for _ in range(10):
+            bank.observe_regions(
+                State(np.asarray([0.0])), np.asarray([0.1]), Signal(),
+            )
+        summary = bank.summary()["regions"]
+        self.assertEqual(summary["terminal_hits"], 1)
+        self.assertEqual(summary["protected_terminal_regions"], 0)
+
+        bank = make_bank()
+        for _ in range(2):
+            bank.observe_regions(
+                State(np.asarray([0.0])), np.asarray([0.1]),
+                Signal(pain=1.0),
+            )
+        summary = bank.summary()["regions"]
+        self.assertEqual(summary["terminal_hits"], 2)
+        self.assertEqual(summary["protected_terminal_regions"], 1)
+
+    def test_adaptive_regions_merge_close_centers(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="state", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            region_growth=True,
+            region_adaptive=True,
+            region_options=dict(
+                split_min_count=100,
+                merge_distance=0.6,
+            ),
+            max_per_node=4,
+            max_terminal=1,
+            birth_distance=0.2,
+            birth_error=0.01,
+            min_count=2,
+            birth_cooldown=1,
+        )
+        for value in (0.0, 1.0, 0.0, 1.0, 0.5, 0.5, 0.5, 0.5):
+            bank.observe_regions(
+                State(np.asarray([value])), np.asarray([0.5]), Signal(),
+            )
+        summary = bank.summary()["regions"]
+        self.assertGreater(summary["merges"], 0)
+        self.assertLessEqual(summary["regions"][0], 2)
+
     def test_terminal_hits_counted_once_per_observation(self):
         bank = NodeBank(
             [

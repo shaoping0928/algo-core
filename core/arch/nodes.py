@@ -68,6 +68,13 @@ class NodeRegion:
     count: int = 0
     error: float = 0.0
     terminal: bool = False
+    total: np.ndarray | None = None
+    total_sq: np.ndarray | None = None
+    recent: float = 0.0
+    last_seen: int = 0
+    terminal_count: int = 0
+    protected: bool = False
+    last_terminal: int = -1
 
 
 class NodeRegions:
@@ -89,43 +96,502 @@ class NodeRegions:
         birth_cooldown: int = 4,
         error_rate: float = 0.2,
         seen_limit: int = 100_000,
+        adaptive: bool = False,
+        split_min_count: int = 0,
+        split_spread: float = 0.0,
+        merge_distance: float = 0.0,
+        split_cooldown: int = 0,
+        recency_decay: float = 0.99,
+        terminal_min_hits: int = 2,
+        terminal_min_rate: float = 0.2,
+        terminal_ttl: int = 0,
+        utility_prior: float = 0.1,
     ):
         self.bank = node_bank
         self.max_per_node = max(int(max_per_node), 1)
         self.max_terminal = max(
             0, min(int(max_terminal), self.max_per_node)
         )
-        self.birth_distance = float(birth_distance)
-        self.birth_error = float(birth_error)
+        self.birth_distance = max(float(birth_distance), 1e-9)
+        self.birth_error = max(float(birth_error), 1e-9)
         self.min_count = max(int(min_count), 1)
         self.birth_cooldown = max(int(birth_cooldown), 1)
         self.error_rate = float(np.clip(error_rate, 0.0, 1.0))
         self.seen_limit = max(int(seen_limit), 0)
+        self.adaptive = bool(adaptive)
+        self.split_min_count = (
+            max(int(split_min_count), 2)
+            if int(split_min_count) > 0
+            else max(4 * self.min_count, 16)
+        )
+        self.split_spread = (
+            max(float(split_spread), 1e-9)
+            if float(split_spread) > 0.0
+            else 0.5 * self.birth_distance
+        )
+        self.merge_distance = (
+            max(float(merge_distance), 0.0)
+            if float(merge_distance) > 0.0
+            else 0.25 * self.birth_distance
+        )
+        self.split_cooldown = (
+            max(int(split_cooldown), 1)
+            if int(split_cooldown) > 0
+            else self.birth_cooldown
+        )
+        self.recency_decay = float(
+            np.clip(recency_decay, 1e-6, 1.0)
+        )
+        self.terminal_min_hits = max(int(terminal_min_hits), 1)
+        self.terminal_min_rate = float(
+            np.clip(terminal_min_rate, 0.0, 1.0)
+        )
+        self.terminal_ttl = (
+            max(int(terminal_ttl), 1)
+            if int(terminal_ttl) > 0
+            else max(200, 20 * self.min_count)
+        )
+        self.utility_prior = max(float(utility_prior), 0.0)
         self.regions: Dict[int, List[NodeRegion]] = {
             node.id: [] for node in node_bank.nodes
         }
         self._observations = {node.id: 0 for node in node_bank.nodes}
         self._last_birth = {node.id: -10 ** 9 for node in node_bank.nodes}
+        self._last_split = {node.id: -10 ** 9 for node in node_bank.nodes}
         self._seen = set()
         self._seen_order = deque()
         self._next_id = 0
         self.births = 0
         self.prunes = 0
+        self.splits = 0
+        self.merges = 0
         self.terminal_hits = 0
         self.terminal_protected = 0
+        self.terminal_releases = 0
 
     def _new_region(self, node_id: int, center: np.ndarray,
-                    terminal: bool = False) -> NodeRegion:
+                    terminal: bool = False,
+                    seed: bool = False) -> NodeRegion:
+        center = np.asarray(center, dtype=float).copy()
+        count = 1 if seed else 0
         region = NodeRegion(
             id=self._next_id,
             node_id=int(node_id),
-            center=np.asarray(center, dtype=float).copy(),
+            center=center,
+            count=count,
             terminal=bool(terminal),
+            total=center.copy() if seed else None,
+            total_sq=(center * center) if seed else None,
+            recent=1.0 if seed else 0.0,
+            last_seen=int(self._observations[int(node_id)]),
+            terminal_count=1 if (seed and terminal) else 0,
+            last_terminal=(
+                int(self._observations[int(node_id)])
+                if (seed and terminal) else -1
+            ),
         )
         self._next_id += 1
         self.regions[int(node_id)].append(region)
         self.births += 1
         return region
+
+    def _decayed_recent(self, region: NodeRegion, t: int) -> float:
+        age = max(int(t) - int(region.last_seen), 0)
+        return float(region.recent) * (self.recency_decay ** age)
+
+    def _utility(self, region: NodeRegion, t: int) -> float:
+        recent = self._decayed_recent(region, t)
+        return (recent + self.utility_prior) * (1.0 + float(region.error))
+
+    @staticmethod
+    def _spread(region: NodeRegion) -> float:
+        if (
+            region.total is None
+            or region.total_sq is None
+            or region.count <= 1
+        ):
+            return 0.0
+        mean = region.total / float(region.count)
+        variance = (
+            region.total_sq / float(region.count) - mean * mean
+        )
+        return float(np.sqrt(np.max(np.maximum(variance, 0.0))))
+
+    def _best_split(self, node_id: int, t: int):
+        if t - self._last_split[int(node_id)] < self.split_cooldown:
+            return None
+        best = None
+        best_score = 0.0
+        for region in self.regions[int(node_id)]:
+            if region.protected or region.terminal:
+                continue
+            if region.count < self.split_min_count:
+                continue
+            spread = self._spread(region)
+            if spread < self.split_spread:
+                continue
+            score = (
+                float(np.sqrt(region.count)) * spread
+                * (1.0 + float(region.error))
+            )
+            if score > best_score:
+                best = region
+                best_score = score
+        return best
+
+    def _split(self, node_id: int, region: NodeRegion, t: int) -> bool:
+        if (
+            region.total is None
+            or region.total_sq is None
+            or region.count < 2
+        ):
+            return False
+        mean = region.total / float(region.count)
+        variance = np.maximum(
+            region.total_sq / float(region.count) - mean * mean,
+            0.0,
+        )
+        axis = int(np.argmax(variance))
+        spread = float(np.sqrt(max(float(variance[axis]), 0.0)))
+        if spread <= 0.0:
+            return False
+        offset = np.zeros_like(mean)
+        offset[axis] = 0.5 * spread
+        left = mean - offset
+        right = mean + offset
+        left_count = max(int(region.count) // 2, 1)
+        right_count = int(region.count) - left_count
+        if right_count <= 0:
+            return False
+        recent = self._decayed_recent(region, t)
+        region.center = left
+        region.count = left_count
+        region.total = left * float(left_count)
+        region.total_sq = (
+            variance + left * left
+        ) * float(left_count)
+        region.recent = max(recent * 0.5, 0.1)
+        region.last_seen = int(t)
+        region.terminal = False
+        region.terminal_count = 0
+        region.protected = False
+        child = self._new_region(
+            node_id, right, terminal=False, seed=False,
+        )
+        child.count = right_count
+        child.total = right * float(right_count)
+        child.total_sq = (
+            variance + right * right
+        ) * float(right_count)
+        child.error = float(region.error)
+        child.recent = max(recent * 0.5, 0.1)
+        child.last_seen = int(t)
+        self.splits += 1
+        self._last_split[int(node_id)] = int(t)
+        return True
+
+    def _merge_regions(
+        self, node_id: int, first: NodeRegion, second: NodeRegion, t: int,
+    ) -> None:
+        if first.protected:
+            survivor, other = first, second
+        elif second.protected:
+            survivor, other = second, first
+        else:
+            survivor, other = (
+                (first, second)
+                if self._utility(first, t) >= self._utility(second, t)
+                else (second, first)
+            )
+        survivor_count = int(survivor.count)
+        other_count = int(other.count)
+        total_count = survivor_count + other_count
+        if total_count <= 0:
+            return
+        if survivor.total is None:
+            survivor.total = np.zeros_like(survivor.center)
+        if survivor.total_sq is None:
+            survivor.total_sq = np.zeros_like(survivor.center)
+        if other.total is not None:
+            survivor.total = survivor.total + other.total
+        if other.total_sq is not None:
+            survivor.total_sq = survivor.total_sq + other.total_sq
+        survivor.count = total_count
+        survivor.error = (
+            float(survivor.error) * float(survivor_count)
+            + float(other.error) * float(other_count)
+        ) / float(total_count)
+        survivor.recent = (
+            self._decayed_recent(survivor, t)
+            + self._decayed_recent(other, t)
+        )
+        survivor.last_seen = int(t)
+        survivor.terminal = bool(survivor.terminal or other.terminal)
+        survivor.terminal_count += int(other.terminal_count)
+        survivor.last_terminal = max(
+            int(survivor.last_terminal), int(other.last_terminal),
+        )
+        if not survivor.protected:
+            survivor.center = survivor.total / float(total_count)
+        self.regions[int(node_id)].remove(other)
+        self.merges += 1
+
+    def _merge_close(self, node_id: int, t: int) -> None:
+        if self.merge_distance <= 0.0:
+            return
+        regions = self.regions[int(node_id)]
+        while len(regions) > 1:
+            best = None
+            best_distance = np.inf
+            for index, first in enumerate(regions):
+                for second in regions[index + 1:]:
+                    distance = float(np.linalg.norm(
+                        first.center - second.center
+                    ))
+                    if distance < best_distance:
+                        best = (first, second)
+                        best_distance = distance
+            if best is None or best_distance > self.merge_distance:
+                return
+            self._merge_regions(node_id, best[0], best[1], t)
+
+    def _victim(self, node_id: int, t: int, exclude=None):
+        candidates = [
+            region for region in self.regions[int(node_id)]
+            if not region.protected and region is not exclude
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda region: self._utility(region, t))
+
+    def _release_terminal(self, node_id: int, t: int):
+        protected = [
+            region for region in self.regions[int(node_id)]
+            if region.protected
+        ]
+        if not protected:
+            return None
+        expired = [
+            region for region in protected
+            if int(t) - int(region.last_terminal) > self.terminal_ttl
+        ]
+        if expired:
+            victim = min(
+                expired, key=lambda region: self._utility(region, t),
+            )
+        else:
+            candidates = [
+                region for region in protected
+                if (
+                    region.terminal_count / float(max(region.count, 1))
+                    < self.terminal_min_rate
+                )
+            ]
+            if not candidates:
+                return None
+            victim = min(
+                candidates,
+                key=lambda region: (
+                    region.terminal_count
+                    / float(max(region.count, 1))
+                ),
+            )
+        victim.protected = False
+        if victim.total is not None and victim.count > 0:
+            victim.center = victim.total / float(victim.count)
+        self.terminal_releases += 1
+        return victim
+
+    def _refresh_terminal_protection(
+        self, node_id: int, region: NodeRegion, t: int,
+    ) -> None:
+        if self.max_terminal <= 0:
+            return
+        regions = self.regions[int(node_id)]
+        for item in [
+            candidate for candidate in regions if candidate.protected
+        ]:
+            if int(t) - int(item.last_terminal) > self.terminal_ttl:
+                item.protected = False
+                if item.total is not None and item.count > 0:
+                    item.center = item.total / float(item.count)
+                self.terminal_releases += 1
+        protected = [
+            candidate for candidate in regions if candidate.protected
+        ]
+        if region.protected:
+            return
+        rate = region.terminal_count / float(max(region.count, 1))
+        if (
+            region.terminal_count < self.terminal_min_hits
+            or rate < self.terminal_min_rate
+        ):
+            return
+        if len(protected) < self.max_terminal:
+            region.protected = True
+            return
+        victim = min(
+            protected,
+            key=lambda candidate: (
+                candidate.terminal_count
+                / float(max(candidate.count, 1))
+            ),
+        )
+        victim_rate = victim.terminal_count / float(max(victim.count, 1))
+        if rate > victim_rate:
+            victim.protected = False
+            if victim.total is not None and victim.count > 0:
+                victim.center = victim.total / float(victim.count)
+            self.terminal_releases += 1
+            region.protected = True
+
+    def _update_region(
+        self, node_id: int, region: NodeRegion, local: np.ndarray,
+        error: float, terminal: bool, t: int,
+    ) -> None:
+        if int(region.last_seen) < int(t):
+            region.recent *= (
+                self.recency_decay ** (int(t) - int(region.last_seen))
+            )
+        region.recent += 1.0
+        region.last_seen = int(t)
+        region.count += 1
+        if region.total is None:
+            region.total = np.zeros_like(local)
+        if region.total_sq is None:
+            region.total_sq = np.zeros_like(local)
+        region.total += local
+        region.total_sq += local * local
+        if not region.protected:
+            region.center = region.total / float(region.count)
+        region.error = (
+            (1.0 - self.error_rate) * float(region.error)
+            + self.error_rate * float(error)
+        )
+        if terminal:
+            self.terminal_hits += 1
+            region.terminal_count += 1
+            region.last_terminal = int(t)
+            region.terminal = True
+            self._refresh_terminal_protection(node_id, region, t)
+
+    def _spawn_region(
+        self, node_id: int, local: np.ndarray, error: float,
+        terminal: bool, t: int,
+    ) -> NodeRegion:
+        region = self._new_region(
+            node_id, local, terminal=bool(terminal), seed=True,
+        )
+        region.error = float(error)
+        if terminal:
+            self.terminal_hits += 1
+            region.terminal_count = 1
+            region.last_terminal = int(t)
+            self._refresh_terminal_protection(node_id, region, t)
+        return region
+
+    def _should_birth(
+        self, node_id: int, nearest: NodeRegion, distance: float,
+        error: float, t: int,
+    ) -> bool:
+        if nearest.count < self.min_count:
+            return False
+        if int(t) - int(self._last_birth[int(node_id)]) < (
+            self.birth_cooldown
+        ):
+            return False
+        novelty = float(distance) / self.birth_distance
+        error_score = float(error) / self.birth_error
+        return bool(
+            novelty >= 1.0
+            or (novelty >= 0.5 and error_score >= 1.0)
+        )
+
+    def _prune_region(self, node_id: int, region: NodeRegion) -> None:
+        self.regions[int(node_id)].remove(region)
+        self.prunes += 1
+
+    def _maybe_grow(
+        self, node_id: int, local: np.ndarray, error: float,
+        terminal: bool, t: int, nearest: NodeRegion, distance: float,
+    ) -> None:
+        regions = self.regions[int(node_id)]
+        if len(regions) < self.max_per_node:
+            candidate = self._best_split(node_id, t)
+            if candidate is not None and self._split(
+                node_id, candidate, t,
+            ):
+                return
+            if self._should_birth(
+                node_id, nearest, distance, error, t,
+            ):
+                self._spawn_region(
+                    node_id, local, error, terminal, t,
+                )
+                self._last_birth[int(node_id)] = int(t)
+            return
+
+        candidate = self._best_split(node_id, t)
+        if candidate is not None:
+            victim = self._victim(node_id, t, exclude=candidate)
+            if victim is None:
+                victim = self._release_terminal(node_id, t)
+            if victim is not None:
+                self._prune_region(node_id, victim)
+                if self._split(node_id, candidate, t):
+                    return
+
+        if not self._should_birth(
+            node_id, nearest, distance, error, t,
+        ):
+            return
+        victim = self._victim(node_id, t, exclude=nearest)
+        if victim is None:
+            victim = self._release_terminal(node_id, t)
+        if victim is None:
+            return
+        self._prune_region(node_id, victim)
+        self._spawn_region(node_id, local, error, terminal, t)
+        self._last_birth[int(node_id)] = int(t)
+
+    def _observe_adaptive(
+        self, values: np.ndarray, errors: np.ndarray, terminal: bool,
+    ) -> None:
+        for node, error in zip(self.bank.nodes, errors):
+            self._observations[node.id] += 1
+            t = int(self._observations[node.id])
+            local = values[node.slice]
+            regions = self.regions[node.id]
+            if not regions:
+                self._spawn_region(
+                    node.id, local, float(error), terminal, t,
+                )
+                continue
+            nearest = min(
+                regions,
+                key=lambda item: float(np.linalg.norm(
+                    item.center - local
+                )),
+            )
+            distance = float(np.linalg.norm(nearest.center - local))
+            self._update_region(
+                node.id, nearest, local, float(error), terminal, t,
+            )
+            self._merge_close(node.id, t)
+            regions = self.regions[node.id]
+            if not regions:
+                continue
+            nearest = min(
+                regions,
+                key=lambda item: float(np.linalg.norm(
+                    item.center - local
+                )),
+            )
+            distance = float(np.linalg.norm(nearest.center - local))
+            self._maybe_grow(
+                node.id, local, float(error), terminal, t,
+                nearest, distance,
+            )
 
     def _terminal_count(self, node_id: int) -> int:
         return sum(
@@ -179,6 +645,9 @@ class NodeRegions:
                 or (bool(signal.done) and float(signal.dopamine) > 0.5)
             )
         )
+        if self.adaptive:
+            self._observe_adaptive(values, errors, terminal)
+            return
         for node, error in zip(self.bank.nodes, errors):
             self._observations[node.id] += 1
             center = values[node.slice].copy()
@@ -239,8 +708,16 @@ class NodeRegions:
         return {
             "region_births": int(self.births),
             "region_prunes": int(self.prunes),
+            "splits": int(self.splits),
+            "merges": int(self.merges),
+            "terminal_releases": int(self.terminal_releases),
             "terminal_hits": int(self.terminal_hits),
             "terminal_protected": int(self.terminal_protected),
+            "protected_terminal_regions": sum(
+                int(item.protected)
+                for items in self.regions.values()
+                for item in items
+            ),
             "regions": {
                 node_id: len(items)
                 for node_id, items in self.regions.items()
@@ -250,6 +727,7 @@ class NodeRegions:
                 for items in self.regions.values()
                 for item in items
             ),
+            "adaptive": bool(self.adaptive),
             "max_per_node": int(self.max_per_node),
             "max_terminal": int(self.max_terminal),
             "seen": int(len(self._seen)),
@@ -275,6 +753,8 @@ class NodeBank:
         birth_error: float = 0.05,
         min_count: int = 3,
         birth_cooldown: int = 4,
+        region_adaptive: bool = False,
+        region_options: dict | None = None,
     ):
         self.nodes: List[Node] = list(nodes)
         if not self.nodes:
@@ -286,15 +766,21 @@ class NodeBank:
         for node in self.nodes:
             self.node_ids[node.slice] = node.id
             self.observed_mask[node.slice] = node.observed
+        region_config = dict(
+            max_per_node=max_per_node,
+            max_terminal=max_terminal,
+            birth_distance=birth_distance,
+            birth_error=birth_error,
+            min_count=min_count,
+            birth_cooldown=birth_cooldown,
+        )
+        if region_options:
+            region_config.update(region_options)
         self.region_bank = (
             NodeRegions(
                 self,
-                max_per_node=max_per_node,
-                max_terminal=max_terminal,
-                birth_distance=birth_distance,
-                birth_error=birth_error,
-                min_count=min_count,
-                birth_cooldown=birth_cooldown,
+                adaptive=bool(region_adaptive),
+                **region_config,
             )
             if region_growth
             else None
