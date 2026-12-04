@@ -28,6 +28,7 @@ from core.arch import (  # noqa: E402
     RiskAwareQPlanner,
     ScalarObjective,
     SlotNodeBank,
+    SlotUtilityGate,
     State,
     SystemConfig,
     TerminationModel,
@@ -551,6 +552,48 @@ class ArchitectureNodeTests(unittest.TestCase):
             min_count=10, min_variance=0.01, min_diff=0.01,
         ))
 
+    def test_slot_utility_gate_accepts_predictive_and_rejects_noise(self):
+        def rows(predictive):
+            rng = np.random.RandomState(3)
+            result = []
+            for episode in range(24):
+                for step in range(8):
+                    x = float(rng.uniform(-1.0, 1.0))
+                    y = 1.0 if rng.rand() > 0.5 else -1.0
+                    action = int(rng.randint(2))
+                    reward = (
+                        1.0
+                        if predictive and action == 1 and y > 0.0
+                        else 0.0
+                    )
+                    raw = np.asarray([x, y])
+                    state = State(
+                        np.asarray([x, 0.0]),
+                        info={"_slot_raw": raw},
+                    )
+                    result.append(StateTransition(
+                        state=state,
+                        action=action,
+                        next_state=state,
+                        signal=Signal(dopamine=reward),
+                        episode=episode,
+                        step=step,
+                    ))
+            return result
+
+        bank = SlotNodeBank(
+            max_nodes=2,
+            slot_dim=1,
+            active=1,
+            kinds=["observed", "latent"],
+        )
+        gate = SlotUtilityGate(min_gain=0.1)
+        predictive = gate.evaluate(bank, 1, rows(True))
+        self.assertTrue(predictive["accepted"])
+        self.assertGreater(float(predictive["gain"]), 0.1)
+        noise = gate.evaluate(bank, 1, rows(False))
+        self.assertFalse(noise["accepted"])
+
     def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
         bank = SlotNodeBank(
             max_nodes=3,
@@ -655,6 +698,29 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(bank.active_count, 3)
         self.assertEqual([node.id for node in bank.nodes], [0, 2, 3])
         self.assertEqual(history[-1]["active_nodes"], 3)
+        self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
+
+    def test_system_control_gate_accepts_complementary_slots(self):
+        config = SystemConfig(
+            rounds=2, steps_per_round=200, max_episode_steps=3,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+            slot_growth=True, slot_gate=True,
+            slot_gate_mode="control",
+        )
+        bank = SlotNodeBank(
+            max_nodes=4,
+            slot_dim=4,
+            active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, 3), quadratic=True,
+            node_bank=bank,
+        )
+        history = system.run()
+        self.assertEqual([node.id for node in bank.nodes], [0, 2, 3])
+        self.assertEqual(system.last_growth["accepted"], [2, 3])
         self.assertGreaterEqual(history[-1]["success_rate"], 0.9)
 
     def test_belief_filter_uses_observed_mask(self):

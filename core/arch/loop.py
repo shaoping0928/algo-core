@@ -14,13 +14,16 @@ the transition as the prediction-error feedback channel.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Callable, Dict, List, Sequence
 
 import numpy as np
 
 from .interfaces import BehaviorPolicy, Environment
 from .reference import EpsilonGreedy, PlannerPolicy
+from .slot_growth import SlotUtilityGate
 from .types import Plan, State, StateTransition, Transition
 
 
@@ -42,6 +45,14 @@ class SystemConfig:
     slot_growth_min_count: int = 20
     slot_growth_min_variance: float = 1e-4
     slot_growth_min_diff: float = 1e-4
+    slot_gate: bool = False
+    slot_gate_mode: str = "control"
+    slot_gate_min_gain: float = 0.02
+    slot_gate_ridge: float = 1e-3
+    slot_control_worlds: int = 10
+    slot_control_min_return: float = 0.01
+    slot_control_pain_tolerance: float = 0.0
+    slot_control_max_group: int = 2
 
 
 class System:
@@ -78,6 +89,11 @@ class System:
                     % (int(node_bank.dim), expected)
                 )
         self.predictive_memory = hasattr(memory, "correct")
+        if self.config.slot_gate_mode not in ("prediction", "control"):
+            raise ValueError(
+                "slot_gate_mode must be 'prediction' or 'control'"
+            )
+        self.last_growth = {}
         env = env_factory(self.config.seed)
         self.action_space = tuple(int(a) for a in env.action_space)
         self.policy = PlannerPolicy(
@@ -291,18 +307,161 @@ class System:
                 self.edge_bank.retain_regions(live)
         return encoded
 
-    def grow_slots(self):
+    def _evaluate_models(self, world, value, worlds: int):
+        old_world, old_value = self.world, self.value
+        old_policy_world = self.policy.world
+        old_policy_value = self.policy.value
+        self.world, self.value = world, value
+        self.policy.world, self.policy.value = world, value
+        try:
+            return self.evaluate(worlds=worlds)
+        finally:
+            self.world, self.value = old_world, old_value
+            self.policy.world = old_policy_world
+            self.policy.value = old_policy_value
+
+    def _grow_slots_control(self, transitions, candidates):
+        if not transitions or not candidates:
+            return None
+        worlds = max(int(self.config.slot_control_worlds), 1)
+        base_encoded = self.encode_transitions(
+            transitions, observe_regions=False, observe_edges=False,
+        )
+        base_world = copy.deepcopy(self.world)
+        base_value = copy.deepcopy(self.value)
+        base_world.fit(base_encoded)
+        base_value.fit(base_encoded)
+        base_metrics = self._evaluate_models(
+            base_world, base_value, worlds,
+        )
+        slots = [int(item["slot"]) for item in candidates]
+        max_group = max(
+            1, min(int(self.config.slot_control_max_group), len(slots)),
+        )
+        groups = []
+        for size in range(1, max_group + 1):
+            groups.extend(combinations(slots, size))
+        results = []
+        best = None
+        for group in groups:
+            for slot in group:
+                self.node_bank.activate(slot)
+            candidate_encoded = self.encode_transitions(
+                transitions, observe_regions=False, observe_edges=False,
+            )
+            candidate_world = copy.deepcopy(base_world)
+            candidate_value = copy.deepcopy(base_value)
+            candidate_world.fit(candidate_encoded)
+            candidate_value.fit(candidate_encoded)
+            metrics = self._evaluate_models(
+                candidate_world, candidate_value, worlds,
+            )
+            for slot in group:
+                self.node_bank.deactivate(slot)
+            accepted = bool(
+                metrics["mean_return"]
+                >= base_metrics["mean_return"]
+                + float(self.config.slot_control_min_return)
+                and metrics["pain_rate"]
+                <= base_metrics["pain_rate"]
+                + float(self.config.slot_control_pain_tolerance)
+            )
+            result = dict(
+                slots=list(group),
+                accepted=accepted,
+                base_return=float(base_metrics["mean_return"]),
+                candidate_return=float(metrics["mean_return"]),
+                base_pain=float(base_metrics["pain_rate"]),
+                candidate_pain=float(metrics["pain_rate"]),
+            )
+            results.append(result)
+            if accepted and (
+                best is None
+                or result["candidate_return"]
+                > best["result"]["candidate_return"]
+                or (
+                    result["candidate_return"]
+                    == best["result"]["candidate_return"]
+                    and len(result["slots"])
+                    < len(best["result"]["slots"])
+                )
+            ):
+                best = dict(
+                    result=result,
+                    world=candidate_world,
+                    value=candidate_value,
+                )
+        self.last_growth = {
+            "base": dict(base_metrics),
+            "groups": results,
+            "accepted": (
+                None if best is None else list(best["result"]["slots"])
+            ),
+        }
+        if best is None:
+            return None
+        activated = None
+        for slot in best["result"]["slots"]:
+            activated = self.node_bank.activate(int(slot))
+        self.world = best["world"]
+        self.value = best["value"]
+        self.policy.world = best["world"]
+        self.policy.value = best["value"]
+        return activated
+
+    def grow_slots(self, transitions: Sequence[Transition] | None = None):
         """Activate a fixed slot when its candidate statistics are usable."""
         if not self.config.slot_growth or self.node_bank is None:
             return None
         grow = getattr(self.node_bank, "grow_best", None)
-        if grow is None:
+        stats = getattr(self.node_bank, "candidate_stats", None)
+        if grow is None or stats is None:
             return None
-        return grow(
-            min_count=int(self.config.slot_growth_min_count),
-            min_variance=float(self.config.slot_growth_min_variance),
-            min_diff=float(self.config.slot_growth_min_diff),
+        candidates = [
+            item for item in stats()
+            if (
+                int(item["count"]) >= int(
+                    self.config.slot_growth_min_count
+                )
+                and float(item["variance"]) >= float(
+                    self.config.slot_growth_min_variance
+                )
+                and float(item["diff_variance"]) >= float(
+                    self.config.slot_growth_min_diff
+                )
+            )
+        ]
+        if not self.config.slot_gate:
+            return grow(
+                min_count=int(self.config.slot_growth_min_count),
+                min_variance=float(self.config.slot_growth_min_variance),
+                min_diff=float(self.config.slot_growth_min_diff),
+            )
+        if transitions is None or not candidates:
+            return None
+        if self.config.slot_gate_mode == "control":
+            return self._grow_slots_control(transitions, candidates)
+        encoded = self.encode_transitions(
+            transitions, observe_regions=False, observe_edges=False,
         )
+        gate = SlotUtilityGate(
+            ridge=float(self.config.slot_gate_ridge),
+            min_gain=float(self.config.slot_gate_min_gain),
+        )
+        accepted, results = gate.select(
+            self.node_bank,
+            [int(item["slot"]) for item in candidates],
+            encoded,
+        )
+        self.last_growth = {
+            "candidates": results,
+            "accepted": (
+                None if accepted is None else int(accepted["slot"])
+            ),
+        }
+        if accepted is None:
+            return None
+        return self.node_bank.activate(int(accepted["slot"]))
 
     # ---- learning ----------------------------------------------------------
     def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:
@@ -418,7 +577,7 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
-            self.grow_slots()
+            self.grow_slots(transitions)
             if self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:

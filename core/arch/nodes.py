@@ -1218,12 +1218,24 @@ class SlotNodeBank:
                 )
         vector = raw.copy()
         vector[~self.active_mask] = 0.0
+        info = dict(state.info)
+        info["_slot_raw"] = raw.copy()
         return State(
             vector,
-            info=dict(state.info),
+            info=info,
             node_ids=self.node_ids.copy(),
             observed_mask=self.observed_mask.copy(),
         )
+
+    def raw_vector(self, state: State) -> np.ndarray:
+        """Return the pre-mask vector, including inactive slot values."""
+        raw = state.info.get("_slot_raw")
+        if raw is None:
+            return state.as_array()
+        raw = np.asarray(raw, dtype=float).reshape(-1)
+        if raw.size != self.dim:
+            return state.as_array()
+        return raw
 
     def observe_regions(self, state: State, node_error: np.ndarray,
                         signal: Signal | None = None, key=None) -> None:

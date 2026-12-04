@@ -54,7 +54,11 @@ def run(mode, seed=0, rounds=4, steps=400):
         epsilon=0.3,
         epsilon_decay=0.5,
         seed=seed,
-        slot_growth=(mode == "auto"),
+        slot_growth=(mode in ("auto", "gate", "control")),
+        slot_gate=(mode in ("gate", "control")),
+        slot_gate_mode=(
+            "control" if mode == "control" else "prediction"
+        ),
     )
     bank = make_bank(mode)
     system = build_reference_system(
@@ -66,21 +70,26 @@ def run(mode, seed=0, rounds=4, steps=400):
     history = []
     for round_index in range(rounds):
         transitions = system.collect_round()
-        if mode in ("grow", "auto") and round_index < 2:
+        if mode in ("grow", "auto", "gate", "control") and round_index < 2:
             print(
                 "round %d candidates: %s"
                 % (round_index, bank.candidate_stats())
             )
-            node = (
-                bank.grow_best(
+            if mode == "grow":
+                node = bank.grow_best(
                     min_count=20, min_variance=1e-4, min_diff=1e-4,
                 )
-                if mode == "grow" else system.grow_slots()
-            )
+            else:
+                node = system.grow_slots(transitions)
             print(
                 "round %d grown: %s"
                 % (round_index, None if node is None else node.id)
             )
+            if mode in ("gate", "control"):
+                print(
+                    "round %d gate: %s"
+                    % (round_index, system.last_growth)
+                )
         encoded = system.fit(transitions)
         metrics = system.evaluate(worlds=20)
         metrics["round"] = round_index
@@ -94,7 +103,7 @@ def main():
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--seeds", type=int, default=1)
     args = parser.parse_args()
-    for mode in ("none", "grow", "auto", "all"):
+    for mode in ("none", "grow", "auto", "gate", "control", "all"):
         print("\n== %s==" % mode)
         finals = []
         bank = None

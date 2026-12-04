@@ -16,6 +16,7 @@ from .interfaces import (
 from .loop import System, SystemConfig
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank, NodeRegion, NodeRegions, SlotNodeBank
+from .slot_growth import SlotUtilityGate
 from .reference import (
     BeliefFilter,
     EdgeAwareQPlanner,
@@ -58,6 +59,7 @@ __all__ = [
     "NodeRegion",
     "NodeRegions",
     "SlotNodeBank",
+    "SlotUtilityGate",
     "NullMemory",
     "Objective",
     "Plan",
