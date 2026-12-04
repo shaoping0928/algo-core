@@ -1,4 +1,5 @@
 """Architecture layer: one state space, one objective, one closed loop."""
+from .edges import Edge, EdgeBank
 from .factory import build_reference_q_system, build_reference_system
 from .features import RBFFeatureMap
 from .interfaces import (
@@ -12,7 +13,7 @@ from .interfaces import (
     WorldModel,
 )
 from .loop import System, SystemConfig
-from .nodes import Node, NodeBank
+from .nodes import Node, NodeBank, NodeRegion, NodeRegions
 from .reference import (
     BeliefFilter,
     EpsilonGreedy,
@@ -36,6 +37,8 @@ __all__ = [
     "BehaviorPolicy",
     "BeliefFilter",
     "CueWalk",
+    "Edge",
+    "EdgeBank",
     "Encoder",
     "Environment",
     "EpsilonGreedy",
@@ -46,6 +49,8 @@ __all__ = [
     "MonteCarloValue",
     "Node",
     "NodeBank",
+    "NodeRegion",
+    "NodeRegions",
     "NullMemory",
     "Objective",
     "Plan",

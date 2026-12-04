@@ -53,6 +53,7 @@ class System:
         objective,
         config: SystemConfig | None = None,
         node_bank=None,
+        edge_bank=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -63,6 +64,7 @@ class System:
         self.objective = objective
         self.config = config or SystemConfig()
         self.node_bank = node_bank
+        self.edge_bank = edge_bank
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
             if int(node_bank.dim) != expected:
@@ -204,10 +206,17 @@ class System:
                     if self.node_bank is not None and predicted is not None
                     else np.zeros(0, dtype=float)
                 )
+                transition_key = (int(row.episode), int(row.step))
                 if self.node_bank is not None and node_error.size:
-                    self.node_bank.observe(
+                    self.node_bank.observe_regions(
                         state, node_error, row.signal,
-                        key=(int(row.episode), int(row.step)),
+                        key=transition_key,
+                    )
+                if self.edge_bank is not None and self.node_bank is not None:
+                    self.edge_bank.observe_state_transition(
+                        self.node_bank, state, next_state,
+                        int(row.action), row.signal,
+                        key=transition_key,
                     )
                 encoded.append(StateTransition(
                     state=state,

@@ -1,4 +1,4 @@
-"""Contract and convergence tests for the architecture layer."""
+﻿"""Contract and convergence tests for the architecture layer."""
 from __future__ import annotations
 
 import sys
@@ -14,6 +14,7 @@ if str(_ROOT) not in sys.path:
 from core.arch import (  # noqa: E402
     BeliefFilter,
     CueWalk,
+    EdgeBank,
     FittedQ,
     LineWalk,
     Node,
@@ -472,7 +473,7 @@ class ArchitectureNodeTests(unittest.TestCase):
         memory.correct(predicted, np.asarray([1.5, 3.5]))
         self.assertAlmostEqual(float(memory.vector()[0]), 0.5, places=6)
 
-    def test_node_growth_births_and_protects_terminal(self):
+    def test_node_regions_birth_and_protect_terminal(self):
         bank = NodeBank(
             [
                 Node(
@@ -480,33 +481,33 @@ class ArchitectureNodeTests(unittest.TestCase):
                     start=0, stop=1, observed=True,
                 )
             ],
-            growth=True,
+            region_growth=True,
             max_per_node=2,
             birth_distance=0.1,
             birth_error=0.01,
             min_count=1,
             birth_cooldown=1,
         )
-        bank.observe(
+        bank.observe_regions(
             State(np.asarray([0.0])), np.asarray([0.5]), Signal(),
         )
-        bank.observe(
+        bank.observe_regions(
             State(np.asarray([1.0])), np.asarray([0.5]), Signal(),
         )
-        bank.observe(
+        bank.observe_regions(
             State(np.asarray([1.0])), np.asarray([0.5]),
             Signal(pain=1.0, done=True),
         )
         for value in (2.0, 3.0, 4.0):
-            bank.observe(
+            bank.observe_regions(
                 State(np.asarray([value])), np.asarray([0.5]), Signal(),
             )
-        summary = bank.summary()["growth"]
-        self.assertGreater(summary["births"], 1)
-        self.assertGreater(summary["prunes"], 0)
-        self.assertGreaterEqual(summary["terminal_prototypes"], 1)
-        self.assertLessEqual(summary["terminal_prototypes"], 2)
-        self.assertLessEqual(summary["prototypes"][0], 2)
+        summary = bank.summary()["regions"]
+        self.assertGreater(summary["region_births"], 1)
+        self.assertGreater(summary["region_prunes"], 0)
+        self.assertGreaterEqual(summary["terminal_regions"], 1)
+        self.assertLessEqual(summary["terminal_regions"], 2)
+        self.assertLessEqual(summary["regions"][0], 2)
 
     def test_terminal_protection_never_spins_at_capacity(self):
         bank = NodeBank(
@@ -516,21 +517,62 @@ class ArchitectureNodeTests(unittest.TestCase):
                     start=0, stop=1, observed=True,
                 )
             ],
-            growth=True,
+            region_growth=True,
             max_per_node=2,
             birth_distance=0.01,
             birth_error=0.0,
             min_count=1,
         )
         for value in (0.0, 1.0, 2.0, 3.0, 4.0):
-            bank.observe(
+            bank.observe_regions(
                 State(np.asarray([value])), np.asarray([0.5]),
                 Signal(pain=1.0, done=True),
             )
-        summary = bank.summary()["growth"]
-        self.assertGreaterEqual(summary["terminal_prototypes"], 2)
-        self.assertLessEqual(summary["terminal_prototypes"], 2)
-        self.assertLessEqual(summary["prototypes"][0], 2)
+        summary = bank.summary()["regions"]
+        self.assertGreaterEqual(summary["terminal_regions"], 2)
+        self.assertLessEqual(summary["terminal_regions"], 2)
+        self.assertLessEqual(summary["regions"][0], 2)
+
+    def test_edge_bank_typed_support_and_probability(self):
+        edges = EdgeBank()
+        edges.observe_association(0, 1)
+        edges.observe_association(1, 0)
+        association = edges.edges_of("association")[0]
+        self.assertEqual(association.support, 2)
+        self.assertAlmostEqual(association.weight, 2.0 / 3.0, places=6)
+
+        edges.observe_transition(0, 1, action=0)
+        edges.observe_transition(0, 1, action=0)
+        edges.observe_transition(0, 2, action=0)
+        action_edges = {
+            edge.target: edge for edge in edges.edges_of("action", source=0)
+        }
+        self.assertEqual(action_edges[1].support, 2)
+        self.assertAlmostEqual(action_edges[1].weight, 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(action_edges[2].weight, 1.0 / 3.0, places=6)
+
+    def test_edge_bank_state_transition_dedup(self):
+        node_bank = self._point_mass_bank()
+        edges = EdgeBank()
+        state = State(np.asarray([0.0, 0.0]))
+        next_state = State(np.asarray([0.1, 0.2]))
+        signal = Signal(dopamine=0.5)
+        edges.observe_state_transition(
+            node_bank, state, next_state, 1, signal, key=(0, 0),
+        )
+        first = edges.summary()
+        self.assertEqual(first["by_kind"]["transition"], 2)
+        self.assertEqual(first["by_kind"]["action"], 2)
+        self.assertEqual(first["by_kind"]["association"], 1)
+        edges.observe_state_transition(
+            node_bank, state, next_state, 1, signal, key=(0, 0),
+        )
+        self.assertEqual(edges.summary()["edges"], first["edges"])
+        edges.observe_state_transition(
+            node_bank, state, next_state, 1, signal, key=(0, 1),
+        )
+        transition = edges.edges_of("transition", source=0)[0]
+        self.assertEqual(transition.support, 2)
 
     def test_node_aware_point_mass_keeps_belief_and_reports_node_error(self):
         config = SystemConfig(
@@ -558,3 +600,5 @@ class ArchitectureNodeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+

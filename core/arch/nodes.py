@@ -1,15 +1,15 @@
 """Node layout over the shared state vector.
 
-P2.0 uses a fixed node layout: every node owns a disjoint slice of the flat
-``φ`` vector and declares whether that slice is observed or latent.  The state
-vector itself is still the single contract every component reads; the node
-bank only adds metadata and per-node diagnostics.  Adaptive birth/prune is a
-later layer and must not replace this contract.
+A node is a single-valued state factor: at any time it has one value (or one
+contiguous slice of ``φ``), not a bag of prototypes.  Nodes own disjoint slices
+of the flat state vector; the state vector itself remains the single contract
+every component reads.
 
-P2.1 grows prototypes *inside* the fixed nodes.  A new φ coordinate would
-change the dimension consumed by the ridge world model, fitted Q and RBF basis,
-so true slot/set growth is deferred; the prototype layer is the error-driven
-part of node growth that can run without destabilising those models.
+A ``NodeRegion`` is a local region of one node's value space, used for local
+statistics/readout.  It is deliberately not a node: regions never enter ``φ``
+and never change the node identity.  Node-to-node relations belong in
+``core/arch/edges.py`` (typed edges with support and weight), not in a
+``NodeGroup`` entity.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .types import Signal, State
 
 @dataclass
 class Node:
-    """One state factor living on a contiguous slice of ``φ``."""
+    """One single-valued state factor living on a contiguous slice of ``φ``."""
 
     id: int
     name: str
@@ -55,8 +55,12 @@ class Node:
 
 
 @dataclass
-class NodePrototype:
-    """A local prototype inside one node's slice."""
+class NodeRegion:
+    """A local region inside one node's value space.
+
+    Regions are statistics/readout cells: they never become additional state
+    coordinates and never replace the node that owns them.
+    """
 
     id: int
     node_id: int
@@ -66,13 +70,12 @@ class NodePrototype:
     terminal: bool = False
 
 
-class NodeGrowth:
-    """Node-internal prototype growth driven by per-node error.
+class NodeRegions:
+    """Bounded local regions inside fixed nodes, driven by node error.
 
-    Birth is a replacement when a node is already at capacity: the lowest
-    utility non-terminal prototype is removed before the new one is appended.
-    Terminal prototypes have their own bounded budget and are never recycled
-    while a non-terminal candidate exists.
+    This is not node growth: the node count and ``φ`` dimension stay fixed.
+    A later fixed-slot / set-based NodeBank can promote regions to separate
+    single-valued nodes without changing this observation contract.
     """
 
     def __init__(
@@ -98,7 +101,7 @@ class NodeGrowth:
         self.birth_cooldown = max(int(birth_cooldown), 1)
         self.error_rate = float(np.clip(error_rate, 0.0, 1.0))
         self.seen_limit = max(int(seen_limit), 0)
-        self.prototypes: Dict[int, List[NodePrototype]] = {
+        self.regions: Dict[int, List[NodeRegion]] = {
             node.id: [] for node in node_bank.nodes
         }
         self._observations = {node.id: 0 for node in node_bank.nodes}
@@ -111,28 +114,28 @@ class NodeGrowth:
         self.terminal_hits = 0
         self.terminal_protected = 0
 
-    def _new(self, node_id: int, center: np.ndarray,
-             terminal: bool = False) -> NodePrototype:
-        prototype = NodePrototype(
+    def _new_region(self, node_id: int, center: np.ndarray,
+                    terminal: bool = False) -> NodeRegion:
+        region = NodeRegion(
             id=self._next_id,
             node_id=int(node_id),
             center=np.asarray(center, dtype=float).copy(),
             terminal=bool(terminal),
         )
         self._next_id += 1
-        self.prototypes[int(node_id)].append(prototype)
+        self.regions[int(node_id)].append(region)
         self.births += 1
-        return prototype
+        return region
 
     def _terminal_count(self, node_id: int) -> int:
         return sum(
-            int(item.terminal) for item in self.prototypes[int(node_id)]
+            int(item.terminal) for item in self.regions[int(node_id)]
         )
 
     def _prune(self, node_id: int, exclude=None) -> bool:
-        prototypes = self.prototypes[int(node_id)]
+        regions = self.regions[int(node_id)]
         candidates = [
-            item for item in prototypes
+            item for item in regions
             if not item.terminal and item is not exclude
         ]
         mature = [
@@ -146,7 +149,7 @@ class NodeGrowth:
             candidates,
             key=lambda item: float(item.count) / (1.0 + float(item.error)),
         )
-        prototypes.remove(victim)
+        regions.remove(victim)
         self.prunes += 1
         return True
 
@@ -179,9 +182,9 @@ class NodeGrowth:
         for node, error in zip(self.bank.nodes, errors):
             self._observations[node.id] += 1
             center = values[node.slice].copy()
-            prototypes = self.prototypes[node.id]
-            if not prototypes:
-                self._new(
+            regions = self.regions[node.id]
+            if not regions:
+                self._new_region(
                     node.id,
                     center,
                     terminal=terminal and self.max_terminal > 0,
@@ -190,7 +193,7 @@ class NodeGrowth:
                     self.terminal_hits += 1
                 continue
             nearest = min(
-                prototypes,
+                regions,
                 key=lambda item: float(np.linalg.norm(item.center - center)),
             )
             distance = float(np.linalg.norm(nearest.center - center))
@@ -218,11 +221,11 @@ class NodeGrowth:
                 or self._birth_score(distance, float(error)) < 1.0
             ):
                 continue
-            if len(prototypes) >= self.max_per_node:
+            if len(regions) >= self.max_per_node:
                 if not self._prune(node.id, exclude=nearest):
                     self.terminal_protected += 1
                     continue
-            self._new(
+            self._new_region(
                 node.id,
                 center,
                 terminal=(
@@ -236,17 +239,17 @@ class NodeGrowth:
 
     def summary(self) -> Dict[str, object]:
         return {
-            "births": int(self.births),
-            "prunes": int(self.prunes),
+            "region_births": int(self.births),
+            "region_prunes": int(self.prunes),
             "terminal_hits": int(self.terminal_hits),
             "terminal_protected": int(self.terminal_protected),
-            "prototypes": {
+            "regions": {
                 node_id: len(items)
-                for node_id, items in self.prototypes.items()
+                for node_id, items in self.regions.items()
             },
-            "terminal_prototypes": sum(
+            "terminal_regions": sum(
                 int(item.terminal)
-                for items in self.prototypes.values()
+                for items in self.regions.values()
                 for item in items
             ),
             "max_per_node": int(self.max_per_node),
@@ -259,7 +262,7 @@ class NodeBank:
     """A fixed node layout plus node-aware state annotation.
 
     The bank validates that the slices are disjoint and cover the whole vector.
-    A future ``AdaptiveNodeBank`` can reuse the same ``annotate`` contract while
+    A future ``SlotNodeBank`` can reuse the same ``annotate`` contract while
     changing the node set; components must never infer node semantics from the
     vector alone.
     """
@@ -267,7 +270,7 @@ class NodeBank:
     def __init__(
         self,
         nodes: Sequence[Node],
-        growth: bool = False,
+        region_growth: bool = False,
         max_per_node: int = 8,
         max_terminal: int = 2,
         birth_distance: float = 0.5,
@@ -285,8 +288,8 @@ class NodeBank:
         for node in self.nodes:
             self.node_ids[node.slice] = node.id
             self.observed_mask[node.slice] = node.observed
-        self.growth = (
-            NodeGrowth(
+        self.region_bank = (
+            NodeRegions(
                 self,
                 max_per_node=max_per_node,
                 max_terminal=max_terminal,
@@ -295,7 +298,7 @@ class NodeBank:
                 min_count=min_count,
                 birth_cooldown=birth_cooldown,
             )
-            if growth
+            if region_growth
             else None
         )
 
@@ -329,10 +332,10 @@ class NodeBank:
             observed_mask=self.observed_mask.copy(),
         )
 
-    def observe(self, state: State, node_error: np.ndarray,
-                signal: Signal | None = None, key=None) -> None:
-        if self.growth is not None:
-            self.growth.observe(state, node_error, signal, key=key)
+    def observe_regions(self, state: State, node_error: np.ndarray,
+                        signal: Signal | None = None, key=None) -> None:
+        if self.region_bank is not None:
+            self.region_bank.observe(state, node_error, signal, key=key)
 
     def summary(self) -> Dict[str, object]:
         result = {
@@ -352,8 +355,8 @@ class NodeBank:
                 for node in self.nodes
             ],
         }
-        if self.growth is not None:
-            result["growth"] = self.growth.summary()
+        if self.region_bank is not None:
+            result["regions"] = self.region_bank.summary()
         return result
 
     def node_for(self, coordinate: int) -> Node:

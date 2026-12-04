@@ -1,12 +1,12 @@
-"""P2.1 node-internal prototype growth and pruning metrics.
+"""Node regions and typed-edge metrics.
 
-The fixed node layout keeps ``φ`` dimension-stable, so P2.1 grows prototypes
-inside each node from per-node error.  Terminal prototypes (pain or positive
-goal) are protected from pruning.  Growth does not change the value/planner
-path yet; this probe measures the growth policy and the per-node error it sees.
+P2.1 is region growth inside a fixed node, not node-count growth.  The node
+stays single-valued; regions only partition its value space.  Node relations
+are recorded by EdgeBank as typed, supported edges.  This probe prints region
+counts, region birth/prune activity, per-node error, and edge support by kind.
 
 Usage:
-    python probes/architecture_node_growth.py
+    python probes/architecture_node_regions.py
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ if str(_ROOT) not in sys.path:
 
 from core.arch import (  # noqa: E402
     BeliefFilter,
+    EdgeBank,
     Node,
     NodeBank,
     PointMass,
@@ -41,7 +42,7 @@ BANK = NodeBank(
             start=1, stop=2, observed=False,
         ),
     ],
-    growth=True,
+    region_growth=True,
     max_per_node=6,
     max_terminal=2,
     birth_distance=0.6,
@@ -49,6 +50,7 @@ BANK = NodeBank(
     min_count=3,
     birth_cooldown=12,
 )
+EDGES = EdgeBank()
 
 
 def build_system(seed: int):
@@ -70,6 +72,7 @@ def build_system(seed: int):
         lookahead_blend=0.5, lookahead_risk=0.0,
         veto_threshold=0.5,
         node_bank=BANK,
+        edge_bank=EDGES,
     )
 
 
@@ -77,7 +80,7 @@ def main():
     start = time.perf_counter()
     system = build_system(seed=0)
     replay = []
-    print("growth layout:", BANK.summary())
+    print("layout:", BANK.summary()["layout"])
     for round_index in range(system.config.rounds):
         if round_index > 0:
             system.behavior.epsilon = max(
@@ -100,26 +103,39 @@ def main():
             if encoded and encoded[0].node_error.size
             else np.zeros(0)
         )
-        growth = BANK.summary()["growth"]
+        regions = BANK.summary()["regions"]
+        edge_summary = EDGES.summary()
         print(
             "round=%d return=%.2f pain=%.2f pred_err=%.5f "
-            "node_err=%s protos=%s births=%d prunes=%d "
-            "terminal_hits=%d terminal_protected=%d terminal_protos=%d"
+            "node_err=%s regions=%s region_births=%d region_prunes=%d "
+            "terminal_regions=%d edges=%d by_kind=%s edge_support=%.2f"
             % (
                 round_index,
                 metrics["mean_return"],
                 metrics["pain_rate"],
                 metrics["mean_prediction_error"],
                 np.array2string(node_error, precision=3),
-                growth["prototypes"],
-                growth["births"],
-                growth["prunes"],
-                growth["terminal_hits"],
-                growth["terminal_protected"],
-                growth["terminal_prototypes"],
+                regions["regions"],
+                regions["region_births"],
+                regions["region_prunes"],
+                regions["terminal_regions"],
+                edge_summary["edges"],
+                edge_summary["by_kind"],
+                edge_summary["mean_support"],
             )
         )
-    print("final growth summary:", BANK.summary()["growth"])
+    print("final regions:", BANK.summary()["regions"])
+    print("final edges:", EDGES.summary()["by_kind"])
+    print("top edges:")
+    for edge in EDGES.summary()["top"][:6]:
+        print(
+            "  %s %s->%s a=%s lag=%s support=%d weight=%.3f unc=%.3f"
+            % (
+                edge["kind"], edge["source"], edge["target"],
+                edge["action"], edge["lag"], edge["support"],
+                edge["weight"], edge["uncertainty"],
+            )
+        )
     print("elapsed_seconds=%.2f" % (time.perf_counter() - start))
 
 

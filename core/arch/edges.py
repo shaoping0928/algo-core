@@ -1,0 +1,275 @@
+"""Typed node edges with support, weight and uncertainty.
+
+A node is a single-valued state factor; it does not contain a group of similar
+nodes.  Relations between nodes live here:
+
+    association   symmetric co-occurrence; not causal
+    transition    directed state-to-state relation; optional action/lag
+    action        transition conditioned on an action
+    derivation    target is computed from the source
+    membership    event/memory binds a member node
+
+``support`` is the evidence count, ``weight`` is the type-specific strength
+(normalized transition probability for transition/action, confidence for the
+others), and ``uncertainty`` is a simple support-based confidence gap.  This is
+deliberately a small reference bank, not a full probabilistic graph.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .types import Signal, State
+
+
+EDGE_KINDS = (
+    "association", "transition", "action", "derivation", "membership",
+)
+
+
+@dataclass
+class Edge:
+    source: int
+    target: int
+    kind: str
+    action: Optional[int] = None
+    lag: int = 0
+    weight: float = 0.0
+    support: int = 0
+    uncertainty: float = 1.0
+    sign: int = 1
+    outcome: Dict[str, float] = field(default_factory=dict)
+
+
+class EdgeBank:
+    """A small typed-edge store for node relations.
+
+    Transition/action weights are normalized by the source's outgoing support,
+    so a source with many possible targets does not give every target a
+    confidence of one.  Association/derivation/membership weights use a support
+    confidence ``support / (support + 1)``.
+    """
+
+    def __init__(self, max_edges: int = 20_000,
+                 seen_limit: int = 100_000):
+        self.edges: Dict[Tuple[int, int, str, Optional[int], int], Edge] = {}
+        self.max_edges = max(int(max_edges), 1)
+        self.seen_limit = max(int(seen_limit), 0)
+        self._seen = set()
+        self._seen_order = deque()
+        self._groups: Dict[
+            Tuple[int, str, Optional[int], int], List[Edge]
+        ] = {}
+
+    @staticmethod
+    def _key(source: int, target: int, kind: str,
+             action: Optional[int], lag: int):
+        return (int(source), int(target), str(kind), action, int(lag))
+
+    @staticmethod
+    def _group_key(edge: Edge) -> Tuple[int, str, Optional[int], int]:
+        return (int(edge.source), str(edge.kind), edge.action, int(edge.lag))
+
+    def _group(self, edge: Edge) -> List[Edge]:
+        return self._groups.get(self._group_key(edge), [])
+
+    def _refresh(self, edge: Edge) -> None:
+        if edge.kind in ("transition", "action"):
+            group = self._group(edge)
+            total = sum(max(item.support, 0) for item in group)
+            for item in group:
+                item.uncertainty = 1.0 / (1.0 + float(item.support))
+                item.weight = (
+                    float(item.support) / float(total) if total > 0 else 0.0
+                )
+        else:
+            edge.uncertainty = 1.0 / (1.0 + float(edge.support))
+            edge.weight = float(edge.support) / (1.0 + float(edge.support))
+
+    def observe(
+        self,
+        source: int,
+        target: int,
+        kind: str,
+        action: Optional[int] = None,
+        lag: int = 0,
+        amount: int = 1,
+        outcome: Optional[Dict[str, float]] = None,
+        sign: int = 1,
+    ) -> Edge:
+        if kind not in EDGE_KINDS:
+            raise ValueError("unknown edge kind: %s" % kind)
+        key = self._key(source, target, kind, action, lag)
+        edge = self.edges.get(key)
+        if edge is None:
+            if len(self.edges) >= self.max_edges:
+                self.prune(min_support=2)
+            edge = Edge(
+                source=int(source), target=int(target), kind=str(kind),
+                action=action, lag=int(lag), sign=int(sign),
+            )
+            self.edges[key] = edge
+            self._groups.setdefault(
+                self._group_key(edge), []
+            ).append(edge)
+        edge.support += max(int(amount), 0)
+        edge.sign = int(sign)
+        if outcome:
+            for name, value in outcome.items():
+                previous = float(edge.outcome.get(name, 0.0))
+                edge.outcome[name] = previous + (
+                    float(value) - previous
+                ) / float(max(edge.support, 1))
+        self._refresh(edge)
+        return edge
+
+    def observe_association(self, first: int, second: int,
+                            amount: int = 1) -> Edge:
+        if int(first) == int(second):
+            raise ValueError("association requires two distinct nodes")
+        source, target = sorted((int(first), int(second)))
+        return self.observe(
+            source, target, "association", amount=amount,
+        )
+
+    def observe_transition(
+        self, source: int, target: int, action: Optional[int] = None,
+        lag: int = 1, outcome: Optional[Dict[str, float]] = None,
+    ) -> Edge:
+        kind = "action" if action is not None else "transition"
+        return self.observe(
+            source, target, kind, action=action, lag=lag,
+            outcome=outcome,
+        )
+
+    def observe_derivation(self, source: int, target: int,
+                           amount: int = 1, sign: int = 1) -> Edge:
+        return self.observe(
+            source, target, "derivation", amount=amount, sign=sign,
+        )
+
+    def observe_membership(self, source: int, target: int,
+                           amount: int = 1) -> Edge:
+        return self.observe(
+            source, target, "membership", amount=amount,
+        )
+
+    def observe_state_transition(
+        self,
+        node_bank,
+        state: State,
+        next_state: State,
+        action: int,
+        signal: Signal,
+        key=None,
+    ) -> None:
+        """Record self-transition/action edges and co-change associations."""
+        if key is not None and self.seen_limit > 0:
+            if key in self._seen:
+                return
+            self._seen.add(key)
+            self._seen_order.append(key)
+            while len(self._seen) > self.seen_limit:
+                old = self._seen_order.popleft()
+                self._seen.discard(old)
+        values = state.as_array()
+        next_values = next_state.as_array()
+        outcome = {
+            "pain": float(signal.pain),
+            "dopamine": float(signal.dopamine),
+        }
+        changed = []
+        for node in node_bank.nodes:
+            delta = next_values[node.slice] - values[node.slice]
+            if float(np.linalg.norm(delta)) > 1e-8:
+                changed.append(int(node.id))
+            self.observe_transition(
+                node.id, node.id, action=int(action), lag=1,
+                outcome=outcome,
+            )
+            self.observe_transition(
+                node.id, node.id, action=None, lag=1,
+                outcome=outcome,
+            )
+        for index, first in enumerate(changed):
+            for second in changed[index + 1:]:
+                self.observe_association(first, second)
+
+    def edges_of(self, kind: Optional[str] = None,
+                 source: Optional[int] = None) -> List[Edge]:
+        result = []
+        for edge in self.edges.values():
+            if kind is not None and edge.kind != kind:
+                continue
+            if source is not None and edge.source != int(source):
+                continue
+            result.append(edge)
+        return result
+
+    def prune(self, min_support: int = 2) -> int:
+        """Remove weak edges, but keep edges with a terminal outcome."""
+        victims = []
+        affected = set()
+        for key, edge in self.edges.items():
+            if edge.support >= int(min_support):
+                continue
+            outcome = edge.outcome
+            if (
+                float(outcome.get("pain", 0.0)) > 0.5
+                or float(outcome.get("dopamine", 0.0)) > 0.5
+            ):
+                continue
+            victims.append(key)
+            affected.add(self._group_key(edge))
+        for key in victims:
+            edge = self.edges.pop(key)
+            group = self._groups.get(self._group_key(edge))
+            if group is not None and edge in group:
+                group.remove(edge)
+        for group_key in affected:
+            group = self._groups.get(group_key, [])
+            if group:
+                self._refresh(group[0])
+            else:
+                self._groups.pop(group_key, None)
+        return len(victims)
+
+    def summary(self) -> Dict[str, object]:
+        by_kind: Dict[str, int] = {}
+        supports = []
+        for edge in self.edges.values():
+            by_kind[edge.kind] = by_kind.get(edge.kind, 0) + 1
+            supports.append(edge.support)
+        top = sorted(
+            self.edges.values(),
+            key=lambda item: (item.support, item.weight),
+            reverse=True,
+        )[:10]
+        return {
+            "edges": len(self.edges),
+            "by_kind": by_kind,
+            "mean_support": (
+                float(np.mean(supports)) if supports else 0.0
+            ),
+            "mean_uncertainty": (
+                float(np.mean([edge.uncertainty for edge in self.edges.values()]))
+                if self.edges else 0.0
+            ),
+            "seen": int(len(self._seen)),
+            "top": [
+                dict(
+                    source=edge.source,
+                    target=edge.target,
+                    kind=edge.kind,
+                    action=edge.action,
+                    lag=edge.lag,
+                    support=edge.support,
+                    weight=edge.weight,
+                    uncertainty=edge.uncertainty,
+                )
+                for edge in top
+            ],
+        }
