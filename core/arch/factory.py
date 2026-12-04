@@ -39,7 +39,10 @@ def build_reference_system(
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
-    state_dim = encoder.dim + memory.dim
+    state_dim = (
+        int(node_bank.dim) if node_bank is not None
+        else encoder.dim + memory.dim
+    )
     world = RidgeWorldModel(
         state_dim, env.action_space, outcomes=outcomes,
         outcome_ridge=outcome_ridge, positive_weight=positive_weight,
@@ -112,7 +115,10 @@ def build_reference_q_system(
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
-    state_dim = encoder.dim + memory.dim
+    state_dim = (
+        int(node_bank.dim) if node_bank is not None
+        else encoder.dim + memory.dim
+    )
     world = RidgeWorldModel(
         state_dim, env.action_space,
         outcomes=outcomes, outcome_ridge=outcome_ridge,

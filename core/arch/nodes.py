@@ -32,6 +32,7 @@ class Node:
     start: int
     stop: int
     observed: bool
+    active: bool = True
 
     def __post_init__(self) -> None:
         if self.kind not in ("observed", "latent", "derived", "event"):
@@ -598,6 +599,22 @@ class NodeRegions:
             int(item.terminal) for item in self.regions[int(node_id)]
         )
 
+    def ensure_node(self, node_id: int) -> None:
+        node_id = int(node_id)
+        if node_id in self.regions:
+            return
+        self.regions[node_id] = []
+        self._observations[node_id] = 0
+        self._last_birth[node_id] = -10 ** 9
+        self._last_split[node_id] = -10 ** 9
+
+    def drop_node(self, node_id: int) -> None:
+        node_id = int(node_id)
+        self.regions.pop(node_id, None)
+        self._observations.pop(node_id, None)
+        self._last_birth.pop(node_id, None)
+        self._last_split.pop(node_id, None)
+
     def _prune(self, node_id: int, exclude=None) -> bool:
         regions = self.regions[int(node_id)]
         candidates = [
@@ -843,6 +860,11 @@ class NodeBank:
             result["regions"] = self.region_bank.summary()
         return result
 
+    @property
+    def feature_nodes(self) -> List[Node]:
+        """Slots used by fixed-width feature maps; legacy banks use nodes."""
+        return self.nodes
+
     def node_for(self, coordinate: int) -> Node:
         coordinate = int(coordinate)
         if coordinate < 0 or coordinate >= self.dim:
@@ -865,3 +887,257 @@ class NodeBank:
             )
             values[index] = float(np.mean(np.abs(delta)))
         return values
+
+
+class SlotNodeBank:
+    """A fixed-slot node layout with an active mask.
+
+    The state dimension is fixed at ``max_nodes * slot_dim``.  A slot owns one
+    contiguous slice forever; activating or deactivating a slot changes only
+    the node masks, never the state dimension.  Inactive slots are zeroed by
+    ``annotate`` so they cannot leak stale values into the world/value models.
+    ``feature_nodes`` returns every slot (including inactive ones) so a
+    fixed-width feature map keeps the same design matrix before and after
+    growth.
+    """
+
+    def __init__(
+        self,
+        max_nodes: int,
+        slot_dim: int = 1,
+        active: int | Sequence[int] = 1,
+        kinds: Sequence[str] | None = None,
+        names: Sequence[str] | None = None,
+        region_growth: bool = False,
+        region_adaptive: bool = False,
+        region_options: dict | None = None,
+        max_per_node: int = 8,
+        max_terminal: int = 2,
+        birth_distance: float = 0.5,
+        birth_error: float = 0.05,
+        min_count: int = 3,
+        birth_cooldown: int = 4,
+    ):
+        self.max_nodes = max(int(max_nodes), 1)
+        self.slot_dim = max(int(slot_dim), 1)
+        self.dim = self.max_nodes * self.slot_dim
+        if isinstance(active, int):
+            active_set = set(range(max(int(active), 0)))
+        else:
+            active_set = {int(item) for item in active}
+        if any(item < 0 or item >= self.max_nodes for item in active_set):
+            raise ValueError("active slot out of range")
+        all_kinds = list(kinds) if kinds is not None else []
+        if len(all_kinds) < self.max_nodes:
+            all_kinds.extend(
+                ["latent"] * (self.max_nodes - len(all_kinds))
+            )
+        all_names = list(names) if names is not None else []
+        if len(all_names) < self.max_nodes:
+            all_names.extend(
+                "slot%d" % index
+                for index in range(len(all_names), self.max_nodes)
+            )
+        self.slots: List[Node] = []
+        for index in range(self.max_nodes):
+            kind = str(all_kinds[index])
+            if kind not in ("observed", "latent", "derived", "event"):
+                raise ValueError("unknown node kind: %s" % kind)
+            observed = kind == "observed"
+            self.slots.append(Node(
+                id=index,
+                name=str(all_names[index]),
+                kind=kind,
+                start=index * self.slot_dim,
+                stop=(index + 1) * self.slot_dim,
+                observed=observed,
+                active=index in active_set,
+            ))
+        self.node_ids = np.full(self.dim, -1, dtype=int)
+        self.active_mask = np.zeros(self.dim, dtype=bool)
+        self.observed_mask = np.zeros(self.dim, dtype=bool)
+        self._refresh_masks()
+        region_config = dict(
+            max_per_node=max_per_node,
+            max_terminal=max_terminal,
+            birth_distance=birth_distance,
+            birth_error=birth_error,
+            min_count=min_count,
+            birth_cooldown=birth_cooldown,
+        )
+        if region_options:
+            region_config.update(region_options)
+        self.region_bank = (
+            NodeRegions(
+                self,
+                adaptive=bool(region_adaptive),
+                **region_config,
+            )
+            if region_growth
+            else None
+        )
+
+    @property
+    def nodes(self) -> List[Node]:
+        return [node for node in self.slots if node.active]
+
+    @property
+    def feature_nodes(self) -> List[Node]:
+        return list(self.slots)
+
+    @property
+    def active_count(self) -> int:
+        return int(sum(int(node.active) for node in self.slots))
+
+    def is_active(self, slot_id: int) -> bool:
+        slot_id = int(slot_id)
+        if slot_id < 0 or slot_id >= self.max_nodes:
+            raise IndexError(slot_id)
+        return bool(self.slots[slot_id].active)
+
+    def _refresh_masks(self) -> None:
+        self.node_ids = np.full(self.dim, -1, dtype=int)
+        self.active_mask = np.zeros(self.dim, dtype=bool)
+        self.observed_mask = np.zeros(self.dim, dtype=bool)
+        for node in self.slots:
+            if not node.active:
+                continue
+            self.node_ids[node.slice] = node.id
+            self.active_mask[node.slice] = True
+            self.observed_mask[node.slice] = bool(node.observed)
+
+    def activate(
+        self,
+        slot_id: int,
+        name: str | None = None,
+        kind: str | None = None,
+        observed: bool | None = None,
+    ) -> Node:
+        slot_id = int(slot_id)
+        if slot_id < 0 or slot_id >= self.max_nodes:
+            raise IndexError(slot_id)
+        current = self.slots[slot_id]
+        if current.active:
+            return current
+        node_kind = str(kind) if kind is not None else current.kind
+        if observed is None:
+            node_observed = node_kind == "observed"
+        else:
+            node_observed = bool(observed)
+        node = Node(
+            id=slot_id,
+            name=str(name) if name is not None else current.name,
+            kind=node_kind,
+            start=slot_id * self.slot_dim,
+            stop=(slot_id + 1) * self.slot_dim,
+            observed=node_observed,
+            active=True,
+        )
+        self.slots[slot_id] = node
+        self._refresh_masks()
+        if self.region_bank is not None:
+            self.region_bank.ensure_node(slot_id)
+        return node
+
+    def deactivate(self, slot_id: int) -> bool:
+        slot_id = int(slot_id)
+        if slot_id < 0 or slot_id >= self.max_nodes:
+            raise IndexError(slot_id)
+        current = self.slots[slot_id]
+        if not current.active:
+            return False
+        self.slots[slot_id] = Node(
+            id=slot_id,
+            name=current.name,
+            kind=current.kind,
+            start=current.start,
+            stop=current.stop,
+            observed=current.observed,
+            active=False,
+        )
+        self._refresh_masks()
+        if self.region_bank is not None:
+            self.region_bank.drop_node(slot_id)
+        return True
+
+    def grow(
+        self,
+        name: str | None = None,
+        kind: str | None = None,
+        observed: bool | None = None,
+    ) -> Node | None:
+        for node in self.slots:
+            if not node.active:
+                return self.activate(
+                    node.id, name=name, kind=kind, observed=observed,
+                )
+        return None
+
+    def annotate(self, state: State) -> State:
+        if state.dim != self.dim:
+            raise ValueError(
+                "state dim %d does not match slot bank dim %d"
+                % (state.dim, self.dim)
+            )
+        vector = state.as_array().copy()
+        vector[~self.active_mask] = 0.0
+        return State(
+            vector,
+            info=dict(state.info),
+            node_ids=self.node_ids.copy(),
+            observed_mask=self.observed_mask.copy(),
+        )
+
+    def observe_regions(self, state: State, node_error: np.ndarray,
+                        signal: Signal | None = None, key=None) -> None:
+        if self.region_bank is not None:
+            self.region_bank.observe(state, node_error, signal, key=key)
+
+    def errors(self, predicted: State, actual: State) -> np.ndarray:
+        if predicted.dim != self.dim or actual.dim != self.dim:
+            raise ValueError("predicted and actual states must match slot bank")
+        nodes = self.nodes
+        values = np.zeros(len(nodes), dtype=float)
+        for index, node in enumerate(nodes):
+            delta = (
+                actual.as_array()[node.slice]
+                - predicted.as_array()[node.slice]
+            )
+            values[index] = float(np.mean(np.abs(delta)))
+        return values
+
+    def node_for(self, coordinate: int) -> Node:
+        coordinate = int(coordinate)
+        if coordinate < 0 or coordinate >= self.dim:
+            raise IndexError(coordinate)
+        node_id = int(self.node_ids[coordinate])
+        if node_id < 0:
+            raise KeyError("inactive slot")
+        return self.slots[node_id]
+
+    def summary(self) -> Dict[str, object]:
+        result = {
+            "dim": self.dim,
+            "max_nodes": self.max_nodes,
+            "slot_dim": self.slot_dim,
+            "nodes": self.active_count,
+            "observed_dim": int(self.observed_mask.sum()),
+            "latent_dim": int(
+                (self.active_mask & ~self.observed_mask).sum()
+            ),
+            "layout": [
+                dict(
+                    id=node.id,
+                    name=node.name,
+                    kind=node.kind,
+                    start=node.start,
+                    stop=node.stop,
+                    observed=node.observed,
+                    active=node.active,
+                )
+                for node in self.slots
+            ],
+        }
+        if self.region_bank is not None:
+            result["regions"] = self.region_bank.summary()
+        return result

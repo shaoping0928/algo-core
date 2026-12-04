@@ -27,6 +27,7 @@ from core.arch import (  # noqa: E402
     RidgeWorldModel,
     RiskAwareQPlanner,
     ScalarObjective,
+    SlotNodeBank,
     State,
     SystemConfig,
     TerminationModel,
@@ -472,6 +473,127 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(bank.summary()["observed_dim"], 1)
         self.assertEqual(bank.summary()["latent_dim"], 1)
         self.assertEqual(bank.node_for(0).name, "position")
+
+    def test_slot_node_bank_fixed_dim_and_active_mask(self):
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=2,
+            kinds=["observed", "latent", "latent"],
+        )
+        self.assertEqual(bank.dim, 3)
+        self.assertEqual(bank.active_count, 2)
+        state = bank.annotate(State(np.asarray([1.0, 2.0, 9.0])))
+        self.assertEqual(state.dim, 3)
+        self.assertEqual(state.node_ids.tolist(), [0, 1, -1])
+        self.assertEqual(
+            state.observed_mask.tolist(), [True, False, False],
+        )
+        self.assertEqual(float(state.as_array()[2]), 0.0)
+
+        extra = bank.activate(2, name="extra", kind="observed")
+        self.assertTrue(extra.active)
+        state = bank.annotate(State(np.asarray([1.0, 2.0, 3.0])))
+        self.assertEqual(state.node_ids.tolist(), [0, 1, 2])
+        self.assertEqual(
+            state.observed_mask.tolist(), [True, False, True],
+        )
+        self.assertEqual(float(state.as_array()[2]), 3.0)
+
+        self.assertTrue(bank.deactivate(1))
+        state = bank.annotate(State(np.asarray([1.0, 2.0, 3.0])))
+        self.assertEqual(state.node_ids.tolist(), [0, -1, 2])
+        self.assertEqual(float(state.as_array()[1]), 0.0)
+        self.assertEqual([node.id for node in bank.nodes], [0, 2])
+        self.assertEqual(
+            [node.id for node in bank.feature_nodes], [0, 1, 2],
+        )
+        self.assertEqual(bank.grow(kind="latent").id, 1)
+        self.assertEqual(bank.active_count, 3)
+        self.assertIsNone(bank.grow(kind="latent"))
+
+    def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=1,
+            kinds=["observed", "latent", "latent"],
+            region_growth=True,
+            max_per_node=2,
+            birth_distance=0.5,
+            birth_error=0.05,
+            min_count=1,
+            birth_cooldown=1,
+        )
+        predicted = State(np.asarray([0.0, 0.0, 0.0]))
+        actual = State(np.asarray([1.0, 2.0, 3.0]))
+        errors = bank.errors(predicted, actual)
+        self.assertEqual(errors.shape, (1,))
+        self.assertAlmostEqual(float(errors[0]), 1.0)
+
+        bank.activate(1, kind="latent")
+        self.assertIn(1, bank.region_bank.regions)
+        errors = bank.errors(predicted, actual)
+        self.assertEqual(errors.shape, (2,))
+        self.assertAlmostEqual(float(errors[1]), 2.0)
+        state = bank.annotate(State(np.asarray([1.0, 2.0, 0.0])))
+        bank.observe_regions(state, errors, Signal())
+        self.assertGreater(
+            len(bank.region_bank.regions[0]) + len(
+                bank.region_bank.regions[1]
+            ),
+            0,
+        )
+
+        bank.deactivate(1)
+        self.assertNotIn(1, bank.region_bank.regions)
+        self.assertEqual(bank.errors(predicted, actual).shape, (1,))
+
+    def test_slot_node_feature_map_keeps_fixed_width(self):
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=2,
+            kinds=["observed", "latent", "latent"],
+        )
+        feature_map = NodeFeatureMap(
+            bank, edge_bank=EdgeBank(), include_rbf=False,
+            normalize=False,
+        )
+        dim = feature_map.dim
+        state = bank.annotate(State(np.asarray([1.0, 2.0, 3.0])))
+        self.assertEqual(feature_map.transform(state).shape, (dim,))
+        bank.activate(2, kind="observed")
+        self.assertEqual(feature_map.dim, dim)
+        vector = feature_map.transform(state)
+        self.assertEqual(vector.shape, (dim,))
+        self.assertTrue(np.all(np.isfinite(vector)))
+
+    def test_system_pads_a_slot_bank_to_its_fixed_dim(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=20, max_episode_steps=5,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+        )
+        bank = SlotNodeBank(
+            max_nodes=3,
+            slot_dim=1,
+            active=2,
+            kinds=["observed", "latent", "latent"],
+        )
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config,
+            memory=BeliefFilter(1, 1, gain=10.0, alpha=0.5),
+            quadratic=True, ridge=1e-2, inner_iters=2, tau=0.3,
+            node_bank=bank,
+        )
+        state = system.state(np.asarray([0.5]), np.zeros(0))
+        self.assertEqual(state.dim, 3)
+        self.assertEqual(state.node_ids.tolist(), [0, 1, -1])
+        self.assertEqual(float(state.as_array()[2]), 0.0)
+        encoded = system.fit(system.collect_round())
+        self.assertEqual(encoded[0].state.dim, 3)
+        metrics = system.evaluate(worlds=2)
+        self.assertTrue(np.isfinite(metrics["mean_return"]))
 
     def test_belief_filter_uses_observed_mask(self):
         memory = BeliefFilter(

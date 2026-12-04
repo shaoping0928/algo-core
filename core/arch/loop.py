@@ -68,9 +68,9 @@ class System:
         self.edge_bank = edge_bank
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
-            if int(node_bank.dim) != expected:
+            if int(node_bank.dim) < expected:
                 raise ValueError(
-                    "node bank dim %d does not match encoder + memory dim %d"
+                    "node bank dim %d is smaller than encoder + memory dim %d"
                     % (int(node_bank.dim), expected)
                 )
         self.predictive_memory = hasattr(memory, "correct")
@@ -95,6 +95,24 @@ class System:
             return predicted.as_array()[mask]
         return predicted.as_array()[:self.encoder.dim]
 
+    def _memory_state(self, state: State) -> State:
+        """Trim padded fixed-slot coordinates before a belief correction."""
+        width = int(self.encoder.dim) + int(self.memory.dim)
+        if state.dim <= width:
+            return state
+        return State(
+            state.as_array()[:width],
+            info=dict(state.info),
+            node_ids=(
+                state.node_ids[:width]
+                if state.node_ids.size else state.node_ids
+            ),
+            observed_mask=(
+                state.observed_mask[:width]
+                if state.observed_mask.size else state.observed_mask
+            ),
+        )
+
     def _annotate(self, state: State) -> State:
         if self.node_bank is None:
             return state
@@ -106,13 +124,23 @@ class System:
         vector = encoded.as_array()
         if belief.size:
             vector = np.concatenate([vector, belief])
+        if self.node_bank is not None and vector.size < self.node_bank.dim:
+            vector = np.pad(
+                vector, (0, int(self.node_bank.dim) - vector.size),
+            )
         return self._annotate(State(vector))
 
     def _compose(self, observed: np.ndarray) -> State:
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
         if belief.size:
-            return self._annotate(State(np.concatenate([observed, belief])))
-        return self._annotate(State(observed))
+            vector = np.concatenate([observed, belief])
+        else:
+            vector = np.asarray(observed, dtype=float)
+        if self.node_bank is not None and vector.size < self.node_bank.dim:
+            vector = np.pad(
+                vector, (0, int(self.node_bank.dim) - vector.size),
+            )
+        return self._annotate(State(vector))
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -143,7 +171,9 @@ class System:
                 observed_next = self._observed(next_obs, next_history)
                 prediction_error = 0.0
                 if self.predictive_memory:
-                    self.memory.correct(predicted, observed_next)
+                    self.memory.correct(
+                        self._memory_state(predicted), observed_next,
+                    )
                     predicted_observed = self._predicted_observed(predicted)
                     prediction_error = float(np.linalg.norm(
                         observed_next - predicted_observed
@@ -197,7 +227,9 @@ class System:
                     predicted = self.world.predict(
                         state, int(row.action), row.history,
                     )
-                    self.memory.correct(predicted, observed_next)
+                    self.memory.correct(
+                        self._memory_state(predicted), observed_next,
+                    )
                     predicted_observed = self._predicted_observed(predicted)
                     prediction_error = float(np.linalg.norm(
                         observed_next - predicted_observed
@@ -329,7 +361,9 @@ class System:
                 )[:self.config.max_history]
                 observed_next = self._observed(next_obs, next_history)
                 if self.predictive_memory:
-                    self.memory.correct(predicted, observed_next)
+                    self.memory.correct(
+                        self._memory_state(predicted), observed_next,
+                    )
                     errors.append(float(np.linalg.norm(
                         observed_next - self._predicted_observed(predicted)
                     )))

@@ -52,9 +52,17 @@ class NodeFeatureMap:
         )
         self.edge_features = 7 if self.include_edges else 0
         self.normalize = bool(normalize)
-        self._sigma = {node.id: 1.0 for node in node_bank.nodes}
+        self._sigma = {
+            node.id: 1.0 for node in self.feature_nodes
+        }
         self._mean = None
         self._std = None
+
+    @property
+    def feature_nodes(self):
+        return list(getattr(
+            self.node_bank, "feature_nodes", self.node_bank.nodes,
+        ))
 
     @property
     def node_feature_dim(self) -> int:
@@ -62,7 +70,7 @@ class NodeFeatureMap:
             (int(node.dim) if self.include_values else 0)
             + (self.max_regions if self.include_regions else 0)
             + self.edge_features
-            for node in self.node_bank.nodes
+            for node in self.feature_nodes
         ))
 
     @property
@@ -74,7 +82,7 @@ class NodeFeatureMap:
         region_bank = getattr(self.node_bank, "region_bank", None)
         if region_bank is None:
             return
-        for node in self.node_bank.nodes:
+        for node in self.feature_nodes:
             regions = region_bank.regions.get(node.id, [])
             if len(regions) <= 1:
                 self._sigma[node.id] = 1.0
@@ -89,10 +97,14 @@ class NodeFeatureMap:
             width = float(np.sqrt(np.median(values)))
             self._sigma[node.id] = max(width, 1e-3)
 
-    def _edge_stats(self, node_id: int) -> List[float]:
-        if self.edge_bank is None or not self.include_edges:
+    def _edge_stats(self, node: Node) -> List[float]:
+        if (
+            not node.active
+            or self.edge_bank is None
+            or not self.include_edges
+        ):
             return [0.0] * self.edge_features
-        edges = self.edge_bank.edges_of(source=int(node_id))
+        edges = self.edge_bank.edges_of(source=int(node.id))
         if not edges:
             return [0.0] * self.edge_features
         support = float(sum(edge.support for edge in edges))
@@ -123,8 +135,15 @@ class NodeFeatureMap:
         values = state.as_array()
         parts: List[float] = []
         region_bank = getattr(self.node_bank, "region_bank", None)
-        for node in self.node_bank.nodes:
+        for node in self.feature_nodes:
             local = values[node.slice]
+            if not node.active:
+                if self.include_values:
+                    parts.extend([0.0] * int(node.dim))
+                if self.include_regions:
+                    parts.extend([0.0] * self.max_regions)
+                parts.extend([0.0] * self.edge_features)
+                continue
             if self.include_values:
                 parts.extend(float(value) for value in local)
             if self.include_regions:
@@ -142,7 +161,7 @@ class NodeFeatureMap:
                     ))
                     parts.append(float(np.exp(-distance * distance
                                               / (2.0 * sigma * sigma))))
-            parts.extend(self._edge_stats(node.id))
+            parts.extend(self._edge_stats(node))
         return np.asarray(parts, dtype=float)
 
     def _raw(self, state: State) -> np.ndarray:
