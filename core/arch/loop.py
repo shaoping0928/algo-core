@@ -228,6 +228,15 @@ class System:
                     prediction_error=prediction_error,
                     node_error=node_error,
                 ))
+        if self.edge_bank is not None and self.node_bank is not None:
+            region_bank = getattr(self.node_bank, "region_bank", None)
+            if region_bank is not None:
+                live = {
+                    int(region.id)
+                    for regions in region_bank.regions.values()
+                    for region in regions
+                }
+                self.edge_bank.retain_regions(live)
         return encoded
 
     # ---- learning ----------------------------------------------------------
@@ -278,8 +287,7 @@ class System:
                 if self.predictive_memory:
                     self.memory.correct(predicted, observed_next)
                     errors.append(float(np.linalg.norm(
-                        observed_next
-                        - predicted.as_array()[:self.encoder.dim]
+                        observed_next - self._predicted_observed(predicted)
                     )))
                 else:
                     self.memory.update(next_obs, signal)

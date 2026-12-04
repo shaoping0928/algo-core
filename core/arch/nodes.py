@@ -234,8 +234,6 @@ class NodeRegions:
                 ),
             )
             self._last_birth[node.id] = self._observations[node.id]
-            if terminal:
-                self.terminal_hits += 1
 
     def summary(self) -> Dict[str, object]:
         return {

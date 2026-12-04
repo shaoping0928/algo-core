@@ -547,6 +547,59 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertLessEqual(summary["terminal_regions"], 2)
         self.assertLessEqual(summary["regions"][0], 2)
 
+    def test_terminal_hits_counted_once_per_observation(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="state", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            region_growth=True,
+            max_per_node=4,
+            max_terminal=2,
+            birth_distance=0.1,
+            birth_error=0.01,
+            min_count=1,
+            birth_cooldown=1,
+        )
+        bank.observe_regions(
+            State(np.asarray([0.0])), np.asarray([1.0]),
+            Signal(pain=1.0),
+        )
+        bank.observe_regions(
+            State(np.asarray([1.0])), np.asarray([1.0]),
+            Signal(pain=1.0),
+        )
+        summary = bank.summary()["regions"]
+        self.assertGreaterEqual(summary["region_births"], 2)
+        self.assertEqual(summary["terminal_hits"], 2)
+
+    def test_edge_bank_drops_edges_for_pruned_regions(self):
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, region=1, delta=np.asarray([0.1]),
+        )
+        edges.observe_transition(
+            0, 0, action=0, region=2, delta=np.asarray([0.2]),
+        )
+        edges.observe_transition(
+            0, 1, action=0, region=2, delta=np.asarray([0.3]),
+        )
+        edges.observe_association(0, 1)
+        removed = edges.retain_regions({2})
+        self.assertEqual(removed, 1)
+        summary = edges.summary()
+        self.assertEqual(summary["by_kind"].get("action"), 2)
+        self.assertEqual(summary["by_kind"].get("association"), 1)
+        group = {
+            edge.target: edge
+            for edge in edges.edges_of("action", source=0)
+        }
+        self.assertEqual(group[0].region, 2)
+        self.assertAlmostEqual(group[0].weight, 0.5, places=6)
+        self.assertAlmostEqual(group[1].weight, 0.5, places=6)
+
     def test_edge_bank_typed_support_and_probability(self):
         edges = EdgeBank()
         edges.observe_association(0, 1)

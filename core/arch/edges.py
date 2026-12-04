@@ -297,6 +297,36 @@ class EdgeBank:
             result.append(edge)
         return result
 
+    def retain_regions(self, live_region_ids) -> int:
+        """Drop region-conditioned edges whose region no longer exists.
+
+        Regions are pruned/replaced by ``NodeRegions``; edges that still point
+        at a dead region can never be read by the planner and would otherwise
+        accumulate in the feature statistics.  Edges without a region
+        (association/derivation/membership) are untouched.
+        """
+        live = {int(item) for item in live_region_ids}
+        victims = [
+            key for key, edge in self.edges.items()
+            if edge.region is not None and int(edge.region) not in live
+        ]
+        affected = set()
+        for key in victims:
+            edge = self.edges.pop(key)
+            group_key = self._group_key(edge)
+            group = self._groups.get(group_key)
+            if group is not None and edge in group:
+                group.remove(edge)
+            if group is not None and not group:
+                self._groups.pop(group_key, None)
+            else:
+                affected.add(group_key)
+        for group_key in affected:
+            group = self._groups.get(group_key, [])
+            if group:
+                self._refresh(group[0])
+        return len(victims)
+
     def prune(self, min_support: int = 2) -> int:
         """Remove weak edges, but keep edges with a terminal outcome."""
         victims = []
