@@ -204,6 +204,11 @@ class System:
                     if self.node_bank is not None and predicted is not None
                     else np.zeros(0, dtype=float)
                 )
+                if self.node_bank is not None and node_error.size:
+                    self.node_bank.observe(
+                        state, node_error, row.signal,
+                        key=(int(row.episode), int(row.step)),
+                    )
                 encoded.append(StateTransition(
                     state=state,
                     action=int(row.action),

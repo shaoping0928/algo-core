@@ -5,15 +5,21 @@ P2.0 uses a fixed node layout: every node owns a disjoint slice of the flat
 vector itself is still the single contract every component reads; the node
 bank only adds metadata and per-node diagnostics.  Adaptive birth/prune is a
 later layer and must not replace this contract.
+
+P2.1 grows prototypes *inside* the fixed nodes.  A new φ coordinate would
+change the dimension consumed by the ridge world model, fitted Q and RBF basis,
+so true slot/set growth is deferred; the prototype layer is the error-driven
+part of node growth that can run without destabilising those models.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Dict, List, Sequence
 
 import numpy as np
 
-from .types import State
+from .types import Signal, State
 
 
 @dataclass
@@ -48,6 +54,207 @@ class Node:
         return slice(self.start, self.stop)
 
 
+@dataclass
+class NodePrototype:
+    """A local prototype inside one node's slice."""
+
+    id: int
+    node_id: int
+    center: np.ndarray
+    count: int = 0
+    error: float = 0.0
+    terminal: bool = False
+
+
+class NodeGrowth:
+    """Node-internal prototype growth driven by per-node error.
+
+    Birth is a replacement when a node is already at capacity: the lowest
+    utility non-terminal prototype is removed before the new one is appended.
+    Terminal prototypes have their own bounded budget and are never recycled
+    while a non-terminal candidate exists.
+    """
+
+    def __init__(
+        self,
+        node_bank,
+        max_per_node: int = 8,
+        max_terminal: int = 2,
+        birth_distance: float = 0.5,
+        birth_error: float = 0.05,
+        min_count: int = 3,
+        birth_cooldown: int = 4,
+        error_rate: float = 0.2,
+        seen_limit: int = 100_000,
+    ):
+        self.bank = node_bank
+        self.max_per_node = max(int(max_per_node), 1)
+        self.max_terminal = max(
+            0, min(int(max_terminal), self.max_per_node)
+        )
+        self.birth_distance = float(birth_distance)
+        self.birth_error = float(birth_error)
+        self.min_count = max(int(min_count), 1)
+        self.birth_cooldown = max(int(birth_cooldown), 1)
+        self.error_rate = float(np.clip(error_rate, 0.0, 1.0))
+        self.seen_limit = max(int(seen_limit), 0)
+        self.prototypes: Dict[int, List[NodePrototype]] = {
+            node.id: [] for node in node_bank.nodes
+        }
+        self._observations = {node.id: 0 for node in node_bank.nodes}
+        self._last_birth = {node.id: -10 ** 9 for node in node_bank.nodes}
+        self._seen = set()
+        self._seen_order = deque()
+        self._next_id = 0
+        self.births = 0
+        self.prunes = 0
+        self.terminal_hits = 0
+        self.terminal_protected = 0
+
+    def _new(self, node_id: int, center: np.ndarray,
+             terminal: bool = False) -> NodePrototype:
+        prototype = NodePrototype(
+            id=self._next_id,
+            node_id=int(node_id),
+            center=np.asarray(center, dtype=float).copy(),
+            terminal=bool(terminal),
+        )
+        self._next_id += 1
+        self.prototypes[int(node_id)].append(prototype)
+        self.births += 1
+        return prototype
+
+    def _terminal_count(self, node_id: int) -> int:
+        return sum(
+            int(item.terminal) for item in self.prototypes[int(node_id)]
+        )
+
+    def _prune(self, node_id: int, exclude=None) -> bool:
+        prototypes = self.prototypes[int(node_id)]
+        candidates = [
+            item for item in prototypes
+            if not item.terminal and item is not exclude
+        ]
+        mature = [
+            item for item in candidates if item.count >= self.min_count
+        ]
+        if mature:
+            candidates = mature
+        if not candidates:
+            return False
+        victim = min(
+            candidates,
+            key=lambda item: float(item.count) / (1.0 + float(item.error)),
+        )
+        prototypes.remove(victim)
+        self.prunes += 1
+        return True
+
+    def _birth_score(self, distance: float, error: float) -> float:
+        distance_score = distance / max(self.birth_distance, 1e-6)
+        error_score = error / max(self.birth_error, 1e-6)
+        return 0.5 * distance_score + 0.5 * error_score
+
+    def observe(self, state: State, node_error: np.ndarray,
+                signal: Signal | None = None, key=None) -> None:
+        if key is not None and self.seen_limit > 0:
+            if key in self._seen:
+                return
+            self._seen.add(key)
+            self._seen_order.append(key)
+            while len(self._seen) > self.seen_limit:
+                old = self._seen_order.popleft()
+                self._seen.discard(old)
+        errors = np.asarray(node_error, dtype=float).reshape(-1)
+        if errors.size != len(self.bank.nodes):
+            raise ValueError("node_error must have one entry per node")
+        values = state.as_array()
+        terminal = bool(
+            signal is not None
+            and (
+                float(signal.pain) > 0.5
+                or (bool(signal.done) and float(signal.dopamine) > 0.5)
+            )
+        )
+        for node, error in zip(self.bank.nodes, errors):
+            self._observations[node.id] += 1
+            center = values[node.slice].copy()
+            prototypes = self.prototypes[node.id]
+            if not prototypes:
+                self._new(
+                    node.id,
+                    center,
+                    terminal=terminal and self.max_terminal > 0,
+                )
+                if terminal:
+                    self.terminal_hits += 1
+                continue
+            nearest = min(
+                prototypes,
+                key=lambda item: float(np.linalg.norm(item.center - center)),
+            )
+            distance = float(np.linalg.norm(nearest.center - center))
+            if terminal:
+                self.terminal_hits += 1
+                if (
+                    not nearest.terminal
+                    and self._terminal_count(node.id) < self.max_terminal
+                ):
+                    nearest.terminal = True
+            nearest.center += (
+                center - nearest.center
+            ) / float(nearest.count + 1)
+            nearest.count += 1
+            nearest.error = (
+                (1.0 - self.error_rate) * nearest.error
+                + self.error_rate * float(error)
+            )
+            since_birth = (
+                self._observations[node.id] - self._last_birth[node.id]
+            )
+            if (
+                nearest.count < self.min_count
+                or since_birth < self.birth_cooldown
+                or self._birth_score(distance, float(error)) < 1.0
+            ):
+                continue
+            if len(prototypes) >= self.max_per_node:
+                if not self._prune(node.id, exclude=nearest):
+                    self.terminal_protected += 1
+                    continue
+            self._new(
+                node.id,
+                center,
+                terminal=(
+                    terminal
+                    and self._terminal_count(node.id) < self.max_terminal
+                ),
+            )
+            self._last_birth[node.id] = self._observations[node.id]
+            if terminal:
+                self.terminal_hits += 1
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "births": int(self.births),
+            "prunes": int(self.prunes),
+            "terminal_hits": int(self.terminal_hits),
+            "terminal_protected": int(self.terminal_protected),
+            "prototypes": {
+                node_id: len(items)
+                for node_id, items in self.prototypes.items()
+            },
+            "terminal_prototypes": sum(
+                int(item.terminal)
+                for items in self.prototypes.values()
+                for item in items
+            ),
+            "max_per_node": int(self.max_per_node),
+            "max_terminal": int(self.max_terminal),
+            "seen": int(len(self._seen)),
+        }
+
+
 class NodeBank:
     """A fixed node layout plus node-aware state annotation.
 
@@ -57,7 +264,17 @@ class NodeBank:
     vector alone.
     """
 
-    def __init__(self, nodes: Sequence[Node]):
+    def __init__(
+        self,
+        nodes: Sequence[Node],
+        growth: bool = False,
+        max_per_node: int = 8,
+        max_terminal: int = 2,
+        birth_distance: float = 0.5,
+        birth_error: float = 0.05,
+        min_count: int = 3,
+        birth_cooldown: int = 4,
+    ):
         self.nodes: List[Node] = list(nodes)
         if not self.nodes:
             raise ValueError("NodeBank requires at least one node")
@@ -68,6 +285,19 @@ class NodeBank:
         for node in self.nodes:
             self.node_ids[node.slice] = node.id
             self.observed_mask[node.slice] = node.observed
+        self.growth = (
+            NodeGrowth(
+                self,
+                max_per_node=max_per_node,
+                max_terminal=max_terminal,
+                birth_distance=birth_distance,
+                birth_error=birth_error,
+                min_count=min_count,
+                birth_cooldown=birth_cooldown,
+            )
+            if growth
+            else None
+        )
 
     def _validate_layout(self) -> None:
         ordered = sorted(self.nodes, key=lambda node: node.start)
@@ -99,8 +329,13 @@ class NodeBank:
             observed_mask=self.observed_mask.copy(),
         )
 
+    def observe(self, state: State, node_error: np.ndarray,
+                signal: Signal | None = None, key=None) -> None:
+        if self.growth is not None:
+            self.growth.observe(state, node_error, signal, key=key)
+
     def summary(self) -> Dict[str, object]:
-        return {
+        result = {
             "dim": self.dim,
             "nodes": len(self.nodes),
             "observed_dim": int(self.observed_mask.sum()),
@@ -117,6 +352,9 @@ class NodeBank:
                 for node in self.nodes
             ],
         }
+        if self.growth is not None:
+            result["growth"] = self.growth.summary()
+        return result
 
     def node_for(self, coordinate: int) -> Node:
         coordinate = int(coordinate)

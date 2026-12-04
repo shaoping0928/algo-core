@@ -472,6 +472,66 @@ class ArchitectureNodeTests(unittest.TestCase):
         memory.correct(predicted, np.asarray([1.5, 3.5]))
         self.assertAlmostEqual(float(memory.vector()[0]), 0.5, places=6)
 
+    def test_node_growth_births_and_protects_terminal(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="state", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            growth=True,
+            max_per_node=2,
+            birth_distance=0.1,
+            birth_error=0.01,
+            min_count=1,
+            birth_cooldown=1,
+        )
+        bank.observe(
+            State(np.asarray([0.0])), np.asarray([0.5]), Signal(),
+        )
+        bank.observe(
+            State(np.asarray([1.0])), np.asarray([0.5]), Signal(),
+        )
+        bank.observe(
+            State(np.asarray([1.0])), np.asarray([0.5]),
+            Signal(pain=1.0, done=True),
+        )
+        for value in (2.0, 3.0, 4.0):
+            bank.observe(
+                State(np.asarray([value])), np.asarray([0.5]), Signal(),
+            )
+        summary = bank.summary()["growth"]
+        self.assertGreater(summary["births"], 1)
+        self.assertGreater(summary["prunes"], 0)
+        self.assertGreaterEqual(summary["terminal_prototypes"], 1)
+        self.assertLessEqual(summary["terminal_prototypes"], 2)
+        self.assertLessEqual(summary["prototypes"][0], 2)
+
+    def test_terminal_protection_never_spins_at_capacity(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="state", kind="observed",
+                    start=0, stop=1, observed=True,
+                )
+            ],
+            growth=True,
+            max_per_node=2,
+            birth_distance=0.01,
+            birth_error=0.0,
+            min_count=1,
+        )
+        for value in (0.0, 1.0, 2.0, 3.0, 4.0):
+            bank.observe(
+                State(np.asarray([value])), np.asarray([0.5]),
+                Signal(pain=1.0, done=True),
+            )
+        summary = bank.summary()["growth"]
+        self.assertGreaterEqual(summary["terminal_prototypes"], 2)
+        self.assertLessEqual(summary["terminal_prototypes"], 2)
+        self.assertLessEqual(summary["prototypes"][0], 2)
+
     def test_node_aware_point_mass_keeps_belief_and_reports_node_error(self):
         config = SystemConfig(
             rounds=2, steps_per_round=300, max_episode_steps=30,
