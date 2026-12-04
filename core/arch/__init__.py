@@ -13,6 +13,7 @@ from .interfaces import (
     WorldModel,
 )
 from .loop import System, SystemConfig
+from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank, NodeRegion, NodeRegions
 from .reference import (
     BeliefFilter,
@@ -49,6 +50,7 @@ __all__ = [
     "MonteCarloValue",
     "Node",
     "NodeBank",
+    "NodeFeatureMap",
     "NodeRegion",
     "NodeRegions",
     "NullMemory",

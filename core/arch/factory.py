@@ -6,6 +6,7 @@ from typing import Callable
 
 from .features import RBFFeatureMap
 from .interfaces import Environment
+from .node_features import NodeFeatureMap
 from .loop import System, SystemConfig
 from .reference import (
     FittedQ,
@@ -86,6 +87,10 @@ def build_reference_q_system(
     outcome_goal_bonus: float = 0.0,
     node_bank=None,
     edge_bank=None,
+    node_edge_features: bool = True,
+    node_include_rbf: bool = True,
+    node_rbf_centers: int = 64,
+    node_normalize: bool = True,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -100,18 +105,30 @@ def build_reference_q_system(
         outcomes=outcomes, outcome_ridge=outcome_ridge,
         positive_weight=positive_weight,
     )
-    basis = (
-        RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
-        if feature_map == "rbf"
-        else None
-    )
+    if feature_map not in ("quadratic", "rbf", "node"):
+        raise ValueError("unknown feature_map: %s" % feature_map)
+    state_map = None
+    basis = None
+    if feature_map == "node":
+        if node_bank is None:
+            raise ValueError("feature_map='node' requires node_bank")
+        state_map = NodeFeatureMap(
+            node_bank, edge_bank=edge_bank,
+            include_edges=bool(node_edge_features),
+            include_rbf=bool(node_include_rbf),
+            rbf_centers=node_rbf_centers,
+            rbf_seed=rbf_seed,
+            normalize=bool(node_normalize),
+        )
+    elif feature_map == "rbf":
+        basis = RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
     value = FittedQ(
         state_dim, env.action_space, gamma=config.gamma,
         quadratic=quadratic, ridge=ridge,
         inner_iters=inner_iters, tau=tau,
         risk_weight=risk_weight, goal_bonus=goal_bonus,
         normalize=normalize, feature_map=basis,
-        error_weighting=error_weighting,
+        error_weighting=error_weighting, state_map=state_map,
     )
     planner = (
         RiskAwareQPlanner(

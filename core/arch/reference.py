@@ -421,7 +421,7 @@ class FittedQ:
                  tau: float = 0.5, risk_weight: float = 0.0,
                  goal_bonus: float = 0.0,
                  normalize: bool = False, feature_map=None,
-                 error_weighting: bool = False):
+                 error_weighting: bool = False, state_map=None):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.gamma = float(gamma)
@@ -433,6 +433,7 @@ class FittedQ:
         self.goal_bonus = float(goal_bonus)
         self.normalize = bool(normalize)
         self.feature_map = feature_map
+        self.state_map = state_map
         self.error_weighting = bool(error_weighting)
         self.state_mean = None
         self.state_std = None
@@ -465,8 +466,15 @@ class FittedQ:
         parts.append(np.ones((len(states), 1)))
         return np.concatenate(parts, axis=1)
 
-    def _q_batch(self, states: np.ndarray, weights=None) -> np.ndarray:
-        design = self._design(states)
+    def _state_design(self, state: State) -> np.ndarray:
+        if self.state_map is not None:
+            vector = np.asarray(
+                self.state_map.transform(state), dtype=float,
+            ).reshape(1, -1)
+            return vector
+        return self._design(state.as_array()[None])
+
+    def _q_design(self, design: np.ndarray, weights=None) -> np.ndarray:
         weights = self.weights if weights is None else weights
         return np.stack(
             [design @ column for column in weights], axis=1,
@@ -477,21 +485,34 @@ class FittedQ:
         rows = list(transitions) + list(imagined)
         if not rows:
             return
-        states = np.asarray(
-            [row.state.as_array() for row in rows], dtype=float,
-        )
-        next_states = np.asarray(
-            [row.next_state.as_array() for row in rows], dtype=float,
-        )
-        if self.normalize:
-            combined = np.concatenate([states, next_states], axis=0)
-            self.state_mean = combined.mean(axis=0)
-            self.state_std = combined.std(axis=0) + 1e-6
-        if self.feature_map is not None:
-            centers = getattr(self.feature_map, "centers", None)
-            if centers is None:
+        if self.state_map is not None:
+            self.state_map.fit(rows)
+            design = np.stack(
+                [self.state_map.transform(row.state) for row in rows]
+            )
+            next_design = np.stack(
+                [self.state_map.transform(row.next_state) for row in rows]
+            )
+        else:
+            states = np.asarray(
+                [row.state.as_array() for row in rows], dtype=float,
+            )
+            next_states = np.asarray(
+                [row.next_state.as_array() for row in rows], dtype=float,
+            )
+            if self.normalize:
                 combined = np.concatenate([states, next_states], axis=0)
-                self.feature_map.fit(self._prepare(combined))
+                self.state_mean = combined.mean(axis=0)
+                self.state_std = combined.std(axis=0) + 1e-6
+            if self.feature_map is not None:
+                centers = getattr(self.feature_map, "centers", None)
+                if centers is None:
+                    combined = np.concatenate(
+                        [states, next_states], axis=0,
+                    )
+                    self.feature_map.fit(self._prepare(combined))
+            design = self._design(states)
+            next_design = self._design(next_states)
         actions = np.asarray([row.action for row in rows], dtype=int)
         rewards = np.asarray(
             [
@@ -518,8 +539,6 @@ class FittedQ:
             )
         else:
             sample_weights = np.ones(len(rows), dtype=float)
-        design = self._design(states)
-        next_design = self._design(next_states)
         if self.weights is None:
             self.weights = [
                 np.zeros(design.shape[1], dtype=float)
@@ -536,7 +555,7 @@ class FittedQ:
         )
         for _ in range(self.inner_iters):
             next_values = np.max(
-                self._q_batch(next_states, self.target_weights), axis=1,
+                self._q_design(next_design, self.target_weights), axis=1,
             )
             targets = rewards + np.where(
                 done, 0.0, self.gamma * next_values,
@@ -564,7 +583,7 @@ class FittedQ:
     def q_values(self, state: State) -> np.ndarray:
         if self.weights is None:
             return np.zeros(len(self.action_space), dtype=float)
-        design = self._design(state.as_array()[None])
+        design = self._state_design(state)
         return np.asarray(
             [float((design @ weights).reshape(-1)[0])
              for weights in self.weights],
@@ -576,7 +595,7 @@ class FittedQ:
         value = max(0.0, float(np.max(q_values)))
         if self.pain_weights is None:
             return 0.0, value
-        design = self._design(state.as_array()[None])
+        design = self._state_design(state)
         pain = float((design @ self.pain_weights).reshape(-1)[0])
         return float(np.clip(pain, 0.0, 1.0)), value
 

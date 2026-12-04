@@ -19,6 +19,7 @@ from core.arch import (  # noqa: E402
     LineWalk,
     Node,
     NodeBank,
+    NodeFeatureMap,
     NullMemory,
     PointMass,
     RBFFeatureMap,
@@ -611,6 +612,66 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(transition.support, 2)
         self.assertIsNotNone(transition.mean_delta)
         self.assertAlmostEqual(float(transition.mean_delta[0]), 0.1)
+
+    def test_node_feature_map_shape_and_edges(self):
+        bank = NodeBank(
+            [
+                Node(
+                    id=0, name="position", kind="observed",
+                    start=0, stop=1, observed=True,
+                ),
+                Node(
+                    id=1, name="velocity", kind="latent",
+                    start=1, stop=2, observed=False,
+                ),
+            ],
+            region_growth=True,
+            max_per_node=4,
+            birth_distance=0.1,
+            birth_error=0.01,
+            min_count=1,
+            birth_cooldown=1,
+        )
+        edges = EdgeBank()
+        edges.observe_state_transition(
+            bank,
+            State(np.asarray([1.0, 0.0])),
+            State(np.asarray([0.9, -0.1])),
+            1,
+            Signal(),
+        )
+        feature_map = NodeFeatureMap(
+            bank, edge_bank=edges, include_rbf=True, normalize=False,
+        )
+        state = State(np.asarray([1.0, 0.0]))
+        next_state = State(np.asarray([0.9, -0.1]))
+        rows = [StateTransition(
+            state=state, action=1, next_state=next_state,
+            signal=Signal(),
+        )]
+        feature_map.fit(rows)
+        vector = feature_map.transform(state)
+        self.assertEqual(vector.shape, (feature_map.dim,))
+        self.assertTrue(np.all(np.isfinite(vector)))
+
+    def test_fitted_q_runs_with_node_feature_map(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=50, max_episode_steps=10,
+            horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=0,
+        )
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        system = build_reference_q_system(
+            lambda seed: PointMass(seed=seed), config,
+            memory=BeliefFilter(1, 1, gain=10.0, alpha=0.5),
+            quadratic=True, ridge=1e-2, inner_iters=2, tau=0.3,
+            feature_map="node", node_bank=bank, edge_bank=edges,
+            node_include_rbf=True, node_normalize=False,
+        )
+        encoded = system.fit(system.collect_round())
+        q_values = system.value.q_values(encoded[0].state)
+        self.assertEqual(q_values.shape, (3,))
+        self.assertTrue(np.all(np.isfinite(q_values)))
 
     def test_non_predictive_memory_skips_region_growth(self):
         config = SystemConfig(
