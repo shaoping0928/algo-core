@@ -374,12 +374,26 @@ class System:
         prepared = []
         prediction_rejected = 0
         for group in groups:
-            prediction = prediction_gate.evaluate_group(
-                self.node_bank, group, base_encoded,
+            reward_prediction = prediction_gate.evaluate_group(
+                self.node_bank, group, base_encoded, target="reward",
             )
-            if not prediction["accepted"]:
+            state_prediction = prediction_gate.evaluate_group(
+                self.node_bank, group, base_encoded,
+                target="next_state",
+            )
+            if (
+                not reward_prediction["accepted"]
+                and not state_prediction["accepted"]
+            ):
                 prediction_rejected += 1
                 continue
+            prediction = (
+                reward_prediction
+                if reward_prediction["accepted"]
+                else state_prediction
+            )
+            prediction["reward"] = reward_prediction
+            prediction["next_state"] = state_prediction
             prepared.append((float(prediction["gain"]), group, prediction))
         prepared.sort(key=lambda item: item[0], reverse=True)
         top_groups = int(self.config.slot_control_top_groups)

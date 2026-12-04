@@ -44,6 +44,9 @@ from .toy import (
     LineWalk,
     MultiCueWalk,
     PointMass,
+    RegimeBandit,
+    RegimeGoalMass,
+    RegimePointMass,
 )
 from .types import Plan, Signal, State, StateTransition, Transition
 
@@ -78,6 +81,9 @@ __all__ = [
     "Planner",
     "PlannerPolicy",
     "PointMass",
+    "RegimeBandit",
+    "RegimeGoalMass",
+    "RegimePointMass",
     "QPlanner",
     "RBFFeatureMap",
     "RidgeWorldModel",

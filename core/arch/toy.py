@@ -232,6 +232,118 @@ class MultiCueWalk:
         return self.obs(), Signal(pain=1.0, done=True), True
 
 
+class RegimeBandit:
+    """One-step contextual bandit: the regime bit selects the correct action."""
+
+    def __init__(self, seed: int = 0):
+        self.action_space = (0, 1)
+        self.obs_dim = 1
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.regime = int(rng.randint(2))
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        return np.asarray([float(self.regime)], dtype=float)
+
+    def step(self, action: int):
+        correct = int(action) == self.regime
+        if correct:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        return self.obs(), Signal(done=True), True
+
+
+class RegimeGoalMass:
+    """PointMass whose goal side is selected by a hidden regime bit.
+
+    The observation includes position and regime.  The goal is ``+1`` or ``-1``
+    depending on the regime, so without the regime slot the same position and
+    velocity are rewarded or punished differently across episodes.
+    """
+
+    def __init__(self, seed: int = 0, dt: float = 0.1, cap: int = 30):
+        self.action_space = (0, 1, 2)
+        self.obs_dim = 2
+        self.dt = float(dt)
+        self.cap = int(cap)
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.p = 0.0
+        self.v = 0.0
+        self.regime = 1.0 if rng.randint(2) else -1.0
+        self.goal = self.regime
+        self.t = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        return np.asarray([self.p, self.regime], dtype=float)
+
+    def step(self, action: int):
+        force = (-1.0, 0.0, 1.0)[int(action)]
+        self.v += force * self.dt
+        self.p += self.v * self.dt
+        self.t += 1
+        if abs(self.p) > 2.0:
+            return self.obs(), Signal(pain=1.0, done=True), True
+        if abs(self.p - self.goal) < 0.1 and abs(self.v) < 0.2:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        if self.t >= self.cap:
+            return self.obs(), Signal(done=True), True
+        reward = max(
+            0.0, 1.0 - abs(self.p - self.goal) - 0.2 * abs(self.v),
+        )
+        return self.obs(), Signal(dopamine=reward), False
+
+
+class RegimePointMass:
+    """PointMass whose action force is flipped by a hidden regime bit.
+
+    The observation contains position and the regime bit, but the node layout
+    can initially mask the regime slot.  With the regime hidden, the same action
+    accelerates or decelerates depending on the episode; with it visible, the
+    dynamics are learnable.
+    """
+
+    def __init__(self, seed: int = 0, dt: float = 0.1, cap: int = 30):
+        self.action_space = (0, 1, 2)
+        self.obs_dim = 2
+        self.dt = float(dt)
+        self.cap = int(cap)
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self) -> np.ndarray:
+        rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
+        self.p = 1.0
+        self.v = 0.0
+        self.regime = 1.0 if rng.randint(2) else -1.0
+        self.t = 0
+        return self.obs()
+
+    def obs(self) -> np.ndarray:
+        return np.asarray([self.p, self.regime], dtype=float)
+
+    def step(self, action: int):
+        force = (-1.0, 0.0, 1.0)[int(action)] * self.regime
+        self.v += force * self.dt
+        self.p += self.v * self.dt
+        self.t += 1
+        if abs(self.p) > 2.0:
+            return self.obs(), Signal(pain=1.0, done=True), True
+        if abs(self.p) < 0.1 and abs(self.v) < 0.2:
+            return self.obs(), Signal(dopamine=1.0, done=True), True
+        if self.t >= self.cap:
+            return self.obs(), Signal(done=True), True
+        reward = max(0.0, 1.0 - abs(self.p) - 0.2 * abs(self.v))
+        return self.obs(), Signal(dopamine=reward), False
+
+
 class PointMass:
     """A one-dimensional point mass with a hidden velocity.
 

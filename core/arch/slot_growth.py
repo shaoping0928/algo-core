@@ -58,7 +58,10 @@ class SlotUtilityGate:
     def _reward(row: StateTransition) -> float:
         return float(row.signal.dopamine) - float(row.signal.pain)
 
-    def _matrix(self, bank, candidates, rows: Sequence[StateTransition]):
+    def _matrix(
+        self, bank, candidates, rows: Sequence[StateTransition],
+        target: str = "reward",
+    ):
         candidates = [int(item) for item in candidates]
         actions = sorted({int(row.action) for row in rows})
         action_index = {
@@ -84,7 +87,10 @@ class SlotUtilityGate:
                 parts.extend([values, interaction])
             base_rows.append(base)
             candidate_rows.append(np.concatenate(parts))
-            targets.append(self._reward(row))
+            if target == "next_state":
+                targets.append(row.next_state.as_array())
+            else:
+                targets.append(self._reward(row))
         return (
             np.asarray(base_rows, dtype=float),
             np.asarray(candidate_rows, dtype=float),
@@ -96,8 +102,12 @@ class SlotUtilityGate:
             return np.inf
         gram = features.T @ features
         gram += self.ridge * np.eye(gram.shape[0])
-        weights = np.linalg.solve(gram, features.T @ target)
-        residual = features @ weights - target
+        if target.ndim == 1:
+            weights = np.linalg.solve(gram, features.T @ target)
+            residual = features @ weights - target
+        else:
+            weights = np.linalg.solve(gram, features.T @ target)
+            residual = features @ weights - target
         return float(np.mean(residual * residual))
 
     def evaluate(
@@ -109,6 +119,7 @@ class SlotUtilityGate:
     def evaluate_group(
         self, bank, candidates,
         transitions: Sequence[StateTransition],
+        target: str = "reward",
     ) -> Dict[str, object]:
         candidates = [int(item) for item in candidates]
         train, valid = self._split_episodes(transitions)
@@ -123,10 +134,10 @@ class SlotUtilityGate:
                 train_rows=0, validation_rows=0,
             )
         base_train, cand_train, target_train = self._matrix(
-            bank, candidates, train,
+            bank, candidates, train, target=target,
         )
         base_valid, cand_valid, target_valid = self._matrix(
-            bank, candidates, valid,
+            bank, candidates, valid, target=target,
         )
         base_mse = self._ridge_mse(base_valid, target_valid)
         candidate_mse = self._ridge_mse(cand_valid, target_valid)
@@ -140,6 +151,7 @@ class SlotUtilityGate:
         )
         return dict(
             slots=candidates,
+            target=str(target),
             accepted=accepted,
             reason="accepted" if accepted else "gain below threshold",
             gain=float(gain),
