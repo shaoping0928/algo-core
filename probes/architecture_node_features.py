@@ -53,7 +53,8 @@ def make_bank():
 
 def run(seed: int, feature_map: str, node_edge_features: bool = True,
         node_include_rbf: bool = True, node_normalize: bool = True,
-        node_feature_gate: bool = False):
+        node_feature_gate: bool = False, node_values: bool = True,
+        node_regions: bool = True):
     config = SystemConfig(
         rounds=4, steps_per_round=300, max_episode_steps=30,
         horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=seed,
@@ -68,6 +69,8 @@ def run(seed: int, feature_map: str, node_edge_features: bool = True,
         risk_weight=1.0, replay_size=1500, lookahead=True,
         lookahead_blend=0.5, lookahead_risk=0.0,
         veto_threshold=0.5, node_bank=bank, edge_bank=edges,
+        node_values=node_values,
+        node_regions=node_regions,
         node_edge_features=node_edge_features,
         node_include_rbf=node_include_rbf,
         node_normalize=node_normalize,
@@ -78,13 +81,29 @@ def run(seed: int, feature_map: str, node_edge_features: bool = True,
     return history, metrics
 
 
-VARIANTS = [
-    ("rbf", True, True, True, False),
-    ("node", True, False, True, False),
-    ("node+rbf", True, True, True, False),
-    ("node+rbf-no-norm", True, True, False, False),
-    ("node-gated", True, True, False, True),
-]
+VARIANTS = {
+    "rbf": dict(feature_map="rbf"),
+    "node-all": dict(
+        feature_map="node", node_feature_gate=True,
+        node_values=True, node_regions=True, node_edge_features=True,
+        node_include_rbf=True, node_normalize=False,
+    ),
+    "node-values": dict(
+        feature_map="node", node_feature_gate=True,
+        node_values=True, node_regions=False, node_edge_features=False,
+        node_include_rbf=True, node_normalize=False,
+    ),
+    "node-regions": dict(
+        feature_map="node", node_feature_gate=True,
+        node_values=False, node_regions=True, node_edge_features=False,
+        node_include_rbf=True, node_normalize=False,
+    ),
+    "node-edges": dict(
+        feature_map="node", node_feature_gate=True,
+        node_values=False, node_regions=False, node_edge_features=True,
+        node_include_rbf=True, node_normalize=False,
+    ),
+}
 
 
 def main():
@@ -92,24 +111,20 @@ def main():
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument(
         "--variants", type=str,
-        default="rbf,node,node+rbf,node+rbf-no-norm,node-gated",
+        default="rbf,node-all,node-values,node-regions,node-edges",
     )
     args = parser.parse_args()
     wanted = {
         name.strip() for name in args.variants.split(",") if name.strip()
     }
     results = {}
-    for name, edge_features, include_rbf, normalize, gate in VARIANTS:
+    for name, options in VARIANTS.items():
         if name not in wanted:
             continue
-        feature_map = "node" if name.startswith("node") else "rbf"
         results[name] = []
         print("\n== %s ==" % name)
         for seed in range(args.seeds):
-            history, metrics = run(
-                seed, feature_map, edge_features, include_rbf, normalize,
-                gate,
-            )
+            history, metrics = run(seed, **options)
             results[name].append(metrics)
             print(
                 "seed=%d return=%.2f pain=%.2f success=%.2f "

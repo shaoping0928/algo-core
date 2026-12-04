@@ -28,6 +28,8 @@ class NodeFeatureMap:
         self,
         node_bank,
         edge_bank=None,
+        include_values: bool = True,
+        include_regions: bool = True,
         include_edges: bool = True,
         include_rbf: bool = True,
         rbf_centers: int = 64,
@@ -36,6 +38,8 @@ class NodeFeatureMap:
     ):
         self.node_bank = node_bank
         self.edge_bank = edge_bank
+        self.include_values = bool(include_values)
+        self.include_regions = bool(include_regions)
         self.include_edges = bool(include_edges)
         self.rbf = (
             RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
@@ -55,7 +59,9 @@ class NodeFeatureMap:
     @property
     def node_feature_dim(self) -> int:
         return int(sum(
-            int(node.dim) + self.max_regions + self.edge_features
+            (int(node.dim) if self.include_values else 0)
+            + (self.max_regions if self.include_regions else 0)
+            + self.edge_features
             for node in self.node_bank.nodes
         ))
 
@@ -119,21 +125,23 @@ class NodeFeatureMap:
         region_bank = getattr(self.node_bank, "region_bank", None)
         for node in self.node_bank.nodes:
             local = values[node.slice]
-            parts.extend(float(value) for value in local)
-            regions = (
-                region_bank.regions.get(node.id, [])
-                if region_bank is not None else []
-            )
-            sigma = max(float(self._sigma[node.id]), 1e-6)
-            for slot in range(self.max_regions):
-                if slot >= len(regions):
-                    parts.append(0.0)
-                    continue
-                distance = float(np.linalg.norm(
-                    regions[slot].center - local
-                ))
-                parts.append(float(np.exp(-distance * distance
-                                          / (2.0 * sigma * sigma))))
+            if self.include_values:
+                parts.extend(float(value) for value in local)
+            if self.include_regions:
+                regions = (
+                    region_bank.regions.get(node.id, [])
+                    if region_bank is not None else []
+                )
+                sigma = max(float(self._sigma[node.id]), 1e-6)
+                for slot in range(self.max_regions):
+                    if slot >= len(regions):
+                        parts.append(0.0)
+                        continue
+                    distance = float(np.linalg.norm(
+                        regions[slot].center - local
+                    ))
+                    parts.append(float(np.exp(-distance * distance
+                                              / (2.0 * sigma * sigma))))
             parts.extend(self._edge_stats(node.id))
         return np.asarray(parts, dtype=float)
 

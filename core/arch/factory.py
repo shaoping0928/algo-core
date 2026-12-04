@@ -88,6 +88,8 @@ def build_reference_q_system(
     outcome_goal_bonus: float = 0.0,
     node_bank=None,
     edge_bank=None,
+    node_values: bool = True,
+    node_regions: bool = True,
     node_edge_features: bool = True,
     node_include_rbf: bool = True,
     node_rbf_centers: int = 64,
@@ -118,6 +120,8 @@ def build_reference_q_system(
             raise ValueError("feature_map='node' requires node_bank")
         base_map = NodeFeatureMap(
             node_bank, edge_bank=edge_bank,
+            include_values=bool(node_values),
+            include_regions=bool(node_regions),
             include_edges=bool(node_edge_features),
             include_rbf=bool(node_include_rbf),
             rbf_centers=node_rbf_centers,
