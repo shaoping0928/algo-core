@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable
 
+from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
@@ -91,6 +92,9 @@ def build_reference_q_system(
     node_include_rbf: bool = True,
     node_rbf_centers: int = 64,
     node_normalize: bool = True,
+    node_feature_gate: bool = False,
+    gate_threshold: float = 0.5,
+    gate_temperature: float = 0.1,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -112,7 +116,7 @@ def build_reference_q_system(
     if feature_map == "node":
         if node_bank is None:
             raise ValueError("feature_map='node' requires node_bank")
-        state_map = NodeFeatureMap(
+        base_map = NodeFeatureMap(
             node_bank, edge_bank=edge_bank,
             include_edges=bool(node_edge_features),
             include_rbf=bool(node_include_rbf),
@@ -120,6 +124,20 @@ def build_reference_q_system(
             rbf_seed=rbf_seed,
             normalize=bool(node_normalize),
         )
+        if node_feature_gate:
+            protected_from = (
+                base_map.node_feature_dim
+                if base_map.rbf is not None
+                else base_map.dim - 1
+            )
+            state_map = FeatureGate(
+                base_map,
+                protected_from=protected_from,
+                threshold=gate_threshold,
+                temperature=gate_temperature,
+            )
+        else:
+            state_map = base_map
     elif feature_map == "rbf":
         basis = RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
     value = FittedQ(

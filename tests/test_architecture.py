@@ -15,6 +15,7 @@ from core.arch import (  # noqa: E402
     BeliefFilter,
     CueWalk,
     EdgeBank,
+    FeatureGate,
     FittedQ,
     LineWalk,
     Node,
@@ -612,6 +613,46 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(transition.support, 2)
         self.assertIsNotNone(transition.mean_delta)
         self.assertAlmostEqual(float(transition.mean_delta[0]), 0.1)
+
+    def test_feature_gate_suppresses_static_and_random_features(self):
+        rng = np.random.RandomState(0)
+        rows = []
+        for index in range(120):
+            x = rng.normal(size=2)
+            next_x = np.asarray([2.0 * x[0], rng.normal()])
+            rows.append(StateTransition(
+                state=State(np.asarray([x[0], x[1], 1.0, 1.0])),
+                action=0,
+                next_state=State(np.asarray([
+                    next_x[0], next_x[1], 1.0, 1.0,
+                ])),
+                signal=Signal(),
+                episode=index // 10,
+                step=index % 10,
+            ))
+
+        class _Map:
+            dim = 4
+
+            def fit(self, transitions):
+                pass
+
+            def transform(self, state):
+                values = state.as_array()
+                return np.asarray([
+                    values[0], values[1], 1.0, 1.0,
+                ])
+
+        gate = FeatureGate(
+            _Map(), protected_from=3,
+            threshold=0.5, temperature=0.1,
+        )
+        gate.fit(rows)
+        vector = gate.gate
+        self.assertGreater(float(vector[0]), 0.2)
+        self.assertLess(float(vector[1]), 0.12)
+        self.assertLess(float(vector[2]), 0.1)
+        self.assertEqual(float(vector[3]), 1.0)
 
     def test_node_feature_map_shape_and_edges(self):
         bank = NodeBank(

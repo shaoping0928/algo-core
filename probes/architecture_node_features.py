@@ -52,7 +52,8 @@ def make_bank():
 
 
 def run(seed: int, feature_map: str, node_edge_features: bool = True,
-        node_include_rbf: bool = True, node_normalize: bool = True):
+        node_include_rbf: bool = True, node_normalize: bool = True,
+        node_feature_gate: bool = False):
     config = SystemConfig(
         rounds=4, steps_per_round=300, max_episode_steps=30,
         horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=seed,
@@ -70,6 +71,7 @@ def run(seed: int, feature_map: str, node_edge_features: bool = True,
         node_edge_features=node_edge_features,
         node_include_rbf=node_include_rbf,
         node_normalize=node_normalize,
+        node_feature_gate=node_feature_gate,
     )
     history = system.run()
     metrics = system.evaluate(worlds=20)
@@ -77,11 +79,11 @@ def run(seed: int, feature_map: str, node_edge_features: bool = True,
 
 
 VARIANTS = [
-    ("rbf", True, True, True),
-    ("node", True, False, True),
-    ("node+rbf", True, True, True),
-    ("node+rbf-no-norm", True, True, False),
-    ("node-no-edge", False, True, True),
+    ("rbf", True, True, True, False),
+    ("node", True, False, True, False),
+    ("node+rbf", True, True, True, False),
+    ("node+rbf-no-norm", True, True, False, False),
+    ("node-gated", True, True, False, True),
 ]
 
 
@@ -90,14 +92,14 @@ def main():
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument(
         "--variants", type=str,
-        default="rbf,node,node+rbf,node+rbf-no-norm,node-no-edge",
+        default="rbf,node,node+rbf,node+rbf-no-norm,node-gated",
     )
     args = parser.parse_args()
     wanted = {
         name.strip() for name in args.variants.split(",") if name.strip()
     }
     results = {}
-    for name, edge_features, include_rbf, normalize in VARIANTS:
+    for name, edge_features, include_rbf, normalize, gate in VARIANTS:
         if name not in wanted:
             continue
         feature_map = "node" if name.startswith("node") else "rbf"
@@ -106,6 +108,7 @@ def main():
         for seed in range(args.seeds):
             history, metrics = run(
                 seed, feature_map, edge_features, include_rbf, normalize,
+                gate,
             )
             results[name].append(metrics)
             print(

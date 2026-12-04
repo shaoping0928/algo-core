@@ -53,13 +53,16 @@ class NodeFeatureMap:
         self._std = None
 
     @property
-    def dim(self) -> int:
-        per_node = sum(
+    def node_feature_dim(self) -> int:
+        return int(sum(
             int(node.dim) + self.max_regions + self.edge_features
             for node in self.node_bank.nodes
-        )
+        ))
+
+    @property
+    def dim(self) -> int:
         rbf_dim = int(self.rbf.dim) if self.rbf is not None else 0
-        return int(per_node + rbf_dim + 1)
+        return int(self.node_feature_dim + rbf_dim + 1)
 
     def _fit_sigma(self) -> None:
         region_bank = getattr(self.node_bank, "region_bank", None)
