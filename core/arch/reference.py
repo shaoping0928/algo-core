@@ -700,6 +700,132 @@ class RiskAwareQPlanner:
         return Plan([best_action], [best_state], float(-best_score))
 
 
+class EdgeAwareQPlanner:
+    """Q prior plus an action-conditioned edge forecast.
+
+    For each candidate action, region-conditioned action edges provide a local
+    mean delta and outcome.  The planner predicts the next node values from the
+    current state plus that delta, evaluates the Q/pain field there, and blends
+    the forecast with the Q prior by the edge support confidence.  No edge
+    means the action keeps its Q prior.
+    """
+
+    def __init__(
+        self,
+        node_bank,
+        edge_bank,
+        blend: float = 0.5,
+        risk_weight: float = 0.0,
+        outcome_weight: float = 0.0,
+    ):
+        self.node_bank = node_bank
+        self.edge_bank = edge_bank
+        self.blend = float(np.clip(blend, 0.0, 1.0))
+        self.risk_weight = float(risk_weight)
+        self.outcome_weight = float(outcome_weight)
+
+    def _region(self, node, local):
+        region_bank = getattr(self.node_bank, "region_bank", None)
+        if region_bank is None:
+            return None
+        regions = region_bank.regions.get(node.id, [])
+        if not regions:
+            return None
+        nearest = min(
+            regions,
+            key=lambda region: float(np.linalg.norm(region.center - local)),
+        )
+        return int(nearest.id)
+
+    def plan(
+        self,
+        state: State,
+        world,
+        value,
+        objective,
+        action_space: Sequence[int],
+        history: np.ndarray,
+    ) -> Plan:
+        actions = tuple(int(a) for a in action_space)
+        if not hasattr(value, "q_values"):
+            return Plan([actions[0]], [state], 0.0)
+        gamma = float(getattr(objective, "gamma", 0.99))
+        q_current = np.asarray(value.q_values(state), dtype=float)
+        values = state.as_array()
+        best_action = actions[0]
+        best_state = state
+        best_score = -np.inf
+        for index, action in enumerate(actions):
+            predicted = values.copy()
+            support = 0.0
+            pain = 0.0
+            dopamine = 0.0
+            for node in self.node_bank.nodes:
+                local = values[node.slice]
+                region = self._region(node, local)
+                edges = (
+                    self.edge_bank.edges_of(
+                        kind="action", source=node.id,
+                        action=action, region=region,
+                    )
+                    if region is not None else []
+                )
+                if not edges:
+                    edges = self.edge_bank.edges_of(
+                        kind="action", source=node.id, action=action,
+                        region=None,
+                    )
+                edges = [
+                    edge for edge in edges if edge.mean_delta is not None
+                ]
+                if not edges:
+                    continue
+                node_support = float(sum(edge.support for edge in edges))
+                if node_support <= 0.0:
+                    continue
+                delta = sum(
+                    edge.mean_delta * float(edge.support)
+                    for edge in edges
+                ) / node_support
+                predicted[node.slice] += delta
+                support += node_support
+                pain += sum(
+                    float(edge.outcome.get("pain", 0.0))
+                    * float(edge.support) for edge in edges
+                )
+                dopamine += sum(
+                    float(edge.outcome.get("dopamine", 0.0))
+                    * float(edge.support) for edge in edges
+                )
+            predicted_state = State(
+                predicted,
+                info=dict(state.info),
+                node_ids=state.node_ids.copy(),
+                observed_mask=state.observed_mask.copy(),
+            )
+            q_next = np.asarray(value.q_values(predicted_state), dtype=float)
+            pain_next, _ = value.intensities(predicted_state)
+            confidence = support / (1.0 + support) if support > 0.0 else 0.0
+            edge_score = (
+                gamma * float(np.max(q_next))
+                - self.risk_weight * float(pain_next)
+            )
+            if support > 0.0:
+                edge_score += self.outcome_weight * (
+                    dopamine / support - self.risk_weight * pain / support
+                )
+            blend = self.blend * confidence
+            score = (
+                (1.0 - blend) * float(q_current[index])
+                + blend * edge_score
+            )
+            if score > best_score:
+                best_score = score
+                best_action = action
+                best_state = predicted_state
+        return Plan([best_action], [best_state], float(-best_score))
+
+
 class ScalarObjective:
     """``score = sum_t gamma^t * (risk * pain - value_weight * value)``."""
 

@@ -10,6 +10,7 @@ from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .loop import System, SystemConfig
 from .reference import (
+    EdgeAwareQPlanner,
     FittedQ,
     IdentityEncoder,
     MonteCarloValue,
@@ -97,6 +98,10 @@ def build_reference_q_system(
     node_feature_gate: bool = False,
     gate_threshold: float = 0.5,
     gate_temperature: float = 0.1,
+    edge_lookahead: bool = False,
+    edge_blend: float = 0.5,
+    edge_risk: float = 0.0,
+    edge_outcome: float = 0.0,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -152,16 +157,26 @@ def build_reference_q_system(
         normalize=normalize, feature_map=basis,
         error_weighting=error_weighting, state_map=state_map,
     )
-    planner = (
-        RiskAwareQPlanner(
+    if edge_lookahead:
+        if node_bank is None or edge_bank is None:
+            raise ValueError(
+                "edge_lookahead requires node_bank and edge_bank"
+            )
+        planner = EdgeAwareQPlanner(
+            node_bank, edge_bank,
+            blend=edge_blend,
+            risk_weight=edge_risk,
+            outcome_weight=edge_outcome,
+        )
+    elif lookahead:
+        planner = RiskAwareQPlanner(
             blend=lookahead_blend,
             risk_weight=lookahead_risk,
             veto_threshold=veto_threshold,
             goal_bonus=outcome_goal_bonus,
         )
-        if lookahead
-        else QPlanner()
-    )
+    else:
+        planner = QPlanner()
     objective = ScalarObjective(config.gamma)
     return System(
         env_factory=env_factory,

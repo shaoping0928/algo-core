@@ -654,6 +654,46 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertLess(float(vector[2]), 0.1)
         self.assertEqual(float(vector[3]), 1.0)
 
+    def test_edge_aware_planner_uses_action_delta(self):
+        from core.arch import EdgeAwareQPlanner
+
+        bank = NodeBank([
+            Node(
+                id=0, name="state", kind="observed",
+                start=0, stop=1, observed=True,
+            )
+        ])
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, delta=np.asarray([0.0]),
+            outcome={"pain": 0.0, "dopamine": 0.0},
+        )
+        edges.observe_transition(
+            0, 0, action=1, delta=np.asarray([1.0]),
+            outcome={"pain": 0.0, "dopamine": 1.0},
+        )
+
+        class _Value:
+            def q_values(self, state):
+                return (
+                    np.asarray([0.0, 10.0])
+                    if float(state.as_array()[0]) >= 0.5
+                    else np.asarray([1.0, 0.0])
+                )
+
+            def intensities(self, state):
+                return 0.0, 0.0
+
+        planner = EdgeAwareQPlanner(
+            bank, edges, blend=1.0, risk_weight=0.0,
+            outcome_weight=1.0,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), None, _Value(),
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
+
     def test_node_feature_map_shape_and_edges(self):
         bank = NodeBank(
             [

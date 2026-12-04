@@ -37,6 +37,7 @@ class Edge:
     kind: str
     action: Optional[int] = None
     lag: int = 0
+    region: Optional[int] = None
     weight: float = 0.0
     support: int = 0
     uncertainty: float = 1.0
@@ -63,7 +64,9 @@ class EdgeBank:
         record_action: bool = True,
         change_eps: float = 1e-8,
     ):
-        self.edges: Dict[Tuple[int, int, str, Optional[int], int], Edge] = {}
+        self.edges: Dict[
+            Tuple[int, int, str, Optional[int], int, Optional[int]], Edge
+        ] = {}
         self.max_edges = max(int(max_edges), 1)
         self.seen_limit = max(int(seen_limit), 0)
         self.record_association = bool(record_association)
@@ -73,17 +76,25 @@ class EdgeBank:
         self._seen = set()
         self._seen_order = deque()
         self._groups: Dict[
-            Tuple[int, str, Optional[int], int], List[Edge]
+            Tuple[int, str, Optional[int], int, Optional[int]], List[Edge]
         ] = {}
 
     @staticmethod
     def _key(source: int, target: int, kind: str,
-             action: Optional[int], lag: int):
-        return (int(source), int(target), str(kind), action, int(lag))
+             action: Optional[int], lag: int,
+             region: Optional[int] = None):
+        return (
+            int(source), int(target), str(kind), action, int(lag), region,
+        )
 
     @staticmethod
-    def _group_key(edge: Edge) -> Tuple[int, str, Optional[int], int]:
-        return (int(edge.source), str(edge.kind), edge.action, int(edge.lag))
+    def _group_key(
+        edge: Edge,
+    ) -> Tuple[int, str, Optional[int], int, Optional[int]]:
+        return (
+            int(edge.source), str(edge.kind), edge.action,
+            int(edge.lag), edge.region,
+        )
 
     def _group(self, edge: Edge) -> List[Edge]:
         return self._groups.get(self._group_key(edge), [])
@@ -115,7 +126,7 @@ class EdgeBank:
         victim = min(pool, key=lambda edge: edge.support)
         key = self._key(
             victim.source, victim.target, victim.kind,
-            victim.action, victim.lag,
+            victim.action, victim.lag, victim.region,
         )
         edge = self.edges.pop(key)
         group = self._groups.get(self._group_key(edge))
@@ -132,6 +143,7 @@ class EdgeBank:
         kind: str,
         action: Optional[int] = None,
         lag: int = 0,
+        region: Optional[int] = None,
         amount: int = 1,
         outcome: Optional[Dict[str, float]] = None,
         delta: Optional[np.ndarray] = None,
@@ -139,7 +151,7 @@ class EdgeBank:
     ) -> Edge:
         if kind not in EDGE_KINDS:
             raise ValueError("unknown edge kind: %s" % kind)
-        key = self._key(source, target, kind, action, lag)
+        key = self._key(source, target, kind, action, lag, region)
         edge = self.edges.get(key)
         if edge is None:
             if len(self.edges) >= self.max_edges:
@@ -149,7 +161,7 @@ class EdgeBank:
                     break
             edge = Edge(
                 source=int(source), target=int(target), kind=str(kind),
-                action=action, lag=int(lag), sign=int(sign),
+                action=action, lag=int(lag), region=region, sign=int(sign),
             )
             self.edges[key] = edge
             self._groups.setdefault(
@@ -186,11 +198,11 @@ class EdgeBank:
     def observe_transition(
         self, source: int, target: int, action: Optional[int] = None,
         lag: int = 1, outcome: Optional[Dict[str, float]] = None,
-        delta: Optional[np.ndarray] = None,
+        delta: Optional[np.ndarray] = None, region: Optional[int] = None,
     ) -> Edge:
         kind = "action" if action is not None else "transition"
         return self.observe(
-            source, target, kind, action=action, lag=lag,
+            source, target, kind, action=action, lag=lag, region=region,
             outcome=outcome, delta=delta,
         )
 
@@ -205,6 +217,20 @@ class EdgeBank:
         return self.observe(
             source, target, "membership", amount=amount,
         )
+
+    @staticmethod
+    def _nearest_region(node_bank, node, local: np.ndarray):
+        region_bank = getattr(node_bank, "region_bank", None)
+        if region_bank is None:
+            return None
+        regions = region_bank.regions.get(node.id, [])
+        if not regions:
+            return None
+        nearest = min(
+            regions,
+            key=lambda region: float(np.linalg.norm(region.center - local)),
+        )
+        return int(nearest.id)
 
     def observe_state_transition(
         self,
@@ -236,15 +262,18 @@ class EdgeBank:
             if float(np.linalg.norm(delta)) <= self.change_eps:
                 continue
             changed.append(int(node.id))
+            region = self._nearest_region(
+                node_bank, node, values[node.slice],
+            )
             if self.record_action:
                 self.observe_transition(
                     node.id, node.id, action=int(action), lag=1,
-                    outcome=outcome, delta=delta,
+                    outcome=outcome, delta=delta, region=region,
                 )
             if self.record_transition:
                 self.observe_transition(
                     node.id, node.id, action=None, lag=1,
-                    outcome=outcome, delta=delta,
+                    outcome=outcome, delta=delta, region=region,
                 )
         if self.record_association:
             for index, first in enumerate(changed):
@@ -252,12 +281,18 @@ class EdgeBank:
                     self.observe_association(first, second)
 
     def edges_of(self, kind: Optional[str] = None,
-                 source: Optional[int] = None) -> List[Edge]:
+                 source: Optional[int] = None,
+                 action: Optional[int] = None,
+                 region: Optional[int] = None) -> List[Edge]:
         result = []
         for edge in self.edges.values():
             if kind is not None and edge.kind != kind:
                 continue
             if source is not None and edge.source != int(source):
+                continue
+            if action is not None and edge.action != int(action):
+                continue
+            if region is not None and edge.region != int(region):
                 continue
             result.append(edge)
         return result
@@ -325,6 +360,7 @@ class EdgeBank:
                     kind=edge.kind,
                     action=edge.action,
                     lag=edge.lag,
+                    region=edge.region,
                     support=edge.support,
                     weight=edge.weight,
                     uncertainty=edge.uncertainty,

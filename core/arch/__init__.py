@@ -18,6 +18,7 @@ from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank, NodeRegion, NodeRegions
 from .reference import (
     BeliefFilter,
+    EdgeAwareQPlanner,
     EpsilonGreedy,
     FittedQ,
     IdentityEncoder,
@@ -40,6 +41,7 @@ __all__ = [
     "BeliefFilter",
     "CueWalk",
     "Edge",
+    "EdgeAwareQPlanner",
     "EdgeBank",
     "Encoder",
     "Environment",
