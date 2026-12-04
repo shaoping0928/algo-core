@@ -717,12 +717,16 @@ class EdgeAwareQPlanner:
         blend: float = 0.5,
         risk_weight: float = 0.0,
         outcome_weight: float = 0.0,
+        prefer_cross: bool = True,
+        shrink: float = 5.0,
     ):
         self.node_bank = node_bank
         self.edge_bank = edge_bank
         self.blend = float(np.clip(blend, 0.0, 1.0))
         self.risk_weight = float(risk_weight)
         self.outcome_weight = float(outcome_weight)
+        self.prefer_cross = bool(prefer_cross)
+        self.shrink = max(float(shrink), 0.0)
 
     def _region(self, node, local):
         region_bank = getattr(self.node_bank, "region_bank", None)
@@ -736,6 +740,50 @@ class EdgeAwareQPlanner:
             key=lambda region: float(np.linalg.norm(region.center - local)),
         )
         return int(nearest.id)
+
+    def _source_regions(self, values: np.ndarray):
+        return {
+            node.id: self._region(node, values[node.slice])
+            for node in self.node_bank.nodes
+        }
+
+    def _matching_edges(self, target, action, source_regions, cross):
+        edges = []
+        for edge in self.edge_bank.edges_of(
+            kind="action", target=target.id, action=action,
+        ):
+            if edge.mean_delta is None or edge.support <= 0:
+                continue
+            if (edge.source != target.id) != bool(cross):
+                continue
+            region = source_regions.get(edge.source)
+            if region is None:
+                if edge.region is not None:
+                    continue
+            elif edge.region != region:
+                continue
+            edges.append(edge)
+        return edges
+
+    def _shrunk_delta(self, edge, action):
+        family = [
+            item for item in self.edge_bank.edges_of(
+                kind="action", source=edge.source,
+                target=edge.target, action=action,
+            )
+            if item.mean_delta is not None and item.support > 0
+        ]
+        total = float(sum(item.support for item in family))
+        if total <= 0.0:
+            return edge.mean_delta, 1.0
+        global_delta = sum(
+            item.mean_delta * float(item.support) for item in family
+        ) / total
+        alpha = (
+            float(edge.support) / (float(edge.support) + self.shrink)
+            if self.shrink > 0.0 else 1.0
+        )
+        return global_delta + alpha * (edge.mean_delta - global_delta), alpha
 
     def plan(
         self,
@@ -752,6 +800,7 @@ class EdgeAwareQPlanner:
         gamma = float(getattr(objective, "gamma", 0.99))
         q_current = np.asarray(value.q_values(state), dtype=float)
         values = state.as_array()
+        source_regions = self._source_regions(values)
         best_action = actions[0]
         best_state = state
         best_score = -np.inf
@@ -760,43 +809,44 @@ class EdgeAwareQPlanner:
             support = 0.0
             pain = 0.0
             dopamine = 0.0
-            for node in self.node_bank.nodes:
-                local = values[node.slice]
-                region = self._region(node, local)
-                edges = (
-                    self.edge_bank.edges_of(
-                        kind="action", source=node.id,
-                        action=action, region=region,
+            for target in self.node_bank.nodes:
+                if self.prefer_cross:
+                    edges = self._matching_edges(
+                        target, action, source_regions, cross=True,
                     )
-                    if region is not None else []
-                )
-                if not edges:
-                    edges = self.edge_bank.edges_of(
-                        kind="action", source=node.id, action=action,
-                        region=None,
+                    if not edges:
+                        edges = self._matching_edges(
+                            target, action, source_regions, cross=False,
+                        )
+                else:
+                    edges = self._matching_edges(
+                        target, action, source_regions, cross=False,
                     )
-                edges = [
-                    edge for edge in edges if edge.mean_delta is not None
-                ]
                 if not edges:
                     continue
-                node_support = float(sum(edge.support for edge in edges))
-                if node_support <= 0.0:
+                delta_total = 0.0
+                delta_weight = 0.0
+                node_support = 0.0
+                for edge in edges:
+                    delta, alpha = self._shrunk_delta(edge, action)
+                    weight = float(edge.support) * float(alpha)
+                    if weight <= 0.0:
+                        continue
+                    delta_total += delta * weight
+                    delta_weight += weight
+                    node_support += float(edge.support)
+                    pain += (
+                        float(edge.outcome.get("pain", 0.0))
+                        * float(edge.support)
+                    )
+                    dopamine += (
+                        float(edge.outcome.get("dopamine", 0.0))
+                        * float(edge.support)
+                    )
+                if delta_weight <= 0.0:
                     continue
-                delta = sum(
-                    edge.mean_delta * float(edge.support)
-                    for edge in edges
-                ) / node_support
-                predicted[node.slice] += delta
+                predicted[target.slice] += delta_total / delta_weight
                 support += node_support
-                pain += sum(
-                    float(edge.outcome.get("pain", 0.0))
-                    * float(edge.support) for edge in edges
-                )
-                dopamine += sum(
-                    float(edge.outcome.get("dopamine", 0.0))
-                    * float(edge.support) for edge in edges
-                )
             predicted_state = State(
                 predicted,
                 info=dict(state.info),

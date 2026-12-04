@@ -27,7 +27,7 @@ from core.arch import (  # noqa: E402
 )
 
 
-def make_bank():
+def make_bank(adaptive: bool = False):
     return NodeBank(
         [
             Node(
@@ -40,6 +40,14 @@ def make_bank():
             ),
         ],
         region_growth=True,
+        region_adaptive=adaptive,
+        region_options=dict(
+            recency_decay=0.99,
+            split_min_count=16,
+            terminal_min_hits=2,
+            terminal_min_rate=0.2,
+            terminal_ttl=200,
+        ),
         max_per_node=6,
         max_terminal=2,
         birth_distance=0.6,
@@ -49,13 +57,16 @@ def make_bank():
     )
 
 
-def run(seed: int, edge_planner: bool):
+def run(seed: int, edge_planner: bool, cross: bool = False,
+        refresh: bool = False, adaptive: bool = False,
+        shrink: float = 5.0):
     config = SystemConfig(
         rounds=4, steps_per_round=300, max_episode_steps=30,
         horizon=3, epsilon=0.5, epsilon_decay=0.5, seed=seed,
+        edge_refresh=refresh,
     )
-    bank = make_bank()
-    edges = EdgeBank()
+    bank = make_bank(adaptive=adaptive)
+    edges = EdgeBank(record_cross=cross)
     system = build_reference_q_system(
         lambda value: PointMass(seed=value), config,
         memory=BeliefFilter(1, 1, gain=10.0, alpha=0.5),
@@ -64,6 +75,7 @@ def run(seed: int, edge_planner: bool):
         replay_size=1500, lookahead=not edge_planner,
         edge_lookahead=edge_planner, edge_blend=0.5,
         edge_risk=1.0, edge_outcome=1.0,
+        edge_prefer_cross=cross, edge_shrink=shrink,
         lookahead_blend=0.5, lookahead_risk=0.0,
         veto_threshold=0.5, node_bank=bank, edge_bank=edges,
     )
@@ -75,13 +87,30 @@ def run(seed: int, edge_planner: bool):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", type=int, default=3)
+    parser.add_argument("--cross", action="store_true")
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--adaptive", action="store_true")
+    parser.add_argument("--shrink", type=float, default=5.0)
     args = parser.parse_args()
+    edge_name = "edge-lookahead"
+    if args.cross:
+        edge_name += "+cross"
+    if args.refresh:
+        edge_name += "+refresh"
+    if args.adaptive:
+        edge_name += "+adaptive"
     results = {}
-    for name, edge_planner in (("world-lookahead", False), ("edge-lookahead", True)):
+    for name, edge_planner in (
+        ("world-lookahead", False), (edge_name, True),
+    ):
         results[name] = []
         print("\n== %s ==" % name)
         for seed in range(args.seeds):
-            history, metrics, n_edges = run(seed, edge_planner)
+            history, metrics, n_edges = run(
+                seed, edge_planner, cross=args.cross,
+                refresh=args.refresh, adaptive=args.adaptive,
+                shrink=args.shrink,
+            )
             results[name].append(metrics)
             print(
                 "seed=%d return=%.2f pain=%.2f success=%.2f "
@@ -94,13 +123,13 @@ def main():
                 )
             )
     base = results["world-lookahead"]
-    candidate = results["edge-lookahead"]
+    candidate = results[edge_name]
     wins = sum(
         left["mean_return"] > right["mean_return"]
         for left, right in zip(candidate, base)
     )
-    print("edge-lookahead vs world-lookahead: return wins %d/%d"
-          % (wins, len(base)))
+    print("%s vs world-lookahead: return wins %d/%d"
+          % (edge_name, wins, len(base)))
 
 
 if __name__ == "__main__":

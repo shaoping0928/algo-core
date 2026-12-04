@@ -102,6 +102,8 @@ def build_reference_q_system(
     edge_blend: float = 0.5,
     edge_risk: float = 0.0,
     edge_outcome: float = 0.0,
+    edge_prefer_cross: bool = True,
+    edge_shrink: float = 5.0,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -167,6 +169,8 @@ def build_reference_q_system(
             blend=edge_blend,
             risk_weight=edge_risk,
             outcome_weight=edge_outcome,
+            prefer_cross=edge_prefer_cross,
+            shrink=edge_shrink,
         )
     elif lookahead:
         planner = RiskAwareQPlanner(

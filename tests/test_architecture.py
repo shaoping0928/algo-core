@@ -868,6 +868,71 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertLess(float(vector[2]), 0.1)
         self.assertEqual(float(vector[3]), 1.0)
 
+    def test_edge_bank_records_cross_node_action_edges(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank(record_cross=True)
+        edges.observe_state_transition(
+            bank,
+            State(np.asarray([0.0, 0.0])),
+            State(np.asarray([0.1, 0.2])),
+            1,
+            Signal(),
+        )
+        self.assertEqual(edges.summary()["by_kind"].get("action"), 4)
+        forward = edges.edges_of("action", source=1, target=0)[0]
+        backward = edges.edges_of("action", source=0, target=1)[0]
+        self.assertAlmostEqual(float(forward.mean_delta[0]), 0.1)
+        self.assertAlmostEqual(float(backward.mean_delta[0]), 0.2)
+        self.assertEqual(forward.region, None)
+
+    def test_edge_aware_planner_prefers_cross_node_delta(self):
+        from core.arch import EdgeAwareQPlanner
+
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, delta=np.asarray([0.0]),
+        )
+        edges.observe_transition(
+            0, 0, action=1, delta=np.asarray([0.0]),
+        )
+        edges.observe_transition(
+            1, 0, action=0, delta=np.asarray([0.0]),
+        )
+        edges.observe_transition(
+            1, 0, action=1, delta=np.asarray([0.5]),
+        )
+
+        class _Value:
+            def q_values(self, state):
+                return (
+                    np.asarray([0.0, 10.0])
+                    if float(state.as_array()[0]) >= 0.4
+                    else np.asarray([1.0, 0.0])
+                )
+
+            def intensities(self, state):
+                return 0.0, 0.0
+
+        state = State(np.asarray([0.0, 0.0]))
+        planner = EdgeAwareQPlanner(
+            bank, edges, blend=1.0, prefer_cross=True, shrink=0.0,
+        )
+        plan = planner.plan(
+            state, None, _Value(), ScalarObjective(0.9),
+            (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
+
+        planner = EdgeAwareQPlanner(
+            bank, edges, blend=1.0, prefer_cross=False, shrink=0.0,
+        )
+        plan = planner.plan(
+            state, None, _Value(), ScalarObjective(0.9),
+            (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 0)
+
     def test_edge_aware_planner_uses_action_delta(self):
         from core.arch import EdgeAwareQPlanner
 

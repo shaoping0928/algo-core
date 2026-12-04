@@ -62,6 +62,7 @@ class EdgeBank:
         record_association: bool = True,
         record_transition: bool = True,
         record_action: bool = True,
+        record_cross: bool = False,
         change_eps: float = 1e-8,
     ):
         self.edges: Dict[
@@ -72,6 +73,7 @@ class EdgeBank:
         self.record_association = bool(record_association)
         self.record_transition = bool(record_transition)
         self.record_action = bool(record_action)
+        self.record_cross = bool(record_cross)
         self.change_eps = max(float(change_eps), 0.0)
         self._seen = set()
         self._seen_order = deque()
@@ -256,15 +258,19 @@ class EdgeBank:
             "pain": float(signal.pain),
             "dopamine": float(signal.dopamine),
         }
+        source_regions = {
+            node.id: self._nearest_region(
+                node_bank, node, values[node.slice],
+            )
+            for node in node_bank.nodes
+        }
         changed = []
         for node in node_bank.nodes:
             delta = next_values[node.slice] - values[node.slice]
             if float(np.linalg.norm(delta)) <= self.change_eps:
                 continue
             changed.append(int(node.id))
-            region = self._nearest_region(
-                node_bank, node, values[node.slice],
-            )
+            region = source_regions[node.id]
             if self.record_action:
                 self.observe_transition(
                     node.id, node.id, action=int(action), lag=1,
@@ -275,6 +281,15 @@ class EdgeBank:
                     node.id, node.id, action=None, lag=1,
                     outcome=outcome, delta=delta, region=region,
                 )
+            if self.record_cross and self.record_action:
+                for source in node_bank.nodes:
+                    if source.id == node.id:
+                        continue
+                    self.observe_transition(
+                        source.id, node.id, action=int(action), lag=1,
+                        region=source_regions[source.id],
+                        outcome=outcome, delta=delta,
+                    )
         if self.record_association:
             for index, first in enumerate(changed):
                 for second in changed[index + 1:]:
@@ -282,6 +297,7 @@ class EdgeBank:
 
     def edges_of(self, kind: Optional[str] = None,
                  source: Optional[int] = None,
+                 target: Optional[int] = None,
                  action: Optional[int] = None,
                  region: Optional[int] = None) -> List[Edge]:
         result = []
@@ -289,6 +305,8 @@ class EdgeBank:
             if kind is not None and edge.kind != kind:
                 continue
             if source is not None and edge.source != int(source):
+                continue
+            if target is not None and edge.target != int(target):
                 continue
             if action is not None and edge.action != int(action):
                 continue
@@ -396,6 +414,7 @@ class EdgeBank:
                 "association": self.record_association,
                 "transition": self.record_transition,
                 "action": self.record_action,
+                "cross": self.record_cross,
             },
             "top": [
                 dict(
