@@ -514,6 +514,23 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(bank.active_count, 3)
         self.assertIsNone(bank.grow(kind="latent"))
 
+    def test_slot_candidate_with_no_active_nodes_is_nonredundant(self):
+        bank = SlotNodeBank(
+            max_nodes=1,
+            slot_dim=1,
+            active=[],
+            kinds=["observed"],
+        )
+        for index in range(30):
+            bank.annotate(State(np.asarray([float(index % 2)])))
+        stats = bank.candidate_stats()
+        self.assertGreater(stats[0]["diff_variance"], 0.1)
+        node = bank.grow_best(
+            min_count=10, min_variance=0.01, min_diff=0.01,
+        )
+        self.assertIsNotNone(node)
+        self.assertEqual(node.id, 0)
+
     def test_slot_node_bank_grows_on_unique_candidate_variance(self):
         bank = SlotNodeBank(
             max_nodes=3,

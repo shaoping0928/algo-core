@@ -49,7 +49,6 @@ def run(mode, seed=0, rounds=3, steps=200):
         seed=seed,
         slot_growth_min_count=20,
         slot_growth_min_variance=1e-4,
-        slot_growth_min_diff=0.0,
         slot_growth_start_round=1,
         slot_control_worlds=10,
         slot_control_max_group=1,

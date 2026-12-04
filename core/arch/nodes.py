@@ -1077,7 +1077,9 @@ class SlotNodeBank:
                 )
                 diff_variance.append(float(np.mean(diff_var)))
             min_diff = (
-                min(diff_variance) if diff_variance else 0.0
+                min(diff_variance)
+                if diff_variance
+                else float(np.mean(variance))
             )
             result.append(dict(
                 slot=int(slot.id),
