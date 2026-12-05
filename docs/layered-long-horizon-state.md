@@ -571,3 +571,47 @@ Phase A 还没有验证：
 2. Phase C：学习边界检测和层增长/删除；
 3. 匹配数据预算，换非离散任务；
 4. 再讨论 opt-in System 接入。
+
+### 12.5 Phase B v0（2026-12-05，负结果）
+
+Phase B v0 尝试用“多 horizon 预测 + k-means”学宏状态，替代手写 phase/goal：
+
+- 任务 `CueGatePOMDP`：agent 只观察 `[position, cue]`，phase/goal/alignment 隐藏；
+- 历史特征：最近窗口 + min/max/mean + cue + 二阶交互；
+- 线性多 horizon predictor 预测未来 position/success/done；
+- `z` 取预测向量，标准化后 k-means（K=8）；
+- cluster 做 persistence=2 平滑；
+- 规则状态：`[position, z..., cluster, max_pos, cue]`；
+- 帧规则只学 position delta；宏规则按 `(pre_key, post_key)` 从真实 cluster 跳变学习；
+- 宏规则 effect = 宏特征，requirement = 跳变 position。
+
+3-seed 结果：
+
+| 指标 | seed 0 | seed 1 | seed 2 |
+|---|---:|---:|---:|
+| cluster purity vs hidden (phase, goal) | 0.619 | 0.706 | 0.665 |
+| rule planner success | 0.00 | 0.00 | 0.00 |
+| Q on raw obs + memory | 0.60 | 0.50 | 0.70 |
+| Q on learned macro state | 0.40 | 0.50 | 1.00 |
+| accepted macro rules | 26 | 17 | 20 |
+
+诊断：
+
+- 学到的 cluster **不是慢/事件对齐的宏状态**；
+- cluster 变化频繁且混杂，不等于真正的 phase 跳变；
+- goal-conditioned selector 会选到“效果看起来接近目标、但 requirement 不是正确宏事件”的伪规则；
+- Q 用同一套学到的宏状态能部分工作，说明特征里有信息；
+- 但离散 cluster + 宏规则的选择/分段不够可靠。
+
+结论：
+
+> Phase B v0 是负结果。当前的多 horizon 线性预测 + k-means 不足以产生可用于离散宏规则的稳定长程状态；问题在宏特征和事件分段，不在规则数量。
+
+下一步不是继续加宏规则，而是 Phase B v1：
+
+1. 慢特征/时间连续性目标，抑制 cluster 抖动；
+2. 事件/change-point 检测，区分“宏事件”和“普通帧变化”；
+3. VQ/离散瓶颈 + persistence/hysteresis；
+4. 先评估：cluster purity、宏事件对齐率、宏转移预测；
+5. 只有宏状态质量过门，再接宏规则和 planner；
+6. 保持 opt-in，默认栈不变。

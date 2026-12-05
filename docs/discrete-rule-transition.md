@@ -627,3 +627,18 @@ CueGate 的 `stage` 目前还是从 position 推导出来的，不是独立的�
 5. 继续用 edge 连续预测 + Q 作为对照；
 6. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
    接入 `System`。
+
+更新（2026-12-05）：
+
+- Phase A 已落地：`RuleEffect.indices`、`Rule.requirement`、
+  executor 的“先 requirement、后宏 effect”、learner 的
+  `effect_indices`；`probes/architecture_layered_state.py` 用持久
+  `phase/goal/alignment/cue` 宏状态验证了真实 `s_macro → s_macro'`
+  跳变学习（6/6 seeds 4/4 宏规则通过 held-out 验证）。
+- Phase B v0（多 horizon 线性预测 + k-means 学宏状态）是负结果：
+  cluster purity vs hidden `(phase, goal)` 仅 `0.62–0.71`，
+  rule planner success `0.00`，Q 用同一宏状态 `0.40/0.50/1.00`。
+  说明宏特征/事件分段是瓶颈，不能直接用于离散宏规则。
+- 下一步先做 Phase B v1：慢特征、change-point 事件检测、
+  VQ/persistence，并先评估 cluster purity / 宏事件对齐率 / 宏转移
+  预测，过门后再接规则层。
