@@ -695,3 +695,14 @@ per-seed rule：
 3. 如果规则层仍不能覆盖完整 phase 链，把它定位为 Q 的结构化
    先验，而不是替代品；
 4. 不再继续加 HMM 变体或宏规则，先诊断规则层。
+
+规则层诊断结果见 [phase-b-rule-diagnosis.md](phase-b-rule-diagnosis.md)：
+
+- 规则策略访问到的状态 `missing_macro_rule_rate = 0.00`；
+- rule-Q 动作一致率只有 `0.40–0.79`；
+- 同一 `(HMM state, cue)` 下，Q 仍有 `24/80`、`40/80`、`24/92`
+  个状态需要不同动作；
+- 说明宏条件欠定，不是规则覆盖或 reliability 问题；
+- 只有 support≥3 的 fallback 在 seed4 恢复到 1.0，seed3/5 仍失败；
+- 下一步应选 A（慢/连续 phase 特征加入宏条件）、B（Q 诱导宏规则）
+  或 C（Q macro 为主，规则层作 veto/prior），不要继续加宏规则。

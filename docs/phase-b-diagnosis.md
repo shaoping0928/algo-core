@@ -391,3 +391,5 @@ Per-seed rule：
 > Phase B v1 的分段是正结果（事件对齐和 Q macro 都明显改善），
 > 但规则层没有同步受益。现在应诊断“规则层为什么用不好好的宏状态”，
 > 而不是继续改 HMM 或继续加宏规则。
+
+规则层诊断见 [phase-b-rule-diagnosis.md](phase-b-rule-diagnosis.md)。
