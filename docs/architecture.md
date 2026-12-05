@@ -273,6 +273,11 @@ python probes/architecture_outcome_smoke.py
 
 ## 7. Intentionally missing (next layers)
 
+- **Runtime wiring audit**: the current loop is still a batch
+  `collect -> fit -> evaluate` loop, not the predictive-error trace loop in
+  `docs/learning-alignment.md`.  See
+  [runtime-wiring-audit.md](runtime-wiring-audit.md) for the stage-by-stage
+  wiring gaps and the next coding phases.
 - **Node-intensity field**: the value should be a kernel/field over node
   intensities, `V(φ) = Σ_i w_i(φ) v_i`, so nodes remain the basis rather than
   the lookup key.
