@@ -74,6 +74,7 @@ class SystemConfig:
     local_error_rate: float = 0.5
     local_trace_decay: float = 0.9
     local_trace_max: int = 256
+    multi_step_planner: bool = False
 
 
 class System:
@@ -91,6 +92,7 @@ class System:
         config: SystemConfig | None = None,
         node_bank=None,
         edge_bank=None,
+        termination=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -102,6 +104,7 @@ class System:
         self.config = config or SystemConfig()
         self.node_bank = node_bank
         self.edge_bank = edge_bank
+        self.termination = termination
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
             if int(node_bank.dim) < expected:
@@ -683,6 +686,8 @@ class System:
         )
         self.world.fit(encoded)
         self.value.fit(encoded)
+        if self.termination is not None:
+            self.termination.fit(encoded)
         if refresh_edges:
             fresh = self.encode_transitions(
                 transitions,
@@ -825,10 +830,13 @@ class System:
                 )
             base_world = None
             base_value = None
+            base_termination = None
             active_before = []
             if self.config.slot_post_validate:
                 base_world = copy.deepcopy(self.world)
                 base_value = copy.deepcopy(self.value)
+                if self.termination is not None:
+                    base_termination = copy.deepcopy(self.termination)
                 if self.node_bank is not None:
                     active_before = [
                         int(node.id) for node in self.node_bank.nodes
@@ -860,6 +868,10 @@ class System:
                         self.policy.world = base_world
                         self.policy.value = base_value
                         self._bind_state_map(self.value)
+                    if base_termination is not None:
+                        self.termination = base_termination
+                        if hasattr(self.planner, "termination"):
+                            self.planner.termination = base_termination
                     self.fit(training)
                     metrics = self.evaluate()
                     metrics["post_growth_rejected"] = 1.0

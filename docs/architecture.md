@@ -282,8 +282,9 @@ python probes/architecture_outcome_smoke.py
   intensities, `V(φ) = Σ_i w_i(φ) v_i`, so nodes remain the basis rather than
   the lookup key.
 - **Tk action-sequence model**: `TerminationModel` predicts `done`/`pain`/`goal`
-  under the behavior policy; a jump model conditioned on candidate action
-  sequences is still missing.
+  under the behavior policy and is now consumed by the opt-in multi-step
+  `RiskAwareQPlanner`; a jump model conditioned on candidate action sequences is
+  still missing.
 - **Goal-directed exploration**: positive terminal outcomes are rare, and there
   is no count/uncertainty bonus yet; a narrow goal can remain unreachable before
   the value field propagates to it.

@@ -324,6 +324,30 @@ quadratic / replay 1500 / start_round 1 / top_groups 8 / post_validate
 - termination 预测可被 planner 消费；
 - 默认配置不变。
 
+完成情况（2026-12-05，horizon/termination 机制完成）：
+
+- `RiskAwareQPlanner` 新增 `horizon` 与 `termination`：
+  - `horizon=1` 保持原 one-step 公式；
+  - `horizon>1` 用 greedy Q 在 world model 中 rollout，terminal Q 作为
+    bootstrap；
+  - `TerminationModel` 的 done/pain/goal 概率可替代一步 outcome head，
+    参与 veto 与终止 bootstrap 抑制；
+- `SystemConfig.multi_step_planner` opt-in，默认 False；
+  `build_reference_q_system(lookahead=True)` 默认仍向 planner 传
+  `horizon=1`，默认栈与现有 experimental profile 不变；
+- `termination=True` 构建 `TerminationModel`，`System.fit` 训练它并传给
+  planner；post-growth rollback 恢复 termination；
+- 新增 5 条测试，`tests.test_architecture` 72/72 通过；
+- 3-seed screen（每 seed 10 world）：
+  - LineWalk / CueDelay 在 1/3/6 均饱和 `1.0`；
+  - PointMassGoal reduced budget：H1 `0.067/0.500/5.829`、
+    H3 `0.233/0.333/10.684`、H6 `0.000/0.733/4.214`
+    （success/pain/return）；
+  - H3 只有 1/3 seed 成功，不能作为采纳证据；多步 planner 保持
+    opt-in，采纳前需要 6-seed 确认 `≥5/6` 同向。
+- 仍未完成：Q risk、planner risk、`ScalarObjective` 的权重仍分散，
+  “统一 objective” 留到下一小步。
+
 ### Phase 4：memory 与 substrate 统一
 
 目标：把 memory 从旁路向量逐步收敛到同一节点/边底座的时间尺度。

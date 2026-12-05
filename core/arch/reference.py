@@ -662,13 +662,16 @@ class QPlanner:
 
 
 class RiskAwareQPlanner:
-    """One-step world lookahead over a Q prior, with a risk veto.
+    """World lookahead over a Q prior, with a risk veto.
 
-    The Q field proposes the action values.  The world model predicts the next
-    state for each candidate, the predicted Q is blended with the prior, and
-    the predicted pain is subtracted.  If the predicted pain crosses
-    ``veto_threshold`` the action is vetoed: this is the rule edge between the
-    transition model and the policy.
+    The Q field proposes the action values.  With ``horizon=1`` the world
+    predicts the next state for each candidate, the predicted Q is blended with
+    the prior, and the predicted pain is subtracted.  With ``horizon>1`` the
+    planner rolls the greedy Q policy through the world for that many steps and
+    uses the terminal Q as the bootstrap.  If a ``termination`` model is
+    supplied, its done/pain/goal probabilities replace or augment the one-step
+    outcome head.  Crossing ``veto_threshold`` vetoes the action: this is the
+    rule edge between the transition model and the policy.
     """
 
     def __init__(
@@ -678,12 +681,156 @@ class RiskAwareQPlanner:
         veto_threshold: float = 1.1,
         veto_penalty: float = 1e3,
         goal_bonus: float = 0.0,
+        horizon: int = 1,
+        termination=None,
     ):
         self.blend = float(np.clip(blend, 0.0, 1.0))
         self.risk_weight = float(risk_weight)
         self.veto_threshold = float(veto_threshold)
         self.veto_penalty = float(veto_penalty)
         self.goal_bonus = float(goal_bonus)
+        self.horizon = max(int(horizon), 1)
+        self.termination = termination
+
+    def _termination_risk(self, state: State, action: int):
+        if self.termination is None:
+            return None
+        predict = getattr(self.termination, "predict", None)
+        if not callable(predict):
+            return None
+        predictions = predict(state, action)
+        if not predictions:
+            return None
+        key = min(
+            predictions,
+            key=lambda item: abs(int(item) - self.horizon),
+        )
+        return predictions[key]
+
+    def _outcome(
+        self, state: State, action: int, next_state: State, world, value,
+        history: np.ndarray,
+    ):
+        """Return ``(pain, done, goal)`` from the best available head."""
+        risk = self._termination_risk(state, action)
+        predicted = (
+            world.predict_signal(state, action, history)
+            if getattr(world, "outcomes", False)
+            and getattr(world, "signal_weights", None) is not None
+            else None
+        )
+        if risk is not None:
+            pain = float(risk.get("pain", 0.0))
+            done = float(risk.get("done", 0.0))
+            goal = float(risk.get("goal", 0.0))
+            return pain, done, goal
+        if predicted is not None:
+            pain = float(predicted.pain)
+            done = 1.0 if bool(predicted.done) else 0.0
+            goal = (
+                1.0
+                if bool(predicted.done) and float(predicted.dopamine) > 0.5
+                else 0.0
+            )
+            return pain, done, goal
+        pain, _value = value.intensities(next_state)
+        return float(pain), 0.0, 0.0
+
+    def _plan_one_step(
+        self, state, world, value, objective, actions, history,
+    ) -> Plan:
+        gamma = float(getattr(objective, "gamma", 0.99))
+        q_current = np.asarray(value.q_values(state), dtype=float)
+        best_action = actions[0]
+        best_state = state
+        best_score = -np.inf
+        for index, action in enumerate(actions):
+            next_state = world.predict(state, action, history)
+            q_next = np.asarray(value.q_values(next_state), dtype=float)
+            pain_next, done, goal = self._outcome(
+                state, action, next_state, world, value, history,
+            )
+            lookahead = (
+                gamma * (1.0 - done) * float(np.max(q_next))
+                - self.risk_weight * float(pain_next)
+                + self.goal_bonus * float(goal)
+            )
+            score = (
+                (1.0 - self.blend) * float(q_current[index])
+                + self.blend * lookahead
+            )
+            if float(pain_next) >= self.veto_threshold:
+                score -= self.veto_penalty
+            if score > best_score:
+                best_score = score
+                best_action = action
+                best_state = next_state
+        return Plan([best_action], [best_state], float(-best_score))
+
+    def _rollout(
+        self, state, first_action, world, value, objective, actions, history,
+    ):
+        gamma = float(getattr(objective, "gamma", 0.99))
+        current = state
+        action = int(first_action)
+        sequence = []
+        states = []
+        total = 0.0
+        discount = 1.0
+        max_pain = 0.0
+        done = 0.0
+        for step in range(self.horizon):
+            next_state = world.predict(current, action, history)
+            pain, done, goal = self._outcome(
+                current, action, next_state, world, value, history,
+            )
+            total += discount * (
+                -self.risk_weight * float(pain)
+                + self.goal_bonus * float(goal)
+            )
+            max_pain = max(max_pain, float(pain))
+            sequence.append(action)
+            states.append(next_state)
+            current = next_state
+            discount *= gamma
+            if float(done) >= 0.5:
+                break
+            if step + 1 < self.horizon:
+                q_values = np.asarray(value.q_values(current), dtype=float)
+                action = int(actions[int(np.argmax(q_values))])
+        if float(done) < 0.5:
+            q_values = np.asarray(value.q_values(current), dtype=float)
+            total += discount * float(np.max(q_values))
+        return total, sequence, states, max_pain
+
+    def _plan_horizon(
+        self, state, world, value, objective, actions, history,
+    ) -> Plan:
+        q_current = np.asarray(value.q_values(state), dtype=float)
+        best_action = actions[0]
+        best_sequence = [best_action]
+        best_states = [state]
+        best_score = -np.inf
+        for index, action in enumerate(actions):
+            rollout, sequence, states, max_pain = self._rollout(
+                state, action, world, value, objective, actions, history,
+            )
+            score = (
+                (1.0 - self.blend) * float(q_current[index])
+                + self.blend * float(rollout)
+            )
+            if max_pain >= self.veto_threshold:
+                score -= self.veto_penalty
+            if score > best_score:
+                best_score = score
+                best_action = action
+                best_sequence = sequence
+                best_states = states
+        return Plan(
+            [int(item) for item in best_sequence],
+            list(best_states),
+            float(-best_score),
+        )
 
     def plan(
         self,
@@ -697,46 +844,13 @@ class RiskAwareQPlanner:
         actions = tuple(int(a) for a in action_space)
         if not hasattr(value, "q_values"):
             return Plan([actions[0]], [state], 0.0)
-        gamma = float(getattr(objective, "gamma", 0.99))
-        q_current = np.asarray(value.q_values(state), dtype=float)
-        best_action = actions[0]
-        best_state = state
-        best_score = -np.inf
-        for index, action in enumerate(actions):
-            next_state = world.predict(state, action, history)
-            q_next = np.asarray(value.q_values(next_state), dtype=float)
-            predicted = (
-                world.predict_signal(state, action, history)
-                if getattr(world, "outcomes", False)
-                and getattr(world, "signal_weights", None) is not None
-                else None
+        if self.horizon <= 1:
+            return self._plan_one_step(
+                state, world, value, objective, actions, history,
             )
-            if predicted is not None:
-                pain_next = float(predicted.pain)
-                goal = (
-                    self.goal_bonus
-                    if predicted.done and predicted.dopamine > 0.5
-                    else 0.0
-                )
-            else:
-                pain_next, _ = value.intensities(next_state)
-                goal = 0.0
-            lookahead = (
-                gamma * float(np.max(q_next))
-                - self.risk_weight * float(pain_next)
-                + goal
-            )
-            score = (
-                (1.0 - self.blend) * float(q_current[index])
-                + self.blend * lookahead
-            )
-            if float(pain_next) >= self.veto_threshold:
-                score -= self.veto_penalty
-            if score > best_score:
-                best_score = score
-                best_action = action
-                best_state = next_state
-        return Plan([best_action], [best_state], float(-best_score))
+        return self._plan_horizon(
+            state, world, value, objective, actions, history,
+        )
 
 
 class EdgeAwareQPlanner:

@@ -21,6 +21,7 @@ from .reference import (
     RolloutPlanner,
     ScalarObjective,
 )
+from .termination import TerminationModel
 
 
 def build_slot_growth_system(
@@ -138,6 +139,7 @@ def build_reference_q_system(
     edge_outcome: float = 0.0,
     edge_prefer_cross: bool = True,
     edge_shrink: float = 5.0,
+    termination: bool = False,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -196,6 +198,19 @@ def build_reference_q_system(
         normalize=normalize, feature_map=basis,
         error_weighting=error_weighting, state_map=state_map,
     )
+    termination_model = None
+    if termination:
+        if edge_lookahead or not lookahead:
+            raise ValueError(
+                "termination requires the risk-aware lookahead planner"
+            )
+        termination_model = TerminationModel(
+            state_dim, env.action_space,
+            horizons=(1, max(int(config.horizon), 1)),
+        )
+    planner_horizon = (
+        int(config.horizon) if config.multi_step_planner else 1
+    )
     if edge_lookahead:
         if node_bank is None or edge_bank is None:
             raise ValueError(
@@ -223,6 +238,8 @@ def build_reference_q_system(
                 if outcome_goal_bonus is None
                 else float(outcome_goal_bonus)
             ),
+            horizon=planner_horizon,
+            termination=termination_model,
         )
     else:
         planner = QPlanner()
@@ -240,4 +257,5 @@ def build_reference_q_system(
         config=config,
         node_bank=node_bank,
         edge_bank=edge_bank,
+        termination=termination_model,
     )

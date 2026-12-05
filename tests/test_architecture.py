@@ -357,6 +357,116 @@ class ArchitectureFeatureTests(unittest.TestCase):
         )
         self.assertEqual(plan.first_action, 0)
 
+    def test_multi_step_q_planner_uses_the_configured_horizon(self):
+        class _World:
+            def predict(self, state, action, history):
+                return State(np.asarray([
+                    float(state.as_array()[0]) + 1.0,
+                ]))
+
+        class _Value:
+            def q_values(self, state):
+                return np.asarray([1.0, 0.0])
+
+            def intensities(self, state):
+                return 0.0, 1.0
+
+        state = State(np.asarray([0.0]))
+        one_step = RiskAwareQPlanner(horizon=1, blend=1.0).plan(
+            state, _World(), _Value(), ScalarObjective(0.9),
+            (0, 1), np.zeros(0),
+        )
+        three_step = RiskAwareQPlanner(horizon=3, blend=1.0).plan(
+            state, _World(), _Value(), ScalarObjective(0.9),
+            (0, 1), np.zeros(0),
+        )
+        self.assertEqual(len(one_step.actions), 1)
+        self.assertEqual(len(three_step.actions), 3)
+        self.assertEqual(three_step.actions, [0, 0, 0])
+
+    def test_risk_planner_consumes_termination_probabilities(self):
+        class _Termination:
+            def predict(self, state, action):
+                return {
+                    1: {
+                        "done": 0.0,
+                        "pain": 1.0 if int(action) == 0 else 0.0,
+                        "goal": 0.0,
+                    },
+                }
+
+        class _World:
+            def predict(self, state, action, history):
+                return State(np.asarray([1.0 if action == 0 else 2.0]))
+
+        class _Value:
+            def q_values(self, state):
+                return np.asarray([1.0, 1.0])
+
+            def intensities(self, state):
+                return 0.0, 0.0
+
+        planner = RiskAwareQPlanner(
+            horizon=1, blend=1.0, risk_weight=1.0,
+            veto_threshold=0.5, termination=_Termination(),
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), _World(), _Value(),
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
+
+    def test_system_fits_and_passes_a_termination_model(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=16, max_episode_steps=3,
+            horizon=2, epsilon=0.3, seed=0,
+            multi_step_planner=True,
+        )
+        system = build_reference_q_system(
+            lambda seed: LineWalk(length=5, seed=seed), config,
+            quadratic=True, ridge=1e-2, inner_iters=2, tau=0.3,
+            lookahead=True, termination=True,
+        )
+        transitions = system.collect_round()
+        system.fit(transitions)
+        self.assertIsNotNone(system.termination)
+        self.assertIs(system.planner.termination, system.termination)
+        self.assertTrue(system.termination.weights)
+        self.assertIn(1, system.termination.weights)
+        self.assertIn(2, system.termination.weights)
+
+    def test_q_stack_planner_horizon_is_opt_in(self):
+        factory = lambda seed: LineWalk(length=5, seed=seed)
+        base = build_reference_q_system(
+            factory, SystemConfig(horizon=4, seed=0), lookahead=True,
+        )
+        self.assertEqual(base.planner.horizon, 1)
+
+        multi = build_reference_q_system(
+            factory,
+            SystemConfig(horizon=4, seed=0, multi_step_planner=True),
+            lookahead=True,
+        )
+        self.assertEqual(multi.planner.horizon, 4)
+
+    def test_termination_requires_lookahead(self):
+        with self.assertRaises(ValueError):
+            build_reference_q_system(
+                lambda seed: LineWalk(length=5, seed=seed),
+                SystemConfig(seed=0), lookahead=False, termination=True,
+            )
+        bank = SlotNodeBank(
+            max_nodes=5, slot_dim=1, active=5,
+            kinds=["observed"] * 5,
+        )
+        with self.assertRaises(ValueError):
+            build_reference_q_system(
+                lambda seed: LineWalk(length=5, seed=seed),
+                SystemConfig(seed=0), lookahead=True,
+                edge_lookahead=True, termination=True,
+                node_bank=bank, edge_bank=EdgeBank(),
+            )
+
     def test_rbf_q_ranks_braking_above_continuation(self):
         config = SystemConfig(
             rounds=4, steps_per_round=300, max_episode_steps=30,
