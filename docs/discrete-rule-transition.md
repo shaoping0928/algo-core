@@ -458,13 +458,30 @@ Executor:
     `TransitionRequest`；
   - `RulePlanner`：实现 `Planner` 接口，用规则层生成
     `Plan(actions, states)`，`learn=False` 不写规则；
-  - 规则未匹配或未达到 goal 时回退到现有 Q/lookahead planner；
+  - 层级规划是 receding-horizon：计划只需达到当前宏规则的 effect，
+    不要求一次计划满足最终 goal；执行第一个动作后重新规划；
+  - 规则未匹配或选中规则 effect 未达到时回退到现有 Q/lookahead
+    planner；
+- 新增 `probes/architecture_rule_transition.py`：`StagedGate` probe
+  （位置 + stage，过 gate 后反向回到原点），用真实 transition 学习
+  帧级规则，手设两条阶段宏规则（stage 0 到 gate、stage 1 回原点），
+  再用 `RulePlanner` 执行；
+- probe 3-seed 结果：rule `1.000/4.00`、Q `1.000/4.00`、
+  one-step lookahead `0.667/6.67`（seed 2 失败）；每 seed 学到 14 条
+  帧规则、2 条复合规则；
+- 任务对 Q 和规则层已饱和，不能据此声称规则层优于 Q；lookahead 的
+  失败也只作为 one-step world lookahead 的不稳定信号；
+- **边界**：帧级规则是学出来的，两条阶段宏规则仍是手设的；
+  `compose_if_better` 的宏规则学习还没有接进 probe；
+- 新增 1 条 receding-horizon 测试，`tests.test_architecture`
+  86/86 通过；
 - 尚未接入 `System`/factory，默认栈不变。
 
 下一步：
 
-1. 在确定性 staged 小任务上跑两层规则系统，记录规则检索准确率、
-   held-out 结果预测和宏观达成率；
-2. 与全局 ridge + Q、edge 连续预测 + Q 对照；
-3. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
+1. 从真实 stage 片段学习宏规则（用 `compose_if_better` 和 held-out
+   validation），去掉手设宏规则；
+2. 换一个非饱和、需要 stage 反转或多状态因子的 staged 任务；
+3. 与全局 ridge + Q、edge 连续预测 + Q 对照；
+4. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
    接入 `System`。

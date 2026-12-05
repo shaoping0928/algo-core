@@ -90,8 +90,11 @@ class RulePlanner:
     """Plan by selecting and expanding discrete rules toward a goal.
 
     ``fallback`` is the existing planner (Q, one-step lookahead, rollout).  The
-    rule path is only used when it reaches the goal; otherwise the fallback is
-    called unchanged.
+    rule path is used when the selected rule's effect is reached; this is a
+    receding-horizon hierarchy, so a stage plan need not satisfy the final goal
+    in one call.  The environment executes the first action and the next call
+    replans from the new state.  If no rule matches or the selected effect is
+    not reached, the fallback is called unchanged.
     """
 
     def __init__(
@@ -132,7 +135,6 @@ class RulePlanner:
             outcome.success
             and outcome.actions
             and outcome.states
-            and self.goal.satisfied(outcome.state)
         ):
             return Plan(
                 list(outcome.actions),

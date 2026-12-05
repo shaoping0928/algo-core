@@ -974,6 +974,37 @@ class ArchitectureRuleTests(unittest.TestCase):
         self.assertFalse(fallback.called)
         self.assertEqual(int(stage.support), 0)
 
+    def test_rule_planner_accepts_a_stage_plan_before_the_final_goal(self):
+        bank = RuleBank()
+        frame = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        bank.compose(
+            (frame.id,), level=1, condition=AlwaysCondition(),
+            effect=RuleEffect(target=np.asarray([1.0]), duration=1),
+        )
+        class _Fallback:
+            def __init__(self):
+                self.called = False
+
+            def plan(self, state, world, value, objective, action_space, history):
+                self.called = True
+                return Plan([7], [state], 0.0)
+
+        fallback = _Fallback()
+        planner = RulePlanner(
+            FixedGoal(np.asarray([2.0]), level=1), bank,
+            RuleSelector(), fallback=fallback,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), None, None,
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.actions, [1])
+        self.assertFalse(fallback.called)
+
     def test_rule_planner_falls_back_when_no_rule_matches(self):
         bank = RuleBank()
         class _Fallback:
