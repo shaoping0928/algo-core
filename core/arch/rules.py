@@ -507,6 +507,7 @@ class RuleBank:
                 children=original.children,
                 cost=original.cost,
                 metadata=dict(original.metadata),
+                requirement=original.requirement,
             )))
         self.remove(original.id)
         return tuple(new_rules)
@@ -663,12 +664,13 @@ class RuleExecutor:
 
     def _subrequest(
         self, rule: Rule, parent: TransitionRequest, desired: np.ndarray,
-        desired_mask: Optional[np.ndarray] = None,
+        desired_mask: Optional[np.ndarray], deadline: int,
     ) -> TransitionRequest:
         return TransitionRequest(
             level=parent.level - 1,
             desired=desired,
             desired_mask=desired_mask,
+            deadline=deadline,
             context=dict(parent.context),
             parent_rule=rule.id,
         )
@@ -676,21 +678,23 @@ class RuleExecutor:
     def execute(
         self, state: State, request: TransitionRequest,
         depth: int = 0, learn: Optional[bool] = None,
+        *, rule: Optional[Rule] = None,
     ) -> RuleOutcome:
+        """Execute a request, optionally evaluating a specific candidate rule."""
         do_learn = self.learn if learn is None else bool(learn)
-        if request.level < 0 or depth > self.max_depth:
-            return RuleOutcome(
-                state=state, success=False, error=float("inf"),
-                abstained=True, level=request.level,
-            )
-        selection = self.selector.select(
-            self.bank, request.level, state, request,
-        )
-        rule = selection.rule
+        if 0 <= request.level and depth <= self.max_depth:
+            if rule is None:
+                rule = self.selector.select(
+                    self.bank, request.level, state, request,
+                ).rule
+            elif self.selector.score(rule, state, request) <= 0.0:
+                rule = None
+        else:
+            rule = None
         if rule is None:
             return RuleOutcome(
                 state=state, success=False, error=float("inf"),
-                abstained=True, level=request.level,
+                steps=0, abstained=True, level=request.level,
             )
         if rule.primitive:
             outcome = self.primitive(state, rule, request)
@@ -714,11 +718,9 @@ class RuleExecutor:
             desired_mask[requirement.indices] = True
         else:
             desired_mask = request.desired_mask
-        deadline = (
-            request.deadline
-            if request.deadline is not None
-            else rule.effect.duration
-        )
+        deadline = rule.effect.duration
+        if request.deadline is not None:
+            deadline = min(deadline, request.deadline)
         current = state
         collected = []
         actions = []
@@ -726,9 +728,11 @@ class RuleExecutor:
         total_error = float("inf")
         success = False
         steps = 0
-        for _ in range(max(int(deadline), 1)):
+        signal = Signal()
+        while steps < deadline:
+            remaining = deadline - steps
             subrequest = self._subrequest(
-                rule, request, target, desired_mask,
+                rule, request, target, desired_mask, remaining,
             )
             sub = self.execute(
                 current, subrequest, depth=depth + 1, learn=do_learn,
@@ -737,14 +741,18 @@ class RuleExecutor:
             actions.extend(sub.actions)
             states.extend(sub.states)
             current = sub.state
-            steps += 1
+            signal = sub.signal
+            consumed = max(sub.steps, len(sub.actions))
+            steps += consumed
             total_error = state_distance(
                 current, target, mask=desired_mask,
             )
-            if sub.abstained:
+            if sub.abstained or not sub.success or not 0 < consumed <= remaining:
                 break
             if total_error <= self.tolerance:
                 success = True
+                break
+            if signal.done:
                 break
         if success and rule.requirement is not None:
             current = State(
@@ -755,6 +763,7 @@ class RuleExecutor:
             )
         outcome = RuleOutcome(
             state=current,
+            signal=signal,
             success=success,
             error=total_error,
             rule_ids=(rule.id,) + tuple(collected),

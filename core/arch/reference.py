@@ -14,7 +14,9 @@ from typing import Iterable, List, Sequence, Tuple
 
 import numpy as np
 
-from .types import Plan, Signal, State, StateTransition, Transition
+from .types import (
+    Plan, Signal, State, StateTransition, Transition, advance_action_history,
+)
 
 
 class IdentityEncoder:
@@ -668,10 +670,9 @@ class RiskAwareQPlanner:
     predicts the next state for each candidate, the predicted Q is blended with
     the prior, and the predicted pain is subtracted.  With ``horizon>1`` the
     planner rolls the greedy Q policy through the world for that many steps and
-    uses the terminal Q as the bootstrap.  If a ``termination`` model is
-    supplied, its done/pain/goal probabilities replace or augment the one-step
-    outcome head.  Crossing ``veto_threshold`` vetoes the action: this is the
-    rule edge between the transition model and the policy.
+    uses the final Q as the bootstrap. The one-step outcome head provides
+    immediate dopamine. A ``termination`` model can supply one-step done,
+    pain and goal estimates. Crossing ``veto_threshold`` vetoes the action.
     """
 
     def __init__(
@@ -683,6 +684,7 @@ class RiskAwareQPlanner:
         goal_bonus: float = 0.0,
         horizon: int = 1,
         termination=None,
+        max_history: int | None = None,
     ):
         self.blend = float(np.clip(blend, 0.0, 1.0))
         self.risk_weight = float(risk_weight)
@@ -691,6 +693,7 @@ class RiskAwareQPlanner:
         self.goal_bonus = float(goal_bonus)
         self.horizon = max(int(horizon), 1)
         self.termination = termination
+        self.max_history = max_history
 
     def _termination_risk(self, state: State, action: int):
         if self.termination is None:
@@ -698,20 +701,13 @@ class RiskAwareQPlanner:
         predict = getattr(self.termination, "predict", None)
         if not callable(predict):
             return None
-        predictions = predict(state, action)
-        if not predictions:
-            return None
-        key = min(
-            predictions,
-            key=lambda item: abs(int(item) - self.horizon),
-        )
-        return predictions[key]
+        return (predict(state, action) or {}).get(1)
 
     def _outcome(
         self, state: State, action: int, next_state: State, world, value,
         history: np.ndarray,
     ):
-        """Return ``(pain, done, goal)`` from the best available head."""
+        """Return one-step ``(dopamine, pain, done, goal)`` estimates."""
         risk = self._termination_risk(state, action)
         predicted = (
             world.predict_signal(state, action, history)
@@ -719,11 +715,12 @@ class RiskAwareQPlanner:
             and getattr(world, "signal_weights", None) is not None
             else None
         )
+        dopamine = float(predicted.dopamine) if predicted is not None else 0.0
         if risk is not None:
             pain = float(risk.get("pain", 0.0))
             done = float(risk.get("done", 0.0))
             goal = float(risk.get("goal", 0.0))
-            return pain, done, goal
+            return dopamine, pain, done, goal
         if predicted is not None:
             pain = float(predicted.pain)
             done = 1.0 if bool(predicted.done) else 0.0
@@ -732,9 +729,9 @@ class RiskAwareQPlanner:
                 if bool(predicted.done) and float(predicted.dopamine) > 0.5
                 else 0.0
             )
-            return pain, done, goal
+            return dopamine, pain, done, goal
         pain, _value = value.intensities(next_state)
-        return float(pain), 0.0, 0.0
+        return dopamine, float(pain), 0.0, 0.0
 
     def _plan_one_step(
         self, state, world, value, objective, actions, history,
@@ -747,11 +744,11 @@ class RiskAwareQPlanner:
         for index, action in enumerate(actions):
             next_state = world.predict(state, action, history)
             q_next = np.asarray(value.q_values(next_state), dtype=float)
-            pain_next, done, goal = self._outcome(
+            dopamine, pain_next, done, goal = self._outcome(
                 state, action, next_state, world, value, history,
             )
             lookahead = (
-                gamma * (1.0 - done) * float(np.max(q_next))
+                dopamine + gamma * (1.0 - done) * float(np.max(q_next))
                 - self.risk_weight * float(pain_next)
                 + self.goal_bonus * float(goal)
             )
@@ -778,27 +775,30 @@ class RiskAwareQPlanner:
         total = 0.0
         discount = 1.0
         max_pain = 0.0
-        done = 0.0
+        branch_history = np.array(history, dtype=float, copy=True)
         for step in range(self.horizon):
-            next_state = world.predict(current, action, history)
-            pain, done, goal = self._outcome(
-                current, action, next_state, world, value, history,
+            next_state = world.predict(current, action, branch_history)
+            dopamine, pain, done, goal = self._outcome(
+                current, action, next_state, world, value, branch_history,
             )
             total += discount * (
-                -self.risk_weight * float(pain)
+                dopamine - self.risk_weight * float(pain)
                 + self.goal_bonus * float(goal)
             )
             max_pain = max(max_pain, float(pain))
             sequence.append(action)
             states.append(next_state)
             current = next_state
-            discount *= gamma
-            if float(done) >= 0.5:
+            discount *= gamma * (1.0 - done)
+            if done >= 1.0:
                 break
             if step + 1 < self.horizon:
+                branch_history = advance_action_history(
+                    branch_history, action, self.max_history,
+                )
                 q_values = np.asarray(value.q_values(current), dtype=float)
                 action = int(actions[int(np.argmax(q_values))])
-        if float(done) < 0.5:
+        if discount != 0.0:
             q_values = np.asarray(value.q_values(current), dtype=float)
             total += discount * float(np.max(q_values))
         return total, sequence, states, max_pain
@@ -1051,8 +1051,9 @@ class ScalarObjective:
 class RolloutPlanner:
     """Exhaustive short-horizon rollout against the world/value field."""
 
-    def __init__(self, horizon: int = 3):
+    def __init__(self, horizon: int = 3, max_history: int | None = None):
         self.horizon = max(int(horizon), 1)
+        self.max_history = max_history
 
     def plan(
         self,
@@ -1067,13 +1068,18 @@ class RolloutPlanner:
         best = None
         for sequence in itertools.product(actions, repeat=self.horizon):
             current = state
+            branch_history = np.array(history, dtype=float, copy=True)
             states = []
             cost = 0.0
             for step, action in enumerate(sequence):
-                current = world.predict(current, action, history)
+                current = world.predict(current, action, branch_history)
                 pain, val = value.intensities(current)
                 cost += objective.step_cost(pain, val, step)
                 states.append(current)
+                if step + 1 < self.horizon:
+                    branch_history = advance_action_history(
+                        branch_history, action, self.max_history,
+                    )
             plan = Plan(list(sequence), states, float(cost))
             if best is None or plan.cost < best.cost:
                 best = plan
@@ -1093,10 +1099,10 @@ class PlannerPolicy:
         self.action_space = tuple(int(a) for a in action_space)
         self.history = np.zeros(0, dtype=float)
 
-    def act(self, state: State) -> int:
+    def act(self, state: State, history: np.ndarray | None = None) -> int:
         plan = self.planner.plan(
             state, self.world, self.value, self.objective,
-            self.action_space, self.history,
+            self.action_space, self.history if history is None else history,
         )
         return plan.first_action
 
@@ -1111,7 +1117,9 @@ class EpsilonGreedy:
         self.epsilon = float(np.clip(epsilon, 0.0, 1.0))
         self.rng = np.random.RandomState(int(seed))
 
-    def act(self, state: State) -> int:
+    def act(self, state: State, history: np.ndarray | None = None) -> int:
         if self.rng.rand() < self.epsilon:
             return int(self.action_space[self.rng.randint(len(self.action_space))])
-        return int(self.policy.act(state))
+        if history is None:
+            return int(self.policy.act(state))
+        return int(self.policy.act(state, history=history))

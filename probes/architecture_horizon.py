@@ -1,9 +1,8 @@
 """Compare the opt-in multi-step Q planner at horizons 1/3/6.
 
-This is a screen, not a confirmation runner: it trains one system per
-(task, horizon, seed), evaluates on a held-out world range, and reports the
-paired means.  The one-step path is the existing ``RiskAwareQPlanner``; the
-multi-step path rolls the greedy Q policy through the world model.
+It trains one system per task and seed with one-step lookahead. Evaluation
+uses fixed models and the same held-out worlds for every horizon. The world
+model supplies dopamine and the termination model supplies one-step outcomes.
 """
 from __future__ import annotations
 
@@ -41,6 +40,7 @@ def _build(task: str, horizon: int, seed: int):
             lambda value: LineWalk(length=5, seed=value), config,
             quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
             feature_map="quadratic", replay_size=1000, lookahead=True,
+            outcomes=True, termination=True,
         ), 60_000
 
     if task == "cuedelay":
@@ -54,6 +54,7 @@ def _build(task: str, horizon: int, seed: int):
             memory=WindowMemory(4, history=7), quadratic=True,
             ridge=1e-2, inner_iters=4, tau=0.3,
             feature_map="quadratic", replay_size=1500, lookahead=True,
+            outcomes=True, termination=True,
         ), 65_000
 
     if task == "pointmass_goal":
@@ -67,6 +68,7 @@ def _build(task: str, horizon: int, seed: int):
             memory=WindowMemory(1, history=3), quadratic=True,
             ridge=1e-2, inner_iters=4, tau=0.3,
             feature_map="quadratic", replay_size=2400, lookahead=True,
+            outcomes=True, termination=True,
         ), 70_000
 
     raise ValueError("unknown task: %s" % task)
@@ -79,21 +81,24 @@ def screen(
         "seeds": int(seeds),
         "worlds": int(worlds),
         "horizons": [int(item) for item in horizons],
+        "training_horizon": 1,
+        "outcomes": True,
+        "termination": True,
         "tasks": {},
     }
     for task in tasks:
-        task_rows = {}
-        for horizon in horizons:
-            rows = []
-            for seed in range(int(seeds)):
-                system, seed_base = _build(task, int(horizon), seed)
-                with contextlib.redirect_stdout(io.StringIO()):
-                    system.run()
+        task_rows = {str(horizon): {"rows": []} for horizon in horizons}
+        for seed in range(int(seeds)):
+            system, seed_base = _build(task, 1, seed)
+            with contextlib.redirect_stdout(io.StringIO()):
+                system.run()
+            for horizon in horizons:
+                system.planner.horizon = int(horizon)
                 metrics = system.evaluate(
                     worlds=int(worlds),
                     seed_base=seed_base + seed * int(worlds),
                 )
-                rows.append({
+                task_rows[str(horizon)]["rows"].append({
                     "training_seed": seed,
                     "success_rate": float(metrics["success_rate"]),
                     "pain_rate": float(metrics["pain_rate"]),
@@ -104,8 +109,9 @@ def screen(
                     % (task, horizon, seed, metrics["success_rate"]),
                     flush=True,
                 )
-            task_rows[str(int(horizon))] = {
-                "rows": rows,
+        for values in task_rows.values():
+            rows = values["rows"]
+            values.update({
                 "mean_success_rate": float(np.mean([
                     row["success_rate"] for row in rows
                 ])),
@@ -115,7 +121,7 @@ def screen(
                 "mean_return": float(np.mean([
                     row["mean_return"] for row in rows
                 ])),
-            }
+            })
         report["tasks"][task] = task_rows
     return report
 
@@ -137,6 +143,8 @@ def main() -> None:
     horizons = [
         int(item) for item in args.horizons.split(",") if item.strip()
     ]
+    if not horizons or min(horizons) < 1:
+        parser.error("--horizons must contain positive integers")
     report = screen(tasks, horizons, args.seeds, args.worlds)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

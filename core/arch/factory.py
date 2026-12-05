@@ -82,7 +82,7 @@ def build_reference_system(
     value = MonteCarloValue(
         state_dim, gamma=config.gamma, quadratic=quadratic,
     )
-    planner = RolloutPlanner(config.horizon)
+    planner = RolloutPlanner(config.horizon, max_history=config.max_history)
     objective = ScalarObjective(config.gamma)
     return System(
         env_factory=env_factory,
@@ -240,6 +240,7 @@ def build_reference_q_system(
             ),
             horizon=planner_horizon,
             termination=termination_model,
+            max_history=config.max_history,
         )
     else:
         planner = QPlanner()

@@ -128,5 +128,5 @@ class Planner(Protocol):
 class BehaviorPolicy(Protocol):
     """The exploration policy used to collect real transitions."""
 
-    def act(self, state: State) -> int:
+    def act(self, state: State, history: np.ndarray | None = None) -> int:
         ...

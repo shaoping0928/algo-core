@@ -25,7 +25,9 @@ from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
 from .reference import EpsilonGreedy, PlannerPolicy
 from .slot_growth import SlotUtilityGate
-from .types import Plan, State, StateTransition, Transition
+from .types import (
+    Plan, State, StateTransition, Transition, advance_action_history,
+)
 
 
 def _with_terminal_signal(signal, done: bool):
@@ -243,7 +245,7 @@ class System:
             history = np.zeros(0, dtype=float)
             for step in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
-                action = int(self.behavior.act(state))
+                action = int(self.behavior.act(state, history=history))
                 predicted = (
                     self.world.predict(state, action, history)
                     if self.predictive_memory else None
@@ -255,9 +257,7 @@ class System:
                 next_obs, signal, done = env.step(action)
                 signal, done = _with_terminal_signal(signal, done)
                 next_obs = np.asarray(next_obs, dtype=float)
-                next_history = np.concatenate(
-                    [[float(action)], history]
-                )[:self.config.max_history]
+                next_history = advance_action_history(history, action, self.config.max_history)
                 observed_next = self._observed(next_obs, next_history)
                 prediction_error = 0.0
                 if self.predictive_memory:
@@ -315,9 +315,9 @@ class System:
                     self._track_candidates(
                         state, int(row.episode), int(row.step),
                     )
-                next_history = np.concatenate(
-                    [[float(row.action)], row.history]
-                )[:self.config.max_history]
+                next_history = advance_action_history(
+                    row.history, row.action, self.config.max_history,
+                )
                 observed_next = self._observed(row.next_obs, next_history)
                 prediction_error = 0.0
                 predicted = None
@@ -405,22 +405,32 @@ class System:
         if hasattr(state_map, "edge_bank"):
             state_map.edge_bank = self.edge_bank
 
-    def _evaluate_models(
-        self, world, value, worlds: int, seed_base: int,
-    ):
-        old_world, old_value = self.world, self.value
-        old_policy_world = self.policy.world
-        old_policy_value = self.policy.value
+    def _bind_models(self, world, value, termination) -> None:
+        """Install the fitted models that share one state representation."""
         self.world, self.value = world, value
         self.policy.world, self.policy.value = world, value
+        if (self.termination is not None or termination is not None) and hasattr(
+            self.planner, "termination",
+        ):
+            self.planner.termination = termination
+        self.termination = termination
+
+    def _evaluate_models(
+        self, world, value, worlds: int, seed_base: int, *, termination=None,
+    ):
+        previous = self.world, self.value, self.termination
+        previous_policy = self.policy.world, self.policy.value
+        previous_head = getattr(self.planner, "termination", None)
         try:
+            self._bind_models(world, value, termination)
             return self.evaluate(
                 worlds=worlds, seed_base=seed_base, details=True,
             )
         finally:
-            self.world, self.value = old_world, old_value
-            self.policy.world = old_policy_world
-            self.policy.value = old_policy_value
+            self._bind_models(*previous)
+            self.policy.world, self.policy.value = previous_policy
+            if hasattr(self.planner, "termination"):
+                self.planner.termination = previous_head
 
     def _grow_slots_control(
         self, transitions, candidates, base_encoded=None,
@@ -434,12 +444,16 @@ class System:
             )
         base_world = copy.deepcopy(self.world)
         base_value = copy.deepcopy(self.value)
+        base_termination = copy.deepcopy(self.termination)
         self._bind_state_map(base_value)
         base_world.fit(base_encoded)
         base_value.fit(base_encoded)
+        if base_termination is not None:
+            base_termination.fit(base_encoded)
         base_metrics = self._evaluate_models(
             base_world, base_value, worlds,
             seed_base=int(self.config.slot_control_seed_base),
+            termination=base_termination,
         )
         prediction_gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
@@ -490,27 +504,26 @@ class System:
         results = []
         best = None
         for gain, group, prediction in prepared:
-            for slot in group:
-                self.node_bank.activate(slot)
-            candidate_encoded = self.encode_transitions(
-                transitions, observe_regions=False, observe_edges=False,
-            )
-            candidate_world = copy.deepcopy(base_world)
-            candidate_value = copy.deepcopy(base_value)
-            self._bind_state_map(candidate_value)
-            request = getattr(
-                candidate_value, "request_feature_refit", None,
-            )
-            if callable(request):
-                request()
-            candidate_world.fit(candidate_encoded)
-            candidate_value.fit(candidate_encoded)
-            metrics = self._evaluate_models(
-                candidate_world, candidate_value, worlds,
-                seed_base=int(self.config.slot_control_seed_base),
-            )
-            for slot in group:
-                self.node_bank.deactivate(slot)
+            with self.node_bank.trial_activation(group):
+                candidate_encoded = self.encode_transitions(
+                    transitions, observe_regions=False, observe_edges=False,
+                )
+                candidate_world = copy.deepcopy(base_world)
+                candidate_value = copy.deepcopy(base_value)
+                candidate_termination = copy.deepcopy(base_termination)
+                self._bind_state_map(candidate_value)
+                request = getattr(candidate_value, "request_feature_refit", None)
+                if callable(request):
+                    request()
+                candidate_world.fit(candidate_encoded)
+                candidate_value.fit(candidate_encoded)
+                if candidate_termination is not None:
+                    candidate_termination.fit(candidate_encoded)
+                metrics = self._evaluate_models(
+                    candidate_world, candidate_value, worlds,
+                    seed_base=int(self.config.slot_control_seed_base),
+                    termination=candidate_termination,
+                )
             base_returns = list(base_metrics.get("world_returns", []))
             candidate_returns = list(metrics.get("world_returns", []))
             paired_rows = min(len(base_returns), len(candidate_returns))
@@ -575,6 +588,7 @@ class System:
                     result=result,
                     world=candidate_world,
                     value=candidate_value,
+                    termination=candidate_termination,
                 )
         self.last_growth = {
             "base": dict(base_metrics),
@@ -594,10 +608,7 @@ class System:
         activated = None
         for slot in best["result"]["slots"]:
             activated = self.node_bank.activate(int(slot))
-        self.world = best["world"]
-        self.value = best["value"]
-        self.policy.world = best["world"]
-        self.policy.value = best["value"]
+        self._bind_models(best["world"], best["value"], best["termination"])
         self._request_feature_refit()
         return activated
 
@@ -736,7 +747,7 @@ class System:
             world_pain = False
             for _ in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
-                action = int(self.policy.act(state))
+                action = int(self.policy.act(state, history=history))
                 predicted = (
                     self.world.predict(state, action, history)
                     if self.predictive_memory else None
@@ -753,9 +764,7 @@ class System:
                 if done and signal.dopamine > 0.5:
                     success += 1
                     break
-                next_history = np.concatenate(
-                    [[float(action)], history]
-                )[:self.config.max_history]
+                next_history = advance_action_history(history, action, self.config.max_history)
                 observed_next = self._observed(next_obs, next_history)
                 if self.predictive_memory:
                     self.memory.correct(
@@ -863,15 +872,8 @@ class System:
                             if int(active.id) not in active_before:
                                 self.node_bank.deactivate(int(active.id))
                     if base_world is not None and base_value is not None:
-                        self.world = base_world
-                        self.value = base_value
-                        self.policy.world = base_world
-                        self.policy.value = base_value
+                        self._bind_models(base_world, base_value, base_termination)
                         self._bind_state_map(self.value)
-                    if base_termination is not None:
-                        self.termination = base_termination
-                        if hasattr(self.planner, "termination"):
-                            self.planner.termination = base_termination
                     self.fit(training)
                     metrics = self.evaluate()
                     metrics["post_growth_rejected"] = 1.0

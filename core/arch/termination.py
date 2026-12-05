@@ -31,6 +31,8 @@ class TerminationModel:
         self.state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.horizons = tuple(sorted(set(int(k) for k in horizons)))
+        if any(horizon < 1 for horizon in self.horizons):
+            raise ValueError("termination horizons must be positive")
         self.ridge = float(ridge)
         self.positive_weight = float(positive_weight)
         self.weights: Dict[int, np.ndarray] = {}
@@ -52,33 +54,35 @@ class TerminationModel:
         )
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
-        if not transitions:
-            return
+        self.weights.clear()
         grouped: Dict[int, list] = {}
         for row in transitions:
             grouped.setdefault(int(row.episode), []).append(row)
         buckets = {
             horizon: {"x": [], "y": []} for horizon in self.horizons
         }
+        max_horizon = max(self.horizons, default=0)
         for rows in grouped.values():
             rows.sort(key=lambda row: int(row.step))
             for index, row in enumerate(rows):
+                features = self._features(
+                    row.state.as_array()[None], np.asarray([int(row.action)]),
+                )[0]
+                window = []
+                for offset, item in enumerate(rows[index:index + max_horizon]):
+                    if int(item.step) != int(row.step) + offset:
+                        break
+                    window.append(item)
+                    if item.signal.done:
+                        break
                 for horizon in self.horizons:
-                    window = rows[index:index + horizon]
-                    if not window:
+                    observed = window[:horizon]
+                    done = bool(observed[-1].signal.done)
+                    if len(observed) < horizon and not done:
                         continue
-                    done = any(bool(item.signal.done) for item in window)
-                    pain = max(float(item.signal.pain) for item in window)
-                    goal = any(
-                        bool(item.signal.done)
-                        and float(item.signal.dopamine) > 0.5
-                        for item in window
-                    )
-                    features = self._features(
-                        row.state.as_array()[None],
-                        np.asarray([int(row.action)]),
-                    )
-                    buckets[horizon]["x"].append(features[0])
+                    pain = max(float(item.signal.pain) for item in observed)
+                    goal = done and float(observed[-1].signal.dopamine) > 0.5
+                    buckets[horizon]["x"].append(features)
                     buckets[horizon]["y"].append(
                         [float(done), float(pain), float(goal)]
                     )

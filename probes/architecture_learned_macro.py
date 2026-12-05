@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -34,10 +35,12 @@ if str(_ROOT) not in sys.path:
 
 from core.arch import (  # noqa: E402
     ContextCondition,
+    Rule,
     RuleBank,
     RuleEffect,
     RuleExecutor,
     RuleLearner,
+    RuleOutcome,
     RulePlanner,
     RuleSelector,
     RuleSelection,
@@ -51,6 +54,8 @@ from core.arch import (  # noqa: E402
     build_reference_q_system,
     state_distance,
 )
+
+EVAL_SEED_BASE = 1_000_000
 
 
 class CueGatePOMDP:
@@ -115,8 +120,10 @@ def collect_sequences(
     rng = np.random.RandomState(int(seed))
     sequences = []
     for episode in range(int(episodes)):
-        env = CueGatePOMDP(seed=seed * 1000 + episode)
+        world_seed = seed * 1000 + episode
+        env = CueGatePOMDP(seed=world_seed)
         obs = env.reset()
+        signal = Signal()
         rows = []
         for _ in range(int(max_steps)):
             action = int(rng.randint(2))
@@ -126,6 +133,8 @@ def collect_sequences(
                 "goal_id": int(env.goal_id),
                 "alignment": float(env.alignment),
                 "action": action,
+                "signal": signal,
+                "world_seed": world_seed,
             })
             obs, signal, done = env.step(action)
             if done:
@@ -136,6 +145,8 @@ def collect_sequences(
             "goal_id": int(env.goal_id),
             "alignment": float(env.alignment),
             "action": None,
+            "signal": signal,
+            "world_seed": world_seed,
         })
         sequences.append(rows)
     return sequences
@@ -487,12 +498,12 @@ class HMMSegmenter:
 
     def update(self, value: np.ndarray) -> int:
         raw_state = self.model.update(value)
+        self.cluster = self.smoother.update(raw_state)
         if self.belief_model is not None:
             raw_belief = self.belief_model.predict(self.model.belief)
             self.belief_cluster = self.belief_smoother.update(raw_belief)
         else:
-            self.belief_cluster = int(raw_state)
-        self.cluster = self.smoother.update(raw_state)
+            self.belief_cluster = self.cluster
         return int(self.cluster)
 
 
@@ -703,7 +714,7 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
                         rule_ids.append(rule.id)
                 used += 1
                 end_index += 1
-                terminal = int(next_row["phase"]) == 2
+                terminal = bool(next_row["signal"].done)
                 if int(next_row["cluster"]) != start_cluster:
                     break
                 if terminal:
@@ -711,7 +722,7 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
             if rule_ids and end_index < len(rows):
                 end = rows[end_index]
                 end_key = _macro_key(end)
-                if end_key != start_key or terminal:
+                if int(end["cluster"]) != start_cluster or terminal:
                     segments.setdefault(start_key, []).append({
                         "start": State(_rule_state(start)),
                         "end": State(_rule_state(end)),
@@ -720,89 +731,175 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
                         "rule_ids": tuple(rule_ids),
                         "duration": used,
                         "terminal": bool(terminal),
+                        "goal": terminal and float(end["signal"].dopamine) > 0.5,
+                        "world_seed": int(start["world_seed"]),
+                        "prefix_actions": tuple(row["action"] for row in rows[:index]),
+                        "micro_path": tuple(
+                            float(row["obs"][0]) for row in rows[index:end_index + 1]
+                        ),
                     })
             index = max(end_index, index + 1)
     return segments
 
 
-def learn_macro_rules(bank, train, heldout):
+def _replay_macro_candidate(bank, rule, segment, encoder, segmenter):
+    env = MacroStateEnv(segment["world_seed"], encoder, segmenter)
+    state = State(env.reset())
+    for action in segment["prefix_actions"]:
+        values, _, done = env.step(action)
+        if done:
+            return "prefix_terminated"
+        state = State(values)
+    if not np.allclose(state.as_array(), segment["start"].as_array()):
+        raise ValueError("held-out replay did not reproduce the segment start")
+
+    def step_env(current, frame_rule, _request):
+        if frame_rule.action is None:
+            return RuleOutcome(state=current, success=False, steps=0)
+        values, signal, _done = env.step(frame_rule.action)
+        return RuleOutcome(state=State(values), signal=signal)
+
+    executor = RuleExecutor(
+        bank, RuleSelector(), primitive=step_env, learn=False, tolerance=0.02,
+    )
+    outcome = executor.execute(
+        state, TransitionRequest(level=1, context={"macro_key": segment["start_key"]}),
+        rule=rule,
+    )
+    if not outcome.success or not outcome.states:
+        return "requirement_unreached"
+    actual_end = outcome.states[-1]
+    if bool(outcome.signal.done) != rule.effect.terminal or (
+        bool(outcome.signal.done and outcome.signal.dopamine > 0.5) != rule.effect.goal
+    ):
+        return "terminal_or_goal_mismatch"
+    if _state_macro_key(actual_end) != segment["end_key"]:
+        return "stage_mismatch"
+    return "reached"
+
+
+def _macro_candidate(start_key, segment):
+    end = segment["end"].as_array()
+    return Rule(
+        level=1,
+        condition=ContextCondition("macro_key", start_key),
+        effect=RuleEffect(
+            target=end[MACRO].copy(), indices=MACRO,
+            duration=segment["duration"], terminal=segment["terminal"],
+            goal=segment["goal"],
+        ),
+        requirement=RuleEffect(target=end[MICRO].copy(), indices=MICRO),
+        children=segment["rule_ids"],
+    )
+
+
+def _select_macro_candidate(bank, start_key, group, encoder, segmenter):
+    """Choose a requirement and deadline on training replays before admission."""
+    prototypes = {}
+    for segment in group:
+        position = tuple(segment["end"].as_array()[MICRO])
+        prototypes.setdefault((position, segment["duration"]), []).append(segment)
+    shortest = min(group, key=lambda segment: segment["duration"])
+    shortest_key = (tuple(shortest["end"].as_array()[MICRO]), shortest["duration"])
+    ranked = sorted(prototypes, key=lambda key: (-len(prototypes[key]), key[1], key[0]))
+    keys = [shortest_key] + [key for key in ranked if key != shortest_key][:7]
+
+    # Give each training world one vote for this transition group.
+    by_world = {}
+    for segment in group:
+        by_world.setdefault(segment["world_seed"], segment)
+    samples = list(by_world.values())
+    if len(samples) > 24:
+        indices = np.linspace(0, len(samples) - 1, 24, dtype=int)
+        samples = [samples[index] for index in indices]
+
+    trials = []
+    for key in keys:
+        candidate = _macro_candidate(start_key, prototypes[key][0])
+        reached = sum(
+            _replay_macro_candidate(bank, candidate, sample, encoder, segmenter) == "reached"
+            for sample in samples
+        )
+        trials.append((candidate, {
+            "requirement": float(candidate.requirement.target[0]),
+            "duration": candidate.effect.duration,
+            "training_worlds": len(samples), "reached": reached,
+            "support": len(prototypes[key]),
+        }))
+    # Preserve the original prototype when replay yields no improvement.
+    best, _ = max(trials, key=lambda trial: trial[1]["reached"])
+    return best, [stats for _, stats in trials]
+
+
+def learn_macro_rules(bank, train, heldout, encoder, segmenter, *, replay_selection=False):
     learner = RuleLearner(bank)
     accepted = {}
     rejected = {}
+    validation = {}
     for start_key, candidates in train.items():
         by_end = {}
         for candidate in candidates:
             group_key = (
-                candidate["end_key"], bool(candidate.get("terminal", False)),
+                candidate["end_key"], candidate["terminal"], candidate["goal"],
             )
             by_end.setdefault(group_key, []).append(candidate)
-        for (end_key, terminal), group in by_end.items():
-            candidate = min(group, key=lambda item: item["duration"])
-            condition = ContextCondition("macro_key", start_key)
-            end_values = candidate["end"].as_array()
-            effect = RuleEffect(
-                target=end_values[MACRO].copy(),
-                indices=MACRO,
-                duration=candidate["duration"],
-                terminal=bool(terminal),
-                goal=bool(terminal),
-            )
-            requirement = RuleEffect(
-                target=np.asarray([end_values[0]]),
-                indices=MICRO,
-            )
-            stats = {"successes": 0, "total": 0}
+        for (end_key, terminal, goal), group in by_end.items():
+            trials = []
+            if replay_selection:
+                candidate, trials = _select_macro_candidate(
+                    bank, start_key, group, encoder, segmenter,
+                )
+            else:
+                shortest = min(group, key=lambda item: item["duration"])
+                candidate = _macro_candidate(start_key, shortest)
+            stats = Counter()
 
             def validate(
                 rule, start_key=start_key, end_key=end_key,
-                terminal=terminal, effect=effect,
-                requirement=requirement, stats=stats,
+                terminal=terminal, goal=goal, stats=stats,
             ):
                 segments = [
                     segment for segment in heldout.get(start_key, [])
                     if segment["end_key"] == end_key
-                    and bool(segment.get("terminal", False)) == terminal
+                    and segment["terminal"] == terminal
+                    and segment["goal"] == goal
                 ]
                 if not segments:
                     return False
-                successes = 0
-                for probe in segments:
-                    executor = RuleExecutor(
-                        bank, RuleSelector(), learn=False, tolerance=0.02,
-                    )
-                    request = TransitionRequest(
-                        level=0,
-                        desired=requirement.target,
-                        desired_mask=np.ones(1, dtype=bool),
-                        deadline=effect.duration,
-                    )
-                    outcome = executor.execute(probe["start"], request)
-                    if outcome.success:
-                        successes += 1
-                stats["total"] = len(segments)
-                stats["successes"] = successes
+                stats.update(
+                    _replay_macro_candidate(bank, rule, probe, encoder, segmenter)
+                    for probe in segments
+                )
                 required = max(1, int(np.ceil(0.5 * len(segments))))
-                return successes >= required
+                return stats["reached"] >= required
 
             rule = learner.compose_if_better(
-                candidate["rule_ids"], 1, condition, effect,
-                validate=validate, requirement=requirement,
+                candidate.children, 1, candidate.condition, candidate.effect,
+                validate=validate, requirement=candidate.requirement,
             )
-            key = (start_key, end_key, bool(terminal))
+            key = (start_key, end_key, terminal, goal)
+            validation[key] = {
+                "training_segments": len(group), "duration": candidate.effect.duration,
+                "requirement": float(candidate.requirement.target[0]),
+                "heldout": dict(stats),
+            }
+            if trials:
+                validation[key]["training_trials"] = trials
             if rule is None:
-                rejected[key] = int(candidate["duration"])
+                rejected[key] = candidate.effect.duration
             else:
                 # Write held-out validation back into reliability/support.
-                for _ in range(int(stats["successes"])):
+                for _ in range(stats["reached"]):
                     bank.update(rule.id, True, 0.0)
                 for _ in range(
-                    int(stats["total"]) - int(stats["successes"])
+                    sum(stats.values()) - stats["reached"]
                 ):
                     bank.update(rule.id, False, 1.0)
                 accepted[key] = int(rule.id)
     return {
         "accepted": accepted,
         "rejected": rejected,
+        "validation": validation,
         "macro_rules": len(bank.rules(1)),
     }
 
@@ -851,7 +948,6 @@ class MacroStateEnv:
         self.window = int(window)
         self.history = []
         self.obs_dim = 10
-        self.reset()
 
     def reset(self):
         obs = self.env.reset()
@@ -894,7 +990,7 @@ class MacroStateEnv:
 
 def evaluate_rule(
     bank, encoder, segmenter, goal_macro,
-    episodes=20, seed=0,
+    episodes=20, seed_base=EVAL_SEED_BASE,
 ):
     planner = RulePlanner(
         LearnedMacroGoal(goal_macro), bank, MacroSelector(),
@@ -904,7 +1000,7 @@ def evaluate_rule(
     steps = []
     for episode in range(int(episodes)):
         macro_env = MacroStateEnv(
-            seed + episode, encoder=encoder, segmenter=segmenter,
+            seed_base + episode, encoder=encoder, segmenter=segmenter,
         )
         state = State(macro_env.reset())
         used = 0
@@ -929,7 +1025,8 @@ def evaluate_rule(
     }
 
 
-def evaluate_q(mode, encoder, segmenter, seed=0, episodes=20):
+def evaluate_q(mode, encoder, segmenter, seed=0, episodes=20,
+               seed_base=EVAL_SEED_BASE):
     config = SystemConfig(
         rounds=3, steps_per_round=300, max_episode_steps=16,
         horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=seed,
@@ -951,7 +1048,7 @@ def evaluate_q(mode, encoder, segmenter, seed=0, episodes=20):
         )
     system.run()
     metrics = system.evaluate(
-        worlds=int(episodes), seed_base=97_000 + int(seed) * int(episodes),
+        worlds=int(episodes), seed_base=seed_base,
     )
     return {
         "success_rate": float(metrics["success_rate"]),
@@ -995,6 +1092,7 @@ def main() -> None:
         "q_macro": [],
     }
     for seed in range(int(args.seeds)):
+        eval_seed_base = EVAL_SEED_BASE + seed * args.eval_episodes
         sequences = collect_sequences(
             episodes=args.episodes, seed=seed,
         )
@@ -1020,9 +1118,11 @@ def main() -> None:
                 n_states=args.clusters, sticky=args.sticky,
                 iterations=args.hmm_iters, seed=seed,
             ).fit(z_sequences)
-            belief_model = KMeansModel(
-                clusters=args.belief_clusters, seed=seed,
-            ).fit(hmm.filter_beliefs(z_sequences))
+            belief_model = None
+            if args.belief_clusters > 0:
+                belief_model = KMeansModel(
+                    clusters=args.belief_clusters, seed=seed,
+                ).fit(hmm.filter_beliefs(z_sequences))
             segmenter = HMMSegmenter(
                 hmm, persistence=args.persistence,
                 belief_model=belief_model,
@@ -1055,14 +1155,15 @@ def main() -> None:
         heldout_segments = collect_macro_segments(
             heldout_encoded, bank, seed=seed + 100,
         )
-        macro = learn_macro_rules(bank, segments, heldout_segments)
+        macro = learn_macro_rules(bank, segments, heldout_segments, encoder, segmenter)
         goal_macro = _goal_features(encoded)
         rule_metrics = evaluate_rule(
             bank, encoder, segmenter, goal_macro,
-            episodes=args.eval_episodes, seed=seed,
+            episodes=args.eval_episodes, seed_base=eval_seed_base,
         )
         rule_metrics.update({
             "training_seed": seed,
+            "eval_seed_base": eval_seed_base,
             "purity": float(purity),
             "frame_rules": len(bank.rules(0)),
             "macro_rules": int(macro["macro_rules"]),
@@ -1073,13 +1174,13 @@ def main() -> None:
         report["rule"].append(rule_metrics)
         q_raw = evaluate_q(
             "raw", encoder, segmenter, seed=seed,
-            episodes=args.eval_episodes,
+            episodes=args.eval_episodes, seed_base=eval_seed_base,
         )
         q_raw["training_seed"] = seed
         report["q_raw"].append(q_raw)
         q_macro = evaluate_q(
             "macro", encoder, segmenter, seed=seed,
-            episodes=args.eval_episodes,
+            episodes=args.eval_episodes, seed_base=eval_seed_base,
         )
         q_macro["training_seed"] = seed
         report["q_macro"].append(q_macro)

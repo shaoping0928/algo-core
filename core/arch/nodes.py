@@ -14,6 +14,8 @@ and never change the node identity.  Node-to-node relations belong in
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Sequence
 
@@ -1150,6 +1152,25 @@ class SlotNodeBank:
         if self.region_bank is not None:
             self.region_bank.ensure_node(slot_id)
         return node
+
+    @contextmanager
+    def trial_activation(self, slots: Sequence[int]):
+        """Expose a candidate layout without consuming its training statistics."""
+        original_stats = self._candidate_stats
+        self._candidate_stats = deepcopy(original_stats)
+        activated = []
+        try:
+            for slot in slots:
+                if not self.is_active(slot):
+                    self.activate(slot)
+                    activated.append(slot)
+            yield
+        finally:
+            try:
+                for slot in reversed(activated):
+                    self.deactivate(slot)
+            finally:
+                self._candidate_stats = original_stats
 
     def deactivate(self, slot_id: int) -> bool:
         slot_id = int(slot_id)

@@ -97,7 +97,7 @@ def _counterfactual_trace(system, seed: int) -> dict:
     for step in range(system.config.max_episode_steps):
         state = system.state(obs, history)
         q_values = np.asarray(system.value.q_values(state), dtype=float)
-        selected = int(system.policy.act(state))
+        selected = int(system.policy.act(state, history=history))
         alternatives = []
         for action in system.action_space:
             imagined = system.world.predict(state, int(action), history)

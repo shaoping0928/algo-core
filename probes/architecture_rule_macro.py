@@ -254,12 +254,11 @@ def learn_macro_rules(
                 bank, RuleSelector(), learn=False, tolerance=0.02,
             )
             request = TransitionRequest(
-                level=0,
-                desired=effect.target,
+                level=1,
                 context={"segment": key},
                 deadline=effect.duration,
             )
-            outcome = executor.execute(probe["start"], request)
+            outcome = executor.execute(probe["start"], request, rule=rule)
             return bool(outcome.success)
 
         rule = learner.compose_if_better(

@@ -277,7 +277,7 @@ def learn_macro_rules(
             indices=MICRO,
         )
 
-        def validate(rule, key=key, effect=effect, requirement=requirement):
+        def validate(rule, key=key, effect=effect):
             segments = heldout.get(key)
             if not segments:
                 return False
@@ -290,14 +290,11 @@ def learn_macro_rules(
             executor = RuleExecutor(
                 bank, RuleSelector(), learn=False, tolerance=0.02,
             )
-            mask = np.ones(requirement.target.size, dtype=bool)
             request = TransitionRequest(
-                level=0,
-                desired=requirement.target,
-                desired_mask=mask,
+                level=1,
                 deadline=effect.duration,
             )
-            outcome = executor.execute(probe["start"], request)
+            outcome = executor.execute(probe["start"], request, rule=rule)
             return bool(outcome.success)
 
         rule = learner.compose_if_better(

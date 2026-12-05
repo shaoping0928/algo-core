@@ -642,3 +642,103 @@ CueGate 的 `stage` 目前还是从 position 推导出来的，不是独立的�
 - 下一步先做 Phase B v1：慢特征、change-point 事件检测、
   VQ/persistence，并先评估 cluster purity / 宏事件对齐率 / 宏转移
   预测，过门后再接规则层。
+
+## 13. 双向特征搜索
+
+### 13.1 目标
+
+所有层级的规划都应同时进行两种搜索，并在可达的中间状态上会合：
+
+- 正向搜索：从当前已激活的状态特征出发，沿实际学习的动作条件转移展开，估计后续特征、阶段、代价和不确定度。
+- 反向搜索：从期望结果及其组成特征出发，沿学习到的组合依赖和转移前驱关系回溯，找出可替代的前置特征集合及其支持度。
+
+两种搜索共享特征与转移表示。它们作用于帧、阶段或更高层时只改变时间尺度和聚合范围，不更改规则语义。任务适配层只提供原生观测、动作和真实反馈，不提供任务命名的特征捷径。
+
+### 13.2 特征与组合关系
+
+搜索图维护以下数据：
+
+    Feature
+      id, activation, temporal_scope, confidence, provenance
+
+    Composition
+      target_feature <- (source_feature_1, ..., source_feature_n)
+      support, precision, context, temporal_scope
+
+    Transition
+      (source_feature_set, action_or_rule) -> destination_feature_set
+      support, success, cost, duration, context
+
+特征提取分为两个互相衔接的过程：
+
+1. 静态组合：对同一时刻提取到的节点、关系和派生量做共现/组合，提出高阶特征候选。组合候选先进入影子统计，须在独立轨迹上有增量预测信息后才进入可用索引。
+2. 时间转移：只用真实相邻观测学习已提交的前驱到后继；想象分支只能查询模型，不更新支持、可靠度或信用。
+
+组成关系与时间转移要分开存储。例如“终点特征由多个同时条件组成”是组成边，“当前特征经某动作转成前置特征”是时间边。二者不能压成一个无类型的共现权重。
+
+### 13.3 双向展开与会合
+
+给定当前特征分布 p0、终点特征目标 G、展开深度 H 和预算 B：
+
+1. 将终点需求按受支持的 Composition 展开为若干前置特征集合。每个集合保留逻辑条件、可靠度、代价和证据来源。
+2. 从 p0 正向展开受支持的 Transition，保留逐步候选分布、累积代价、路径和置信度。
+3. 正向候选与反向前沿在相同的特征/阶段表示上会合，生成满足路径前缀、目标进展、支持度及风险约束的路径候选。
+4. 对未匹配特征、低支持关系和范围外输入显式保留未知概率；按证据不足而降低置信或停止展开，不把未知当作可达。
+5. 将会合路径转换为短程需求。低层评价当前动作的预测后继能否进入至少一条受支持的前沿，以及该动作降低了多少到目标的预期剩余代价。
+6. 每次提交真实动作后重算当前激活特征，并按有限预算滚动规划；未提交的 imagined transitions 不写入学习数据。
+
+推荐路径效用为：
+
+    U(path) =
+        goal_value * P(reach goal | path)
+      - transition_cost(path)
+      - risk(path)
+      - uncertainty_penalty(path)
+
+P(reach goal | path) 由沿路径转移可靠度和目标/组合匹配校准得到。单层局部增益不能独立冒充终点成功率。确定性实验可用支持度校准的经验概率，部分可观测任务需传播状态/特征分布。
+
+### 13.4 反馈与信用
+
+每次真实提交记录一个有界 episode-local decision trace：
+
+    goal feature
+      -> selected composition and predecessor features
+      -> forward/backward meeting nodes
+      -> considered and selected rules/actions
+      -> predicted outcome, confidence, cost
+      -> observed features and native outcome
+
+得到终点、未到达、负反馈或轨迹被截断后，按实际证据结算：
+
+- 终点预测误差更新被测试的目标/组合及前驱转移可靠度。
+- 状态预测误差更新实际来源与目标特征之间的转移效果。
+- 已提交的动作规则按有界资格迹分摊延迟信用，按时间距离、路径归属与预测因果支持递减。
+- 未执行动作、未观测路径以及仅由想象产生的节点不获得正负信用。
+- censored/外部中止样本不当作目标失败，单独记录未知结局。
+
+意外度只由校准后的预测概率确定，例如 -log(max(p_observed, epsilon))，再通过有界单调函数影响学习率。不要直接指数放大原始 reward/pain，以免量纲和极端值造成不稳定。成功/失败的信用沿其实际依赖路径传播，不扩大到整段历史中的无关节点。
+
+### 13.5 跨层契约
+
+    MacroGoal(feature set)
+      -> bidirectional search over macro transitions
+      -> StageDemand(required feature set, confidence, deadline)
+      -> bidirectional search over stage transitions
+      -> FrameDemand(required feature set, confidence, deadline)
+      -> primitive rule selection
+
+各层调用同一 FeatureGraph 与搜索契约，提交的数据附带 level/scope。子层完成、超时或预测被真实观测推翻时，父层按其 goal trace 更新并决定继续、替换目标或 abstain。父层信号应能改变同一短程候选池的估值，不能只影响 beam retention；主指标同时记录目标预测校准、会合覆盖、候选排序变化、目标到达和副作用。
+
+### 13.6 垂直切片计划
+
+1. 契约与只读索引：新增 typed FeatureComposition、FeatureTransition、FeatureFrontier、SearchTrace。从现有规则和节点转移构建索引，先只读，不改默认行为。
+2. 单层 bidirectional probe：用真实留出轨迹，固定起点和终点特征，记录前向/后向前沿、会合点、未匹配比例、概率校准、搜索开销。对照 forward-only 和 backward-only，并使用打乱转移的负对照。
+3. 价值到动作的闭环：固定候选动作与世界模型，让双向路径效用只改变候选估值；在未参与规则学习的轨迹上比较候选排序、实际终点命中、代价和风险。记录每个分数变化的完整证据路径。
+4. 延迟反馈：在单独运行中只对真实提交路径结算信用；用惊喜/反馈相反的配对轨迹验证正负方向、信用边界和下次决策变化。不得用同一批轨迹同时拟合前驱索引和宣称泛化收益。
+5. 层间传播：先阶段到帧，再评估宏观到阶段。用相同候选、相同预算和任务无关表示；只有各阶段独立过门才接入 System。
+
+验收每一步必须保存足够复现的逐决策轨迹：起点特征、反向组成展开、正向转移展开、交点、分数分项、候选顺序、提交动作、真实特征、反馈与实际更新。收益指标不能替代这份机制轨迹。
+
+### 13.7 首轮边界
+
+当前 StageGuidance 将需求表示为一个指定帧目标的距离增益，尚未实现从终点特征反向查组合和前驱索引。CueGate 的有序 waypoint 结果只说明目标需求可以改变底层动作，不能作为双向特征搜索的验收结果。首轮应先实现显式特征图与单层会合，不从已有的 CueGate 成绩推断长程预测已具备。

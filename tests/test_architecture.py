@@ -32,11 +32,13 @@ from core.arch import (  # noqa: E402
     RBFFeatureMap,
     RidgeWorldModel,
     RiskAwareQPlanner,
+    RolloutPlanner,
     Rule,
     RuleBank,
     RuleEffect,
     RuleExecutor,
     RuleLearner,
+    RuleOutcome,
     RulePlanner,
     RuleSelector,
     ScalarObjective,
@@ -105,6 +107,44 @@ class ArchitectureContractTests(unittest.TestCase):
 
 
 class ArchitectureLoopTests(unittest.TestCase):
+    def test_real_action_history_reaches_planner_and_resets(self):
+        class FourSteps:
+            action_space = (0, 1)
+            obs_dim = 1
+
+            def __init__(self, _seed):
+                pass
+
+            def reset(self):
+                self.step_index = 0
+                return np.zeros(1)
+
+            def step(self, _action):
+                self.step_index += 1
+                done = self.step_index == 4
+                return np.asarray([self.step_index]), Signal(done=done), done
+
+        class RecordingPlanner:
+            def __init__(self):
+                self.histories = []
+
+            def plan(self, state, world, value, objective, action_space, history):
+                self.histories.append(tuple(history))
+                return Plan([int(state.as_array()[0]) % 2], [state], 0.0)
+
+        system = build_reference_q_system(FourSteps, SystemConfig(
+            epsilon=0.0, steps_per_round=8, max_history=2,
+        ))
+        recorder = RecordingPlanner()
+        system.policy.planner = recorder
+        rows = system.collect_round()
+        expected = [(), (0.0,), (1.0, 0.0), (0.0, 1.0)] * 2
+        self.assertEqual(recorder.histories, expected)
+        self.assertEqual([tuple(row.history) for row in rows], expected)
+        recorder.histories.clear()
+        system.evaluate(worlds=2)
+        self.assertEqual(recorder.histories, expected)
+
     def test_loop_converges_on_the_analytic_walk(self):
         system = _system(rounds=4, steps=400)
         history = system.run()
@@ -396,6 +436,54 @@ class ArchitectureFeatureTests(unittest.TestCase):
         self.assertEqual(len(three_step.actions), 3)
         self.assertEqual(three_step.actions, [0, 0, 0])
 
+    def test_rollout_histories_keep_branch_actions_separate(self):
+        class World:
+            outcomes = True
+            signal_weights = True
+
+            def __init__(self):
+                self.states = []
+                self.signals = []
+
+            def predict(self, state, action, history):
+                self.states.append((action, tuple(history)))
+                return state
+
+            def predict_signal(self, state, action, history):
+                self.signals.append((action, tuple(history)))
+                reward = float(history[0] == 1.0)
+                return Signal(dopamine=reward)
+
+        class Value:
+            def q_values(self, state):
+                return np.zeros(2)
+
+            def intensities(self, state):
+                return 0.0, 0.0
+
+        root = np.asarray([8.0, 9.0])
+        state, objective, actions = State(np.zeros(1)), ScalarObjective(), (0, 1)
+        world = World()
+        plan = RiskAwareQPlanner(blend=1.0, horizon=2, max_history=2).plan(
+            state, world, Value(), objective, actions, root,
+        )
+        expected = [
+            (0, (8.0, 9.0)), (0, (0.0, 8.0)),
+            (1, (8.0, 9.0)), (0, (1.0, 8.0)),
+        ]
+        self.assertEqual(world.states, expected)
+        self.assertEqual(world.signals, expected)
+        self.assertEqual(plan.first_action, 1)
+        world.states.clear()
+        RolloutPlanner(horizon=2, max_history=2).plan(
+            state, world, Value(), objective, actions, root,
+        )
+        self.assertEqual(world.states, [
+            (first, (8.0, 9.0)) if step == 0 else (second, (float(first), 8.0))
+            for first in actions for second in actions for step in (0, 1)
+        ])
+        np.testing.assert_array_equal(root, [8.0, 9.0])
+
     def test_risk_planner_consumes_termination_probabilities(self):
         class _Termination:
             def predict(self, state, action):
@@ -427,6 +515,38 @@ class ArchitectureFeatureTests(unittest.TestCase):
             ScalarObjective(0.9), (0, 1), np.zeros(0),
         )
         self.assertEqual(plan.first_action, 1)
+
+    def test_rollout_accumulates_dopamine_and_one_step_survival(self):
+        class World:
+            outcomes = True
+            signal_weights = True
+
+            def predict(self, state, action, history):
+                return State(state.as_array() + 1.0)
+
+            def predict_signal(self, state, action, history):
+                return Signal(dopamine=2.0)
+
+        class Termination:
+            def predict(self, state, action):
+                return {1: {"done": 0.25}, 3: {"done": 1.0}}
+
+        class Value:
+            def q_values(self, state):
+                return np.asarray([4.0])
+
+        planner = RiskAwareQPlanner(
+            horizon=3, blend=1.0, termination=Termination(),
+        )
+        plan = planner.plan(
+            State(np.zeros(1)), World(), Value(), ScalarObjective(0.9),
+            (0,), np.zeros(0),
+        )
+        discount = 0.9 * 0.75
+        self.assertEqual(len(plan.actions), 3)
+        self.assertAlmostEqual(
+            -plan.cost, 2.0 * (1.0 + discount + discount ** 2) + 4.0 * discount ** 3,
+        )
 
     def test_system_fits_and_passes_a_termination_model(self):
         config = SystemConfig(
@@ -583,6 +703,15 @@ class ArchitectureOutcomeTests(unittest.TestCase):
         self.assertLess(before_end[1]["done"], 0.1)
         self.assertGreater(before_end[2]["done"], 0.9)
         self.assertGreater(at_end[1]["pain"], 0.9)
+
+    def test_termination_refit_discards_censored_long_windows(self):
+        state = State(np.zeros(1))
+        model = TerminationModel(1, (0,), horizons=(1, 3))
+        terminal = StateTransition(state, 0, state, Signal(done=True))
+        model.fit([terminal])
+        self.assertGreater(model.predict(state, 0)[3]["done"], 0.9)
+        model.fit([StateTransition(state, 0, state, Signal())])
+        self.assertEqual(set(model.predict(state, 0)), {1})
 
     def test_outcome_planner_prefers_a_predicted_goal(self):
         class _World:
@@ -899,6 +1028,40 @@ class ArchitectureRuleTests(unittest.TestCase):
         )
         self.assertEqual(outcome.actions, (1,))
         np.testing.assert_allclose(macro.requirement.target, [1.0])
+
+    def test_nested_rule_shares_deadline_and_propagates_failure(self):
+        bank = RuleBank()
+        frame = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])), action=1,
+        ))
+        middle = bank.compose(
+            (frame.id,), 1, AlwaysCondition(),
+            RuleEffect(delta=np.asarray([2.0]), duration=2),
+        )
+        macro = bank.compose(
+            (middle.id,), 2, AlwaysCondition(),
+            RuleEffect(target=np.asarray([4.0]), duration=3),
+        )
+        start = State(np.zeros(1))
+        request = TransitionRequest(level=2, deadline=3)
+        outcome = RuleExecutor(bank, RuleSelector(), learn=False).execute(start, request)
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.steps, 3)
+        self.assertEqual(outcome.actions, (1, 1, 1))
+
+        def fail_at_target(state, rule, request):
+            return RuleOutcome(state=State(np.asarray([2.0])), success=False)
+
+        failed = RuleExecutor(
+            bank, RuleSelector(), primitive=fail_at_target, learn=False,
+        ).execute(start, TransitionRequest(level=1))
+        self.assertFalse(failed.success)
+        self.assertEqual(failed.steps, 1)
+
+        macro.requirement = RuleEffect(target=np.asarray([3.0]))
+        (split,) = bank.split(macro.id, [AlwaysCondition()])
+        self.assertIs(split.requirement, macro.requirement)
 
     def test_rule_learner_creates_and_reinforces(self):
         bank = RuleBank()
@@ -1480,11 +1643,11 @@ class ArchitectureNodeTests(unittest.TestCase):
         original_evaluate_models = system._evaluate_models
 
         def recording_evaluate_models(
-            world, value, worlds, seed_base,
+            world, value, worlds, seed_base, *, termination=None,
         ):
             used_seed_bases.append(int(seed_base))
             return original_evaluate_models(
-                world, value, worlds, seed_base,
+                world, value, worlds, seed_base, termination=termination,
             )
 
         system._evaluate_models = recording_evaluate_models
@@ -1496,6 +1659,78 @@ class ArchitectureNodeTests(unittest.TestCase):
             system.last_growth["control_seed_base"], seed_base,
         )
         self.assertEqual(system.last_growth["control_worlds"], 2)
+
+    def test_slot_control_fits_and_switches_termination_for_each_layout(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=300, max_episode_steps=3,
+            horizon=2, epsilon=0.5, slot_control_worlds=5,
+            multi_step_planner=True,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4, slot_dim=4, active=[0], kinds=["observed"] + ["latent"] * 3,
+        )
+        system = build_slot_growth_system(
+            CueWalk, config, memory=WindowMemory(4, history=3), node_bank=bank,
+            feature_map="rbf", termination=True,
+        )
+        rows = system.collect_round()
+        system.fit(rows)
+        original_models = system.world, system.value, system.termination
+        initial_weights = {k: v.copy() for k, v in system.termination.weights.items()}
+        heads = {}
+        evaluate = system.evaluate
+        candidate_stats = bank.candidate_stats()
+
+        def interrupt_candidate(*args, **kwargs):
+            if len(bank.nodes) > 1:
+                raise RuntimeError("interrupted candidate")
+            return evaluate(*args, **kwargs)
+
+        system.evaluate = interrupt_candidate
+        with self.assertRaisesRegex(RuntimeError, "interrupted candidate"):
+            system.grow_slots(rows)
+        self.assertEqual([node.id for node in bank.nodes], [0])
+        self.assertEqual(bank.candidate_stats(), candidate_stats)
+        self.assertEqual((system.world, system.value, system.termination), original_models)
+        self.assertIs(system.planner.termination, original_models[2])
+
+        def recording_evaluate(*args, **kwargs):
+            active = tuple(node.id for node in bank.nodes)
+            head = system.termination
+            self.assertIs(system.planner.termination, head)
+            self.assertIsNot(head, original_models[2])
+            encoded = system.encode_transitions(rows, observe_regions=False, observe_edges=False)
+            expected = TerminationModel(
+                head.state_dim, head.action_space, horizons=head.horizons,
+            )
+            expected.fit(encoded)
+            for horizon in expected.weights:
+                np.testing.assert_allclose(head.weights[horizon], expected.weights[horizon])
+            heads[active] = head
+            return evaluate(*args, **kwargs)
+
+        system.evaluate = recording_evaluate
+        system.grow_slots(rows)
+        self.assertIn((0,), heads)
+        self.assertGreater(len(heads), 1)
+        self.assertEqual(len({id(head) for head in heads.values()}), len(heads))
+        active = tuple(node.id for node in bank.nodes)
+        self.assertGreater(len(active), 1)
+        expected_head = heads[active]
+        self.assertIs(system.planner.termination, expected_head)
+        self.assertIs(system.termination, expected_head)
+        for horizon, weights in initial_weights.items():
+            np.testing.assert_array_equal(original_models[2].weights[horizon], weights)
+
+        def fail_evaluate(*args, **kwargs):
+            raise RuntimeError("interrupted evaluation")
+
+        system.evaluate = fail_evaluate
+        current_models = system.world, system.value, system.termination
+        with self.assertRaisesRegex(RuntimeError, "interrupted evaluation"):
+            system._evaluate_models(*original_models[:2], 1, 20_000, termination=original_models[2])
+        self.assertEqual((system.world, system.value, system.termination), current_models)
+        self.assertIs(system.planner.termination, expected_head)
 
     def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
         bank = SlotNodeBank(
@@ -2185,6 +2420,18 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(int(other_action.support), 1)
         self.assertAlmostEqual(float(inactive_source.mean_delta[0]), 2.0)
         self.assertEqual(int(inactive_source.support), 1)
+
+    def test_local_prediction_falls_back_by_target(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        edges.observe_transition(0, 0, delta=np.asarray([5.0]))
+        edges.observe_transition(0, 1, delta=np.asarray([2.0]))
+        edges.observe_transition(0, 0, action=1, delta=np.asarray([1.0]))
+        learner = LocalTransitionLearner(bank, edges)
+        state = bank.annotate(State(np.asarray([1.0, 0.0])))
+        np.testing.assert_allclose(
+            learner.predict(state, 1, real=False).vector, [2.0, 2.0],
+        )
 
     def test_imagined_prediction_does_not_write_trace_or_edges(self):
         bank = self._point_mass_bank()

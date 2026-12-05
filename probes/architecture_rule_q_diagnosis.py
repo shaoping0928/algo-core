@@ -14,8 +14,10 @@ or the default stack.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -34,14 +36,17 @@ from core.arch import (  # noqa: E402
     build_reference_q_system,
 )
 from probes.architecture_learned_macro import (  # noqa: E402
+    EVAL_SEED_BASE,
     GaussianHMM,
     HMMSegmenter,
+    KMeansModel,
     LearnedMacroGoal,
     MacroEncoder,
     MacroSelector,
     MacroStateEnv,
     _encode_sequence,
     _goal_features,
+    _macro_key,
     collect_macro_segments,
     collect_sequences,
     learn_frame_rules,
@@ -87,7 +92,8 @@ class ReliableMacroSelector(MacroSelector):
         )
 
 
-def build_artifacts(seed: int, episodes: int = 150):
+def build_artifacts(seed: int, episodes: int = 150, belief_clusters: int = 0,
+                    *, compare_admission: bool = False, include_segments: bool = False):
     sequences = collect_sequences(episodes=episodes, seed=seed)
     encoder = MacroEncoder().fit(sequences)
     z_sequences = []
@@ -101,7 +107,12 @@ def build_artifacts(seed: int, episodes: int = 150):
     hmm = GaussianHMM(
         n_states=6, sticky=5.0, iterations=30, seed=seed,
     ).fit(z_sequences)
-    segmenter = HMMSegmenter(hmm, persistence=2)
+    belief_model = None
+    if belief_clusters:
+        belief_model = KMeansModel(clusters=belief_clusters, seed=seed).fit(
+            hmm.filter_beliefs(z_sequences),
+        )
+    segmenter = HMMSegmenter(hmm, persistence=2, belief_model=belief_model)
     encoded = [
         _encode_sequence(encoder, segmenter, sequence)
         for sequence in sequences
@@ -118,15 +129,26 @@ def build_artifacts(seed: int, episodes: int = 150):
     heldout_segments = collect_macro_segments(
         heldout_encoded, bank, seed=seed + 100,
     )
-    macro = learn_macro_rules(bank, segments, heldout_segments)
+    replay_bank = copy.deepcopy(bank) if compare_admission else None
+    macro = learn_macro_rules(bank, segments, heldout_segments, encoder, segmenter)
     goal_macro = _goal_features(encoded)
-    return {
+    artifacts = {
         "encoder": encoder,
         "segmenter": segmenter,
         "bank": bank,
         "goal_macro": goal_macro,
         "macro": macro,
+        "training_frame_keys": Counter(_macro_key(row) for rows in encoded for row in rows),
     }
+    if include_segments:
+        artifacts.update(training_segments=segments, heldout_segments=heldout_segments)
+    if replay_bank is not None:
+        replay_macro = learn_macro_rules(
+            replay_bank, segments, heldout_segments, encoder, segmenter,
+            replay_selection=True,
+        )
+        artifacts["replay_admission"] = dict(artifacts, bank=replay_bank, macro=replay_macro)
+    return artifacts
 
 
 def train_q(artifacts, seed: int):
@@ -149,7 +171,7 @@ def train_q(artifacts, seed: int):
 
 
 def run_policy(
-    kind: str, artifacts, q_system, seed: int,
+    kind: str, artifacts, q_system, seed_base: int,
     episodes: int = 10, min_support: int = 0,
     min_reliability: float = 0.0,
 ):
@@ -176,7 +198,7 @@ def run_policy(
     total = 0
     for episode in range(int(episodes)):
         env = MacroStateEnv(
-            seed + episode, encoder, segmenter,
+            seed_base + episode, encoder, segmenter,
         )
         state = State(env.reset())
         used = 0
@@ -236,25 +258,27 @@ def main() -> None:
         "rows": [],
     }
     for seed in seeds:
+        eval_seed_base = EVAL_SEED_BASE + seed * args.eval_episodes
         artifacts = build_artifacts(seed, episodes=args.episodes)
         q_system = train_q(artifacts, seed)
         row = {
             "seed": int(seed),
+            "eval_seed_base": eval_seed_base,
             "macro_rules": len(artifacts["bank"].rules(1)),
             "accepted": len(artifacts["macro"]["accepted"]),
             "q": run_policy(
-                "q", artifacts, q_system, seed,
+                "q", artifacts, q_system, eval_seed_base,
                 episodes=args.eval_episodes,
             ),
             "rule": run_policy(
-                "rule", artifacts, q_system, seed,
+                "rule", artifacts, q_system, eval_seed_base,
                 episodes=args.eval_episodes,
             ),
             "hybrid": {},
         }
         for min_support in (1, 2, 3):
             row["hybrid"][str(min_support)] = run_policy(
-                "hybrid", artifacts, q_system, seed,
+                "hybrid", artifacts, q_system, eval_seed_base,
                 episodes=args.eval_episodes,
                 min_support=min_support,
             )

@@ -153,13 +153,14 @@ class LocalTransitionLearner:
             )
             if int(edge.lag) == self.lag
         ]
-        if action_edges:
-            return action_edges
-        return [
+        action_targets = {
+            edge.target for edge in action_edges if edge.mean_delta is not None
+        }
+        return action_edges + [
             edge for edge in self.edge_bank.edges_of(
                 kind="transition", source=source,
             )
-            if int(edge.lag) == self.lag
+            if int(edge.lag) == self.lag and edge.target not in action_targets
         ]
 
     @staticmethod

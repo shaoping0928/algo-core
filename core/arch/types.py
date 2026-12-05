@@ -13,6 +13,16 @@ from typing import Any, Dict, List
 import numpy as np
 
 
+def advance_action_history(
+    history: np.ndarray, action: int, max_history: int | None = None,
+) -> np.ndarray:
+    """Return a new history with the action just taken in the first slot."""
+    updated = np.concatenate(([float(action)], history))
+    if max_history is None:
+        return updated
+    return updated[:max(int(max_history), 0)]
+
+
 @dataclass(frozen=True)
 class Signal:
     """The environment's feedback for one transition."""
