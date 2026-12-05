@@ -372,7 +372,7 @@ quadratic / replay 1500 / start_round 1 / top_groups 8 / post_validate
 任务：
 
 1. 为每个 node 维护 running scale；
-2. region/slot 阈值改为相对尺度；
+2. region/slot/local-error 阈值改为相对尺度；
 3. 同一配置跨不同坐标范围的 toy 验证；
 4. 不引入任务特定单位。
 

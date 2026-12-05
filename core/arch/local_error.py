@@ -164,7 +164,7 @@ class LocalTransitionLearner:
 
     @staticmethod
     def _activation(vector: np.ndarray, node) -> float:
-        return float(np.mean(np.abs(vector[node.slice])))
+        return float(np.max(np.abs(vector[node.slice])))
 
     def predict(
         self, state: State, action: int, real: bool = True,
