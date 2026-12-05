@@ -216,7 +216,7 @@ class ArchitectureConvergenceTests(unittest.TestCase):
         )
         system = build_reference_q_system(
             lambda seed: LineWalk(7, seed, scalar=True), config,
-            quadratic=True, ridge=1e-2, inner_iters=4, tau=0.3,
+            quadratic=True, ridge=1e-2, inner_iters=8, tau=0.3,
         )
         reference = LineWalk(7, 0, scalar=True)
         _q_star, value_star = reference.analytic_q(config.gamma)
