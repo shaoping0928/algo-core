@@ -274,10 +274,10 @@ class StageRegimeTests(unittest.TestCase):
         core_dir = Path(__file__).resolve().parents[1] / "core"
         targets = [
             core_dir / "stage_regime.py",
-            *sorted((core_dir / "stage").glob("*.py")),
-            core_dir / "planning" / "policy_portfolio.py",
+            *sorted((core_dir / "legacy" / "stage").glob("*.py")),
+            core_dir / "legacy" / "planning" / "policy_portfolio.py",
         ]
-        # NOTE: the wider ``core/planning`` package is not clean yet:
+        # NOTE: the wider ``core/legacy/planning`` package is not clean yet:
         # ``substrate_value.py`` still carries Flappy event features
         # (``pipe_dx``/``gap_dy``/``near_pipe``).  Guarding the portfolio
         # selector is the part that the meta-regime work touches; that value
@@ -1308,7 +1308,7 @@ class TestAdaptiveSearchControllerAndPlanner(unittest.TestCase):
 
         # Task-agnostic check on world_refit.py
         names = _code_identifiers(
-            Path(__file__).resolve().parents[1] / "core" / "runner" / "world_refit.py"
+            Path(__file__).resolve().parents[1] / "core" / "legacy" / "runner" / "world_refit.py"
         )
         for tok in ("flappy", "bird_x", "pipe", "gap", "flap", "gravity"):
             self.assertNotIn(tok, names)

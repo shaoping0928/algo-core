@@ -73,7 +73,7 @@ class FlappyTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(
-            [str(root / "core"), str(root / "core" / "env"), str(root / "core" / "planning")]
+            [str(root / "core"), str(root / "core" / "legacy" / "env"), str(root / "core" / "legacy" / "planning")]
         )
         result = subprocess.run(
             [
@@ -94,7 +94,7 @@ class FlappyTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(
-            [str(root / "core"), str(root / "core" / "env"), str(root / "core" / "planning")]
+            [str(root / "core"), str(root / "core" / "legacy" / "env"), str(root / "core" / "legacy" / "planning")]
         )
         result = subprocess.run(
             [

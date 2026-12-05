@@ -23,8 +23,8 @@ PROTOCOL = {"offset": OFFSET, "count": COUNT, "score": list(SCORE), "warmup": WA
 SOURCES = (
     "scripts/lm/eval_ffn_256m_frozen.py", "scripts/lm/eval_v4096_256m_frozen.py",
     "scripts/lm/eval_future_observation_training.py", "scripts/lm/diagnose_rollout_context.py",
-    "scripts/lm/check_v4096_scale_convergence.py", "core/memory/learnable_ssm_policy.py",
-    "core/planning/context_decision.py", "core/memory/temp_context.py", "core/memory/structural_memory.py",
+    "scripts/lm/check_v4096_scale_convergence.py", "core/legacy/memory/learnable_ssm_policy.py",
+    "core/legacy/planning/context_decision.py", "core/legacy/memory/temp_context.py", "core/legacy/memory/structural_memory.py",
 )
 
 

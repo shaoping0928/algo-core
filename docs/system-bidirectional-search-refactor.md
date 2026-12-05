@@ -20,11 +20,11 @@ NodeBank / SlotNodeBank 提供节点、局部区域、固定槽和节点间关�
 
 EdgeBank 已区分 association、transition、action、derivation 和 membership。association 表示共现，action / transition 表示有向关系。但当前记录粒度主要是一对节点，支持度和均值 delta 等信息；它没有表达“多个源特征共同组成目标特征”的带条件超边，也没有面向目标反向展开的前驱索引。参见 [edges.py](../core/arch/edges.py)。
 
-旧节点运行时另有派生组件、特征归纳、记忆和 valence / action edge 学习。这些路径与 architecture System 的 State、EdgeBank、RuleBank 各有生命周期，当前没有统一查询接口。派生算子可以生成特征节点，但特征组成、时间转移和价值关系需要进一步明确类型，不能把所有连接都解释成同一种因果边。参见 [node_components.py](../core/memory/node_components.py) 与 [node_learning.py](../core/memory/node_learning.py)。
+旧节点运行时另有派生组件、特征归纳、记忆和 valence / action edge 学习。这些路径与 architecture System 的 State、EdgeBank、RuleBank 各有生命周期，当前没有统一查询接口。派生算子可以生成特征节点，但特征组成、时间转移和价值关系需要进一步明确类型，不能把所有连接都解释成同一种因果边。参见 [node_components.py](../core/legacy/memory/node_components.py) 与 [node_learning.py](../core/legacy/memory/node_learning.py)。
 
 ### 2.2 历史压缩与阶段
 
-仓库中有多个历史表示：prompt stage tree 面向文本上下文检索，HierarchicalStageTree / PredictiveStageTree 用于阶段和出口统计，OnlineCompressionTree 用固定跨度观测均值构建合并树，architecture Phase B 则用多跨度状态与 HMM belief 估计宏状态。这些表示服务于不同入口，尚未成为同一套可由目标查询、能返回组成特征及前驱路径的记忆结构。OnlineCompressionTree 当前对外摘要集中于全局均值、最近叶及最近父摘要。参见 [compression_tree.py](../core/stage/compression_tree.py)、[online_compression_tree.py](../core/stage/online_compression_tree.py) 与 [stage_online.py](../modules/stage_online.py)。
+仓库中有多个历史表示：prompt stage tree 面向文本上下文检索，HierarchicalStageTree / PredictiveStageTree 用于阶段和出口统计，OnlineCompressionTree 用固定跨度观测均值构建合并树，architecture Phase B 则用多跨度状态与 HMM belief 估计宏状态。这些表示服务于不同入口，尚未成为同一套可由目标查询、能返回组成特征及前驱路径的记忆结构。OnlineCompressionTree 当前对外摘要集中于全局均值、最近叶及最近父摘要。参见 [compression_tree.py](../core/legacy/stage/compression_tree.py)、[online_compression_tree.py](../core/legacy/stage/online_compression_tree.py) 与 [stage_online.py](../core/legacy/modules/stage_online.py)。
 
 ### 2.3 转移、规划和估值
 

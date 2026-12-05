@@ -1,1 +1,1 @@
-"""Historical milestone and stage experiment modules retained for compatibility."""
+"""Legacy substrate implementation and compatibility namespace."""

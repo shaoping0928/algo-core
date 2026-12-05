@@ -1,7 +1,7 @@
-"""Compatibility facade re-exporting the modular ``core/stage/`` package.
+"""Compatibility facade re-exporting the modular ``core/legacy/stage/`` package.
 
 All implementation now lives in focused, task-agnostic submodules under
-``core/stage/``:
+``core/legacy/stage/``:
   - ``summarizer.py``          : drift stripping & StageRegimeSummarizer
   - ``transition.py``          : CalibratedRegimeTransitionModel, Evaluator & OnlineUpdater
   - ``failure_memory.py``      : TrunkPointFailureMemory

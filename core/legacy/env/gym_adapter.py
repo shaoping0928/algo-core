@@ -1,7 +1,7 @@
 """Generic Gymnasium adapter matching the ``env_factory`` protocol.
 
 Wraps any ``gymnasium.Env`` with a discrete action space into the task-agnostic
-interface expected by ``core/runner/trainer.py`` and ``core/runner/evaluator.py``:
+interface expected by ``core/legacy/runner/trainer.py`` and ``core/legacy/runner/evaluator.py``:
   - ``obs()``, ``step(action)``, ``reset()``, ``pending()``, ``feedback()``
   - ``dead``, ``passed``, ``t``, ``max_t``, ``action_space``
   - Configurable action delay ``lag`` and optional monotonic ``alive_clock`` channel.

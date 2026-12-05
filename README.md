@@ -1,5 +1,12 @@
 # Algo Core：节点信号基建与 Flappy Bird 实验
 
+## 代码实现边界
+
+- `core/arch/` 保存新架构的独立状态、节点/边、规划器与 System 闭环。
+- `core/legacy/` 保存旧 substrate 运行栈及其 memory、planning、stage、runner、env、compute 和 modules 实现。
+- 旧路径 `core/memory`、`core/planning` 等和根部 `modules` 目前是兼容包，真实实现位于 `core/legacy/`。旧版 `core/substrate_nodes.py` 也是兼容入口，具体实现位于 `core/legacy/substrate_nodes.py`。
+- 新旧实现仍共处同一仓库，但旧版到架构版没有隐式运行依赖。兼容层和 `core/_paths.py` 暂时保留旧的平面导入方式，后续可在调用方迁完后逐步收紧。
+
 这是从主工作区 `algo_lab/` 中整理出的独立实验目录，聚焦离散节点基座、节点强度信号算子、规则/关系发现，以及在 Flappy Bird 延迟世界中的价值学习与策略搜索验证。源文件从主工作区复制而来；本目录可独立配置 Git，不包含其他工作区项目或临时实验。
 
 ## 当前状态与默认栈（2026-11-23）

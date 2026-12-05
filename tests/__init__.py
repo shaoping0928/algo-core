@@ -5,12 +5,12 @@ import sys
 _ROOT = Path(__file__).resolve().parents[1]
 for _sub in (
     "core",
-    "core/compute",
-    "core/env",
-    "core/memory",
-    "core/stage",
-    "core/planning",
-    "core/runner",
+    "core/legacy/compute",
+    "core/legacy/env",
+    "core/legacy/memory",
+    "core/legacy/stage",
+    "core/legacy/planning",
+    "core/legacy/runner",
     "core/legacy",
     "modules",
     "probes",

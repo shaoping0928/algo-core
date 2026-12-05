@@ -31,7 +31,7 @@ probability rule, and realized feedback.
 
 ## Task-agnostic in structure, task-specific in semantics
 
-Structurally the portfolio passes the usual guard: `core/planning/policy_portfolio.py`
+Structurally the portfolio passes the usual guard: `core/legacy/planning/policy_portfolio.py`
 contains no `flappy`, `pipe`, `gap`, `gravity`, or other task tokens, and the
 arms are abstract `(hops, beam, risk_weight)` tuples.
 
@@ -49,7 +49,7 @@ semantics (episodic survival control)**.
 
 To make the claim formal, extend
 `tests/test_stage_regime.py::test_module_is_task_agnostic` to cover
-`core/planning/policy_portfolio.py` and the evaluator wiring.
+`core/legacy/planning/policy_portfolio.py` and the evaluator wiring.
 
 ## What the Flappy experiments showed
 
@@ -159,7 +159,7 @@ task vocabulary, geometry, or transition type.
 
 ## Current artefacts
 
-- `core/planning/policy_portfolio.py`: block/portfolio selector.
+- `core/legacy/planning/policy_portfolio.py`: block/portfolio selector.
 - `probes/portfolio_summary.py`: per-seed means, arm survival and block
   sequence.
 - `probes/audit_gate_dissect.py`: stage/audit gate timelines.

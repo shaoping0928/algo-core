@@ -308,7 +308,7 @@ not as a live per-decision memory channel.  Making it a working memory means
 building it online per episode and feeding the attended parent summary (or its
 slots) into the frame-level decision.
 
-That online stage memory is now `core/memory/live_stage_memory.py`: it keeps an
+That online stage memory is now `core/legacy/memory/live_stage_memory.py`: it keeps an
 open stage (entry, running mean, length), closes it when the observation
 changes sharply relative to its long-run per-dimension scale, and appends the
 open entry plus the recent closed-node entries and means to the observation
@@ -516,7 +516,7 @@ prices the reverse move.  The next step is to make the potential general
 (full observation or learned latent, no hardcoded dimensions), put it behind a
 flag, and validate it on the other tasks without the MountainCar geometry.
 
-The potential is now `core/planning/demo_potential.py` with a
+The potential is now `core/legacy/planning/demo_potential.py` with a
 `--demo-potential-weight` flag (requires `seed_transitions`; `k=5`,
 `gamma=0.99`).  It drops dimensions that are monotone across episodes (the
 alive clock), standardizes the rest, and reads the discounted return-to-go by
@@ -719,7 +719,7 @@ not the action count.
 ### Text: one character per frame
 
 `--env text:<path>` reads a bounded corpus slice and emits one character per
-step (`core/env/text_corpus_env.py::make_text_corpus_factory`).  On a 400-char
+step (`core/legacy/env/text_corpus_env.py::make_text_corpus_factory`).  On a 400-char
 slice with 23 distinct characters, seed 100, 3 episodes, `cap=400`:
 
 | action lag | frames | matched characters | rate |
@@ -754,7 +754,7 @@ not implemented yet.
   `--lag 2`, the planner reaches zero goals; the 200-frame timeout is the only
   behaviour the utility can score.  This looks like a genuine long-horizon
   exploration problem (momentum accumulation), not a selector problem.
-- **Static debt found by the wider scan.**  `core/planning/substrate_value.py`
+- **Static debt found by the wider scan.**  `core/legacy/planning/substrate_value.py`
   still contains Flappy event features (`pipe_dx`, `gap_dy`, `near_pipe`).  The
   guard now covers `policy_portfolio.py` only, with this file tracked as
   separate cross-task debt rather than silently excluded.
@@ -1087,7 +1087,7 @@ world model.
 
 ### Temporal memory: causal deployment, smoothed training
 
-`core/memory/temporal_memory.py` (opt-in `--temporal-memory`) implements the
+`core/legacy/memory/temporal_memory.py` (opt-in `--temporal-memory`) implements the
 first half of that idea.  It appends the frame difference to every observation;
 the deployed block is causal (`obs_t - obs_{t-1}`), while the *collected rows*
 are rewritten to the change leaving the frame (`obs_{t+1} - obs_t`), which the
