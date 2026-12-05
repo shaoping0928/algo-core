@@ -478,3 +478,96 @@ LayerGrowthGate:
 一句话：
 
 > 长程状态不是手写的 stage，而是系统从多 horizon 预测、慢特征、目标对齐和离散瓶颈中自己学出来的多层状态；长程转移是这个状态层的跳变，帧规则只是执行层。
+
+## 12. Phase A 实现状态（2026-12-05）
+
+Phase A 已落地：显式分层状态 + 持久宏状态 + 从真实宏状态跳变学习宏规则。
+
+### 12.1 核心契约扩展
+
+`core/arch/rules.py`：
+
+- `RuleEffect` 新增 `indices`：
+  - macro effect 只更新宏坐标；
+  - frame effect 只更新微坐标；
+- `Rule` 新增 `requirement`：
+  - `effect` 是长程状态变化；
+  - `requirement` 是投影到低层的帧级目标/约束；
+- `RuleExecutor` composite：
+  - 用 `requirement` 作为低层 request；
+  - requirement 达成后，把宏 `effect` 应用到当前状态；
+  - 旧规则 `requirement=None` 保持原行为；
+- `RuleLearner.observe` 支持 `effect_indices`：
+  - 帧规则只从微坐标学习 delta；
+  - 宏变化不会被误写进帧规则。
+
+验证：
+
+- 新增 3 条核心测试（effect indices、macro requirement、learner effect indices）；
+- `tests.test_architecture` 89/89 通过。
+
+### 12.2 Phase A probe
+
+`probes/architecture_layered_state.py`：
+
+```text
+state = [position, phase, goal_id, alignment, cue]
+
+position  : micro
+phase     : 0 approach, 1 return, 2 done
+goal_id   : 0 gate, 1 origin, 2 right, 3 done
+alignment : progress toward active goal
+cue       : 0/1
+```
+
+- `phase/goal_id` 是持久宏状态，只在 gate/goal 事件跳变；
+- 帧规则只学 position delta；
+- 宏规则从真实 `s_macro -> s_macro'` 跳变学习：
+  - condition: `(phase, goal_id, cue)`；
+  - effect: 宏状态 target；
+  - requirement: 跳变时的 position；
+  - children: 段内帧规则证据；
+- held-out 验证：
+  - 用帧规则从 held-out 段起点执行到 requirement；
+  - 检查 held-out 宏跳变与 candidate effect 一致；
+- 6/6 seeds 均接受 4/4 条宏规则（2 phase × 2 cue），每 seed 24 条帧规则。
+
+### 12.3 6-seed 结果
+
+| 方法 | success | mean steps |
+|---|---:|---:|
+| rule planner | 1.000 | 4.00 |
+| Q | 0.892 | 5.30 |
+| one-step lookahead | 0.642 | 8.30 |
+| edge continuous + Q | 0.558 | 9.30 |
+
+Per-seed：
+
+- rule：6/6 都是 `1.00`；
+- Q：5/6 是 `1.00`，seed 2 为 `0.35`；
+- rule 对 Q：5 平 1 胜 0 负；
+- **严格改进只有 1/6，非劣 6/6**；
+- 任务小且离散，规则层数据预算仍高于 Q，不能据此改默认栈。
+
+### 12.4 当前边界
+
+Phase A 验证了：
+
+- `effect` / `requirement` 分离；
+- 宏 effect 只更新宏坐标，帧 effect 只更新微坐标；
+- 宏规则可以从真实宏状态跳变学习；
+- 层级 executor 能先满足 requirement，再应用宏 effect。
+
+Phase A 还没有验证：
+
+- 长程状态特征本身是学出来的（Phase B）；
+- 边界检测和层数增长（Phase C）；
+- 非离散记忆型/部分可观测任务；
+- 与 Q 匹配数据预算后的优势。
+
+下一步：
+
+1. Phase B：用多 horizon 预测 + 慢特征 + 目标对齐 + VQ 学 `phase/active goal/alignment`，替代手写的 `(phase, goal_id, cue)`；
+2. Phase C：学习边界检测和层增长/删除；
+3. 匹配数据预算，换非离散任务；
+4. 再讨论 opt-in System 接入。

@@ -649,6 +649,21 @@ class ArchitectureRuleTests(unittest.TestCase):
             1.0,
         )
 
+    def test_rule_effect_indices_update_selected_coordinates(self):
+        state = State(np.asarray([0.0, 0.0, 0.0]))
+        target = RuleEffect(
+            target=np.asarray([1.0]), indices=np.asarray([0]),
+        )
+        np.testing.assert_allclose(
+            target.outcome(state), [1.0, 0.0, 0.0],
+        )
+        delta = RuleEffect(
+            delta=np.asarray([2.0]), indices=np.asarray([2]),
+        )
+        np.testing.assert_allclose(
+            delta.outcome(state), [0.0, 0.0, 2.0],
+        )
+
     def test_selector_uses_the_desired_outcome(self):
         bank = RuleBank()
         right = bank.add(Rule(
@@ -845,6 +860,46 @@ class ArchitectureRuleTests(unittest.TestCase):
         self.assertEqual(int(stage.support), 1)
         self.assertEqual(float(stage.successes), 1.0)
 
+    def test_macro_rule_requirement_projects_to_frame_level(self):
+        bank = RuleBank()
+        frame = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(
+                delta=np.asarray([1.0]), indices=np.asarray([0]),
+            ),
+            action=1, support=5, successes=5.0,
+        ))
+        macro = bank.compose(
+            (frame.id,),
+            level=1,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(
+                target=np.asarray([1.0, 1.0]),
+                indices=np.asarray([1, 2]),
+            ),
+            requirement=RuleEffect(
+                target=np.asarray([1.0]), indices=np.asarray([0]),
+            ),
+        )
+        executor = RuleExecutor(
+            bank, RuleSelector(), learn=False, tolerance=0.02,
+        )
+        outcome = executor.execute(
+            State(np.asarray([0.0, 0.0, 0.0])),
+            TransitionRequest(
+                level=1,
+                desired=np.asarray([0.0, 1.0, 1.0]),
+                desired_mask=np.asarray([False, True, True]),
+            ),
+        )
+        self.assertTrue(outcome.success)
+        np.testing.assert_allclose(
+            outcome.state.as_array(), [1.0, 1.0, 1.0],
+        )
+        self.assertEqual(outcome.actions, (1,))
+        np.testing.assert_allclose(macro.requirement.target, [1.0])
+
     def test_rule_learner_creates_and_reinforces(self):
         bank = RuleBank()
         learner = RuleLearner(
@@ -881,6 +936,33 @@ class ArchitectureRuleTests(unittest.TestCase):
         self.assertEqual(int(rule.support), 2)
         self.assertEqual(float(rule.failures), 1.0)
         np.testing.assert_allclose(rule.effect.delta, [1.5])
+
+    def test_rule_learner_restricts_effect_to_micro_indices(self):
+        bank = RuleBank()
+        learner = RuleLearner(
+            bank,
+            error_threshold=0.05,
+            effect_rate=0.5,
+            condition_factory=lambda state, context: VectorCondition(
+                state.as_array(), radius=0.1,
+            ),
+        )
+        state = State(np.asarray([0.0, 0.0, 0.0]))
+        rule = learner.observe(
+            0, state, 1, State(np.asarray([1.0, 5.0, 5.0])),
+            Signal(), prediction_error=float("inf"),
+            effect_indices=np.asarray([0]),
+        )
+        self.assertIsNotNone(rule)
+        np.testing.assert_allclose(rule.effect.delta, [1.0])
+        np.testing.assert_array_equal(rule.effect.indices, [0])
+
+        learner.observe(
+            0, state, 1, State(np.asarray([3.0, 5.0, 5.0])),
+            Signal(), prediction_error=1.0,
+            effect_indices=np.asarray([0]),
+        )
+        np.testing.assert_allclose(rule.effect.delta, [2.0])
 
     def test_rule_learner_composition_gate(self):
         bank = RuleBank()

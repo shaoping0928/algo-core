@@ -119,7 +119,10 @@ class RuleEffect:
     """The discrete result of applying a rule.
 
     ``target`` jumps to an absolute state.  ``delta`` adds a displacement to
-    the current state.  ``terminal``/``goal`` describe the transition result.
+    the current state.  ``indices`` restricts target/delta to a coordinate
+    subset, which is how a macro effect updates only the macro coordinates and
+    a frame effect updates only the frame coordinates.  ``terminal``/``goal``
+    describe the transition result.
     """
 
     target: Optional[np.ndarray] = None
@@ -127,6 +130,7 @@ class RuleEffect:
     terminal: bool = False
     goal: bool = False
     duration: int = 1
+    indices: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         target = (
@@ -137,32 +141,59 @@ class RuleEffect:
             None if self.delta is None
             else np.asarray(self.delta, dtype=float).reshape(-1)
         )
+        indices = (
+            None if self.indices is None
+            else np.asarray(self.indices, dtype=int).reshape(-1)
+        )
         if target is not None and delta is not None:
             raise ValueError("a rule effect cannot have both target and delta")
         if target is not None and target.size == 0:
             raise ValueError("target effect cannot be empty")
         if delta is not None and delta.size == 0:
             raise ValueError("delta effect cannot be empty")
+        if indices is not None:
+            if indices.size == 0:
+                raise ValueError("effect indices cannot be empty")
+            if target is not None and target.size != indices.size:
+                raise ValueError(
+                    "target size must match effect indices"
+                )
+            if delta is not None and delta.size != indices.size:
+                raise ValueError(
+                    "delta size must match effect indices"
+                )
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "delta", delta)
+        object.__setattr__(self, "indices", indices)
         object.__setattr__(self, "duration", max(int(self.duration), 1))
 
     def outcome(self, state: State) -> np.ndarray:
+        values = state.as_array().copy()
         if self.target is not None:
-            if self.target.size != state.dim:
-                raise ValueError(
-                    "target effect dim %d does not match state dim %d"
-                    % (self.target.size, state.dim)
-                )
-            return self.target.copy()
+            if self.indices is None:
+                if self.target.size != state.dim:
+                    raise ValueError(
+                        "target effect dim %d does not match state dim %d"
+                        % (self.target.size, state.dim)
+                    )
+                return self.target.copy()
+            if int(self.indices.max()) >= state.dim:
+                raise ValueError("effect indices exceed the state dimension")
+            values[self.indices] = self.target
+            return values
         if self.delta is not None:
-            if self.delta.size != state.dim:
-                raise ValueError(
-                    "delta effect dim %d does not match state dim %d"
-                    % (self.delta.size, state.dim)
-                )
-            return state.as_array() + self.delta
-        return state.as_array().copy()
+            if self.indices is None:
+                if self.delta.size != state.dim:
+                    raise ValueError(
+                        "delta effect dim %d does not match state dim %d"
+                        % (self.delta.size, state.dim)
+                    )
+                return values + self.delta
+            if int(self.indices.max()) >= state.dim:
+                raise ValueError("effect indices exceed the state dimension")
+            values[self.indices] += self.delta
+            return values
+        return values
 
     def distance(
         self, state: State, desired: Optional[np.ndarray],
@@ -172,15 +203,25 @@ class RuleEffect:
             return 0.0
         predicted = self.outcome(state)
         desired = np.asarray(desired, dtype=float).reshape(-1)
-        if predicted.size != desired.size:
-            return float("inf")
-        difference = predicted - desired
-        if mask is not None:
-            mask = np.asarray(mask, dtype=bool).reshape(-1)
-            if mask.size != difference.size:
-                return float("inf")
-            difference = difference[mask]
-        return float(np.linalg.norm(difference))
+        if desired.size == predicted.size:
+            difference = predicted - desired
+            if mask is not None:
+                mask = np.asarray(mask, dtype=bool).reshape(-1)
+                if mask.size != difference.size:
+                    return float("inf")
+                difference = difference[mask]
+            return float(np.linalg.norm(difference))
+        if self.indices is not None and desired.size == self.indices.size:
+            difference = predicted[self.indices] - desired
+            if mask is not None:
+                mask = np.asarray(mask, dtype=bool).reshape(-1)
+                if mask.size == predicted.size:
+                    mask = mask[self.indices]
+                if mask.size != difference.size:
+                    return float("inf")
+                difference = difference[mask]
+            return float(np.linalg.norm(difference))
+        return float("inf")
 
     def match(
         self, desired: Optional[np.ndarray], state: State,
@@ -231,6 +272,7 @@ class Rule:
     created: int = 0
     last_used: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    requirement: Optional[RuleEffect] = None
 
     def __post_init__(self) -> None:
         self.level = max(int(self.level), 0)
@@ -429,6 +471,7 @@ class RuleBank:
         effect: RuleEffect,
         cost: float = 1.0,
         metadata: Optional[Dict[str, Any]] = None,
+        requirement: Optional[RuleEffect] = None,
     ) -> Rule:
         children = tuple(int(item) for item in children)
         if not children:
@@ -446,6 +489,7 @@ class RuleBank:
             children=children,
             cost=float(cost),
             metadata=dict(metadata or {}),
+            requirement=requirement,
         )
         return self.add(rule)
 
@@ -619,11 +663,12 @@ class RuleExecutor:
 
     def _subrequest(
         self, rule: Rule, parent: TransitionRequest, desired: np.ndarray,
+        desired_mask: Optional[np.ndarray] = None,
     ) -> TransitionRequest:
         return TransitionRequest(
             level=parent.level - 1,
             desired=desired,
-            desired_mask=parent.desired_mask,
+            desired_mask=desired_mask,
             context=dict(parent.context),
             parent_rule=rule.id,
         )
@@ -660,7 +705,15 @@ class RuleExecutor:
                     rule.id, outcome.success, outcome.error,
                 )
             return outcome
-        target = rule.effect.outcome(state)
+        requirement = (
+            rule.effect if rule.requirement is None else rule.requirement
+        )
+        target = requirement.outcome(state)
+        if requirement.indices is not None:
+            desired_mask = np.zeros(state.dim, dtype=bool)
+            desired_mask[requirement.indices] = True
+        else:
+            desired_mask = request.desired_mask
         deadline = (
             request.deadline
             if request.deadline is not None
@@ -674,7 +727,9 @@ class RuleExecutor:
         success = False
         steps = 0
         for _ in range(max(int(deadline), 1)):
-            subrequest = self._subrequest(rule, request, target)
+            subrequest = self._subrequest(
+                rule, request, target, desired_mask,
+            )
             sub = self.execute(
                 current, subrequest, depth=depth + 1, learn=do_learn,
             )
@@ -684,13 +739,20 @@ class RuleExecutor:
             current = sub.state
             steps += 1
             total_error = state_distance(
-                current, target, mask=request.desired_mask,
+                current, target, mask=desired_mask,
             )
             if sub.abstained:
                 break
             if total_error <= self.tolerance:
                 success = True
                 break
+        if success and rule.requirement is not None:
+            current = State(
+                rule.effect.outcome(current),
+                info=dict(current.info),
+                node_ids=current.node_ids.copy(),
+                observed_mask=current.observed_mask.copy(),
+            )
         outcome = RuleOutcome(
             state=current,
             success=success,
@@ -743,13 +805,20 @@ class RuleLearner:
         context: Optional[Mapping[str, Any]] = None,
         condition: Optional[RuleCondition] = None,
         prediction_error: float = 0.0,
+        effect_indices: Optional[np.ndarray] = None,
     ) -> Optional[Rule]:
         context = context or {}
+        indices = (
+            None if effect_indices is None
+            else np.asarray(effect_indices, dtype=int).reshape(-1)
+        )
         delta = next_state.as_array() - state.as_array()
+        effect_delta = delta if indices is None else delta[indices]
         effect = RuleEffect(
-            delta=delta,
+            delta=effect_delta,
             terminal=bool(signal.done),
             goal=bool(signal.dopamine > 0.5),
+            indices=indices,
         )
         matches = [
             rule for rule in self.bank.match(level, state, context)
@@ -765,20 +834,24 @@ class RuleLearner:
             self.bank.update(
                 rule.id, success, float(prediction_error),
             )
-            if (
-                not success
-                and rule.effect.delta is not None
-                and rule.effect.delta.size == delta.size
-            ):
-                updated = (
-                    rule.effect.delta
-                    + self.effect_rate * (delta - rule.effect.delta)
+            if not success and rule.effect.delta is not None:
+                observed = (
+                    delta if rule.effect.indices is None
+                    else delta[rule.effect.indices]
                 )
-                rule.effect = RuleEffect(
-                    delta=updated,
-                    terminal=bool(signal.done),
-                    goal=bool(signal.dopamine > 0.5),
-                )
+                if rule.effect.delta.size == observed.size:
+                    updated = (
+                        rule.effect.delta
+                        + self.effect_rate * (
+                            observed - rule.effect.delta
+                        )
+                    )
+                    rule.effect = RuleEffect(
+                        delta=updated,
+                        terminal=bool(signal.done),
+                        goal=bool(signal.dopamine > 0.5),
+                        indices=rule.effect.indices,
+                    )
             return rule
         if condition is None and self.condition_factory is not None:
             condition = self.condition_factory(state, context)
@@ -806,6 +879,7 @@ class RuleLearner:
         validate: Callable[[Rule], bool],
         cost: float = 1.0,
         metadata: Optional[Dict[str, Any]] = None,
+        requirement: Optional[RuleEffect] = None,
     ) -> Optional[Rule]:
         candidate = Rule(
             level=int(level),
@@ -814,12 +888,13 @@ class RuleLearner:
             children=tuple(int(item) for item in children),
             cost=float(cost),
             metadata=dict(metadata or {}),
+            requirement=requirement,
         )
         if not validate(candidate):
             return None
         return self.bank.compose(
             children, level, condition, effect,
-            cost=cost, metadata=metadata,
+            cost=cost, metadata=metadata, requirement=requirement,
         )
 
     def split(
