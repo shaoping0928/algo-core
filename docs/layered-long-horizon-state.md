@@ -706,3 +706,28 @@ per-seed rule：
 - 只有 support≥3 的 fallback 在 seed4 恢复到 1.0，seed3/5 仍失败；
 - 下一步应选 A（慢/连续 phase 特征加入宏条件）、B（Q 诱导宏规则）
   或 C（Q macro 为主，规则层作 veto/prior），不要继续加宏规则。
+
+### 12.7 选项 A：HMM belief VQ（2026-12-05）
+
+把 HMM belief 的 K=4 VQ 加入宏条件（`state+cue+belief_cluster`）：
+
+- 离线 mixed group 内 Q 动作 purity 达到 `1.00`；
+- Q macro 3-seed 从 `0.633` 提升到 `1.000`；
+- rule 3-seed `0.55/1.00/0.55`，mean `0.700`；
+- 但 seed3 精确 belief key 的 `missing_macro_rule_rate=0.50`，
+  rule `0.00`，hybrid 全部靠 Q fallback 到 `1.00`；
+- 说明 belief 是有效慢特征，但**精确 belief key 太脆**，
+  泛化不到未见 belief cluster。
+
+结论：
+
+> 条件需要 soft/generalizing：
+> base 用 `(state, cue)` 保证覆盖，belief/alignment 作为软评分
+> 或最近邻，而不是硬 tuple key。
+
+下一步：
+
+1. 设计 soft macro condition；
+2. 验收 `missing_macro_rule_rate` 回到 0、rule-Q 一致率上升、
+   seed3/4/5 接近 Q 且不破坏 seed1；
+3. 在 soft condition 成立前，不继续加 belief 桶数、HMM 变体或宏规则。

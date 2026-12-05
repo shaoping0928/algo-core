@@ -437,30 +437,63 @@ class GaussianHMM:
         self.belief = np.exp(posterior)
         return int(np.argmax(self.belief))
 
+    def filter_beliefs(self, sequences) -> np.ndarray:
+        beliefs = []
+        for values in sequences:
+            self.reset()
+            for step in range(len(values)):
+                self.update(values[step])
+                beliefs.append(self.belief.copy())
+        return np.asarray(beliefs)
+
 
 class KMeansSegmenter:
     def __init__(self, model: KMeansModel, persistence: int = 2):
         self.model = model
         self.smoother = ClusterSmoother(persistence)
+        self.belief_cluster = 0
+        self.cluster = 0
 
     def reset(self) -> None:
         self.smoother.reset()
+        self.belief_cluster = 0
+        self.cluster = 0
 
     def update(self, value: np.ndarray) -> int:
-        return self.smoother.update(self.model.predict(value))
+        self.cluster = self.smoother.update(self.model.predict(value))
+        self.belief_cluster = int(self.cluster)
+        return int(self.cluster)
 
 
 class HMMSegmenter:
-    def __init__(self, model: GaussianHMM, persistence: int = 2):
+    def __init__(
+        self, model: GaussianHMM, persistence: int = 2,
+        belief_model: KMeansModel | None = None,
+        belief_persistence: int = 2,
+    ):
         self.model = model
         self.smoother = ClusterSmoother(persistence)
+        self.belief_model = belief_model
+        self.belief_smoother = ClusterSmoother(belief_persistence)
+        self.belief_cluster = 0
+        self.cluster = 0
 
     def reset(self) -> None:
         self.model.reset()
         self.smoother.reset()
+        self.belief_smoother.reset()
+        self.belief_cluster = 0
+        self.cluster = 0
 
     def update(self, value: np.ndarray) -> int:
-        return self.smoother.update(self.model.update(value))
+        raw_state = self.model.update(value)
+        if self.belief_model is not None:
+            raw_belief = self.belief_model.predict(self.model.belief)
+            self.belief_cluster = self.belief_smoother.update(raw_belief)
+        else:
+            self.belief_cluster = int(raw_state)
+        self.cluster = self.smoother.update(raw_state)
+        return int(self.cluster)
 
 
 def _encode_sequence(encoder, segmenter, sequence):
@@ -477,6 +510,9 @@ def _encode_sequence(encoder, segmenter, sequence):
             **row,
             "z": z,
             "cluster": int(state),
+            "belief_cluster": int(getattr(
+                segmenter, "belief_cluster", state,
+            )),
             "max_pos": float(max_pos),
         })
     return rows
@@ -489,23 +525,25 @@ def _rule_state(row) -> np.ndarray:
         [
             float(row["cluster"]),
             float(row.get("max_pos", row["obs"][0])),
+            float(row.get("belief_cluster", row["cluster"])),
             float(row["obs"][1]),
         ],
     ])
 
 
 MICRO = np.asarray([0], dtype=int)
-# state = [position, z0..z4, cluster, max_pos, cue]
-MACRO = np.asarray([1, 2, 3, 4, 5, 6, 7], dtype=int)
+# state = [position, z0..z4, cluster, max_pos, belief_cluster, cue]
+MACRO = np.asarray([1, 2, 3, 4, 5, 6, 7, 8], dtype=int)
 # Frame conditions must stay stable across a requirement execution: no
-# max_pos (which changes every step) and no cluster (which may flicker).
-FRAME_CONDITION = np.asarray([0, 8], dtype=int)
+# max_pos/belief (which change) and no cluster (which may flicker).
+FRAME_CONDITION = np.asarray([0, 9], dtype=int)
 
 
 def _macro_key(row):
     return (
         int(round(float(row["cluster"]))),
         int(round(float(row["obs"][1]))),
+        int(round(float(row.get("belief_cluster", row["cluster"])))),
     )
 
 
@@ -513,6 +551,7 @@ def _state_macro_key(state: State):
     values = state.as_array()
     return (
         int(round(float(values[6]))),
+        int(round(float(values[9]))),
         int(round(float(values[8]))),
     )
 
@@ -525,11 +564,11 @@ class LearnedMacroGoal:
 
     def request(self, state: State) -> TransitionRequest:
         values = state.as_array()
-        cue = int(round(float(values[8])))
+        cue = int(round(float(values[9])))
         goal = np.asarray(self.goal_macro[cue], dtype=float)
-        desired = np.zeros(9, dtype=float)
+        desired = np.zeros(10, dtype=float)
         desired[MACRO] = goal
-        mask = np.zeros(9, dtype=bool)
+        mask = np.zeros(10, dtype=bool)
         mask[MACRO] = True
         return TransitionRequest(
             level=1, desired=desired, desired_mask=mask,
@@ -785,14 +824,18 @@ def _goal_features(encoded_rows):
                 cue = int(round(row["obs"][1]))
                 by_cue[cue].append(np.concatenate([
                     np.asarray(row["z"]),
-                    [float(row["cluster"]), float(row["max_pos"])],
+                    [
+                        float(row["cluster"]),
+                        float(row["max_pos"]),
+                        float(row.get("belief_cluster", row["cluster"])),
+                    ],
                 ]))
     goal_macro = {}
     for cue, values in by_cue.items():
         if values:
             goal_macro[cue] = np.mean(np.asarray(values), axis=0)
         else:
-            goal_macro[cue] = np.zeros(7)
+            goal_macro[cue] = np.zeros(8)
     return goal_macro
 
 
@@ -807,7 +850,7 @@ class MacroStateEnv:
         self.segmenter = segmenter
         self.window = int(window)
         self.history = []
-        self.obs_dim = 9
+        self.obs_dim = 10
         self.reset()
 
     def reset(self):
@@ -818,9 +861,15 @@ class MacroStateEnv:
         z = self.encoder.encode(self.history)
         self._z = z
         self._cluster = self.segmenter.update(z)
+        self._belief_cluster = int(getattr(
+            self.segmenter, "belief_cluster", self._cluster,
+        ))
         return np.concatenate([
             [obs[0]], z,
-            [float(self._cluster), self.max_pos, obs[1]],
+            [
+                float(self._cluster), self.max_pos,
+                float(self._belief_cluster), obs[1],
+            ],
         ])
 
     def step(self, action):
@@ -830,9 +879,15 @@ class MacroStateEnv:
         z = self.encoder.encode(self.history)
         self._z = z
         self._cluster = self.segmenter.update(z)
+        self._belief_cluster = int(getattr(
+            self.segmenter, "belief_cluster", self._cluster,
+        ))
         state = np.concatenate([
             [obs[0]], z,
-            [float(self._cluster), self.max_pos, obs[1]],
+            [
+                float(self._cluster), self.max_pos,
+                float(self._belief_cluster), obs[1],
+            ],
         ])
         return state, signal, done
 
@@ -917,6 +972,8 @@ def main() -> None:
     parser.add_argument("--sticky", type=float, default=5.0)
     parser.add_argument("--persistence", type=int, default=2)
     parser.add_argument("--hmm-iters", type=int, default=30)
+    parser.add_argument("--belief-clusters", type=int, default=4)
+    parser.add_argument("--belief-persistence", type=int, default=2)
     parser.add_argument(
         "--output", type=Path,
         default=_ROOT / "results" / "architecture_learned_macro.json",
@@ -931,6 +988,8 @@ def main() -> None:
         "segmenter": str(args.segmenter),
         "sticky": float(args.sticky),
         "persistence": int(args.persistence),
+        "belief_clusters": int(args.belief_clusters),
+        "belief_persistence": int(args.belief_persistence),
         "rule": [],
         "q_raw": [],
         "q_macro": [],
@@ -961,8 +1020,13 @@ def main() -> None:
                 n_states=args.clusters, sticky=args.sticky,
                 iterations=args.hmm_iters, seed=seed,
             ).fit(z_sequences)
+            belief_model = KMeansModel(
+                clusters=args.belief_clusters, seed=seed,
+            ).fit(hmm.filter_beliefs(z_sequences))
             segmenter = HMMSegmenter(
                 hmm, persistence=args.persistence,
+                belief_model=belief_model,
+                belief_persistence=args.belief_persistence,
             )
         else:
             kmeans = KMeansModel(

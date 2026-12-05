@@ -159,3 +159,79 @@ Q 使用完整的连续宏状态（z、HMM state、max、cue）可以区分；
 > “宏条件表示”。当前 `(HMM state, cue)` 条件在同一状态下仍混合
 > 50–60% 的 Q 动作，所以规则层不可能稳定复现 Q。下一步应先细化
 > 宏条件或让 Q 作为 readout 诱导规则，而不是继续增加规则数量。
+
+## 9. 选项 A 最小验证：HMM belief VQ
+
+按选项 A，把 **HMM belief 的 K=4 VQ** 加入宏状态和宏条件：
+
+- HMM forward filter 给出 6D belief；
+- KMeans(K=4) 对 belief 做 VQ；
+- 宏 key 从 `(HMM state, cue)` 改为
+  `(HMM state, cue, belief_cluster)`；
+- 宏事件仍由 HMM state 变化/terminal 触发，belief 只作为条件。
+
+### 9.1 离线可分性
+
+在 mixed group 内检查 Q 动作：
+
+| seed | key | Q actions | belief K=4 purity |
+|---:|---|---|---:|
+| 3 | (5,0) | 24/24 | 1.00 |
+| 4 | (2,0) | 20/20 | 1.00 |
+| 5 | (5,0) | 18/6 | 1.00 |
+
+belief VQ 能把之前混合的 Q 动作分开。
+
+### 9.2 闭环结果
+
+3-seed（150 episodes/20 eval）：
+
+| 方法 | seed 0 | seed 1 | seed 2 | mean |
+|---|---:|---:|---:|---:|
+| rule | 0.55 | 1.00 | 0.55 | 0.700 |
+| Q raw | 0.55 | 0.60 | 0.65 | 0.600 |
+| Q macro | 1.00 | 1.00 | 1.00 | 1.000 |
+
+rule 均值从 HMM-only 的 0.575 提升到 0.700，但仍远低于 Q macro。
+
+### 9.3 新问题：硬 belief key 太脆
+
+seed3 单独诊断：
+
+```text
+macro rules        24
+Q macro            1.00
+rule               0.00
+rule-Q agreement   0.38
+missing rate       0.50
+hybrid ≥1/2/3      1.00
+```
+
+关键：
+
+- 精确 `(HMM state, cue, belief_cluster)` key 让 50% 的 visited 状态
+  没有宏规则；
+- hybrid 全部恢复到 1.00，是因为没有规则时回退到 Q；
+- belief 本身有用（Q macro 1.0），但作为**硬 key** 太细，
+  泛化不到未见 belief cluster；
+- seed0 rule 0.80，seed3 rule 0.00，说明覆盖不稳定。
+
+### 9.4 结论
+
+> belief VQ 是有效的慢特征，但“精确 belief key”是错误用法。
+> 正确方向是 **soft / generalizing 宏条件**：
+> - base condition 仍用 `(state, cue)`，保证覆盖；
+> - belief/alignment 作为**软条件/评分/最近邻**，而不是硬 key；
+> - 或者用带半径的 `VectorCondition`，而不是精确 tuple 匹配。
+
+下一步：
+
+1. 设计 soft macro condition：
+   - base `(state, cue)` 规则；
+   - belief/alignment 作为 selector 的软评分或 nearest-centroid；
+   - 缺失时回退到最近 belief 规则，而不是无规则；
+2. 验收：
+   - `missing_macro_rule_rate` 回到 0；
+   - rule-Q 动作一致率上升；
+   - rule 在 seed3/4/5 接近 Q，且不破坏 seed1；
+3. 在 soft condition 成立前，不继续加 belief 桶数、HMM 变体或宏规则。
