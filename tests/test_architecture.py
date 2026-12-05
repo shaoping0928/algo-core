@@ -12,7 +12,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core.arch import (  # noqa: E402
+    AlwaysCondition,
     BeliefFilter,
+    ContextCondition,
     CueWalk,
     EdgeBank,
     EligibilityTrace,
@@ -29,12 +31,20 @@ from core.arch import (  # noqa: E402
     RBFFeatureMap,
     RidgeWorldModel,
     RiskAwareQPlanner,
+    Rule,
+    RuleBank,
+    RuleEffect,
+    RuleExecutor,
+    RuleLearner,
+    RuleSelector,
     ScalarObjective,
     SlotNodeBank,
     SlotUtilityGate,
     State,
     SystemConfig,
     TerminationModel,
+    TransitionRequest,
+    VectorCondition,
     WindowMemory,
     build_reference_q_system,
     build_reference_system,
@@ -603,6 +613,298 @@ class ArchitectureOutcomeTests(unittest.TestCase):
             ScalarObjective(0.9), (0, 1), np.zeros(0),
         )
         self.assertEqual(plan.first_action, 1)
+
+
+class ArchitectureRuleTests(unittest.TestCase):
+    def test_conditions_and_effects_are_discrete(self):
+        state = State(np.asarray([0.2, 0.1]))
+        condition = VectorCondition(
+            np.asarray([0.0, 0.0]), radius=0.5,
+        )
+        self.assertTrue(condition.matches(state, {}))
+        self.assertFalse(condition.matches(State(np.asarray([1.0, 0.0])), {}))
+
+        stage = ContextCondition("stage", 1)
+        self.assertTrue(stage.matches(state, {"stage": 1}))
+        self.assertFalse(stage.matches(state, {"stage": 0}))
+
+        delta = RuleEffect(delta=np.asarray([1.0, 0.0]))
+        np.testing.assert_allclose(
+            delta.outcome(State(np.asarray([0.0, 0.0]))),
+            np.asarray([1.0, 0.0]),
+        )
+        target = RuleEffect(target=np.asarray([2.0, 3.0]))
+        np.testing.assert_allclose(
+            target.outcome(State(np.asarray([0.0, 0.0]))),
+            np.asarray([2.0, 3.0]),
+        )
+        self.assertAlmostEqual(
+            delta.match(np.asarray([1.0, 0.0]), State(np.zeros(2))),
+            1.0,
+        )
+        self.assertLess(
+            delta.match(np.asarray([2.0, 0.0]), State(np.zeros(2))),
+            1.0,
+        )
+
+    def test_selector_uses_the_desired_outcome(self):
+        bank = RuleBank()
+        right = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0, 0.0])),
+            action=0,
+        ))
+        up = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([0.0, 1.0])),
+            action=1,
+        ))
+        selector = RuleSelector()
+        state = State(np.asarray([0.0, 0.0]))
+        right_request = TransitionRequest(
+            level=0, desired=np.asarray([1.0, 0.0]),
+        )
+        up_request = TransitionRequest(
+            level=0, desired=np.asarray([0.0, 1.0]),
+        )
+        self.assertEqual(
+            selector.select(bank, 0, state, right_request).rule.id,
+            right.id,
+        )
+        self.assertEqual(
+            selector.select(bank, 0, state, up_request).rule.id,
+            up.id,
+        )
+
+    def test_selector_respects_the_desired_mask(self):
+        bank = RuleBank()
+        up = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([0.0, 1.0])),
+            support=5, successes=5.0,
+        ))
+        right = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0, 0.0])),
+            support=5, successes=5.0,
+        ))
+        selector = RuleSelector()
+        state = State(np.asarray([0.0, 0.0]))
+        full = selector.select(
+            bank, 0, state,
+            TransitionRequest(level=0, desired=np.asarray([1.0, 1.5])),
+        )
+        self.assertEqual(full.rule.id, up.id)
+        masked = selector.select(
+            bank, 0, state,
+            TransitionRequest(
+                level=0, desired=np.asarray([1.0, 1.5]),
+                desired_mask=np.asarray([True, False]),
+            ),
+        )
+        self.assertEqual(masked.rule.id, right.id)
+
+    def test_selector_uses_reliability_and_cost(self):
+        bank = RuleBank()
+        reliable = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=10, successes=10.0, cost=1.0,
+        ))
+        unreliable = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=10, successes=0.0, cost=1.0,
+        ))
+        expensive = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=10, successes=10.0, cost=100.0,
+        ))
+        selector = RuleSelector(cost_weight=0.1)
+        selection = selector.select(
+            bank, 0, State(np.asarray([0.0])),
+            TransitionRequest(level=0, desired=np.asarray([1.0])),
+            top_k=3,
+        )
+        self.assertEqual(selection.rule.id, reliable.id)
+        self.assertGreater(
+            selection.candidates[0][0],
+            dict(
+                (rule.id, score) for score, rule in selection.candidates
+            )[expensive.id],
+        )
+        scores = {
+            rule.id: score for score, rule in selection.candidates
+        }
+        self.assertGreater(scores[reliable.id], scores[unreliable.id])
+
+    def test_rule_bank_capacity_and_prune(self):
+        bank = RuleBank(max_rules=2)
+        first = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+        ))
+        second = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=5, successes=5.0,
+        ))
+        third = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=10, successes=10.0,
+        ))
+        self.assertEqual(len(bank), 2)
+        self.assertNotIn(first.id, bank)
+        self.assertIn(second.id, bank)
+        self.assertIn(third.id, bank)
+
+        prune_bank = RuleBank()
+        low = prune_bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+        ))
+        kept = prune_bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            support=5, successes=5.0,
+        ))
+        self.assertGreaterEqual(prune_bank.prune(min_support=2), 1)
+        self.assertNotIn(low.id, prune_bank)
+        self.assertIn(kept.id, prune_bank)
+
+    def test_rule_executor_primitive_and_imagined_safety(self):
+        bank = RuleBank()
+        rule = bank.add(Rule(
+            level=0,
+            condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=0,
+        ))
+        executor = RuleExecutor(bank, RuleSelector())
+        state = State(np.asarray([0.0]))
+        request = TransitionRequest(level=0, desired=np.asarray([1.0]))
+        outcome = executor.execute(state, request)
+        self.assertTrue(outcome.success)
+        np.testing.assert_allclose(outcome.state.as_array(), [1.0])
+        self.assertEqual(int(rule.support), 1)
+        self.assertEqual(float(rule.successes), 1.0)
+
+        imagined = executor.execute(state, request, learn=False)
+        np.testing.assert_allclose(imagined.state.as_array(), [1.0])
+        self.assertEqual(int(rule.support), 1)
+        self.assertEqual(float(rule.successes), 1.0)
+
+    def test_rule_executor_expands_a_composite_request(self):
+        bank = RuleBank()
+        first = bank.add(Rule(
+            level=0,
+            condition=VectorCondition(np.asarray([0.0]), radius=0.5),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        second = bank.add(Rule(
+            level=0,
+            condition=VectorCondition(np.asarray([1.0]), radius=0.5),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        stage = bank.compose(
+            (first.id, second.id),
+            level=1,
+            condition=ContextCondition("stage", 0),
+            effect=RuleEffect(target=np.asarray([2.0]), duration=2),
+        )
+        executor = RuleExecutor(bank, RuleSelector())
+        outcome = executor.execute(
+            State(np.asarray([0.0])),
+            TransitionRequest(
+                level=1, desired=np.asarray([2.0]),
+                context={"stage": 0},
+            ),
+        )
+        self.assertTrue(outcome.success)
+        np.testing.assert_allclose(outcome.state.as_array(), [2.0])
+        self.assertEqual(
+            set(outcome.rule_ids),
+            {stage.id, first.id, second.id},
+        )
+        self.assertEqual(int(stage.support), 1)
+        self.assertEqual(float(stage.successes), 1.0)
+
+    def test_rule_learner_creates_and_reinforces(self):
+        bank = RuleBank()
+        learner = RuleLearner(
+            bank,
+            error_threshold=0.05,
+            effect_rate=0.5,
+            condition_factory=lambda state, context: VectorCondition(
+                state.as_array(), radius=0.1,
+            ),
+        )
+        state = State(np.asarray([0.0]))
+        rule = learner.observe(
+            0, state, 1, State(np.asarray([1.0])), Signal(),
+            prediction_error=1.0,
+        )
+        self.assertIsNotNone(rule)
+        self.assertEqual(len(bank), 1)
+        np.testing.assert_allclose(rule.effect.delta, [1.0])
+        self.assertEqual(int(rule.support), 0)
+
+        same = learner.observe(
+            0, state, 1, State(np.asarray([1.0])), Signal(),
+            prediction_error=0.0,
+        )
+        self.assertEqual(same.id, rule.id)
+        self.assertEqual(len(bank), 1)
+        self.assertEqual(int(rule.support), 1)
+        self.assertEqual(float(rule.successes), 1.0)
+
+        learner.observe(
+            0, state, 1, State(np.asarray([2.0])), Signal(),
+            prediction_error=1.0,
+        )
+        self.assertEqual(int(rule.support), 2)
+        self.assertEqual(float(rule.failures), 1.0)
+        np.testing.assert_allclose(rule.effect.delta, [1.5])
+
+    def test_rule_learner_composition_gate(self):
+        bank = RuleBank()
+        first = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+        ))
+        second = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+        ))
+        learner = RuleLearner(bank)
+        effect = RuleEffect(target=np.asarray([2.0]), duration=2)
+        condition = ContextCondition("stage", 0)
+        rejected = learner.compose_if_better(
+            (first.id, second.id), 1, condition, effect,
+            validate=lambda rule: False,
+        )
+        self.assertIsNone(rejected)
+        self.assertEqual(len(bank), 2)
+
+        accepted = learner.compose_if_better(
+            (first.id, second.id), 1, condition, effect,
+            validate=lambda rule: True,
+        )
+        self.assertIsNotNone(accepted)
+        self.assertEqual(len(bank), 3)
+        self.assertFalse(accepted.primitive)
+        self.assertEqual(accepted.children, (first.id, second.id))
 
 
 class ArchitectureNodeTests(unittest.TestCase):

@@ -21,6 +21,21 @@ from .loop import System, SystemConfig
 from .local_error import EligibilityTrace, LocalPrediction, LocalTransitionLearner
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank, NodeRegion, NodeRegions, SlotNodeBank
+from .rules import (
+    AlwaysCondition,
+    ContextCondition,
+    Rule,
+    RuleBank,
+    RuleCondition,
+    RuleEffect,
+    RuleExecutor,
+    RuleLearner,
+    RuleOutcome,
+    RuleSelection,
+    RuleSelector,
+    TransitionRequest,
+    VectorCondition,
+)
 from .slot_growth import SlotUtilityGate
 from .reference import (
     BeliefFilter,
@@ -53,8 +68,10 @@ from .toy import (
 from .types import Plan, Signal, State, StateTransition, Transition
 
 __all__ = [
+    "AlwaysCondition",
     "BehaviorPolicy",
     "BeliefFilter",
+    "ContextCondition",
     "CueDelayWalk",
     "CueWalk",
     "Edge",
@@ -95,6 +112,15 @@ __all__ = [
     "RidgeWorldModel",
     "RiskAwareQPlanner",
     "RolloutPlanner",
+    "Rule",
+    "RuleBank",
+    "RuleCondition",
+    "RuleEffect",
+    "RuleExecutor",
+    "RuleLearner",
+    "RuleOutcome",
+    "RuleSelection",
+    "RuleSelector",
     "ScalarObjective",
     "Signal",
     "State",

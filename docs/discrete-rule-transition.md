@@ -425,3 +425,38 @@ Executor:
 4. 与全局 ridge + Q、edge 连续预测 + Q 做对照；
 5. 通过 3-seed screen / 6-seed confirmation 后再讨论默认栈；
 6. 之后再进入 memory/substrate 统一和尺度不变性。
+
+## 12. 实现状态（2026-12-05）
+
+第一层契约和两层 vertical slice 已落地为 `core/arch/rules.py`：
+
+- `RuleCondition`：`AlwaysCondition`、`VectorCondition`、`ContextCondition`；
+- `RuleEffect`：`target` / `delta` / `terminal` / `goal`，支持
+  `desired_mask` 只比较关注的结果坐标；
+- `Rule`：level、condition、effect、primitive action、children、
+  support/success/error、cost；
+- `RuleBank`：按 level 索引、capacity/eviction、match/retrieve、
+  update、compose、split、prune、orphan composite 清理；
+- `TransitionRequest`：level、desired、desired_mask、terminal/goal、
+  context、deadline、parent_rule；
+- `RuleSelector`：condition match × outcome match × reliability × cost，
+  离散 top-k/argmax；
+- `RuleExecutor`：primitive 执行；composite 把 effect 变成低层 request，
+  按 duration/deadline 循环；`learn=False` 不写规则；
+- `RuleLearner`：无匹配规则时按 condition factory 创建；匹配时更新
+  reliability/effect；提供 `compose_if_better`、`split`、`prune`。
+
+验证：
+
+- 新增 9 条规则层测试，覆盖条件/效果、目标条件选择、
+  desired_mask、reliability/cost、容量/剪枝、primitive 执行、
+  imagined safety、composite 两层展开、规则创建/强化、组合门；
+- `tests.test_architecture` 81/81 通过；
+- 尚未接入 `System`/factory，默认栈不变。
+
+下一步：
+
+1. 在确定性 staged 小任务上跑两层规则系统，记录规则检索准确率、
+   held-out 结果预测和宏观达成率；
+2. 与全局 ridge + Q、edge 连续预测 + Q 对照；
+3. 再决定是否把 `RuleExecutor` 作为 opt-in planner 接入 `System`。
