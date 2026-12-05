@@ -208,14 +208,20 @@ quadratic / replay 1500 / start_round 1 / top_groups 8 / post_validate
 
 ## 5. 当前证据状态
 
-- `tests.test_architecture`：58/58 通过；
-- MultiCue / RegimeBandit 有独立确认收益，但 growth 统计仍受评估污染，
-  结果暂定为 provisional；
-- CueWalk 中等收益；
-- CueDelay delay=5 不稳定；
-- PointMassGoal 连续控制负结果；
+- `tests.test_architecture`：72/72 通过；
+- Phase 1 完成：growth candidate stats 已与 evaluation 隔离；独立 seed base
+  `40000`/`50000` 的 12-seed × 100-world 复核与修复前一致，
+  MultiCue `0.485/0.951/0.766`、RegimeBandit `0.497/1.000/1.000`，
+  control vs none 均 `12/0/0`；
+- Phase 2 完成（机制）：局部预测误差修正 opt-in；LineWalk 误差
+  `0.297 -> 0.031`，PointMass 保持有限；
+- Phase 3 完成 horizon/termination 接线：默认仍 one-step；PointMassGoal
+  3-seed reduced screen 中 H3 均值高于 H1，但只有 1/3 seed 成功，未采纳；
+- MultiCue / RegimeBandit 的 slot growth 有独立确认收益；
+- CueWalk 中等收益；CueDelay delay=5 不稳定；PointMassGoal 连续控制
+  仍为负结果；
 - 默认仍是 legacy `NodeBank + RBF + world lookahead`；
-- slot growth 仍 opt-in。
+- slot growth、local error correction、multi-step planner 均 opt-in。
 
 ## 6. 下一阶段编码计划
 
