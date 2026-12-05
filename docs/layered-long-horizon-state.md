@@ -615,3 +615,5 @@ Phase B v0 尝试用“多 horizon 预测 + k-means”学宏状态，替代手�
 4. 先评估：cluster purity、宏事件对齐率、宏转移预测；
 5. 只有宏状态质量过门，再接宏规则和 planner；
 6. 保持 opt-in，默认栈不变。
+
+详细诊断见 [phase-b-diagnosis.md](phase-b-diagnosis.md)。
