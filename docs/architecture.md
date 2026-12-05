@@ -273,6 +273,11 @@ python probes/architecture_outcome_smoke.py
 
 ## 7. Intentionally missing (next layers)
 
+- **Discrete rule transition**: the transition layer should be a discrete rule
+  bank selected by the current state (micro frame features plus macro stage
+  context) and the desired outcome.  Macro rules issue temporary requests to
+  lower levels; stage and frame rules choose discrete rules to satisfy them.
+  See [discrete-rule-transition.md](discrete-rule-transition.md).
 - **Runtime wiring audit**: the current loop is still a batch
   `collect -> fit -> evaluate` loop, not the predictive-error trace loop in
   `docs/learning-alignment.md`.  See
