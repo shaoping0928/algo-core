@@ -20,6 +20,8 @@
 > 状态转移不是 `next_state = f(state, action)` 的连续回归，而是
 > `rule = select(level, state, desired_outcome)` 的离散规则选择。
 > 宏观规则提出临时需求，阶段规则和帧级规则在各自层级选择规则来满足这个需求。
+> 其中长程转移是长程状态层 `s_macro → s_macro'` 的转移；
+> 帧级规则只负责把 `s_micro` 拉到该转移投影出的临时 requirement。
 
 ## 1. 核心定义
 
@@ -77,6 +79,70 @@
 - 规则可以创建、更新、拆分、合并、剪枝；
 - 规则可以有层级和子规则。
 
+### 1.4 长程状态与帧状态
+
+系统的状态理解是分层的：
+
+```text
+s = (s_macro, s_micro)
+
+s_macro: 长程状态
+  - 当前阶段/phase
+  - 当前目标/active goal
+  - 目标对齐/goal alignment
+  - 长期上下文/regime
+  - 只在宏事件发生时跳变
+
+s_micro: 临时状态
+  - 位置、速度、当前帧特征
+  - 每一步都变化
+```
+
+对应两种转移：
+
+```text
+长程转移:  s_macro → s_macro'
+帧级转移:  s_micro → s_micro'
+```
+
+长程转移不是“很多帧转移连起来”，也不是“帧规则序列的合并”。
+它是长程状态变量本身的跳变。帧规则只是执行层，用来满足长程转移
+投影出的临时要求。
+
+规则契约因此要分两层：
+
+```text
+MacroRule:
+  condition: s_macro (+ 必要的 s_micro 摘要/事件)
+  effect:    s_macro'
+  requirement: 由 s_macro' 投影出的帧级目标/约束
+  children:  实现这次长程转移时用过的帧规则（证据，不是脚本）
+  reliability / cost
+
+FrameRule:
+  condition: s_micro + 当前 requirement
+  effect:    s_micro'
+```
+
+层级关系：
+
+```text
+s_macro --MacroRule--> s_macro'
+   │
+   └─ 投影出 requirement
+        │
+        └─ FrameRule 序列把 s_micro 拉到 requirement
+```
+
+关键区分：
+
+- `children` 是执行证据，不是宏规则定义；
+- `requirement` 是宏状态转移在帧空间的投影，不是宏转移本身；
+- 宏规则可以复用不同的帧规则来满足同一个 requirement；
+- 宏规则的学习信号应来自真实 `s_macro → s_macro'` 跳变，而不是
+  任意帧片段；
+- 当前扁平 `State` 上的 `level` 标签不等于状态分层。
+
 ## 2. 层级结构
 
 ```text
@@ -106,6 +172,9 @@
 
 高层不直接决定低层动作，而是提出**临时需求/子目标/约束**；低层在规则库中选择能满足这个需求的离散规则。  
 这就是“高层指导低层”。
+
+这里的 `g` 应是长程状态层的结果（阶段、active goal、goal alignment），
+不是帧状态目标。帧目标只是 `g` 投影到帧层后的 `requirement`。
 
 ### 2.1 规则选择分数
 
@@ -248,6 +317,22 @@ Rule:
 - 条件和效果必须是通用的状态/结果表示，不能出现任务专用词汇；
 - `level` 是通用层级标记，不是任务阶段名；
 - `children` 是规则引用，不是任务动作序列。
+
+当前参考实现是扁平 `State` 上的版本：`level` 只表示层级，`effect`
+是同一个状态空间里的 target/delta。真正的长程规则需要把效果拆成：
+
+```text
+MacroRule:
+  condition: s_macro (+ s_micro 摘要/事件)
+  effect:    s_macro'
+  requirement: s_micro target/constraint
+
+FrameRule:
+  condition: s_micro + 当前 requirement
+  effect:    s_micro'
+```
+
+详见 1.4 和 12.1。
 
 ### 5.2 `RuleBank`
 
@@ -493,11 +578,49 @@ Executor:
   86/86 通过；
 - 尚未接入 `System`/factory，默认栈不变。
 
+### 12.1 概念修正：当前宏规则还不是长程状态转移
+
+当前实现的 `Rule` 仍建立在同一个扁平 `State` 上，`level` 只是
+层级标签。probe 中的宏规则是：
+
+- `condition = (stage, cue)`；
+- `effect = gate/goal 的帧状态目标`；
+- `children = 帧规则 ID`；
+- `duration = segment 长度`。
+
+执行时，宏规则的 `effect` 变成低层
+`TransitionRequest(desired=帧目标)`，低层重新选择帧规则；
+`children` 不会被逐条重放。
+
+因此它是：
+
+- **学习上**：帧片段合并；
+- **执行上**：option-like 长程子目标；
+- **不是**：`s_macro → s_macro'` 的长程状态转移。
+
+CueGate 的 `stage` 目前还是从 position 推导出来的，不是独立的、
+持久的长程状态变量。所以当前 6-seed 结果验证的是
+“帧规则学习 + 宏组合门 + 层级子目标执行”，不是
+“长程状态层转移”。
+
+真正的长程状态转移需要：
+
+1. 显式 `MacroState` / `MicroState`，而不是扁平 `State` + level 标签；
+2. `MacroRule.effect = s_macro'`，`requirement` 单独表示帧级投影；
+3. 宏规则从真实 `s_macro → s_macro'` 跳变学习，而不是任意帧片段；
+4. `children` 只作为执行证据/option policy prior，不是规则定义；
+5. CueGate 的 stage/goal alignment 变成持久宏状态，而不是
+   position 阈值。
+
+这些是下一步的契约修改，不是继续加 probe。
+
 下一步：
 
-1. 匹配 rule 与 Q 的数据预算，排除“规则层只是多看了数据”的解释；
-2. 换更难、非离散记忆型的 staged 任务（多状态因子、随机转移或
-   部分可观测），验证宏规则学习是否仍成立；
-3. 继续用 edge 连续预测 + Q 作为对照；
-4. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
+1. 先改状态与规则契约：`MacroState` / `MicroState`、
+   `MacroRule.effect` / `requirement`、`FrameRule.effect`；
+2. 把 CueGate 改成显式持久宏状态（phase/active goal/alignment）；
+3. 从真实宏状态跳变学习宏规则，再验证帧级 requirement；
+4. 匹配 rule 与 Q 的数据预算，换非离散记忆型任务；
+5. 继续用 edge 连续预测 + Q 作为对照；
+6. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
    接入 `System`。
