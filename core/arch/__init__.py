@@ -18,6 +18,7 @@ from .interfaces import (
     WorldModel,
 )
 from .loop import System, SystemConfig
+from .local_error import EligibilityTrace, LocalPrediction, LocalTransitionLearner
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank, NodeRegion, NodeRegions, SlotNodeBank
 from .slot_growth import SlotUtilityGate
@@ -59,6 +60,7 @@ __all__ = [
     "Edge",
     "EdgeAwareQPlanner",
     "EdgeBank",
+    "EligibilityTrace",
     "Encoder",
     "Environment",
     "EpsilonGreedy",
@@ -69,6 +71,8 @@ __all__ = [
     "MultiCueWalk",
     "Memory",
     "MonteCarloValue",
+    "LocalPrediction",
+    "LocalTransitionLearner",
     "Node",
     "NodeBank",
     "NodeFeatureMap",

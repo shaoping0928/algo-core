@@ -208,6 +208,33 @@ class EdgeBank:
             outcome=outcome, delta=delta,
         )
 
+    def correct_transition(
+        self, source: int, target: int, kind: str,
+        action: Optional[int], lag: int, error: np.ndarray,
+        rate: float, region: Optional[int] = None,
+    ) -> Edge:
+        """Apply an error-driven delta correction to one transition edge.
+
+        This is the local counterpart of ``observe_transition``: support still
+        counts evidence, but ``mean_delta`` follows the prediction error
+        instead of the running average.  It is only called by the opt-in
+        prediction-error loop.
+        """
+        edge = self.observe(
+            source, target, kind, action=action, lag=lag, region=region,
+            amount=0,
+        )
+        vector = np.asarray(error, dtype=float).reshape(-1)
+        if edge.mean_delta is None or edge.mean_delta.size != vector.size:
+            edge.mean_delta = np.zeros_like(vector)
+        edge.mean_delta = (
+            np.asarray(edge.mean_delta, dtype=float)
+            + float(rate) * vector
+        )
+        edge.support += 1
+        self._refresh(edge)
+        return edge
+
     def observe_derivation(self, source: int, target: int,
                            amount: int = 1, sign: int = 1) -> Edge:
         return self.observe(

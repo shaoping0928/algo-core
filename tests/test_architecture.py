@@ -15,9 +15,11 @@ from core.arch import (  # noqa: E402
     BeliefFilter,
     CueWalk,
     EdgeBank,
+    EligibilityTrace,
     FeatureGate,
     FittedQ,
     LineWalk,
+    LocalTransitionLearner,
     Node,
     NodeBank,
     NodeFeatureMap,
@@ -1453,6 +1455,163 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(transition.support, 2)
         self.assertIsNotNone(transition.mean_delta)
         self.assertAlmostEqual(float(transition.mean_delta[0]), 0.1)
+
+    def test_eligibility_trace_is_bounded_and_decays(self):
+        trace = EligibilityTrace(
+            max_items=3, decay=0.5, min_weight=0.2,
+        )
+        for index in range(4):
+            trace.mark(("node", index, 0))
+        self.assertEqual(len(trace), 3)
+        self.assertNotIn(("node", 0, 0), trace)
+        self.assertIn(("node", 3, 0), trace)
+
+        trace.decay()
+        self.assertAlmostEqual(trace.weight(("node", 3, 0)), 0.5)
+        trace.decay()
+        self.assertAlmostEqual(trace.weight(("node", 3, 0)), 0.25)
+        trace.decay()
+        self.assertNotIn(("node", 3, 0), trace)
+
+    def test_local_correction_leaves_predictable_transition_unchanged(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, lag=1, delta=np.asarray([-1.0]),
+        )
+        edges.observe_transition(
+            0, 1, action=0, lag=1, delta=np.asarray([1.0]),
+        )
+        learner = LocalTransitionLearner(
+            bank, edges, error_threshold=0.1, correction_rate=0.5,
+        )
+        state = bank.annotate(State(np.asarray([1.0, 0.0])))
+        prediction = learner.predict(state, 0, real=True)
+        actual = bank.annotate(State(np.asarray([0.0, 1.0])))
+        result = learner.observe(prediction, actual)
+
+        self.assertEqual(int(result["corrected"]), 0)
+        self.assertLess(float(result["error"]), 0.1)
+        self_edge = edges.edges_of(
+            kind="action", source=0, target=0, action=0,
+        )[0]
+        cross_edge = edges.edges_of(
+            kind="action", source=0, target=1, action=0,
+        )[0]
+        self.assertEqual(int(self_edge.support), 1)
+        self.assertAlmostEqual(float(self_edge.mean_delta[0]), -1.0)
+        self.assertEqual(int(cross_edge.support), 1)
+        self.assertAlmostEqual(float(cross_edge.mean_delta[0]), 1.0)
+
+    def test_local_correction_updates_only_eligible_edges(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, lag=1, delta=np.asarray([0.0]),
+        )
+        edges.observe_transition(
+            0, 0, action=1, lag=1, delta=np.asarray([-5.0]),
+        )
+        edges.observe_transition(
+            1, 1, action=0, lag=1, delta=np.asarray([2.0]),
+        )
+        learner = LocalTransitionLearner(
+            bank, edges, error_threshold=0.1, correction_rate=0.5,
+        )
+        state = bank.annotate(State(np.asarray([1.0, 0.0])))
+        prediction = learner.predict(state, 0, real=True)
+        actual = bank.annotate(State(np.asarray([3.0, 0.0])))
+        result = learner.observe(prediction, actual)
+
+        self.assertGreaterEqual(int(result["corrected"]), 1)
+        eligible = edges.edges_of(
+            kind="action", source=0, target=0, action=0,
+        )[0]
+        other_action = edges.edges_of(
+            kind="action", source=0, target=0, action=1,
+        )[0]
+        inactive_source = edges.edges_of(
+            kind="action", source=1, target=1, action=0,
+        )[0]
+        self.assertAlmostEqual(float(eligible.mean_delta[0]), 1.0)
+        self.assertEqual(int(eligible.support), 2)
+        self.assertAlmostEqual(float(other_action.mean_delta[0]), -5.0)
+        self.assertEqual(int(other_action.support), 1)
+        self.assertAlmostEqual(float(inactive_source.mean_delta[0]), 2.0)
+        self.assertEqual(int(inactive_source.support), 1)
+
+    def test_imagined_prediction_does_not_write_trace_or_edges(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        edges.observe_transition(
+            0, 0, action=0, lag=1, delta=np.asarray([-1.0]),
+        )
+        learner = LocalTransitionLearner(
+            bank, edges, error_threshold=0.1, correction_rate=0.5,
+        )
+        state = bank.annotate(State(np.asarray([1.0, 0.0])))
+        before = [
+            (edge.support, None if edge.mean_delta is None
+             else edge.mean_delta.copy())
+            for edge in edges.edges.values()
+        ]
+        for _ in range(5):
+            learner.predict(state, 0, real=False)
+        self.assertEqual(len(learner.trace), 0)
+        after = [
+            (edge.support, None if edge.mean_delta is None
+             else edge.mean_delta.copy())
+            for edge in edges.edges.values()
+        ]
+        self.assertEqual(len(before), len(after))
+        for (support_a, delta_a), (support_b, delta_b) in zip(before, after):
+            self.assertEqual(support_a, support_b)
+            if delta_a is None:
+                self.assertIsNone(delta_b)
+            else:
+                np.testing.assert_allclose(delta_a, delta_b)
+
+    def test_system_wires_local_correction_to_real_transitions_only(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=12, max_episode_steps=4,
+            horizon=2, epsilon=0.3, seed=0,
+            local_error_correction=True,
+            local_error_threshold=0.0,
+            local_error_rate=0.5,
+        )
+        bank = SlotNodeBank(
+            max_nodes=5, slot_dim=1, active=5,
+            kinds=["observed"] * 5,
+        )
+        edges = EdgeBank()
+        system = build_reference_system(
+            lambda seed: LineWalk(length=5, seed=seed), config,
+            node_bank=bank, edge_bank=edges,
+        )
+        transitions = system.collect_round()
+        self.assertTrue(transitions)
+        self.assertGreater(edges.summary()["edges"], 0)
+        self.assertIsNotNone(system.local_learner)
+        self.assertGreaterEqual(system.local_learner.last_error, 0.0)
+
+        before = [
+            (edge.support, None if edge.mean_delta is None
+             else edge.mean_delta.copy())
+            for edge in edges.edges.values()
+        ]
+        system.evaluate(worlds=1)
+        after = [
+            (edge.support, None if edge.mean_delta is None
+             else edge.mean_delta.copy())
+            for edge in edges.edges.values()
+        ]
+        self.assertEqual(len(before), len(after))
+        for (support_a, delta_a), (support_b, delta_b) in zip(before, after):
+            self.assertEqual(support_a, support_b)
+            if delta_a is None:
+                self.assertIsNone(delta_b)
+            else:
+                np.testing.assert_allclose(delta_a, delta_b)
 
     def test_feature_gate_suppresses_static_and_random_features(self):
         rng = np.random.RandomState(0)

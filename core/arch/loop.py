@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Sequence
 import numpy as np
 
 from .interfaces import BehaviorPolicy, Environment
+from .local_error import LocalTransitionLearner
 from .reference import EpsilonGreedy, PlannerPolicy
 from .slot_growth import SlotUtilityGate
 from .types import Plan, State, StateTransition, Transition
@@ -68,6 +69,11 @@ class SystemConfig:
     slot_control_max_group: int = 2
     slot_control_top_groups: int = 0
     slot_post_validate: bool = False
+    local_error_correction: bool = False
+    local_error_threshold: float = 0.05
+    local_error_rate: float = 0.5
+    local_trace_decay: float = 0.9
+    local_trace_max: int = 256
 
 
 class System:
@@ -107,6 +113,19 @@ class System:
         if self.config.slot_gate_mode not in ("prediction", "control"):
             raise ValueError(
                 "slot_gate_mode must be 'prediction' or 'control'"
+            )
+        self.local_learner = None
+        if self.config.local_error_correction:
+            if node_bank is None or edge_bank is None:
+                raise ValueError(
+                    "local_error_correction requires node_bank and edge_bank"
+                )
+            self.local_learner = LocalTransitionLearner(
+                node_bank, edge_bank,
+                trace_max=int(self.config.local_trace_max),
+                trace_decay=float(self.config.local_trace_decay),
+                error_threshold=float(self.config.local_error_threshold),
+                correction_rate=float(self.config.local_error_rate),
             )
         self.last_growth = {}
         self._candidate_keys = set()
@@ -216,6 +235,8 @@ class System:
             self.encoder.reset()
             self.memory.reset()
             self.memory.update(obs)
+            if self.local_learner is not None:
+                self.local_learner.reset()
             history = np.zeros(0, dtype=float)
             for step in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
@@ -223,6 +244,10 @@ class System:
                 predicted = (
                     self.world.predict(state, action, history)
                     if self.predictive_memory else None
+                )
+                local_prediction = (
+                    self.local_learner.predict(state, action, real=True)
+                    if self.local_learner is not None else None
                 )
                 next_obs, signal, done = env.step(action)
                 signal, done = _with_terminal_signal(signal, done)
@@ -242,6 +267,10 @@ class System:
                     ))
                 else:
                     self.memory.update(next_obs, signal)
+                if local_prediction is not None:
+                    self.local_learner.observe(
+                        local_prediction, self._compose(observed_next),
+                    )
                 transition = Transition(
                     obs=obs.copy(),
                     action=action,
@@ -325,6 +354,7 @@ class System:
                     )
                 if (
                     observe_edges
+                    and self.local_learner is None
                     and self.edge_bank is not None
                     and self.node_bank is not None
                 ):
@@ -643,6 +673,7 @@ class System:
     def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:
         refresh_edges = bool(
             self.config.edge_refresh
+            and self.local_learner is None
             and self.edge_bank is not None
             and self.node_bank is not None
         )

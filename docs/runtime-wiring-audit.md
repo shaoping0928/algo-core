@@ -286,6 +286,24 @@ quadratic / replay 1500 / start_round 1 / top_groups 8 / post_validate
 - 不影响默认 batch 栈；
 - 有明确的 trace 上界/遗忘机制。
 
+完成情况（2026-12-05）：
+
+- 新增 `core/arch/local_error.py`：
+  - `EligibilityTrace`：有界（`max_items`）、指数衰减、最小权重裁剪；
+  - `LocalTransitionLearner`：active source 沿 `action` edge 预测下一状态，
+    真实预测写入 trace；
+- 误差超过阈值时，只修正本次预测参与的 `source -> target` edge；
+  `EdgeBank.correct_transition` 用 delta 规则更新 `mean_delta`，
+  `support` 记录修正次数；
+- `real=False` 的 imagined prediction 不写 trace/edge；
+- `SystemConfig.local_error_correction` opt-in，默认关闭；开启时
+  `collect_round` 在线学习，`encode_transitions` 跳过 batch edge 统计，
+  避免同一 edge bank 混用两种更新；
+- 新增 5 条回归测试，`tests.test_architecture` 67/67 通过；
+- 小样本 probe：LineWalk error `0.297 -> 0.031`（阈值 `0.05` 以下停止），
+  PointMass `max 0.0285` 且有限；报告
+  `results/architecture_local_error.json`（忽略）。
+
 ### Phase 3：horizon / termination / objective 接线
 
 目标：让“预知”和“规则”进入同一条决策链。
