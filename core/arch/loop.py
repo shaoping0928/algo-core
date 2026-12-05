@@ -109,6 +109,7 @@ class System:
                 "slot_gate_mode must be 'prediction' or 'control'"
             )
         self.last_growth = {}
+        self._candidate_keys = set()
         env = env_factory(self.config.seed)
         self.action_space = tuple(int(a) for a in env.action_space)
         self.policy = PlannerPolicy(
@@ -152,6 +153,30 @@ class System:
         if self.node_bank is None:
             return state
         return self.node_bank.annotate(state)
+
+    def begin_training_round(self) -> None:
+        """Start a new candidate epoch for one training pass.
+
+        Candidate statistics are accumulated from training encodings only.
+        The key set deduplicates repeated encodings of the same transition
+        (for example a growth-gate pass followed by a fit pass), while a new
+        round deliberately gives the current training set its own weight.
+        """
+        self._candidate_keys.clear()
+
+    def _track_candidates(
+        self, state: State, episode: int, step: int, role: int = 0,
+    ) -> None:
+        if self.node_bank is None:
+            return
+        track = getattr(self.node_bank, "track_candidates", None)
+        if not callable(track):
+            return
+        key = (int(episode), int(step), int(role))
+        if key in self._candidate_keys:
+            return
+        track(state)
+        self._candidate_keys.add(key)
 
     def state(self, obs: np.ndarray, history: np.ndarray) -> State:
         encoded = self.encoder.encode(obs, history)
@@ -241,6 +266,7 @@ class System:
         transitions: Sequence[Transition],
         observe_regions: bool = True,
         observe_edges: bool = True,
+        track_candidates: bool = False,
     ) -> List[StateTransition]:
         grouped: Dict[int, List[Transition]] = {}
         for row in transitions:
@@ -253,6 +279,10 @@ class System:
             self.memory.update(rows[0].obs)
             for row in rows:
                 state = self.state(row.obs, row.history)
+                if track_candidates:
+                    self._track_candidates(
+                        state, int(row.episode), int(row.step),
+                    )
                 next_history = np.concatenate(
                     [[float(row.action)], row.history]
                 )[:self.config.max_history]
@@ -273,6 +303,11 @@ class System:
                 else:
                     self.memory.update(row.next_obs, row.signal)
                 next_state = self._compose(observed_next)
+                if track_candidates:
+                    self._track_candidates(
+                        next_state, int(row.episode), int(row.step),
+                        role=1,
+                    )
                 node_error = (
                     self.node_bank.errors(predicted, next_state)
                     if self.node_bank is not None and predicted is not None
@@ -541,6 +576,14 @@ class System:
         stats = getattr(self.node_bank, "candidate_stats", None)
         if grow is None or stats is None:
             return None
+        encoded = None
+        if transitions is not None:
+            # This is training data, so it updates candidate statistics; the
+            # fit pass that follows is deduplicated against the same rows.
+            encoded = self.encode_transitions(
+                transitions, observe_regions=False, observe_edges=False,
+                track_candidates=True,
+            )
         if not self.config.slot_gate:
             node = grow(
                 min_count=int(self.config.slot_growth_min_count),
@@ -550,11 +593,8 @@ class System:
             if node is not None:
                 self._request_feature_refit()
             return node
-        if transitions is None:
+        if encoded is None:
             return None
-        encoded = self.encode_transitions(
-            transitions, observe_regions=False, observe_edges=False,
-        )
         candidates = [
             item for item in stats()
             if (
@@ -608,6 +648,7 @@ class System:
         )
         encoded = self.encode_transitions(
             transitions, observe_edges=not refresh_edges,
+            track_candidates=True,
         )
         self.world.fit(encoded)
         self.value.fit(encoded)
@@ -724,6 +765,7 @@ class System:
         history: List[Dict[str, float]] = []
         replay: List[Transition] = []
         for round_index in range(int(self.config.rounds)):
+            self.begin_training_round()
             if round_index > 0:
                 self.behavior.epsilon = max(
                     self.config.min_epsilon,

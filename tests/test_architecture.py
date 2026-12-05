@@ -589,7 +589,7 @@ class ArchitectureNodeTests(unittest.TestCase):
             kinds=["observed"],
         )
         for index in range(30):
-            bank.annotate(State(np.asarray([float(index % 2)])))
+            bank.track_candidates(State(np.asarray([float(index % 2)])))
         stats = bank.candidate_stats()
         self.assertGreater(stats[0]["diff_variance"], 0.1)
         node = bank.grow_best(
@@ -606,7 +606,7 @@ class ArchitectureNodeTests(unittest.TestCase):
             kinds=["observed", "latent", "latent"],
         )
         for index in range(30):
-            bank.annotate(State(np.asarray([
+            bank.track_candidates(State(np.asarray([
                 0.0, float(index % 2), 0.0,
             ])))
         stats = bank.candidate_stats()
@@ -629,13 +629,111 @@ class ArchitectureNodeTests(unittest.TestCase):
         )
         for index in range(30):
             value = float(index % 2)
-            bank.annotate(State(np.asarray([value, value, 0.0])))
+            bank.track_candidates(State(np.asarray([value, value, 0.0])))
         stats = bank.candidate_stats()
         self.assertGreater(stats[0]["variance"], 0.1)
         self.assertLess(stats[0]["diff_variance"], 1e-6)
         self.assertIsNone(bank.grow_best(
             min_count=10, min_variance=0.01, min_diff=0.01,
         ))
+
+    def test_slot_annotate_is_side_effect_free(self):
+        bank = SlotNodeBank(
+            max_nodes=2,
+            slot_dim=1,
+            active=1,
+            kinds=["observed", "latent"],
+        )
+        for index in range(30):
+            bank.annotate(State(np.asarray([0.0, float(index % 2)])))
+        stats = bank.candidate_stats()
+        self.assertEqual(int(stats[0]["count"]), 0)
+        self.assertEqual(float(stats[0]["variance"]), 0.0)
+
+        bank.track_candidates(State(np.asarray([0.0, 1.0])))
+        bank.track_candidates(State(np.asarray([0.0, 0.0])))
+        stats = bank.candidate_stats()
+        self.assertEqual(int(stats[0]["count"]), 2)
+        self.assertGreater(float(stats[0]["variance"]), 0.0)
+
+    def test_evaluate_does_not_update_slot_candidate_stats(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=20, max_episode_steps=3,
+            horizon=2, epsilon=0.3, seed=0,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4, slot_dim=4, active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, history=3), quadratic=True,
+            node_bank=bank,
+        )
+        system.collect_round()
+        before = [
+            int(item["count"]) for item in bank.candidate_stats()
+        ]
+        system.evaluate(worlds=2)
+        after = [
+            int(item["count"]) for item in bank.candidate_stats()
+        ]
+        self.assertEqual(before, after)
+
+    def test_training_encoding_counts_each_state_sample_once(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=12, max_episode_steps=3,
+            horizon=2, epsilon=0.3, seed=0,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4, slot_dim=4, active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, history=3), quadratic=True,
+            node_bank=bank,
+        )
+        transitions = system.collect_round()
+        system.begin_training_round()
+        encode = lambda: system.encode_transitions(
+            transitions, observe_regions=False, observe_edges=False,
+            track_candidates=True,
+        )
+        encode()
+        first = [int(item["count"]) for item in bank.candidate_stats()]
+        self.assertEqual(first, [2 * len(transitions)] * 3)
+        encode()
+        second = [int(item["count"]) for item in bank.candidate_stats()]
+        self.assertEqual(second, first)
+
+        system.begin_training_round()
+        encode()
+        third = [int(item["count"]) for item in bank.candidate_stats()]
+        self.assertEqual(third, [4 * len(transitions)] * 3)
+
+    def test_growth_gate_and_fit_share_one_candidate_pass(self):
+        config = SystemConfig(
+            rounds=1, steps_per_round=12, max_episode_steps=3,
+            horizon=2, epsilon=0.3, seed=0,
+            slot_growth=True, slot_gate=False,
+            slot_growth_min_count=10 ** 9,
+        )
+        bank = SlotNodeBank(
+            max_nodes=4, slot_dim=4, active=[0],
+            kinds=["observed", "latent", "latent", "latent"],
+        )
+        system = build_reference_system(
+            lambda seed: CueWalk(seed=seed), config,
+            memory=WindowMemory(4, history=3), quadratic=True,
+            node_bank=bank,
+        )
+        transitions = system.collect_round()
+        system.begin_training_round()
+        self.assertIsNone(system.grow_slots(transitions))
+        system.fit(transitions)
+        counts = [int(item["count"]) for item in bank.candidate_stats()]
+        self.assertEqual(counts, [2 * len(transitions)] * 3)
 
     def test_slot_utility_gate_accepts_predictive_and_rejects_noise(self):
         def rows(predictive):

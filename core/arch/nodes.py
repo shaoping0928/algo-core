@@ -1188,12 +1188,43 @@ class SlotNodeBank:
         return None
 
     def annotate(self, state: State) -> State:
+        """Attach masks to a state; this is side-effect free.
+
+        Growth statistics are updated only through ``track_candidates`` so
+        evaluation and imagined states cannot change what the growth policy
+        sees.
+        """
         if state.dim != self.dim:
             raise ValueError(
                 "state dim %d does not match slot bank dim %d"
                 % (state.dim, self.dim)
             )
         raw = state.as_array()
+        vector = raw.copy()
+        vector[~self.active_mask] = 0.0
+        info = dict(state.info)
+        info["_slot_raw"] = raw.copy()
+        return State(
+            vector,
+            info=info,
+            node_ids=self.node_ids.copy(),
+            observed_mask=self.observed_mask.copy(),
+        )
+
+    def track_candidates(self, state: State) -> None:
+        """Update inactive-slot candidate statistics from a training state.
+
+        This is the explicit training-data hook.  ``annotate`` never calls it,
+        so evaluation rollouts and imagined states leave the growth proposal
+        untouched.  The raw (pre-mask) vector is used; callers may pass either
+        the annotated state or the pre-annotation state.
+        """
+        if state.dim != self.dim:
+            raise ValueError(
+                "state dim %d does not match slot bank dim %d"
+                % (state.dim, self.dim)
+            )
+        raw = self.raw_vector(state)
         active = self.nodes
         for slot in self.slots:
             if slot.active:
@@ -1218,16 +1249,6 @@ class SlotNodeBank:
                 stats["diff_sq"][node.id] = (
                     np.asarray(stats["diff_sq"][node.id]) + diff * diff
                 )
-        vector = raw.copy()
-        vector[~self.active_mask] = 0.0
-        info = dict(state.info)
-        info["_slot_raw"] = raw.copy()
-        return State(
-            vector,
-            info=info,
-            node_ids=self.node_ids.copy(),
-            observed_mask=self.observed_mask.copy(),
-        )
 
     def raw_vector(self, state: State) -> np.ndarray:
         """Return the pre-mask vector, including inactive slot values."""

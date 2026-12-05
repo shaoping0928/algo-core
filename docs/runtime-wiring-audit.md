@@ -251,6 +251,18 @@ quadratic / replay 1500 / start_round 1 / top_groups 8 / post_validate
 - 现有 58 条测试通过；
 - confirmation 结论保持或明确记录变化。
 
+完成情况（2026-12-05）：
+
+- `SlotNodeBank.annotate()` 已变为无副作用，新增显式
+  `track_candidates(state)`；
+- `System` 只在训练路径跟踪，按 `(episode, step, role)` 去重
+  （`state` 与 `next_state` 各一次），`begin_training_round()` 按轮重置；
+- `evaluate`、gate 候选组重编码、imagined 状态均不更新统计；
+- 新增 4 条回归测试，`tests.test_architecture` 62/62 通过；
+- 独立 seed base 40000/50000 的 12-seed × 100-world 复核与修复前一致：
+  MultiCue `0.485/0.951/0.766`，RegimeBandit `0.497/1.000/1.000`，
+  control vs none 均 `12/0/0`。
+
 ### Phase 2：最小预测误差局部修正回路
 
 目标：实现一个可测试的 vertical slice，不要求替换整个 world model。
