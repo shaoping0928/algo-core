@@ -263,3 +263,49 @@ Q learned macro state 0.40 / 0.50 / 1.00
 > Phase B v0 的 0.0 不是单一原因。  
 > 特征里有 phase/goal 信息；真正的 P0 是 condition 不稳定和 selector 选错 phase/requirement。  
 > 在修掉这两类语义问题之前，继续做 slow feature/事件分段会把两个问题混在一起，无法判断收益来源。
+
+## 11. 修复后的结果（2026-12-05）
+
+已修：
+
+- frame condition 改为 `[position, cue]`，不再包含 `max_pos`/cluster；
+- macro key 改为 `(cluster, cue)`，不再包含每步变化的 `max_pos`；
+- macro held-out 验证从单片段改为多片段，并把 success/total 写回
+  rule 的 support/successes；
+- `MacroSelector` 过滤：
+  - requirement 已满足的 no-op 规则；
+  - effect cluster 不变且非 terminal 的规则；
+- 增加 **terminal 宏事件**：
+  - 真实 done/phase2 时即使 cluster 不变，也记录宏转移；
+  - 宏规则 effect 标记 terminal/goal；
+  - 修复“cluster 在 0.75 变化、真正 goal 在 1.0，最后 0.25
+    没有宏事件”的问题。
+
+3-seed 修复后：
+
+| 方法 | seed 0 | seed 1 | seed 2 |
+|---|---:|---:|---:|
+| rule planner | 0.55 | 0.55 | 0.55 |
+| Q raw + memory | 0.55 | 0.60 | 0.65 |
+| Q learned macro state | 0.45 | 0.35 | 1.00 |
+
+对比修复前：
+
+- rule 从 `0.00/0.00/0.00` → `0.55/0.55/0.55`；
+- seed1 从 `0.00` → `0.55`；
+- terminal 宏事件修复了最终 goal 步骤；
+- 但 rule 仍低于 Q。
+
+剩余瓶颈：
+
+- gate 相位变化（phase0 → phase1）没有被 cluster 事件捕捉；
+- cue=0 需要先到 gate 再回 0，当前宏规则缺少稳定的
+  “phase0 → gate” 事件；
+- cluster 事件仍只有约 `28/88` 与真实宏事件匹配；
+- 这是 P1：宏事件分段/慢特征问题，不是条件/选择语义问题。
+
+结论：
+
+> P0 已修完并显著改善（0.0 → 0.55），但规则层仍未超过 Q。
+> 下一步应进入 Phase B v1：用 slow feature / change-point 检测
+> gate 这类相位事件，而不是继续改 selector 或加宏规则。

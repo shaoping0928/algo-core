@@ -617,3 +617,18 @@ Phase B v0 尝试用“多 horizon 预测 + k-means”学宏状态，替代手�
 6. 保持 opt-in，默认栈不变。
 
 详细诊断见 [phase-b-diagnosis.md](phase-b-diagnosis.md)。
+
+P0 修复后（2026-12-05）：
+
+- frame condition 改为 `[position, cue]`；
+- macro key 改为 `(cluster, cue)`；
+- macro 验证结果写回 reliability/support；
+- selector 过滤 no-op / 非 terminal 的同 cluster 规则；
+- 增加 terminal 宏事件（done/phase2）；
+- 3-seed rule 从 `0.00/0.00/0.00` → `0.55/0.55/0.55`，
+  seed1 从 `0.00` → `0.55`；
+- 但 Q raw 为 `0.55/0.60/0.65`，rule 仍未超过 Q；
+- 剩余瓶颈是 gate 相位事件没有被 cluster 捕捉（cue=0 需要
+  gate→return），即 P1 宏事件分段问题；
+- 下一步进入 Phase B v1：slow feature / change-point 检测，
+  不再继续改 selector 或加宏规则。

@@ -40,6 +40,7 @@ from core.arch import (  # noqa: E402
     RuleLearner,
     RulePlanner,
     RuleSelector,
+    RuleSelection,
     ScalarObjective,
     Signal,
     State,
@@ -343,14 +344,15 @@ def _rule_state(row) -> np.ndarray:
 MICRO = np.asarray([0], dtype=int)
 # state = [position, z0..z4, cluster, max_pos, cue]
 MACRO = np.asarray([1, 2, 3, 4, 5, 6, 7], dtype=int)
-FRAME_CONDITION = np.asarray([0, 6, 7, 8], dtype=int)
+# Frame conditions must stay stable across a requirement execution: no
+# max_pos (which changes every step) and no cluster (which may flicker).
+FRAME_CONDITION = np.asarray([0, 8], dtype=int)
 
 
 def _macro_key(row):
     return (
         int(round(float(row["cluster"]))),
         int(round(float(row["obs"][1]))),
-        round(float(row.get("max_pos", row["obs"][0])), 2),
     )
 
 
@@ -359,7 +361,6 @@ def _state_macro_key(state: State):
     return (
         int(round(float(values[6]))),
         int(round(float(values[8]))),
-        round(float(values[7]), 2),
     )
 
 
@@ -390,6 +391,49 @@ class LearnedMacroGoal:
 
     def satisfied(self, state: State) -> bool:
         return self.distance(state) <= 0.1
+
+
+class MacroSelector(RuleSelector):
+    """Filter no-op and unchanged-cluster macro rules before scoring."""
+
+    def select(
+        self, bank, level, state, request, top_k=1,
+    ):
+        base = super().select(
+            bank, level, state, request, top_k=max(int(top_k) * 8, 8),
+        )
+        if level != 1:
+            return base
+        current_pos = float(state.as_array()[0])
+        current_cluster = int(round(float(state.as_array()[6])))
+        filtered = []
+        for score, rule in base.candidates:
+            if rule.requirement is not None:
+                target_pos = float(rule.requirement.target[0])
+                if abs(target_pos - current_pos) <= 0.02:
+                    continue
+                if (
+                    rule.effect.target is not None
+                    and rule.effect.target.size >= 6
+                    and not rule.effect.terminal
+                ):
+                    target_cluster = int(round(float(
+                        rule.effect.target[5]
+                    )))
+                    if target_cluster == current_cluster:
+                        continue
+            filtered.append((score, rule))
+        filtered = filtered[:max(int(top_k), 1)]
+        selected = (
+            filtered[0][1]
+            if filtered and filtered[0][0] >= self.min_score
+            else None
+        )
+        return RuleSelection(
+            rule=selected,
+            score=float(filtered[0][0]) if filtered else 0.0,
+            candidates=tuple(filtered),
+        )
 
 
 def _frame_condition(state: State, context):
@@ -454,6 +498,7 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
             rule_ids = []
             used = 0
             end_index = index
+            terminal = False
             while end_index < len(rows) - 1:
                 row = rows[end_index]
                 next_row = rows[end_index + 1]
@@ -466,12 +511,15 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
                         rule_ids.append(rule.id)
                 used += 1
                 end_index += 1
+                terminal = int(next_row["phase"]) == 2
                 if int(next_row["cluster"]) != start_cluster:
+                    break
+                if terminal:
                     break
             if rule_ids and end_index < len(rows):
                 end = rows[end_index]
                 end_key = _macro_key(end)
-                if end_key != start_key:
+                if end_key != start_key or terminal:
                     segments.setdefault(start_key, []).append({
                         "start": State(_rule_state(start)),
                         "end": State(_rule_state(end)),
@@ -479,6 +527,7 @@ def collect_macro_segments(encoded_rows, bank, seed=0):
                         "end_key": end_key,
                         "rule_ids": tuple(rule_ids),
                         "duration": used,
+                        "terminal": bool(terminal),
                     })
             index = max(end_index, index + 1)
     return segments
@@ -491,8 +540,11 @@ def learn_macro_rules(bank, train, heldout):
     for start_key, candidates in train.items():
         by_end = {}
         for candidate in candidates:
-            by_end.setdefault(candidate["end_key"], []).append(candidate)
-        for end_key, group in by_end.items():
+            group_key = (
+                candidate["end_key"], bool(candidate.get("terminal", False)),
+            )
+            by_end.setdefault(group_key, []).append(candidate)
+        for (end_key, terminal), group in by_end.items():
             candidate = min(group, key=lambda item: item["duration"])
             condition = ContextCondition("macro_key", start_key)
             end_values = candidate["end"].as_array()
@@ -500,43 +552,61 @@ def learn_macro_rules(bank, train, heldout):
                 target=end_values[MACRO].copy(),
                 indices=MACRO,
                 duration=candidate["duration"],
+                terminal=bool(terminal),
+                goal=bool(terminal),
             )
             requirement = RuleEffect(
                 target=np.asarray([end_values[0]]),
                 indices=MICRO,
             )
+            stats = {"successes": 0, "total": 0}
 
             def validate(
                 rule, start_key=start_key, end_key=end_key,
-                effect=effect, requirement=requirement,
+                terminal=terminal, effect=effect,
+                requirement=requirement, stats=stats,
             ):
                 segments = [
                     segment for segment in heldout.get(start_key, [])
                     if segment["end_key"] == end_key
+                    and bool(segment.get("terminal", False)) == terminal
                 ]
                 if not segments:
                     return False
-                probe = min(segments, key=lambda item: item["duration"])
-                executor = RuleExecutor(
-                    bank, RuleSelector(), learn=False, tolerance=0.02,
-                )
-                request = TransitionRequest(
-                    level=0,
-                    desired=requirement.target,
-                    desired_mask=np.ones(1, dtype=bool),
-                    deadline=effect.duration,
-                )
-                outcome = executor.execute(probe["start"], request)
-                return bool(outcome.success)
+                successes = 0
+                for probe in segments:
+                    executor = RuleExecutor(
+                        bank, RuleSelector(), learn=False, tolerance=0.02,
+                    )
+                    request = TransitionRequest(
+                        level=0,
+                        desired=requirement.target,
+                        desired_mask=np.ones(1, dtype=bool),
+                        deadline=effect.duration,
+                    )
+                    outcome = executor.execute(probe["start"], request)
+                    if outcome.success:
+                        successes += 1
+                stats["total"] = len(segments)
+                stats["successes"] = successes
+                required = max(1, int(np.ceil(0.5 * len(segments))))
+                return successes >= required
 
             rule = learner.compose_if_better(
                 candidate["rule_ids"], 1, condition, effect,
                 validate=validate, requirement=requirement,
             )
-            key = (start_key, end_key)
+            key = (start_key, end_key, bool(terminal))
             if rule is None:
                 rejected[key] = int(candidate["duration"])
             else:
+                # Write held-out validation back into reliability/support.
+                for _ in range(int(stats["successes"])):
+                    bank.update(rule.id, True, 0.0)
+                for _ in range(
+                    int(stats["total"]) - int(stats["successes"])
+                ):
+                    bank.update(rule.id, False, 1.0)
                 accepted[key] = int(rule.id)
     return {
         "accepted": accepted,
@@ -620,7 +690,7 @@ def evaluate_rule(
     episodes=20, seed=0,
 ):
     planner = RulePlanner(
-        LearnedMacroGoal(goal_macro), bank, RuleSelector(),
+        LearnedMacroGoal(goal_macro), bank, MacroSelector(),
         fallback=None, tolerance=0.02,
     )
     successes = 0
