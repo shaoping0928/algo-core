@@ -466,22 +466,38 @@ Executor:
   （位置 + stage，过 gate 后反向回到原点），用真实 transition 学习
   帧级规则，手设两条阶段宏规则（stage 0 到 gate、stage 1 回原点），
   再用 `RulePlanner` 执行；
-- probe 3-seed 结果：rule `1.000/4.00`、Q `1.000/4.00`、
-  one-step lookahead `0.667/6.67`（seed 2 失败）；每 seed 学到 14 条
-  帧规则、2 条复合规则；
+- 新增 `probes/architecture_rule_macro.py`：`CueGate` probe
+  （位置 + stage + cue，过 gate 后按 cue 决定向左/右回终点）：
+  - 帧级规则从真实 transition 学出，6/6 seeds 均为 24 条；
+  - 从真实成功 stage 片段收集候选，用 `compose_if_better` +
+    held-out 验证，6/6 seeds 均接受 4 条宏规则（2 stage × 2 cue），
+    失败候选被拒绝；
+  - 6-seed 结果：rule `1.000/4.00`、Q `0.742/6.07`、
+    one-step lookahead `0.742/6.07`、edge `0.475/8.20`
+    （success/mean steps）；
+  - rule 6/6 seeds 成功；Q 3/6 seeds 达到 1.0，另 3 个 seeds 为
+    `0.40/0.50/0.55`；rule 对 Q 是 3 胜 3 平 0 负，对 edge 是 6/6；
+  - **严格改进只有 3/6，未达到 5/6 采纳门槛；非劣是 6/6**；
+  - **解释边界**：规则层的数据预算高于 Q（约 1280 vs 900
+    transitions），任务小且离散；这证明规则层和宏学习闭环在该任务上
+    成立，不等于通用优越性，也不能据此改默认栈；
+- probe 3-seed 早期结果：rule `1.000/4.00`、Q `1.000/4.00`、
+  lookahead `0.667/6.67`（seed 2 失败）；每 seed 14 条帧规则、
+  2 条复合规则；
 - 任务对 Q 和规则层已饱和，不能据此声称规则层优于 Q；lookahead 的
   失败也只作为 one-step world lookahead 的不稳定信号；
-- **边界**：帧级规则是学出来的，两条阶段宏规则仍是手设的；
-  `compose_if_better` 的宏规则学习还没有接进 probe；
+- **边界**：帧级规则和宏规则都已经从真实片段学出；但 held-out
+  验证仍是小样本、离散任务，宏规则条件仍由 segmenter 提供
+  `(stage, cue)` 键，不是完全无监督发现；
 - 新增 1 条 receding-horizon 测试，`tests.test_architecture`
   86/86 通过；
 - 尚未接入 `System`/factory，默认栈不变。
 
 下一步：
 
-1. 从真实 stage 片段学习宏规则（用 `compose_if_better` 和 held-out
-   validation），去掉手设宏规则；
-2. 换一个非饱和、需要 stage 反转或多状态因子的 staged 任务；
-3. 与全局 ridge + Q、edge 连续预测 + Q 对照；
+1. 匹配 rule 与 Q 的数据预算，排除“规则层只是多看了数据”的解释；
+2. 换更难、非离散记忆型的 staged 任务（多状态因子、随机转移或
+   部分可观测），验证宏规则学习是否仍成立；
+3. 继续用 edge 连续预测 + Q 作为对照；
 4. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
    接入 `System`。
