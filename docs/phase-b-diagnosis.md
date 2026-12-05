@@ -309,3 +309,85 @@ Q learned macro state 0.40 / 0.50 / 1.00
 > P0 已修完并显著改善（0.0 → 0.55），但规则层仍未超过 Q。
 > 下一步应进入 Phase B v1：用 slow feature / change-point 检测
 > gate 这类相位事件，而不是继续改 selector 或加宏规则。
+
+## 12. Phase B v1：sticky HMM 分段（2026-12-05）
+
+v1 用 **sticky diagonal-Gaussian HMM** 对 `z` 序列做宏状态/事件分段：
+
+```text
+K = 6
+sticky = 5.0
+persistence = 2
+causal forward filter at runtime
+```
+
+离线诊断（Viterbi，held-out）：
+
+```text
+purity vs hidden (phase, goal)  0.783
+真实宏事件                       88
+HMM 状态事件                     118（persist 2）
+±1 匹配                          71
+miss                             17
+spurious                         51
+```
+
+对比 v0 k-means：
+
+```text
+v0: matched 28 / missed 60 / spurious 45
+v1: matched 71 / missed 17 / spurious 51
+```
+
+事件召回明显改善，spurious 略高；purity 从约 0.69 提升到 0.78（Viterbi）。
+
+接入规则闭环后（causal forward filter，6-seed，150 episodes/20 eval）：
+
+| 方法 | mean success | mean steps |
+|---|---:|---:|
+| rule planner | 0.575 | 9.55 |
+| Q raw + memory | 0.517 | 9.80 |
+| Q on HMM macro state | 0.817 | 6.42 |
+
+Per-seed rule：
+
+```text
+0.55 / 1.00 / 0.55 / 0.50 / 0.45 / 0.40
+```
+
+对比 kmeans P0 修复后的 0.55/0.55/0.55：
+
+- HMM 让 rule 均值略升（0.55 → 0.575）；
+- seed1 达到 1.00；
+- 但 per-seed 对 Q raw 是 3 胜、1 平、2 负，未达到 5/6；
+- **Q on HMM macro state 达到 0.817**，显著高于 rule 层。
+
+新的诊断：
+
+> HMM 分段已经把宏状态做到“Q 能稳定使用”的程度；
+> 当前瓶颈从宏状态/事件提取，转移到了 **离散宏规则的学习/选择**。
+
+原因候选：
+
+1. 宏规则仍然只从状态变化/terminal 事件学习，覆盖不完整；
+2. 宏规则的 requirement/effect 组合仍然是局部片段，没有形成完整的
+   phase 转移链；
+3. selector 仍然主要按 goal effect 打分，缺少“下一阶段”约束；
+4. 规则层没有 Q 那样的连续价值读出作为兜底。
+
+下一步：
+
+1. 在 HMM 宏状态上诊断 rule 层的失败点：
+   - 哪些 phase 转移没有宏规则；
+   - selector 是否选错 effect/requirement；
+   - rule vs Q 在同一状态下的动作差异；
+2. 评估 **Q macro 作为 readout/fallback**，而不是把规则层当作唯一决策；
+3. 若规则层仍不能覆盖完整 phase 链，再考虑：
+   - 从 Q/连续价值中提取宏规则；
+   - 或把规则层定位为 Q 的结构化先验，而不是替代品。
+
+结论：
+
+> Phase B v1 的分段是正结果（事件对齐和 Q macro 都明显改善），
+> 但规则层没有同步受益。现在应诊断“规则层为什么用不好好的宏状态”，
+> 而不是继续改 HMM 或继续加宏规则。

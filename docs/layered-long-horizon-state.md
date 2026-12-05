@@ -632,3 +632,66 @@ P0 修复后（2026-12-05）：
   gate→return），即 P1 宏事件分段问题；
 - 下一步进入 Phase B v1：slow feature / change-point 检测，
   不再继续改 selector 或加宏规则。
+
+### 12.6 Phase B v1：sticky HMM 分段（2026-12-05）
+
+`probes/architecture_learned_macro.py` 新增 `GaussianHMM` /
+`HMMSegmenter`：
+
+- 对多 horizon `z` 序列拟合 sticky diagonal-Gaussian HMM；
+- K=6，sticky=5，persistence=2；
+- 运行时用 causal forward filter，而不是 Viterbi；
+- 宏状态、宏 key、帧条件、terminal 事件沿用 v0.1 的规则层。
+
+离线诊断（Viterbi，held-out）：
+
+```text
+purity vs hidden (phase, goal)  0.783
+真实宏事件                       88
+HMM 状态事件                     118
+±1 匹配                          71
+miss                             17
+spurious                         51
+```
+
+对比 v0 k-means：
+
+```text
+v0: matched 28 / missed 60 / spurious 45
+v1: matched 71 / missed 17 / spurious 51
+```
+
+事件召回明显改善；spurious 略高。
+
+6-seed 规则闭环（causal forward filter，150 episodes/20 eval）：
+
+| 方法 | mean success | mean steps |
+|---|---:|---:|
+| rule planner | 0.575 | 9.55 |
+| Q raw + memory | 0.517 | 9.80 |
+| Q on HMM macro state | 0.817 | 6.42 |
+
+per-seed rule：
+
+```text
+0.55 / 1.00 / 0.55 / 0.50 / 0.45 / 0.40
+```
+
+结论：
+
+- HMM 让 rule 均值从 0.55 升到 0.575，seed1 到 1.00；
+- 但 per-seed 对 Q raw 只有 3 胜 1 平 2 负，未达到 5/6；
+- **Q on HMM macro state 达到 0.817**，说明宏状态已经足够好，
+  规则层没有把这份状态用好；
+- 当前瓶颈从“宏状态/事件提取”转移到“离散宏规则的学习/选择”。
+
+下一步：
+
+1. 在 HMM 宏状态上诊断 rule 层失败点：
+   - 哪些 phase 转移没有宏规则；
+   - selector 是否选错 effect/requirement；
+   - rule 和 Q 在同一状态下的动作差异；
+2. 评估 Q macro 作为 readout/fallback；
+3. 如果规则层仍不能覆盖完整 phase 链，把它定位为 Q 的结构化
+   先验，而不是替代品；
+4. 不再继续加 HMM 变体或宏规则，先诊断规则层。

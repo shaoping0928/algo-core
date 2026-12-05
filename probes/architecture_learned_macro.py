@@ -307,9 +307,164 @@ class ClusterSmoother:
         return int(self.current)
 
 
-def _encode_sequence(encoder, kmeans, sequence, smoother=None):
-    smoother = smoother or ClusterSmoother()
-    smoother.reset()
+class GaussianHMM:
+    """Sticky diagonal-Gaussian HMM for macro-state segmentation."""
+
+    def __init__(
+        self, n_states: int = 6, sticky: float = 5.0,
+        iterations: int = 30, seed: int = 0, var_floor: float = 1e-3,
+    ):
+        self.n_states = int(n_states)
+        self.sticky = float(sticky)
+        self.iterations = int(iterations)
+        self.seed = int(seed)
+        self.var_floor = float(var_floor)
+        self.pi = None
+        self.A = None
+        self.means = None
+        self.vars = None
+        self.belief = None
+
+    @staticmethod
+    def _logsumexp(values, axis=None):
+        maximum = np.max(values, axis=axis, keepdims=True)
+        result = maximum + np.log(np.sum(
+            np.exp(values - maximum), axis=axis, keepdims=True,
+        ))
+        return np.squeeze(result, axis=axis)
+
+    def _log_emission(self, values: np.ndarray) -> np.ndarray:
+        return -0.5 * np.sum(
+            np.log(2.0 * np.pi * self.vars)
+            + (values[None, :] - self.means) ** 2 / self.vars,
+            axis=1,
+        )
+
+    def fit(self, sequences) -> "GaussianHMM":
+        rng = np.random.RandomState(self.seed)
+        flat = np.concatenate(sequences, axis=0)
+        chosen = rng.choice(len(flat), self.n_states, replace=False)
+        self.means = flat[chosen].copy()
+        self.vars = np.tile(
+            flat.var(axis=0) + self.var_floor,
+            (self.n_states, 1),
+        )
+        self.pi = np.ones(self.n_states) / self.n_states
+        self.A = np.full(
+            (self.n_states, self.n_states),
+            0.1 / max(self.n_states - 1, 1),
+        )
+        np.fill_diagonal(self.A, 0.9)
+        previous = -np.inf
+        for _ in range(self.iterations):
+            gammas = []
+            xis = []
+            total = 0.0
+            for values in sequences:
+                length = len(values)
+                emission = np.vstack([
+                    self._log_emission(values[index])
+                    for index in range(length)
+                ])
+                log_a = np.log(self.A + 1e-12)
+                log_pi = np.log(self.pi + 1e-12)
+                alpha = np.zeros((length, self.n_states))
+                alpha[0] = log_pi + emission[0]
+                for step in range(1, length):
+                    alpha[step] = self._logsumexp(
+                        alpha[step - 1][:, None] + log_a, axis=0,
+                    ) + emission[step]
+                loglik = self._logsumexp(alpha[-1])
+                total += loglik
+                beta = np.zeros((length, self.n_states))
+                for step in range(length - 2, -1, -1):
+                    beta[step] = self._logsumexp(
+                        log_a + (
+                            emission[step + 1] + beta[step + 1]
+                        )[None, :],
+                        axis=1,
+                    )
+                gamma = np.exp(alpha + beta - loglik)
+                gammas.append(gamma)
+                xi = np.zeros((length - 1, self.n_states, self.n_states))
+                for step in range(length - 1):
+                    xi[step] = np.exp(
+                        alpha[step][:, None] + log_a
+                        + (emission[step + 1] + beta[step + 1])[None, :]
+                        - loglik
+                    )
+                xis.append(xi)
+            self.pi = np.mean([gamma[0] for gamma in gammas], axis=0)
+            self.pi = np.maximum(self.pi, 1e-6)
+            self.pi /= self.pi.sum()
+            counts = np.sum([xi.sum(axis=0) for xi in xis], axis=0)
+            counts += np.eye(self.n_states) * self.sticky
+            self.A = counts / counts.sum(axis=1, keepdims=True)
+            flat = np.concatenate(sequences, axis=0)
+            for state in range(self.n_states):
+                weights = np.concatenate([
+                    gamma[:, state] for gamma in gammas
+                ])
+                mass = weights.sum()
+                if mass <= 0.0:
+                    continue
+                self.means[state] = (
+                    weights[:, None] * flat
+                ).sum(axis=0) / mass
+                self.vars[state] = (
+                    weights[:, None] * (flat - self.means[state]) ** 2
+                ).sum(axis=0) / mass
+                self.vars[state] = np.maximum(
+                    self.vars[state], self.var_floor,
+                )
+            if abs(total - previous) < 1e-4:
+                break
+            previous = total
+        self.belief = self.pi.copy()
+        return self
+
+    def reset(self) -> None:
+        self.belief = self.pi.copy()
+
+    def update(self, values: np.ndarray) -> int:
+        emission = self._log_emission(values)
+        log_a = np.log(self.A + 1e-12)
+        log_belief = np.log(self.belief + 1e-12)
+        posterior = self._logsumexp(
+            log_belief[:, None] + log_a, axis=0,
+        ) + emission
+        posterior -= self._logsumexp(posterior)
+        self.belief = np.exp(posterior)
+        return int(np.argmax(self.belief))
+
+
+class KMeansSegmenter:
+    def __init__(self, model: KMeansModel, persistence: int = 2):
+        self.model = model
+        self.smoother = ClusterSmoother(persistence)
+
+    def reset(self) -> None:
+        self.smoother.reset()
+
+    def update(self, value: np.ndarray) -> int:
+        return self.smoother.update(self.model.predict(value))
+
+
+class HMMSegmenter:
+    def __init__(self, model: GaussianHMM, persistence: int = 2):
+        self.model = model
+        self.smoother = ClusterSmoother(persistence)
+
+    def reset(self) -> None:
+        self.model.reset()
+        self.smoother.reset()
+
+    def update(self, value: np.ndarray) -> int:
+        return self.smoother.update(self.model.update(value))
+
+
+def _encode_sequence(encoder, segmenter, sequence):
+    segmenter.reset()
     history = []
     rows = []
     max_pos = 0.0
@@ -317,13 +472,11 @@ def _encode_sequence(encoder, kmeans, sequence, smoother=None):
         max_pos = max(max_pos, float(row["obs"][0]))
         history.append(np.asarray(row["obs"], dtype=float))
         z = encoder.encode(history)
-        raw_cluster = kmeans.predict(z)
-        cluster = smoother.update(raw_cluster)
+        state = segmenter.update(z)
         rows.append({
             **row,
             "z": z,
-            "cluster": int(cluster),
-            "raw_cluster": int(raw_cluster),
+            "cluster": int(state),
             "max_pos": float(max_pos),
         })
     return rows
@@ -648,24 +801,23 @@ class MacroStateEnv:
 
     action_space = (0, 1)
 
-    def __init__(self, seed, encoder, kmeans, window=4):
+    def __init__(self, seed, encoder, segmenter, window=4):
         self.env = CueGatePOMDP(seed=seed)
         self.encoder = encoder
-        self.kmeans = kmeans
+        self.segmenter = segmenter
         self.window = int(window)
-        self.smoother = ClusterSmoother()
         self.history = []
         self.obs_dim = 9
         self.reset()
 
     def reset(self):
         obs = self.env.reset()
-        self.smoother.reset()
+        self.segmenter.reset()
         self.history = [np.asarray(obs, dtype=float)]
         self.max_pos = float(obs[0])
         z = self.encoder.encode(self.history)
         self._z = z
-        self._cluster = self.smoother.update(self.kmeans.predict(z))
+        self._cluster = self.segmenter.update(z)
         return np.concatenate([
             [obs[0]], z,
             [float(self._cluster), self.max_pos, obs[1]],
@@ -677,7 +829,7 @@ class MacroStateEnv:
         self.history.append(np.asarray(obs, dtype=float))
         z = self.encoder.encode(self.history)
         self._z = z
-        self._cluster = self.smoother.update(self.kmeans.predict(z))
+        self._cluster = self.segmenter.update(z)
         state = np.concatenate([
             [obs[0]], z,
             [float(self._cluster), self.max_pos, obs[1]],
@@ -686,7 +838,7 @@ class MacroStateEnv:
 
 
 def evaluate_rule(
-    bank, encoder, kmeans, goal_macro,
+    bank, encoder, segmenter, goal_macro,
     episodes=20, seed=0,
 ):
     planner = RulePlanner(
@@ -697,7 +849,7 @@ def evaluate_rule(
     steps = []
     for episode in range(int(episodes)):
         macro_env = MacroStateEnv(
-            seed + episode, encoder=encoder, kmeans=kmeans,
+            seed + episode, encoder=encoder, segmenter=segmenter,
         )
         state = State(macro_env.reset())
         used = 0
@@ -722,7 +874,7 @@ def evaluate_rule(
     }
 
 
-def evaluate_q(mode, encoder, kmeans, seed=0, episodes=20):
+def evaluate_q(mode, encoder, segmenter, seed=0, episodes=20):
     config = SystemConfig(
         rounds=3, steps_per_round=300, max_episode_steps=16,
         horizon=2, epsilon=0.3, epsilon_decay=0.5, seed=seed,
@@ -739,7 +891,7 @@ def evaluate_q(mode, encoder, kmeans, seed=0, episodes=20):
     else:
         system = build_reference_q_system(
             lambda value: MacroStateEnv(
-                value, encoder, kmeans,
+                value, encoder, segmenter,
             ), config, **kwargs,
         )
     system.run()
@@ -758,7 +910,13 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--episodes", type=int, default=200)
     parser.add_argument("--eval-episodes", type=int, default=20)
-    parser.add_argument("--clusters", type=int, default=8)
+    parser.add_argument("--clusters", type=int, default=6)
+    parser.add_argument(
+        "--segmenter", choices=("kmeans", "hmm"), default="hmm",
+    )
+    parser.add_argument("--sticky", type=float, default=5.0)
+    parser.add_argument("--persistence", type=int, default=2)
+    parser.add_argument("--hmm-iters", type=int, default=30)
     parser.add_argument(
         "--output", type=Path,
         default=_ROOT / "results" / "architecture_learned_macro.json",
@@ -770,6 +928,9 @@ def main() -> None:
         "seeds": int(args.seeds),
         "episodes": int(args.episodes),
         "clusters": int(args.clusters),
+        "segmenter": str(args.segmenter),
+        "sticky": float(args.sticky),
+        "persistence": int(args.persistence),
         "rule": [],
         "q_raw": [],
         "q_macro": [],
@@ -787,9 +948,31 @@ def main() -> None:
             prediction[:, 3], prediction[:, 4], prediction[:, 8],
         ])
         z_all = (z_all - encoder.z_mean) / encoder.z_std
-        kmeans = KMeansModel(clusters=args.clusters, seed=seed).fit(z_all)
+        if args.segmenter == "hmm":
+            z_sequences = []
+            for sequence in sequences:
+                history = []
+                values = []
+                for row in sequence:
+                    history.append(row["obs"])
+                    values.append(encoder.encode(history))
+                z_sequences.append(np.asarray(values))
+            hmm = GaussianHMM(
+                n_states=args.clusters, sticky=args.sticky,
+                iterations=args.hmm_iters, seed=seed,
+            ).fit(z_sequences)
+            segmenter = HMMSegmenter(
+                hmm, persistence=args.persistence,
+            )
+        else:
+            kmeans = KMeansModel(
+                clusters=args.clusters, seed=seed,
+            ).fit(z_all)
+            segmenter = KMeansSegmenter(
+                kmeans, persistence=args.persistence,
+            )
         encoded = [
-            _encode_sequence(encoder, kmeans, sequence)
+            _encode_sequence(encoder, segmenter, sequence)
             for sequence in sequences
         ]
         clusters = [
@@ -802,7 +985,7 @@ def main() -> None:
             episodes=max(args.episodes // 3, 20), seed=seed + 100,
         )
         heldout_encoded = [
-            _encode_sequence(encoder, kmeans, sequence)
+            _encode_sequence(encoder, segmenter, sequence)
             for sequence in heldout_sequences
         ]
         heldout_segments = collect_macro_segments(
@@ -811,7 +994,7 @@ def main() -> None:
         macro = learn_macro_rules(bank, segments, heldout_segments)
         goal_macro = _goal_features(encoded)
         rule_metrics = evaluate_rule(
-            bank, encoder, kmeans, goal_macro,
+            bank, encoder, segmenter, goal_macro,
             episodes=args.eval_episodes, seed=seed,
         )
         rule_metrics.update({
@@ -825,13 +1008,13 @@ def main() -> None:
         })
         report["rule"].append(rule_metrics)
         q_raw = evaluate_q(
-            "raw", encoder, kmeans, seed=seed,
+            "raw", encoder, segmenter, seed=seed,
             episodes=args.eval_episodes,
         )
         q_raw["training_seed"] = seed
         report["q_raw"].append(q_raw)
         q_macro = evaluate_q(
-            "macro", encoder, kmeans, seed=seed,
+            "macro", encoder, segmenter, seed=seed,
             episodes=args.eval_episodes,
         )
         q_macro["training_seed"] = seed
