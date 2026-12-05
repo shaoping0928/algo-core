@@ -143,6 +143,9 @@ s_macro --MacroRule--> s_macro'
   任意帧片段；
 - 当前扁平 `State` 上的 `level` 标签不等于状态分层。
 
+分层长程状态如何表示、如何自己学习特征和层数，见
+[layered-long-horizon-state.md](layered-long-horizon-state.md)。
+
 ## 2. 层级结构
 
 ```text
