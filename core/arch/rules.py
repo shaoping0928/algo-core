@@ -299,6 +299,8 @@ class RuleOutcome:
     steps: int = 1
     level: int = 0
     abstained: bool = False
+    actions: Tuple[int, ...] = ()
+    states: Tuple[State, ...] = ()
 
 
 class RuleBank:
@@ -609,6 +611,10 @@ class RuleExecutor:
             rule_ids=(rule.id,),
             steps=1,
             level=rule.level,
+            actions=(
+                () if rule.action is None else (int(rule.action),)
+            ),
+            states=(next_state,),
         )
 
     def _subrequest(
@@ -645,6 +651,10 @@ class RuleExecutor:
             outcome = self.primitive(state, rule, request)
             if not outcome.rule_ids:
                 outcome.rule_ids = (rule.id,)
+            if not outcome.states:
+                outcome.states = (outcome.state,)
+            if not outcome.actions and rule.action is not None:
+                outcome.actions = (int(rule.action),)
             if do_learn:
                 self.bank.update(
                     rule.id, outcome.success, outcome.error,
@@ -658,6 +668,8 @@ class RuleExecutor:
         )
         current = state
         collected = []
+        actions = []
+        states = []
         total_error = float("inf")
         success = False
         steps = 0
@@ -667,6 +679,8 @@ class RuleExecutor:
                 current, subrequest, depth=depth + 1, learn=do_learn,
             )
             collected.extend(sub.rule_ids)
+            actions.extend(sub.actions)
+            states.extend(sub.states)
             current = sub.state
             steps += 1
             total_error = state_distance(
@@ -684,6 +698,8 @@ class RuleExecutor:
             rule_ids=(rule.id,) + tuple(collected),
             steps=steps,
             level=rule.level,
+            actions=tuple(actions),
+            states=tuple(states),
         )
         if do_learn:
             self.bank.update(rule.id, success, total_error)

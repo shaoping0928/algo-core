@@ -20,6 +20,7 @@ from core.arch import (  # noqa: E402
     EligibilityTrace,
     FeatureGate,
     FittedQ,
+    FixedGoal,
     LineWalk,
     LocalTransitionLearner,
     Node,
@@ -36,6 +37,7 @@ from core.arch import (  # noqa: E402
     RuleEffect,
     RuleExecutor,
     RuleLearner,
+    RulePlanner,
     RuleSelector,
     ScalarObjective,
     SlotNodeBank,
@@ -50,7 +52,7 @@ from core.arch import (  # noqa: E402
     build_reference_system,
     build_slot_growth_system,
 )
-from core.arch.types import Signal, StateTransition  # noqa: E402
+from core.arch.types import Plan, Signal, StateTransition  # noqa: E402
 
 
 def _system(rounds: int = 4, steps: int = 400) -> object:
@@ -837,6 +839,9 @@ class ArchitectureRuleTests(unittest.TestCase):
             set(outcome.rule_ids),
             {stage.id, first.id, second.id},
         )
+        self.assertEqual(outcome.actions, (1, 1))
+        self.assertEqual(len(outcome.states), 2)
+        np.testing.assert_allclose(outcome.states[-1].as_array(), [2.0])
         self.assertEqual(int(stage.support), 1)
         self.assertEqual(float(stage.successes), 1.0)
 
@@ -905,6 +910,122 @@ class ArchitectureRuleTests(unittest.TestCase):
         self.assertEqual(len(bank), 3)
         self.assertFalse(accepted.primitive)
         self.assertEqual(accepted.children, (first.id, second.id))
+
+
+    def test_fixed_goal_request_and_distance(self):
+        goal = FixedGoal(
+            np.asarray([2.0]), level=1,
+            mask=np.asarray([True]), tolerance=0.1,
+        )
+        state = State(np.asarray([1.0]))
+        self.assertAlmostEqual(goal.distance(state), 1.0)
+        self.assertFalse(goal.satisfied(state))
+        self.assertTrue(goal.satisfied(State(np.asarray([1.95]))))
+        request = goal.request(state)
+        self.assertEqual(request.level, 1)
+        np.testing.assert_allclose(request.desired, [2.0])
+        self.assertTrue(bool(request.desired_mask[0]))
+
+    def test_rule_planner_returns_a_rule_plan(self):
+        bank = RuleBank()
+        first = bank.add(Rule(
+            level=0,
+            condition=VectorCondition(np.asarray([0.0]), radius=0.5),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        second = bank.add(Rule(
+            level=0,
+            condition=VectorCondition(np.asarray([1.0]), radius=0.5),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        stage = bank.compose(
+            (first.id, second.id),
+            level=1,
+            condition=ContextCondition("stage", 0),
+            effect=RuleEffect(target=np.asarray([2.0]), duration=2),
+        )
+        class _Fallback:
+            def __init__(self):
+                self.called = False
+
+            def plan(self, state, world, value, objective, action_space, history):
+                self.called = True
+                return Plan([7], [state], 0.0)
+
+        fallback = _Fallback()
+        planner = RulePlanner(
+            FixedGoal(
+                np.asarray([2.0]), level=1,
+                context={"stage": 0},
+            ),
+            bank,
+            RuleSelector(),
+            fallback=fallback,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), None, None,
+            ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.actions, [1, 1])
+        np.testing.assert_allclose(plan.states[0].as_array(), [1.0])
+        np.testing.assert_allclose(plan.states[1].as_array(), [2.0])
+        self.assertFalse(fallback.called)
+        self.assertEqual(int(stage.support), 0)
+
+    def test_rule_planner_falls_back_when_no_rule_matches(self):
+        bank = RuleBank()
+        class _Fallback:
+            def __init__(self):
+                self.called = False
+
+            def plan(self, state, world, value, objective, action_space, history):
+                self.called = True
+                return Plan([7], [state], 0.0)
+
+        fallback = _Fallback()
+        planner = RulePlanner(
+            FixedGoal(np.asarray([2.0]), level=1),
+            bank,
+            RuleSelector(),
+            fallback=fallback,
+        )
+        state = State(np.asarray([0.0]))
+        plan = planner.plan(
+            state, None, None, ScalarObjective(0.9), (0, 1),
+            np.zeros(0),
+        )
+        self.assertTrue(fallback.called)
+        self.assertEqual(plan.actions, [7])
+
+    def test_rule_planner_is_goal_conditioned(self):
+        bank = RuleBank()
+        right = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([1.0])),
+            action=1, support=5, successes=5.0,
+        ))
+        left = bank.add(Rule(
+            level=0, condition=AlwaysCondition(),
+            effect=RuleEffect(delta=np.asarray([-1.0])),
+            action=0, support=5, successes=5.0,
+        ))
+        state = State(np.asarray([0.0]))
+        right_plan = RulePlanner(
+            FixedGoal(np.asarray([1.0]), level=0), bank, RuleSelector(),
+        ).plan(
+            state, None, None, ScalarObjective(0.9), (0, 1),
+            np.zeros(0),
+        )
+        left_plan = RulePlanner(
+            FixedGoal(np.asarray([-1.0]), level=0), bank, RuleSelector(),
+        ).plan(
+            state, None, None, ScalarObjective(0.9), (0, 1),
+            np.zeros(0),
+        )
+        self.assertEqual(right_plan.actions, [right.action])
+        self.assertEqual(left_plan.actions, [left.action])
 
 
 class ArchitectureNodeTests(unittest.TestCase):

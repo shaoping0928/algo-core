@@ -35,7 +35,9 @@ from .rules import (
     RuleSelector,
     TransitionRequest,
     VectorCondition,
+    state_distance,
 )
+from .rule_planner import FixedGoal, RulePlanner, TransitionGoal
 from .slot_growth import SlotUtilityGate
 from .reference import (
     BeliefFilter,
@@ -83,6 +85,7 @@ __all__ = [
     "EpsilonGreedy",
     "FeatureGate",
     "FittedQ",
+    "FixedGoal",
     "IdentityEncoder",
     "LineWalk",
     "MultiCueWalk",
@@ -119,6 +122,7 @@ __all__ = [
     "RuleExecutor",
     "RuleLearner",
     "RuleOutcome",
+    "RulePlanner",
     "RuleSelection",
     "RuleSelector",
     "ScalarObjective",
@@ -129,6 +133,8 @@ __all__ = [
     "SystemConfig",
     "TerminationModel",
     "Transition",
+    "TransitionGoal",
+    "TransitionRequest",
     "ValueModel",
     "WindowMemory",
     "WorldModel",

@@ -448,10 +448,17 @@ Executor:
 
 验证：
 
-- 新增 9 条规则层测试，覆盖条件/效果、目标条件选择、
+- 新增 13 条规则层测试，覆盖条件/效果、目标条件选择、
   desired_mask、reliability/cost、容量/剪枝、primitive 执行、
-  imagined safety、composite 两层展开、规则创建/强化、组合门；
-- `tests.test_architecture` 81/81 通过；
+  imagined safety、composite 两层展开、规则创建/强化、组合门、
+  `FixedGoal` 和 `RulePlanner` 的 goal-conditioned 计划/回退；
+- `tests.test_architecture` 85/85 通过；
+- 新增 `core/arch/rule_planner.py`：
+  - `TransitionGoal` / `FixedGoal`：把期望结果变成根
+    `TransitionRequest`；
+  - `RulePlanner`：实现 `Planner` 接口，用规则层生成
+    `Plan(actions, states)`，`learn=False` 不写规则；
+  - 规则未匹配或未达到 goal 时回退到现有 Q/lookahead planner；
 - 尚未接入 `System`/factory，默认栈不变。
 
 下一步：
@@ -459,4 +466,5 @@ Executor:
 1. 在确定性 staged 小任务上跑两层规则系统，记录规则检索准确率、
    held-out 结果预测和宏观达成率；
 2. 与全局 ridge + Q、edge 连续预测 + Q 对照；
-3. 再决定是否把 `RuleExecutor` 作为 opt-in planner 接入 `System`。
+3. 再决定是否把 `RuleExecutor` / `RulePlanner` 作为 opt-in planner
+   接入 `System`。
