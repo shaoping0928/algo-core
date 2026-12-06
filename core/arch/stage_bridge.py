@@ -84,6 +84,7 @@ class StageBridge:
         stage_beam_width: int = 8,
         stage_chunk_size: int = 2,
         stage_gamma: float = 0.95,
+        lead_steps: float = 8.0,
     ):
         self.min_separation = float(min_separation)
         self.min_support = max(int(min_support), 1)
@@ -92,6 +93,7 @@ class StageBridge:
         self.stage_beam_width = max(int(stage_beam_width), 1)
         self.stage_chunk_size = max(int(stage_chunk_size), 1)
         self.stage_gamma = float(stage_gamma)
+        self.lead_steps = float(lead_steps)
         self.cuts: tuple[SignalCut, ...] = ()
         self.admitted: dict[str, float] = {}
         self.memory: StageMemory | None = None
@@ -104,12 +106,22 @@ class StageBridge:
         self._current_stage: str = "start"
         self.belief = WiringBelief()
         self._jump_thresholds: np.ndarray | None = None
+        self._lead_proj: np.ndarray | None = None
+        self._regime_pred: tuple[int, bool, float] | None = None
+        self._regime_mag: bool = False
         self._obs_dim: int = 0
+        self._ext_dim: int = 0
         self._last_trace: DemandTrace | None = None
         self._last_action: int = 0
         self._pending_return: float = 0.0
         self._pending_nodes: list[int] = []
         self.settlements: int = 0
+
+    def _extend_obs(self, obs_mat: np.ndarray) -> np.ndarray:
+        base = obs_mat[:, :self._obs_dim]
+        if self._lead_proj is None:
+            return base
+        return np.hstack([base, base @ self._lead_proj])
 
     def _detect_signals(
         self,
@@ -127,6 +139,16 @@ class StageBridge:
             for col in range(self._obs_dim):
                 if float(diff[col]) > float(self._jump_thresholds[col]):
                     tags.append("jump_%d" % col)
+        if self._regime_pred is not None:
+            ext_col, mag, thr = self._regime_pred
+            ext_cur = self._extend_obs(obs[:self._obs_dim][None])[0]
+            ext_nxt = self._extend_obs(next_obs[:self._obs_dim][None])[0]
+            v_cur = abs(float(ext_cur[ext_col])) if mag else float(ext_cur[ext_col])
+            v_nxt = abs(float(ext_nxt[ext_col])) if mag else float(ext_nxt[ext_col])
+            if v_cur <= thr < v_nxt:
+                tags.append("regime_enter")
+            elif v_nxt <= thr < v_cur:
+                tags.append("regime_exit")
         return tuple(tags)
 
     def _build_trajectories(
@@ -141,7 +163,8 @@ class StageBridge:
             for row in rows:
                 obs = np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
                 nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
-                readings = tuple((idx, float(obs[idx])) for idx in instant_ids)
+                ext = self._extend_obs(obs[None])[0]
+                readings = tuple((idx, float(ext[idx])) for idx in instant_ids)
                 sigs = self._detect_signals(obs, nobs, row.signal)
                 role = "terminal" if bool(row.signal.done) else "commit"
                 steps.append(StageStep(
@@ -157,49 +180,11 @@ class StageBridge:
         if len(rows) < 8:
             return
         self._obs_dim = int(np.asarray(rows[0].obs, dtype=float).reshape(-1).size)
-        instant_ids = tuple(range(self._obs_dim))
         grouped: dict[int, list[Transition]] = {}
         for row in rows:
             grouped.setdefault(int(row.episode), []).append(row)
 
-        diffs = np.asarray(
-            [
-                np.abs(
-                    np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
-                    - np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
-                )
-                for row in rows
-                if not bool(row.signal.done)
-            ],
-            dtype=float,
-        )
-        if len(diffs):
-            q70 = np.quantile(diffs, 0.70, axis=0)
-            self._jump_thresholds = np.maximum(2.0 * q70, 0.25)
-        else:
-            self._jump_thresholds = np.full(self._obs_dim, 1e9, dtype=float)
-
-        trajs = self._build_trajectories(grouped, instant_ids)
-        if len(trajs) >= 2:
-            cut = max(1, int(0.7 * len(trajs)))
-            train_t, holdout_t = trajs[:cut], trajs[cut:]
-        else:
-            train_t, holdout_t = trajs, trajs
-        self.cuts = admit_signals(
-            train_t, holdout_t, instant_ids, min_separation=self.min_separation,
-        )
-        self.admitted = _admitted(self.cuts)
-        if self.admitted:
-            self.memory = build_memory(trajs, self.admitted, instant_ids)
-        else:
-            self.memory = None
-
-        # Extract non-drift instant medians and stage passages for factor_lift
-        obs_mat = np.vstack([
-            np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
-            for row in rows
-        ])
-        medians = np.median(obs_mat, axis=0)
+        # Detect monotone drift channels first so coupled/regime views exclude them
         drift: set[int] = set()
         for col in range(self._obs_dim):
             usable = mono = 0
@@ -215,6 +200,120 @@ class StageBridge:
                     mono += 1
             if usable and mono / usable >= 0.9:
                 drift.add(col)
+
+        # Parallel coupled-dynamics lead projection Z_lead = Z + lead_steps * (Z_next - Z)
+        non_term_obs = [
+            np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
+            for row in rows if not bool(row.signal.done)
+        ]
+        non_term_nxt = [
+            np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
+            for row in rows if not bool(row.signal.done)
+        ]
+        if len(non_term_obs) >= 16:
+            X_obs = np.vstack(non_term_obs)
+            X_nxt = np.vstack(non_term_nxt)
+            dX = X_nxt - X_obs
+            reg = 1e-4 * np.eye(self._obs_dim)
+            W_vel = np.linalg.solve(X_obs.T @ X_obs + reg, X_obs.T @ dX)
+            self._lead_proj = np.eye(self._obs_dim) + self.lead_steps * W_vel
+        else:
+            self._lead_proj = None
+
+        # Parallel return-shift regime predicate discovery over [Z, Z_lead]
+        ext_list: list[np.ndarray] = []
+        ret_list: list[np.ndarray] = []
+        for ep in sorted(grouped):
+            items = sorted(grouped[ep], key=lambda r: int(r.step))
+            n_ep = len(items)
+            dops = [float(r.signal.dopamine) for r in items]
+            rets = np.zeros(n_ep, dtype=float)
+            run = 0.0
+            for i in range(n_ep - 1, -1, -1):
+                run = dops[i] + 0.95 * run
+                rets[i] = run
+            obs_ep = np.vstack([np.asarray(r.obs, dtype=float).reshape(-1)[:self._obs_dim] for r in items])
+            ext_list.append(self._extend_obs(obs_ep))
+            ret_list.append(rets)
+        E_all = np.vstack(ext_list)
+        R_all = np.concatenate(ret_list)
+        self._ext_dim = int(E_all.shape[1])
+        instant_ids = tuple(range(self._ext_dim))
+
+        q25 = float(np.quantile(R_all, 0.25))
+        q60 = float(np.quantile(R_all, 0.60))
+        lo_mask = R_all <= q25
+        hi_mask = R_all >= q60
+        best_pred = None
+        best_sep = 0.15
+        if lo_mask.any() and hi_mask.any():
+            for col in range(self._ext_dim):
+                if (col % self._obs_dim) in drift:
+                    continue
+                for mag in (True, False):
+                    vals = np.abs(E_all[:, col]) if mag else E_all[:, col]
+                    for q in np.linspace(0.65, 0.90, 6):
+                        thr = float(np.quantile(vals, q))
+                        sep = float((vals[lo_mask] > thr).mean()) - float((vals[hi_mask] > thr).mean())
+                        if sep > best_sep:
+                            best_sep = sep
+                            best_pred = (col, mag, thr)
+        self._regime_pred = best_pred
+
+        diffs = np.asarray(
+            [
+                np.abs(nobs - obs)
+                for obs, nobs in zip(non_term_obs, non_term_nxt)
+            ],
+            dtype=float,
+        )
+        if len(diffs):
+            q70 = np.quantile(diffs, 0.70, axis=0)
+            self._jump_thresholds = np.maximum(2.0 * q70, 0.35)
+        else:
+            self._jump_thresholds = np.full(self._obs_dim, 1e9, dtype=float)
+
+        # First test jump/event cuts; only activate continuous regime cuts if no jump_ cuts exist
+        saved_regime = self._regime_pred
+        self._regime_pred = None
+        trajs_jump = self._build_trajectories(grouped, instant_ids)
+        if len(trajs_jump) >= 2:
+            cut = max(1, int(0.7 * len(trajs_jump)))
+            train_j, holdout_j = trajs_jump[:cut], trajs_jump[cut:]
+        else:
+            train_j, holdout_j = trajs_jump, trajs_jump
+        cuts_jump = admit_signals(
+            train_j, holdout_j, instant_ids, min_separation=self.min_separation,
+        )
+        admitted_jump = _admitted(cuts_jump)
+        has_any_jumps = any(
+            sig.startswith("jump_")
+            for traj in trajs_jump
+            for st in traj.steps
+            for sig in st.signals
+        )
+        if has_any_jumps or any(sig.startswith("jump_") for sig in admitted_jump):
+            trajs = trajs_jump
+            self.cuts = cuts_jump
+            self.admitted = admitted_jump
+        else:
+            self._regime_pred = saved_regime
+            trajs = self._build_trajectories(grouped, instant_ids)
+            if len(trajs) >= 2:
+                cut = max(1, int(0.7 * len(trajs)))
+                train_t, holdout_t = trajs[:cut], trajs[cut:]
+            else:
+                train_t, holdout_t = trajs, trajs
+            self.cuts = admit_signals(
+                train_t, holdout_t, instant_ids, min_separation=self.min_separation,
+            )
+            self.admitted = _admitted(self.cuts)
+        if self.admitted:
+            self.memory = build_memory(trajs, self.admitted, instant_ids)
+        else:
+            self.memory = None
+
+        medians = np.median(E_all, axis=0)
 
         cases: list[TransitionCase] = []
         passage_returns: list[float] = []
@@ -239,15 +338,16 @@ class StageBridge:
                         np.asarray(item.obs, dtype=float).reshape(-1)[:self._obs_dim]
                         for item in chunk
                     ])
-                    chunk_med = np.median(chunk_obs, axis=0)
+                    chunk_ext = self._extend_obs(chunk_obs)
+                    chunk_med = np.median(chunk_ext, axis=0)
                     active_factors = []
-                    for col in range(self._obs_dim):
-                        if col in drift:
+                    for col in range(self._ext_dim):
+                        if (col % self._obs_dim) in drift:
                             continue
                         if float(chunk_med[col]) >= float(medians[col]):
                             active_factors.append(col)
                         else:
-                            active_factors.append(col + self._obs_dim)
+                            active_factors.append(col + self._ext_dim)
                     dst_stage = admitted_hits[0] if admitted_hits else ("terminal" if bool(row.signal.done) else cur_src)
                     raw_macro.append((cur_src, dst_stage, tuple(active_factors), reached, ret))
                     cases.append(TransitionCase(tuple(active_factors), reached))
@@ -267,8 +367,9 @@ class StageBridge:
         best_gap = 0.0
         best_conf = 0.0
         case_tuple = tuple(cases)
-        for fid in range(2 * self._obs_dim):
-            base_col = fid % self._obs_dim
+        search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
+        for fid in range(2 * search_dim):
+            base_col = (fid % search_dim) % self._obs_dim
             if base_col in drift:
                 continue
             lift = factor_lift(case_tuple, fid, self.min_support)
@@ -280,17 +381,53 @@ class StageBridge:
                 best_fid = fid
                 best_conf = float(np.clip(gap, 0.0, 1.0))
 
+        mean_ret = float(np.mean(passage_returns)) if passage_returns else 1.0
+        if "regime_enter" in self.admitted and self._regime_pred is not None and not any(
+            sig.startswith("jump_") for sig in self.admitted
+        ):
+            col, mag, thr = self._regime_pred
+            stage_id = self._stage_id_for("regime_exit")
+            nodes = tuple(
+                ScopedNode(col_i, "ext_%d" % col_i, "instant", state_start=col_i, state_stop=col_i + 1)
+                for col_i in range(self._ext_dim)
+            ) + (
+                ScopedNode(stage_id, "regime_exit", "stage", key_signal="regime_exit"),
+            )
+            support = len(cases)
+            ledger = StageLedger(
+                nodes=nodes,
+                compositions=(Composition(stage_id, (col,), support, 0.9),),
+                links=(),
+            )
+            self.ledger = ledger
+            stage_val = max(20.0, 2.0 * mean_ret)
+            self.belief = self.belief.replace_stage(StageBelief(stage_id, stage_val, support))
+            self._regime_mag = mag
+            self._default_demand = ActiveStageDemand(
+                stage_id=stage_id,
+                stage_signal="regime_exit",
+                factor_id=col,
+                threshold=thr,
+                above=False,
+                stage_value=stage_val,
+                confidence=0.9,
+                ledger=ledger,
+            )
+            self.demand = self._default_demand
+            return
+
+        self._regime_mag = False
         if best_fid is None:
             self.demand = None
             return
 
-        col = best_fid % self._obs_dim
-        above = best_fid < self._obs_dim
-        stage_id = 2 * self._obs_dim
+        col = best_fid % search_dim
+        above = best_fid < search_dim
+        stage_id = 2 * search_dim
         src_id = stage_id + 1
         nodes = tuple(
             ScopedNode(col_i, "obs_%d" % col_i, "instant", state_start=col_i, state_stop=col_i + 1)
-            for col_i in range(self._obs_dim)
+            for col_i in range(self._ext_dim)
         ) + (
             ScopedNode(stage_id, "stage_pass", "stage", key_signal="pass"),
             ScopedNode(src_id, "stage_cruise", "stage", key_signal="cruise"),
@@ -302,7 +439,6 @@ class StageBridge:
             links=(StageLink(src_id, stage_id, (col,), support, 1.0, 1.0 - best_conf),),
         )
         self.ledger = ledger
-        mean_ret = float(np.mean(passage_returns)) if passage_returns else 1.0
         stage_val = max(0.1, self.bonus_scale * mean_ret)
         self.belief = self.belief.replace_stage(
             StageBelief(stage_id, stage_val, support),
@@ -321,7 +457,7 @@ class StageBridge:
 
     def _stage_id_for(self, stage_name: str) -> int:
         if stage_name not in self._stage_ids:
-            base = 2 * max(self._obs_dim, 1)
+            base = 2 * max(self._ext_dim or self._obs_dim, 1)
             self._stage_ids[stage_name] = base + len(self._stage_ids)
         return self._stage_ids[stage_name]
 
@@ -352,10 +488,11 @@ class StageBridge:
                 TransitionCase(fids, (d == dst and r))
                 for d, fids, r, _ in by_src[src]
             )
+            ext_dim = self._ext_dim or self._obs_dim
             best_fid = None
             best_gap = 0.0
-            for fid in range(2 * self._obs_dim):
-                if (fid % self._obs_dim) in drift:
+            for fid in range(2 * ext_dim):
+                if ((fid % ext_dim) % self._obs_dim) in drift:
                     continue
                 lift = factor_lift(src_cases, fid, max(1, min(self.min_support, len(items))))
                 gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
@@ -369,8 +506,8 @@ class StageBridge:
                     for s_items in by_src.values()
                     for _d, fids, r, _ret in s_items
                 )
-                for fid in range(2 * self._obs_dim):
-                    if (fid % self._obs_dim) in drift:
+                for fid in range(2 * ext_dim):
+                    if ((fid % ext_dim) % self._obs_dim) in drift:
                         continue
                     lift = factor_lift(all_cases, fid, self.min_support)
                     gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
@@ -379,8 +516,8 @@ class StageBridge:
                         best_fid = fid
             if best_fid is None:
                 continue
-            col = best_fid % self._obs_dim
-            above = best_fid < self._obs_dim
+            col = best_fid % ext_dim
+            above = best_fid < ext_dim
             prob = float(np.mean([1.0 if r else 0.0 for _, r, _ in items]))
             mean_ret = float(np.mean([ret for _, _, ret in items]))
             edge = StageMacroEdge(
@@ -452,9 +589,10 @@ class StageBridge:
             src_name = first_edge.src_stage + "_prev"
         col = first_edge.factor_id
         conf = float(np.clip(first_edge.success_prob, 0.1, 1.0))
+        ext_dim = self._ext_dim or self._obs_dim
         nodes = tuple(
             ScopedNode(col_i, "obs_%d" % col_i, "instant", state_start=col_i, state_stop=col_i + 1)
-            for col_i in range(self._obs_dim)
+            for col_i in range(ext_dim)
         ) + (
             ScopedNode(stage_id, first_edge.dst_stage, "stage", key_signal=first_edge.dst_stage),
             ScopedNode(src_id, src_name, "stage", key_signal=src_name),
@@ -480,10 +618,11 @@ class StageBridge:
         """Return boolean mask of states satisfying the active demanded factor."""
         if self.demand is None or len(states) == 0:
             return np.zeros(len(states), dtype=bool)
+        ext = self._extend_obs(states) if self._obs_dim > 0 else states
         col = self.demand.factor_id
-        if col >= states.shape[1]:
+        if col >= ext.shape[1]:
             return np.zeros(len(states), dtype=bool)
-        vals = states[:, col]
+        vals = np.abs(ext[:, col]) if self._regime_mag else ext[:, col]
         if self.demand.above:
             return vals >= self.demand.threshold
         return vals <= self.demand.threshold

@@ -418,6 +418,48 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(d2.factor_id, 1)
         self.assertEqual(d2.stage_signal, "goal")
 
+    def test_stage_bridge_admits_continuous_regime_view_without_jumps(self):
+        from core.arch import StageBridge, Transition
+
+        rows = []
+        # Smooth continuous trajectories (no discontinuous jump!):
+        # - safe episodes stay in [0.0, 0.2]
+        # - recovery episodes cross >0.5 (regime_enter) then return (regime_exit)
+        # - fail episodes cross >0.5 and end in pain
+        for ep in range(24):
+            kind = ep % 3
+            if kind == 0:
+                xs = [0.01 * i for i in range(25)]
+                fail = False
+            elif kind == 1:
+                xs = [0.008 * i * i for i in range(10)] + [0.648 - 0.06 * i for i in range(12)]
+                fail = False
+            else:
+                xs = [0.008 * i * i for i in range(11)]
+                fail = True
+            n_steps = len(xs) - 1
+            for step in range(n_steps):
+                x0, nx0 = xs[step], xs[step + 1]
+                done = step == n_steps - 1
+                pain = 1.0 if (fail and done) else 0.0
+                dop = 0.0 if pain > 0.5 else (10.0 if (not fail and done) else 1.0)
+                rows.append(Transition(
+                    obs=np.asarray([x0, nx0 - x0]),
+                    action=1 if fail else 0,
+                    next_obs=np.asarray([nx0, nx0 - x0]),
+                    signal=Signal(dopamine=dop, pain=pain, done=done),
+                    episode=ep,
+                    step=step,
+                ))
+        bridge = StageBridge(min_separation=0.1, min_support=2)
+        bridge.fit(rows)
+        self.assertTrue(len(bridge.admitted) >= 1)
+        self.assertIsNotNone(bridge._regime_pred)
+        if "regime_enter" in bridge.admitted:
+            self.assertIsNotNone(bridge.demand)
+            bonus = bridge.stage_bonus(np.asarray([[0.1, 0.0], [0.75, 0.0]]))
+            self.assertGreater(float(bonus[0]), float(bonus[1]))
+
 
 if __name__ == "__main__":
     unittest.main()
