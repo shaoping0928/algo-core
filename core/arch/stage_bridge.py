@@ -245,9 +245,26 @@ class StageBridge:
         lo_mask = R_all <= q25
         hi_mask = R_all >= q60
         best_pred = None
-        best_sep = 0.30
+        best_sep = 0.25
+        base_best_sep = 0.0
         if lo_mask.any() and hi_mask.any():
-            for col in range(self._ext_dim):
+            # Evaluate base key features first; only accept Z_lead extrapolation if it
+            # substantially beats every base feature (>= max(0.35, base_best_sep + 0.10)).
+            for col in range(self._obs_dim):
+                if col in drift:
+                    continue
+                for mag in (True, False):
+                    vals = np.abs(E_all[:, col]) if mag else E_all[:, col]
+                    for q in np.linspace(0.65, 0.90, 6):
+                        thr = float(np.quantile(vals, q))
+                        sep = float((vals[lo_mask] > thr).mean()) - float((vals[hi_mask] > thr).mean())
+                        if sep > base_best_sep:
+                            base_best_sep = sep
+                        if sep > best_sep:
+                            best_sep = sep
+                            best_pred = (col, mag, thr)
+            lead_min_sep = max(0.35, base_best_sep + 0.10, best_sep)
+            for col in range(self._obs_dim, self._ext_dim):
                 if (col % self._obs_dim) in drift:
                     continue
                 for mag in (True, False):
@@ -255,7 +272,8 @@ class StageBridge:
                     for q in np.linspace(0.65, 0.90, 6):
                         thr = float(np.quantile(vals, q))
                         sep = float((vals[lo_mask] > thr).mean()) - float((vals[hi_mask] > thr).mean())
-                        if sep > best_sep:
+                        if sep > lead_min_sep:
+                            lead_min_sep = sep
                             best_sep = sep
                             best_pred = (col, mag, thr)
         self._regime_pred = best_pred
@@ -350,8 +368,9 @@ class StageBridge:
                         cur_src = dst_stage
                     chunk = []
 
+        search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
         self._medians = medians.copy()
-        self._build_stage_edges(raw_macro, medians, drift)
+        self._build_stage_edges(raw_macro, medians, drift, search_dim=search_dim)
 
         if len(cases) < 2 * self.min_support:
             self.demand = None
@@ -362,7 +381,6 @@ class StageBridge:
         best_gap = 0.0
         best_conf = 0.0
         case_tuple = tuple(cases)
-        search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
         for fid in range(2 * search_dim):
             base_col = (fid % search_dim) % self._obs_dim
             if base_col in drift:
@@ -461,6 +479,7 @@ class StageBridge:
         raw_macro: list[tuple[str, str, tuple[int, ...], bool, float]],
         medians: np.ndarray,
         drift: set[int],
+        search_dim: int | None = None,
     ) -> None:
         """Build abstract macro-transition graph ``src_stage -> dst_stage``."""
         self._stage_edges = {}
@@ -484,10 +503,12 @@ class StageBridge:
                 for d, fids, r, _ in by_src[src]
             )
             ext_dim = self._ext_dim or self._obs_dim
+            lim = search_dim if search_dim is not None else ext_dim
             best_fid = None
             best_gap = 0.0
             for fid in range(2 * ext_dim):
-                if ((fid % ext_dim) % self._obs_dim) in drift:
+                col_i = fid % ext_dim
+                if col_i >= lim or (col_i % self._obs_dim) in drift:
                     continue
                 lift = factor_lift(src_cases, fid, max(1, min(self.min_support, len(items))))
                 gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
@@ -502,7 +523,8 @@ class StageBridge:
                     for _d, fids, r, _ret in s_items
                 )
                 for fid in range(2 * ext_dim):
-                    if ((fid % ext_dim) % self._obs_dim) in drift:
+                    col_i = fid % ext_dim
+                    if col_i >= lim or (col_i % self._obs_dim) in drift:
                         continue
                     lift = factor_lift(all_cases, fid, self.min_support)
                     gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
