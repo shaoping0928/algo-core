@@ -320,6 +320,43 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(len(f_hist), 2)
         self.assertGreater(f_hist[-1]["mean_steps"], 0.0)
 
+    def test_boundary_rule_set_falsifies_and_locks_universal_rules(self):
+        from core.arch import BoundaryRuleSet
+
+        rng = np.random.RandomState(7)
+        # Round 1: incomplete safe coverage near f0 < 0.1 might allow a 1-literal rule
+        X1 = rng.uniform(-1.0, 1.0, size=(200, 3))
+        # Ensure safe states in round 1 stay away from |f0| < 0.1 so f0 rule can initially overgeneralize
+        X1 = X1[~((np.abs(X1[:, 0]) < 0.1) & (np.abs(X1[:, 1]) <= 0.3))]
+        pos = np.asarray([
+            [0.02, 0.5, 0.1],
+            [-0.03, -0.6, -0.2],
+            [0.01, 0.45, 0.3],
+            [-0.02, -0.55, -0.1],
+        ])
+        X_r1 = np.vstack([X1, pos])
+        y_r1 = np.concatenate([np.zeros(len(X1)), np.ones(len(pos))])
+
+        rs = BoundaryRuleSet(margin_fraction=0.12)
+        rs.fit(X_r1, y_r1)
+        self.assertTrue(len(rs.rules_) >= 1)
+
+        # Round 2: counterexamples at |f0| < 0.1 and |f1| <= 0.25 falsify broad rule -> 2-literal conjunctive rule
+        safe_ce = np.asarray([
+            [0.02, 0.1, 0.5],
+            [-0.03, -0.15, -0.5],
+            [0.04, 0.2, 0.0],
+            [-0.01, -0.2, 0.2],
+        ])
+        X_r2 = np.vstack([X_r1, safe_ce])
+        y_r2 = np.concatenate([y_r1, np.zeros(len(safe_ce))])
+        rs.fit(X_r2, y_r2)
+        self.assertTrue(all(r.negatives == 0 for r in rs.rules_))
+        preds_pos = rs.predict(pos)
+        preds_ce = rs.predict(safe_ce)
+        self.assertTrue(np.all(preds_pos >= 0.99))
+        self.assertTrue(np.all(preds_ce < 0.5))
+
 
 if __name__ == "__main__":
     unittest.main()

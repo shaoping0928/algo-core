@@ -286,7 +286,7 @@ def build_search_system(
     ridge: float = 1e-6,
     robust_mad: float = 8.0,
     pain_gamma: float = 0.80,
-    precursor_weight: float = 0.35,
+    precursor_weight: float = 0.0,
     ensemble_rounds: int = 3,
     max_pos_weight: float = 150.0,
     stage_search: bool | None = None,

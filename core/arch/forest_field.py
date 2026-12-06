@@ -13,6 +13,7 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
+from .boundary_rules import BoundaryRuleSet
 from .types import State, StateTransition
 
 
@@ -182,6 +183,7 @@ class LocalForestValue:
         pain_gamma: float = 0.80,
         precursor_weight: float = 0.35,
         ensemble_rounds: int = 1,
+        use_boundary_rules: bool = True,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -195,7 +197,9 @@ class LocalForestValue:
         self.pain_gamma = float(pain_gamma)
         self.precursor_weight = float(precursor_weight)
         self.ensemble_rounds = max(int(ensemble_rounds), 1)
+        self.use_boundary_rules = bool(use_boundary_rules)
         self.keep_cols: list[int] | None = None
+        self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
         self._pain_packed = None
         self._pre_packed = None
         self._val_packed = None
@@ -250,12 +254,18 @@ class LocalForestValue:
                 pains_out.append(max(pains[idx:end]))
                 precursor_out.append(float(precursor[idx]))
                 vals_out.append(float(returns[idx]))
-        X = self._augment(np.asarray(xs, dtype=float))
+        X_raw = np.asarray(xs, dtype=float)
+        Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
+        X = self._augment(X_raw)
         y_p = np.asarray(pains_out, dtype=float)
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
+        if self._boundary_rules is not None:
+            self._boundary_rules.fit(Z_raw, y_p)
         n = len(X)
         pos_idx = np.flatnonzero(y_p > 0.5)
+        pm_hi_idx = np.flatnonzero(y_pm > 0.1)
+        pm_lo_idx = np.flatnonzero(y_pm <= 0.1)
         pos_n = max(int(len(pos_idx)), 1)
         neg_n = max(int(n - len(pos_idx)), 1)
         pos_w = min(float(neg_n / pos_n), self.max_pos_weight)
@@ -266,17 +276,26 @@ class LocalForestValue:
         v_trees = []
         val_min_leaf = max(self.min_leaf, 4)
         use_precursor = self.precursor_weight > 0.0
+        need_p_trees = not (self._boundary_rules is not None and self._boundary_rules.rules_)
+        pm_lo_cap = min(len(pm_lo_idx), max(500, 4 * max(len(pm_hi_idx), 1)))
         for _ in range(self.n_trees):
-            boot = rng.randint(0, n, size=n)
-            idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
-            p_trees.append(_build_flat_tree(
-                X[idx_p], y_p[idx_p], w_p[idx_p],
-                self.max_depth, self.min_leaf, rng,
-                n_thresh=12, include_positive_quantiles=True,
-            ))
+            if need_p_trees:
+                boot = rng.randint(0, n, size=n)
+                idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+                p_trees.append(_build_flat_tree(
+                    X[idx_p], y_p[idx_p], w_p[idx_p],
+                    self.max_depth, self.min_leaf, rng,
+                    n_thresh=12, include_positive_quantiles=True,
+                ))
             if use_precursor:
+                lo_sub = (
+                    rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
+                    if len(pm_lo_idx) else np.arange(n)
+                )
+                idx_pm = np.concatenate([lo_sub, pm_hi_idx]) if len(pm_hi_idx) else lo_sub
+                w_pm = 1.0 + 4.0 * y_pm[idx_pm]
                 pm_trees.append(_build_flat_tree(
-                    X[idx_p], y_pm[idx_p], np.ones(len(idx_p), dtype=float),
+                    X[idx_pm], y_pm[idx_pm], w_pm,
                     self.max_depth, val_min_leaf, rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
@@ -286,7 +305,7 @@ class LocalForestValue:
                 self.max_depth, val_min_leaf, rng,
                 n_thresh=12, include_positive_quantiles=False,
             ))
-        self._pain_packed = _pack_forest(p_trees, self.max_depth)
+        self._pain_packed = _pack_forest(p_trees, self.max_depth) if p_trees else None
         self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
         self._val_packed = _pack_forest(v_trees, self.max_depth)
         self._snapshots.append((
@@ -305,10 +324,20 @@ class LocalForestValue:
             return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
+        has_rules = bool(self._boundary_rules is not None and self._boundary_rules.rules_)
+        rule_p1 = None
+        if has_rules:
+            Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
+            rule_p1 = self._boundary_rules.predict(Z_rule)
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
-            p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+            if rule_p1 is not None:
+                p1 = rule_p1
+            elif pain_packed is not None:
+                p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+            else:
+                p1 = np.zeros(n, dtype=float)
             if pre_packed is not None and self.precursor_weight > 0.0:
                 pm = np.clip(_predict_forest(pre_packed, X), 0.0, 1.0)
                 pains = np.clip(p1 + self.precursor_weight * pm, 0.0, 1.5)
