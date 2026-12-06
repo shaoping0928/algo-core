@@ -201,6 +201,54 @@ class StageBridge:
             if usable and mono / usable >= 0.9:
                 drift.add(col)
 
+        # Action-feasibility check across lags 0..5: veto dynamic/moving channels whose
+        # step-deltas never respond to actions (e.g. pipe_x, clocks), while preserving
+        # static episode-context features.
+        uncontrollable: set[int] = set()
+        ep_diffs_by_lag: dict[int, list[tuple[int, np.ndarray]]] = {k: [] for k in range(6)}
+        for items in grouped.values():
+            if len(items) < 2:
+                continue
+            s_items = sorted(items, key=lambda r: int(r.step))
+            obs_ep_arr = np.vstack([np.asarray(r.obs, dtype=float).reshape(-1)[:self._obs_dim] for r in s_items])
+            nxt_ep_arr = np.vstack([np.asarray(r.next_obs, dtype=float).reshape(-1)[:self._obs_dim] for r in s_items])
+            d_ep = nxt_ep_arr - obs_ep_arr
+            for t in range(len(s_items)):
+                act_t = int(s_items[t].action)
+                for k in range(6):
+                    if t + k < len(s_items) and not bool(s_items[t + k].signal.done):
+                        ep_diffs_by_lag[k].append((act_t, d_ep[t + k]))
+        for col in range(self._obs_dim):
+            if col in drift:
+                continue
+            max_gap = 0.0
+            has_data = False
+            is_moving = False
+            for k in range(6):
+                pairs = ep_diffs_by_lag[k]
+                if len(pairs) < 8:
+                    continue
+                by_act: dict[int, list[float]] = {}
+                all_v: list[float] = []
+                for act_t, d_vec in pairs:
+                    v = float(d_vec[col])
+                    by_act.setdefault(act_t, []).append(v)
+                    all_v.append(v)
+                if len(by_act) < 2:
+                    continue
+                has_data = True
+                if abs(float(np.mean(all_v))) > 1e-4 or float(np.std(all_v)) > 1e-4:
+                    is_moving = True
+                means = [float(np.mean(vs)) for vs in by_act.values() if len(vs) >= 2]
+                if len(means) >= 2:
+                    scale = float(np.std(all_v)) + 1e-6
+                    gap = (max(means) - min(means)) / scale
+                    if gap > max_gap:
+                        max_gap = gap
+            if has_data and is_moving and max_gap < 0.02:
+                uncontrollable.add(col)
+        excluded = drift | uncontrollable if len(drift | uncontrollable) < self._obs_dim else drift
+
         # Parallel coupled-dynamics lead projection Z_lead = Z + lead_steps * (Z_next - Z)
         non_term_obs = [
             np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
@@ -370,7 +418,7 @@ class StageBridge:
 
         search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
         self._medians = medians.copy()
-        self._build_stage_edges(raw_macro, medians, drift, search_dim=search_dim)
+        self._build_stage_edges(raw_macro, medians, excluded, search_dim=search_dim)
 
         if len(cases) < 2 * self.min_support:
             self.demand = None
@@ -383,7 +431,7 @@ class StageBridge:
         case_tuple = tuple(cases)
         for fid in range(2 * search_dim):
             base_col = (fid % search_dim) % self._obs_dim
-            if base_col in drift:
+            if base_col in excluded:
                 continue
             lift = factor_lift(case_tuple, fid, self.min_support)
             if not lift.lifts:
