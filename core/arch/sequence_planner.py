@@ -80,6 +80,7 @@ class SequenceSearchPlanner:
         chunk_size: int = 2,
         max_horizon: int | None = None,
         adaptive_margin: float = 0.5,
+        fine_steps: int | None = None,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -98,6 +99,7 @@ class SequenceSearchPlanner:
             else max(self.horizon, self.horizon * self.step_stride)
         )
         self.adaptive_margin = max(float(adaptive_margin), 0.0)
+        self.fine_steps = None if fine_steps is None else max(int(fine_steps), 1)
 
     def _prune_indices(
         self,
@@ -164,9 +166,14 @@ class SequenceSearchPlanner:
         n_actions = len(actions)
         action_vec = np.asarray(actions, dtype=int)
         cost = np.zeros(1, dtype=float)
-        # Fine single-step branching in the near-term control window, then
+        # Fine single-step branching in the near-term delay/control window, then
         # step_stride macro-steps to reach max_horizon without beam collapse.
-        fine_steps = self.max_horizon if self.step_stride == 1 else min(4, self.horizon)
+        if self.step_stride == 1:
+            fine_steps = self.max_horizon
+        elif self.fine_steps is not None:
+            fine_steps = min(self.fine_steps, self.horizon)
+        else:
+            fine_steps = min(self.horizon, max(hist_dim, 1))
         frame = 0
         step_idx = 0
         while frame < self.max_horizon:

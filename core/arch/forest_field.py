@@ -199,6 +199,7 @@ class LocalForestValue:
         self.ensemble_rounds = max(int(ensemble_rounds), 1)
         self.use_boundary_rules = bool(use_boundary_rules)
         self.keep_cols: list[int] | None = None
+        self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
         self._pain_packed = None
         self._pre_packed = None
@@ -261,6 +262,10 @@ class LocalForestValue:
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
         if self._boundary_rules is not None:
+            cur_cols = tuple(self.keep_cols) if self.keep_cols is not None else None
+            if self._rules_keep_cols is not None and cur_cols != self._rules_keep_cols:
+                self._boundary_rules.rules_ = []
+            self._rules_keep_cols = cur_cols
             self._boundary_rules.fit(Z_raw, y_p)
         n = len(X)
         pos_idx = np.flatnonzero(y_p > 0.5)

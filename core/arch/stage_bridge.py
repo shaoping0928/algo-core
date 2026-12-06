@@ -99,6 +99,7 @@ class StageBridge:
         self.demand: ActiveStageDemand | None = None
         self._default_demand: ActiveStageDemand | None = None
         self._stage_edges: dict[str, list[StageMacroEdge]] = {}
+        self._stage_ids: dict[str, int] = {}
         self._medians: np.ndarray | None = None
         self._current_stage: str = "start"
         self.belief = WiringBelief()
@@ -318,6 +319,12 @@ class StageBridge:
         )
         self.demand = self.plan_stage("start") or self._default_demand
 
+    def _stage_id_for(self, stage_name: str) -> int:
+        if stage_name not in self._stage_ids:
+            base = 2 * max(self._obs_dim, 1)
+            self._stage_ids[stage_name] = base + len(self._stage_ids)
+        return self._stage_ids[stage_name]
+
     def _build_stage_edges(
         self,
         raw_macro: list[tuple[str, str, tuple[int, ...], bool, float]],
@@ -326,6 +333,9 @@ class StageBridge:
     ) -> None:
         """Build abstract macro-transition graph ``src_stage -> dst_stage``."""
         self._stage_edges = {}
+        self._stage_ids = {}
+        for s_name in sorted({s for s, _d, *_ in raw_macro} | {d for _s, d, *_ in raw_macro}):
+            self._stage_id_for(s_name)
         by_src: dict[str, list[tuple[str, tuple[int, ...], bool, float]]] = {}
         by_src_dst: dict[tuple[str, str], list[tuple[tuple[int, ...], bool, float]]] = {}
         for src, dst, fids, reached, ret in raw_macro:
@@ -434,18 +444,35 @@ class StageBridge:
         first_edge = best[1]
         if first_edge is None:
             return self._default_demand
-        base = self._default_demand
-        stage_id = base.stage_id if base is not None else 2 * max(self._obs_dim, 1)
-        ledger = base.ledger if base is not None else StageLedger(nodes=(), compositions=(), links=())
+        stage_id = self._stage_id_for(first_edge.dst_stage)
+        src_id = self._stage_id_for(first_edge.src_stage)
+        src_name = first_edge.src_stage
+        if src_id == stage_id:
+            src_id = stage_id + len(self._stage_ids) + 1
+            src_name = first_edge.src_stage + "_prev"
+        col = first_edge.factor_id
+        conf = float(np.clip(first_edge.success_prob, 0.1, 1.0))
+        nodes = tuple(
+            ScopedNode(col_i, "obs_%d" % col_i, "instant", state_start=col_i, state_stop=col_i + 1)
+            for col_i in range(self._obs_dim)
+        ) + (
+            ScopedNode(stage_id, first_edge.dst_stage, "stage", key_signal=first_edge.dst_stage),
+            ScopedNode(src_id, src_name, "stage", key_signal=src_name),
+        )
+        ledger = StageLedger(
+            nodes=nodes,
+            compositions=(Composition(stage_id, (col,), first_edge.support, conf),),
+            links=(StageLink(src_id, stage_id, (col,), first_edge.support, 1.0, 1.0 - conf),),
+        )
         stage_val = max(0.1, self.bonus_scale * max(first_edge.mean_return, 1.0))
         return ActiveStageDemand(
             stage_id=stage_id,
             stage_signal=first_edge.dst_stage,
-            factor_id=first_edge.factor_id,
+            factor_id=col,
             threshold=first_edge.threshold,
             above=first_edge.above,
             stage_value=stage_val,
-            confidence=float(np.clip(first_edge.success_prob, 0.1, 1.0)),
+            confidence=conf,
             ledger=ledger,
         )
 
