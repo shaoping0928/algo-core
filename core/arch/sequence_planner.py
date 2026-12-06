@@ -213,10 +213,18 @@ class SequenceSearchPlanner:
             cost = cand_cost[keep]
 
         best = int(np.argmin(cost))
-        if self.stage_bridge is not None and one_step_by_action:
-            self.stage_bridge.record_decision(
-                state.as_array(), int(first_action[best]), one_step_by_action,
-            )
+        if self.stage_bridge is not None:
+            horizon_by_action: dict[int, np.ndarray] = {}
+            for act in actions:
+                mask = first_action == act
+                if np.any(mask):
+                    act_indices = np.flatnonzero(mask)
+                    pick = int(act_indices[int(np.argmin(cost[act_indices]))])
+                    horizon_by_action[act] = states[pick].copy()
+            if horizon_by_action:
+                self.stage_bridge.record_decision(
+                    state.as_array(), int(first_action[best]), horizon_by_action,
+                )
         chosen_state = State(
             first_state[best],
             info=dict(state.info),

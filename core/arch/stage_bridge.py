@@ -100,8 +100,6 @@ class StageBridge:
             for col in range(self._obs_dim):
                 if float(diff[col]) > float(self._jump_thresholds[col]):
                     tags.append("jump_%d" % col)
-        if not tags:
-            tags.append("cruise")
         return tuple(tags)
 
     def _build_trajectories(
@@ -149,9 +147,8 @@ class StageBridge:
             dtype=float,
         )
         if len(diffs):
-            med = np.median(diffs, axis=0)
-            mad = np.median(np.abs(diffs - med), axis=0)
-            self._jump_thresholds = np.maximum(med + 8.0 * np.maximum(mad, 1e-4), 0.1)
+            q70 = np.quantile(diffs, 0.70, axis=0)
+            self._jump_thresholds = np.maximum(2.0 * q70, 0.25)
         else:
             self._jump_thresholds = np.full(self._obs_dim, 1e9, dtype=float)
 
@@ -202,7 +199,7 @@ class StageBridge:
                 obs = np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
                 nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
                 sigs = self._detect_signals(obs, nobs, row.signal)
-                is_cut = any(sig in self.admitted and sig != "cruise" for sig in sigs)
+                is_cut = any(sig in self.admitted for sig in sigs)
                 if is_cut or bool(row.signal.done):
                     reached = float(row.signal.pain) <= 0.5
                     ret = sum(float(item.signal.dopamine) for item in chunk)
@@ -352,7 +349,7 @@ class StageBridge:
             if self.demand.factor_id not in self._pending_nodes:
                 self._pending_nodes.append(self.demand.factor_id)
         sigs = self._detect_signals(obs, next_obs, signal)
-        is_cut = any(sig in self.admitted and sig != "cruise" for sig in sigs)
+        is_cut = any(sig in self.admitted for sig in sigs)
         if not (is_cut or done):
             return
         observed_stage = self.demand.stage_id if float(signal.pain) <= 0.5 and is_cut else None
