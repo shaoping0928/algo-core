@@ -27,6 +27,8 @@ class TerminationModel:
         horizons: Sequence[int] = (1, 2, 4, 8),
         ridge: float = 1e-3,
         positive_weight: float = 5.0,
+        history_dim: int = 0,
+        nonlinear: bool = False,
     ):
         self.state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
@@ -35,26 +37,64 @@ class TerminationModel:
             raise ValueError("termination horizons must be positive")
         self.ridge = float(ridge)
         self.positive_weight = float(positive_weight)
+        self.history_dim = max(int(history_dim), 0)
+        self.nonlinear = bool(nonlinear)
+        self.state_mean: np.ndarray | None = None
+        self.state_std: np.ndarray | None = None
         self.weights: Dict[int, np.ndarray] = {}
 
-    def _features(self, states: np.ndarray,
-                  actions: np.ndarray) -> np.ndarray:
+    def _history_block(self, histories, count: int) -> np.ndarray:
+        block = np.zeros((count, self.history_dim), dtype=float)
+        if self.history_dim == 0 or histories is None:
+            return block
+        for index, history in enumerate(histories):
+            values = np.asarray(
+                np.zeros(0) if history is None else history, dtype=float,
+            ).reshape(-1)
+            take = min(int(values.size), self.history_dim)
+            if take:
+                block[index, :take] = values[:take]
+        return block
+
+    def _features(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        histories=None,
+    ) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
         actions = np.asarray(actions, dtype=int).reshape(-1)
         onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
         for column, action in enumerate(self.action_space):
             onehot[actions == action, column] = 1.0
-        interactions = (
-            states[:, :, None] * onehot[:, None, :]
-        ).reshape(len(states), -1)
-        return np.concatenate(
-            [states, onehot, interactions,
-             np.ones((len(states), 1))],
-            axis=1,
-        )
+        if self.nonlinear and self.state_mean is not None:
+            z = np.clip((states - self.state_mean) / self.state_std, -5.0, 5.0)
+            interactions = (
+                z[:, :, None] * onehot[:, None, :]
+            ).reshape(len(states), -1)
+            parts = [z, z * z, np.abs(z), onehot, interactions]
+        else:
+            interactions = (
+                states[:, :, None] * onehot[:, None, :]
+            ).reshape(len(states), -1)
+            parts = [states, onehot, interactions]
+        if self.history_dim:
+            parts.append(self._history_block(histories, len(actions)))
+        parts.append(np.ones((len(states), 1)))
+        return np.concatenate(parts, axis=1)
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         self.weights.clear()
+        if self.nonlinear and transitions:
+            raw_states = np.asarray(
+                [row.state.as_array() for row in transitions], dtype=float,
+            )
+            self.state_mean = raw_states.mean(axis=0)
+            std = raw_states.std(axis=0)
+            self.state_std = np.where(std > 1e-6, std, 1.0)
+        else:
+            self.state_mean = None
+            self.state_std = None
         grouped: Dict[int, list] = {}
         for row in transitions:
             grouped.setdefault(int(row.episode), []).append(row)
@@ -66,7 +106,9 @@ class TerminationModel:
             rows.sort(key=lambda row: int(row.step))
             for index, row in enumerate(rows):
                 features = self._features(
-                    row.state.as_array()[None], np.asarray([int(row.action)]),
+                    row.state.as_array()[None],
+                    np.asarray([int(row.action)]),
+                    [getattr(row, "history", None)],
                 )[0]
                 window = []
                 for offset, item in enumerate(rows[index:index + max_horizon]):
@@ -108,12 +150,18 @@ class TerminationModel:
                 )
             self.weights[horizon] = heads
 
-    def predict(self, state: State,
-                action: int) -> Dict[int, Dict[str, float]]:
+    def predict(
+        self,
+        state: State,
+        action: int,
+        history: np.ndarray | None = None,
+    ) -> Dict[int, Dict[str, float]]:
         if not self.weights:
             return {}
         features = self._features(
-            state.as_array()[None], np.asarray([int(action)]),
+            state.as_array()[None],
+            np.asarray([int(action)]),
+            [history],
         )
         result: Dict[int, Dict[str, float]] = {}
         for horizon, heads in self.weights.items():

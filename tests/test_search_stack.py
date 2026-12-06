@@ -1,0 +1,325 @@
+import unittest
+
+import numpy as np
+
+from core.arch import (
+    FittedQ,
+    LineWalk,
+    LocalForestValue,
+    RidgeWorldModel,
+    RiskAwareQPlanner,
+    ScalarObjective,
+    SequenceSearchPlanner,
+    Signal,
+    State,
+    StateTransition,
+    SystemConfig,
+    TerminationModel,
+    build_search_system,
+    make_flappy_env,
+)
+from core.arch.types import advance_action_history
+
+
+class SearchStackTests(unittest.TestCase):
+    def test_ridge_world_history_gating_and_batch_parity(self):
+        rng = np.random.RandomState(0)
+        lag0_rows = []
+        lag2_rows = []
+        for ep in range(4):
+            hist = np.zeros(4, dtype=float)
+            for step in range(15):
+                x = rng.normal(0.0, 1.0, size=2)
+                act = int(rng.randint(2))
+                nxt0 = np.asarray([0.5 * x[0] + float(act), -0.3 * x[1]])
+                nxt2 = np.asarray([0.5 * x[0] + float(hist[1]), -0.3 * x[1]])
+                lag0_rows.append(StateTransition(
+                    State(x), act, State(nxt0), Signal(dopamine=1.0), ep, step,
+                    history=hist.copy(),
+                ))
+                lag2_rows.append(StateTransition(
+                    State(x), act, State(nxt2), Signal(dopamine=1.0), ep, step,
+                    history=hist.copy(),
+                ))
+                hist = advance_action_history(hist, act, 4)
+
+        w0 = RidgeWorldModel(2, (0, 1), history_dim=4, ridge=1e-6)
+        w0.fit(lag0_rows)
+        self.assertEqual(w0.active_history_dim, 0)
+
+        w2 = RidgeWorldModel(2, (0, 1), history_dim=4, ridge=1e-6)
+        w2.fit(lag2_rows)
+        self.assertEqual(w2.active_history_dim, 4)
+
+        probe_states = np.asarray([row.state.as_array() for row in lag2_rows[:6]])
+        probe_actions = np.asarray([row.action for row in lag2_rows[:6]])
+        probe_hists = np.asarray([row.history for row in lag2_rows[:6]])
+        batched = w2.predict_batch(probe_states, probe_actions, probe_hists)
+        single = np.stack([
+            w2.predict(State(probe_states[i]), int(probe_actions[i]), probe_hists[i]).as_array()
+            for i in range(len(probe_states))
+        ])
+        np.testing.assert_allclose(batched, single, atol=1e-12)
+
+    def test_fitted_q_clip_z_and_history_conditioning(self):
+        rows = []
+        for ep in range(8):
+            for step in range(12):
+                delayed_action = (ep + step) % 2
+                hist = np.asarray([0.0, 0.0, float(delayed_action), 0.0])
+                clock = float(step)
+                s = State(np.asarray([0.1 * ((step % 3) - 1), clock]))
+                nxt = State(np.asarray([0.1 * ((step % 3) - 1), clock + 1.0]))
+                dopamine = 2.0 if delayed_action == 1 else 0.0
+                rows.append(StateTransition(
+                    s, step % 2, nxt, Signal(dopamine=dopamine), ep, step, history=hist,
+                ))
+        fq = FittedQ(
+            2, (0, 1), gamma=0.9, ridge=1e-3, quadratic=True,
+            normalize=True, clip_z=4.0, history_dim=4, inner_iters=4,
+        )
+        fq.fit(rows)
+        q_idle = fq.q_values(
+            State(np.asarray([0.0, 5.0])), history=np.asarray([0.0, 0.0, 0.0, 0.0]),
+        )
+        q_act = fq.q_values(
+            State(np.asarray([0.0, 5.0])), history=np.asarray([0.0, 0.0, 1.0, 0.0]),
+        )
+        self.assertGreater(float(np.max(q_act)), float(np.max(q_idle)))
+        q_ood_a = fq.q_values(State(np.asarray([0.0, 100.0])))
+        q_ood_b = fq.q_values(State(np.asarray([0.0, 10_000.0])))
+        np.testing.assert_allclose(q_ood_a, q_ood_b, atol=1e-9)
+
+    def test_nonlinear_termination_detects_both_sides_and_planner_horizon(self):
+        rows = []
+        for idx, x_val in enumerate(np.linspace(-1.0, 1.0, 41)):
+            pain = 1.0 if abs(x_val) > 0.7 else 0.0
+            rows.append(StateTransition(
+                State(np.asarray([x_val])),
+                0,
+                State(np.asarray([x_val])),
+                Signal(dopamine=1.0 - pain, pain=pain, done=pain > 0.5),
+                episode=idx,
+                step=0,
+            ))
+        term = TerminationModel(1, (0,), horizons=(1, 4), nonlinear=True, positive_weight=10.0)
+        term.fit(rows)
+        low = term.predict(State(np.asarray([-0.95])), 0)[1]["pain"]
+        mid = term.predict(State(np.asarray([0.0])), 0)[1]["pain"]
+        high = term.predict(State(np.asarray([0.95])), 0)[1]["pain"]
+        self.assertGreater(low, mid + 0.3)
+        self.assertGreater(high, mid + 0.3)
+
+        class _MultiTerm:
+            def predict(self, _state, action):
+                return {
+                    1: {"done": 0.0, "pain": 0.0, "goal": 0.0},
+                    4: {"done": 0.0, "pain": 1.0 if int(action) == 0 else 0.0, "goal": 0.0},
+                }
+
+        class _World:
+            def predict(self, state, _action, _history):
+                return state
+
+        class _Val:
+            def q_values(self, _state):
+                return np.asarray([1.0, 1.0])
+
+        planner = RiskAwareQPlanner(
+            horizon=4, blend=1.0, veto_threshold=0.5, termination=_MultiTerm(),
+        )
+        plan = planner.plan(
+            State(np.zeros(1)), _World(), _Val(), ScalarObjective(0.9), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
+
+    def test_forest_value_captures_two_sided_conjunctive_pain_and_drops_drift(self):
+        rng = np.random.RandomState(3)
+        rows = []
+        for ep in range(12):
+            for step in range(25):
+                x = float(rng.uniform(-1.0, 1.0))
+                gate = float(rng.uniform(-1.0, 1.0))
+                clock = float(step)
+                pain = 1.0 if (abs(x) < 0.25 and abs(gate) > 0.6) else 0.0
+                rows.append(StateTransition(
+                    State(np.asarray([x, gate, clock])),
+                    0,
+                    State(np.asarray([x, gate, clock])),
+                    Signal(dopamine=1.0 - pain, pain=pain, done=pain > 0.5),
+                    episode=ep,
+                    step=step,
+                ))
+        field = LocalForestValue(n_trees=12, max_depth=6, min_leaf=2, seed=0)
+        field.fit(rows)
+        self.assertEqual(field.keep_cols, [0, 1])
+        p_danger, _ = field.predict_batch(np.asarray([[0.0, 0.85, 500.0], [0.0, -0.85, 500.0]]))
+        p_safe, _ = field.predict_batch(np.asarray([[0.7, 0.85, 500.0], [0.0, 0.1, 500.0]]))
+        self.assertGreater(float(p_danger.min()), 0.5)
+        self.assertLess(float(p_safe.max()), 0.2)
+
+    def test_ridge_world_robust_mad_rejects_discontinuous_jumps(self):
+        rng = np.random.RandomState(4)
+        rows = []
+        for idx in range(100):
+            x = rng.normal(0.0, 1.0, size=2)
+            act = idx % 2
+            nxt = np.asarray([0.8 * x[0] + 0.2 * float(act), -0.5 * x[1]])
+            if idx % 20 == 0:
+                nxt[0] += 50.0  # 5% discontinuous jump outlier
+            rows.append(StateTransition(State(x), act, State(nxt), Signal(dopamine=1.0), 0, idx))
+
+        plain = RidgeWorldModel(2, (0, 1), ridge=1e-6, robust_mad=0.0)
+        plain.fit(rows)
+        robust = RidgeWorldModel(2, (0, 1), ridge=1e-6, robust_mad=8.0)
+        robust.fit(rows)
+
+        probe_x = np.asarray([1.0, -2.0])
+        true_y = np.asarray([0.8 * 1.0 + 0.2, 1.0])
+        err_plain = float(np.max(np.abs(plain.predict(State(probe_x), 1, np.zeros(0)).as_array() - true_y)))
+        err_robust = float(np.max(np.abs(robust.predict(State(probe_x), 1, np.zeros(0)).as_array() - true_y)))
+        self.assertGreater(err_plain, 0.5)
+        self.assertLess(err_robust, 1e-4)
+
+    def test_forest_value_precursor_pain_creates_smooth_margin(self):
+        rows = []
+        for ep in range(6):
+            for step in range(8):
+                is_terminal = step == 7
+                s = State(np.asarray([float(step)]))
+                nxt = State(np.asarray([float(step + 1)]))
+                sig = Signal(dopamine=0.0 if is_terminal else 1.0, pain=1.0 if is_terminal else 0.0, done=is_terminal)
+                rows.append(StateTransition(s, 0, nxt, sig, episode=ep, step=step))
+        field = LocalForestValue(
+            n_trees=12, max_depth=4, min_leaf=2, drop_drift=False,
+            pain_gamma=0.8, precursor_weight=0.35, seed=0,
+        )
+        field.fit(rows)
+        pains, _ = field.predict_batch(np.asarray([[1.0], [7.0], [8.0]]))
+        # Near-failure state (x=7.0, 1 step before pain at x=8.0) > distant safe state (x=1.0)
+        self.assertGreater(float(pains[1]), float(pains[0]) + 0.1)
+        self.assertGreater(float(pains[2]), float(pains[1]))
+
+    def test_stage_bridge_cuts_stages_lifts_factor_and_settles_recurring(self):
+        from core.arch import StageBridge, Transition
+
+        rows = []
+        for ep in range(8):
+            good = ep % 2 == 0
+            # Two recurring passages per episode; jump on dim 0 marks passage cut
+            for step in range(8):
+                x0 = float(step % 4)
+                x1 = 1.0 if good else -1.0
+                obs = np.asarray([x0, x1], dtype=float)
+                nxt_x0 = 0.0 if (step % 4 == 3) else float((step % 4) + 1)
+                nobs = np.asarray([nxt_x0, x1], dtype=float)
+                is_cut = step % 4 == 3
+                pain = 1.0 if (is_cut and not good and step == 7) else 0.0
+                done = step == 7
+                rows.append(Transition(
+                    obs=obs,
+                    action=1 if good else 0,
+                    next_obs=nobs,
+                    signal=Signal(dopamine=0.0 if pain > 0.5 else 1.0, pain=pain, done=done),
+                    episode=ep,
+                    step=step,
+                ))
+        bridge = StageBridge(min_separation=0.2, min_support=2)
+        bridge.fit(rows)
+        self.assertIn("jump_0", bridge.admitted)
+        self.assertIsNotNone(bridge.memory)
+        self.assertIsNotNone(bridge.demand)
+        self.assertEqual(bridge.demand.factor_id, 1)
+        self.assertTrue(bridge.demand.above)
+
+        bonus = bridge.stage_bonus(np.asarray([[0.0, 1.5], [0.0, -1.5]]))
+        self.assertGreater(float(bonus[0]), float(bonus[1]))
+
+        bridge.begin_episode()
+        bridge.record_decision(
+            np.asarray([0.0, -0.5]), 1,
+            {0: np.asarray([1.0, -1.5]), 1: np.asarray([1.0, 1.5])},
+        )
+        # First cut settles and re-opens without clearing demand
+        bridge.observe_step(
+            np.asarray([3.0, 1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), False,
+        )
+        self.assertEqual(bridge.settlements, 1)
+        self.assertIsNotNone(bridge.demand)
+        # Second cut settles again
+        bridge.observe_step(
+            np.asarray([3.0, 1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), True,
+        )
+        self.assertEqual(bridge.settlements, 2)
+
+    def test_build_search_system_with_stage_search_smoke(self):
+        flappy_sys = build_search_system(
+            make_flappy_env(max_t=80, lag=1),
+            SystemConfig(
+                rounds=2, steps_per_round=120, max_episode_steps=80,
+                horizon=5, gamma=0.98, seed=0, stage_search=True,
+            ),
+            beam_width=32,
+        )
+        self.assertIsNotNone(flappy_sys.stage_bridge)
+        f_hist = flappy_sys.run()
+        self.assertEqual(len(f_hist), 2)
+        self.assertGreater(f_hist[-1]["mean_steps"], 0.0)
+
+    def test_sequence_planner_preserves_delayed_branches_and_avoids_boundary(self):
+        # Delayed 1D system (lag=2): x_{t+1} = x_t + (1 if a_{t-2} == 1 else -1)
+        class _DelayedWorld:
+            history_dim = 2
+
+            def predict_batch(self, states, actions, histories):
+                eff = histories[:, 1]
+                nxt = states.copy()
+                nxt[:, 0] = states[:, 0] + np.where(eff > 0.5, 1.0, -1.0)
+                return nxt
+
+        class _BoundaryValue:
+            def predict_batch(self, states):
+                pain = np.where(states[:, 0] < -2.5, 1.0, 0.0)
+                val = np.ones(len(states), dtype=float)
+                return pain, val
+
+        planner = SequenceSearchPlanner(
+            horizon=4, step_stride=1, beam_width=4, max_history=2, risk_weight=100.0,
+        )
+        # At x=-1.0 with idle history, action=0 hits -1 -> -2 -> -3 (pain!) at step 3.
+        # Only action=1 raises x back above -2.5 after lag=2.
+        plan = planner.plan(
+            State(np.asarray([-1.0])),
+            _DelayedWorld(),
+            _BoundaryValue(),
+            ScalarObjective(0.98),
+            (0, 1),
+            np.asarray([0.0, 0.0]),
+        )
+        self.assertEqual(plan.first_action, 1)
+
+    def test_build_search_system_smoke_linewalk_and_flappy(self):
+        lw = build_search_system(
+            lambda seed: LineWalk(length=5, seed=seed),
+            SystemConfig(rounds=2, steps_per_round=40, max_episode_steps=10, horizon=4, seed=0),
+            step_stride=1,
+            beam_width=16,
+        )
+        hist = lw.run()
+        self.assertEqual(len(hist), 2)
+
+        flappy_sys = build_search_system(
+            make_flappy_env(max_t=80, lag=1),
+            SystemConfig(
+                rounds=2, steps_per_round=100, max_episode_steps=80,
+                horizon=5, gamma=0.98, seed=0,
+            ),
+            beam_width=32,
+        )
+        f_hist = flappy_sys.run()
+        self.assertEqual(len(f_hist), 2)
+        self.assertGreater(f_hist[-1]["mean_steps"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

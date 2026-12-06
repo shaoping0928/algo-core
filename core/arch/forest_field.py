@@ -1,0 +1,324 @@
+"""Local nonlinear regression-forest value and pain field over ``φ``.
+
+Linear/quadratic global readouts fail on two-sided boundaries and rare
+conjunctive failures, and monotone clock/progress counters can dominate splits
+and extrapolate out of bounds. ``LocalForestValue`` removes strictly constant-
+drift channels, augments remaining coordinates with ``|x|`` so symmetric
+thresholds need one split, and packs axis-aligned trees into contiguous arrays
+for fast batched evaluation during rollout search.
+"""
+from __future__ import annotations
+
+from typing import Sequence, Tuple
+
+import numpy as np
+
+from .types import State, StateTransition
+
+
+def _detect_monotone_drift(rows: Sequence[StateTransition], width: int) -> set[int]:
+    """Identify channels that advance at a near-constant positive rate."""
+    by_episode: dict[int, list[StateTransition]] = {}
+    for row in rows:
+        by_episode.setdefault(int(row.episode), []).append(row)
+    drift: set[int] = set()
+    for col in range(width):
+        usable = 0
+        mono_const = 0
+        for items in by_episode.values():
+            if len(items) < 4:
+                continue
+            items_sorted = sorted(items, key=lambda r: int(r.step))
+            series = np.asarray(
+                [float(r.state.as_array()[col]) for r in items_sorted],
+                dtype=float,
+            )
+            if abs(float(series[-1] - series[0])) < 1e-8:
+                continue
+            usable += 1
+            diff = np.diff(series)
+            if float(np.std(diff)) < 1e-5 and float(np.mean(diff)) > 0.0:
+                mono_const += 1
+        if usable > 0 and mono_const / usable >= 0.9:
+            drift.add(col)
+    return drift
+
+
+def _build_flat_tree(
+    X: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+    max_depth: int,
+    min_leaf: int,
+    rng: np.random.RandomState,
+    n_thresh: int = 10,
+    include_positive_quantiles: bool = False,
+):
+    """Build one weighted regression tree stored in flat index arrays."""
+    feats: list[int] = []
+    thrs: list[float] = []
+    lefts: list[int] = []
+    rights: list[int] = []
+    vals: list[float] = []
+
+    def build(Xm: np.ndarray, ym: np.ndarray, wm: np.ndarray, depth: int) -> int:
+        nid = len(feats)
+        wsum = float(wm.sum())
+        mean = float((wm * ym).sum() / max(wsum, 1e-12))
+        feats.append(0)
+        thrs.append(0.0)
+        lefts.append(nid)
+        rights.append(nid)
+        vals.append(mean)
+        if depth >= max_depth or len(ym) < 2 * min_leaf or float(ym.max() - ym.min()) < 1e-9:
+            return nid
+        n, d = Xm.shape
+        best_gain = 1e-9
+        best_split = None
+        if d > 4:
+            cand_f = rng.choice(d, size=max(1, int(np.ceil(d * 0.75))), replace=False)
+        else:
+            cand_f = np.arange(d)
+        wy = wm * ym
+        wy_tot = float(wy.sum())
+        pos_mask = ym > 0.5
+        has_pos = bool(include_positive_quantiles and pos_mask.any())
+        for f in cand_f:
+            col = Xm[:, f]
+            if float(col.max() - col.min()) < 1e-9:
+                continue
+            candidates = [np.quantile(col, np.linspace(0.05, 0.95, n_thresh))]
+            if has_pos:
+                pcol = col[pos_mask]
+                candidates.append(
+                    np.quantile(pcol, np.linspace(0.0, 1.0, min(len(pcol), 6)))
+                )
+                candidates.append(
+                    np.asarray([float(pcol.min()) - 1e-4, float(pcol.max()) + 1e-4])
+                )
+            qs = np.unique(np.concatenate(candidates))
+            for thr in qs:
+                mask = col <= thr
+                nl = int(mask.sum())
+                if nl < min_leaf or (n - nl) < min_leaf:
+                    continue
+                wl = float(wm[mask].sum())
+                wr = wsum - wl
+                if wl < 1e-9 or wr < 1e-9:
+                    continue
+                sl = float(wy[mask].sum())
+                sr = wy_tot - sl
+                gain = sl * sl / wl + sr * sr / wr - wy_tot * wy_tot / wsum
+                if gain > best_gain:
+                    best_gain = gain
+                    best_split = (int(f), float(thr), mask)
+        if best_split is None:
+            return nid
+        f, thr, mask = best_split
+        l_id = build(Xm[mask], ym[mask], wm[mask], depth + 1)
+        r_id = build(Xm[~mask], ym[~mask], wm[~mask], depth + 1)
+        feats[nid] = f
+        thrs[nid] = thr
+        lefts[nid] = l_id
+        rights[nid] = r_id
+        return nid
+
+    build(X, y, w, 0)
+    return (
+        np.asarray(feats, dtype=np.int32),
+        np.asarray(thrs, dtype=float),
+        np.asarray(lefts, dtype=np.int32),
+        np.asarray(rights, dtype=np.int32),
+        np.asarray(vals, dtype=float),
+    )
+
+
+def _pack_forest(trees, max_depth: int):
+    offsets, fs, ts, ls, rs, vs = [], [], [], [], [], []
+    offset = 0
+    for f, t, l, r, v in trees:
+        offsets.append(offset)
+        fs.append(f)
+        ts.append(t)
+        ls.append(l + offset)
+        rs.append(r + offset)
+        vs.append(v)
+        offset += len(f)
+    return (
+        np.asarray(offsets, dtype=np.int32),
+        np.concatenate(fs),
+        np.concatenate(ts),
+        np.concatenate(ls),
+        np.concatenate(rs),
+        np.concatenate(vs),
+        int(max_depth),
+    )
+
+
+def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
+    offsets, fs, ts, ls, rs, vs, max_depth = packed
+    n = len(X)
+    idx = np.broadcast_to(offsets[None, :], (n, len(offsets))).copy()
+    row_idx = np.arange(n)[:, None]
+    for _ in range(max_depth):
+        idx = np.where(X[row_idx, fs[idx]] <= ts[idx], ls[idx], rs[idx])
+    return vs[idx].mean(axis=1)
+
+
+class LocalForestValue:
+    """Task-agnostic local regression-forest field for ``(pain, value)``."""
+
+    def __init__(
+        self,
+        n_trees: int = 24,
+        max_depth: int = 6,
+        min_leaf: int = 2,
+        gamma: float = 0.98,
+        pain_horizon: int = 1,
+        max_pos_weight: float = 150.0,
+        drop_drift: bool = True,
+        augment_abs: bool = True,
+        seed: int = 0,
+        pain_gamma: float = 0.80,
+        precursor_weight: float = 0.35,
+        ensemble_rounds: int = 1,
+    ):
+        self.n_trees = max(int(n_trees), 1)
+        self.max_depth = max(int(max_depth), 1)
+        self.min_leaf = max(int(min_leaf), 1)
+        self.gamma = float(gamma)
+        self.pain_horizon = max(int(pain_horizon), 1)
+        self.max_pos_weight = float(max_pos_weight)
+        self.drop_drift = bool(drop_drift)
+        self.augment_abs = bool(augment_abs)
+        self.seed = int(seed)
+        self.pain_gamma = float(pain_gamma)
+        self.precursor_weight = float(precursor_weight)
+        self.ensemble_rounds = max(int(ensemble_rounds), 1)
+        self.keep_cols: list[int] | None = None
+        self._pain_packed = None
+        self._pre_packed = None
+        self._val_packed = None
+        self._snapshots: list[tuple] = []
+
+    def _augment(self, X: np.ndarray) -> np.ndarray:
+        Z = X[:, self.keep_cols] if self.keep_cols is not None else X
+        if self.augment_abs:
+            return np.concatenate([Z, np.abs(Z)], axis=1)
+        return Z
+
+    def fit(
+        self,
+        transitions: Sequence[StateTransition],
+        imagined: Sequence[StateTransition] = (),
+    ) -> None:
+        rows = list(transitions) + list(imagined)
+        if not rows:
+            return
+        width = int(rows[0].next_state.dim)
+        if self.drop_drift:
+            drift = _detect_monotone_drift(rows, width)
+            keep = [col for col in range(width) if col not in drift]
+            self.keep_cols = keep if keep else list(range(width))
+        else:
+            self.keep_cols = list(range(width))
+        by_episode: dict[int, list[StateTransition]] = {}
+        for row in rows:
+            by_episode.setdefault(int(row.episode), []).append(row)
+        xs: list[np.ndarray] = []
+        pains_out: list[float] = []
+        precursor_out: list[float] = []
+        vals_out: list[float] = []
+        for ep in sorted(by_episode):
+            items = sorted(by_episode[ep], key=lambda r: int(r.step))
+            n = len(items)
+            pains = [float(r.signal.pain) for r in items]
+            dops = [float(r.signal.dopamine) for r in items]
+            returns = np.zeros(n, dtype=float)
+            running = 0.0
+            for idx in range(n - 1, -1, -1):
+                running = dops[idx] + self.gamma * running
+                returns[idx] = running
+            precursor = np.zeros(n, dtype=float)
+            running_pain = 0.0
+            for idx in range(n - 1, -1, -1):
+                running_pain = max(pains[idx], self.pain_gamma * running_pain)
+                precursor[idx] = running_pain
+            for idx, row in enumerate(items):
+                xs.append(row.next_state.as_array())
+                end = min(n, idx + self.pain_horizon)
+                pains_out.append(max(pains[idx:end]))
+                precursor_out.append(float(precursor[idx]))
+                vals_out.append(float(returns[idx]))
+        X = self._augment(np.asarray(xs, dtype=float))
+        y_p = np.asarray(pains_out, dtype=float)
+        y_pm = np.asarray(precursor_out, dtype=float)
+        y_v = np.asarray(vals_out, dtype=float)
+        n = len(X)
+        pos_idx = np.flatnonzero(y_p > 0.5)
+        pos_n = max(int(len(pos_idx)), 1)
+        neg_n = max(int(n - len(pos_idx)), 1)
+        pos_w = min(float(neg_n / pos_n), self.max_pos_weight)
+        w_p = np.where(y_p > 0.5, pos_w, 1.0)
+        rng = np.random.RandomState(self.seed)
+        p_trees = []
+        pm_trees = []
+        v_trees = []
+        val_min_leaf = max(self.min_leaf, 4)
+        use_precursor = self.precursor_weight > 0.0
+        for _ in range(self.n_trees):
+            boot = rng.randint(0, n, size=n)
+            idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+            p_trees.append(_build_flat_tree(
+                X[idx_p], y_p[idx_p], w_p[idx_p],
+                self.max_depth, self.min_leaf, rng,
+                n_thresh=12, include_positive_quantiles=True,
+            ))
+            if use_precursor:
+                pm_trees.append(_build_flat_tree(
+                    X[idx_p], y_pm[idx_p], np.ones(len(idx_p), dtype=float),
+                    self.max_depth, val_min_leaf, rng,
+                    n_thresh=12, include_positive_quantiles=False,
+                ))
+            idx_v = rng.randint(0, n, size=n)
+            v_trees.append(_build_flat_tree(
+                X[idx_v], y_v[idx_v], np.ones(n, dtype=float),
+                self.max_depth, val_min_leaf, rng,
+                n_thresh=12, include_positive_quantiles=False,
+            ))
+        self._pain_packed = _pack_forest(p_trees, self.max_depth)
+        self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
+        self._val_packed = _pack_forest(v_trees, self.max_depth)
+        self._snapshots.append((
+            list(self.keep_cols), self._pain_packed, self._pre_packed, self._val_packed,
+        ))
+        if len(self._snapshots) > self.ensemble_rounds:
+            self._snapshots = self._snapshots[-self.ensemble_rounds:]
+
+    def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(pain, value)`` arrays for a batch of states."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        n = len(states)
+        if not self._snapshots:
+            return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
+        pain_total = np.zeros(n, dtype=float)
+        val_total = np.zeros(n, dtype=float)
+        for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
+            Z = states[:, keep_cols] if keep_cols is not None else states
+            X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
+            p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+            if pre_packed is not None and self.precursor_weight > 0.0:
+                pm = np.clip(_predict_forest(pre_packed, X), 0.0, 1.0)
+                pains = np.clip(p1 + self.precursor_weight * pm, 0.0, 1.5)
+            else:
+                pains = p1
+            pain_total += pains
+            val_total += _predict_forest(val_packed, X)
+        count = float(len(self._snapshots))
+        return pain_total / count, val_total / count
+
+    def intensities(self, state: State) -> Tuple[float, float]:
+        pains, values = self.predict_batch(state.as_array()[None])
+        return float(pains[0]), float(values[0])

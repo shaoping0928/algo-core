@@ -6,10 +6,12 @@ from typing import Callable
 
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
+from .forest_field import LocalForestValue
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .loop import System, SystemConfig
 from .reference import (
+    DiverseColdStartBehavior,
     EdgeAwareQPlanner,
     FittedQ,
     IdentityEncoder,
@@ -21,6 +23,8 @@ from .reference import (
     RolloutPlanner,
     ScalarObjective,
 )
+from .sequence_planner import SequenceSearchPlanner
+from .stage_bridge import StageBridge
 from .termination import TerminationModel
 
 
@@ -78,6 +82,7 @@ def build_reference_system(
     world = RidgeWorldModel(
         state_dim, env.action_space, outcomes=outcomes,
         outcome_ridge=outcome_ridge, positive_weight=positive_weight,
+        history_dim=config.max_history,
     )
     value = MonteCarloValue(
         state_dim, gamma=config.gamma, quadratic=quadratic,
@@ -156,6 +161,7 @@ def build_reference_q_system(
         state_dim, env.action_space,
         outcomes=outcomes, outcome_ridge=outcome_ridge,
         positive_weight=positive_weight,
+        history_dim=config.max_history,
     )
     if feature_map not in ("quadratic", "rbf", "node"):
         raise ValueError("unknown feature_map: %s" % feature_map)
@@ -259,4 +265,89 @@ def build_reference_q_system(
         node_bank=node_bank,
         edge_bank=edge_bank,
         termination=termination_model,
+    )
+
+
+def build_search_system(
+    env_factory: Callable[[int], Environment],
+    config: SystemConfig | None = None,
+    memory=None,
+    step_stride: int = 2,
+    beam_width: int = 64,
+    n_trees: int = 24,
+    max_depth: int = 6,
+    min_leaf: int = 2,
+    pain_horizon: int = 1,
+    risk_weight: float = 100.0,
+    sum_pain_weight: float = 0.5,
+    value_weight: float = 1e-4,
+    drop_terminal: bool = True,
+    diverse_cold_start: bool = True,
+    ridge: float = 1e-6,
+    robust_mad: float = 8.0,
+    pain_gamma: float = 0.80,
+    precursor_weight: float = 0.35,
+    ensemble_rounds: int = 3,
+    max_pos_weight: float = 150.0,
+    stage_search: bool | None = None,
+    stage_bonus_weight: float = 0.05,
+) -> System:
+    """Sequence-search stack: history-aware world, forest field, beam search."""
+    config = config or SystemConfig()
+    env = env_factory(config.seed)
+    encoder = IdentityEncoder(env.obs_dim)
+    memory = memory if memory is not None else NullMemory()
+    state_dim = encoder.dim + memory.dim
+    world = RidgeWorldModel(
+        state_dim, env.action_space,
+        ridge=ridge,
+        history_dim=config.max_history,
+        drop_terminal=drop_terminal,
+        robust_mad=robust_mad,
+    )
+    value = LocalForestValue(
+        n_trees=n_trees,
+        max_depth=max_depth,
+        min_leaf=min_leaf,
+        gamma=float(config.gamma),
+        pain_horizon=pain_horizon,
+        max_pos_weight=max_pos_weight,
+        seed=int(config.seed),
+        pain_gamma=pain_gamma,
+        precursor_weight=precursor_weight,
+        ensemble_rounds=ensemble_rounds,
+    )
+    use_stage = bool(config.stage_search if stage_search is None else stage_search)
+    bridge = StageBridge() if use_stage else None
+    planner = SequenceSearchPlanner(
+        horizon=int(config.horizon),
+        step_stride=step_stride,
+        beam_width=beam_width,
+        max_history=int(config.max_history),
+        risk_weight=risk_weight,
+        sum_pain_weight=sum_pain_weight,
+        value_weight=value_weight,
+        gamma=float(config.gamma),
+        stage_bridge=bridge,
+        stage_bonus_weight=stage_bonus_weight,
+    )
+    objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
+    behavior = (
+        DiverseColdStartBehavior(
+            None, env.action_space, config.epsilon, seed=config.seed,
+        )
+        if diverse_cold_start
+        else None
+    )
+    return System(
+        env_factory=env_factory,
+        encoder=encoder,
+        memory=memory,
+        world=world,
+        value=value,
+        planner=planner,
+        objective=objective,
+        config=config,
+        behavior=behavior,
+        stage_bridge=bridge,
     )

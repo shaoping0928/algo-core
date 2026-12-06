@@ -197,8 +197,22 @@ class WindowMemory:
         return np.concatenate(parts).astype(float)
 
 
+def _eval_q_values(value, state: State, history: np.ndarray | None = None) -> np.ndarray:
+    """Query Q values, passing history only when the value model consumes it."""
+    if getattr(value, "history_dim", 0) > 0:
+        return np.asarray(value.q_values(state, history=history), dtype=float)
+    return np.asarray(value.q_values(state), dtype=float)
+
+
+def _eval_intensities(value, state: State, history: np.ndarray | None = None) -> Tuple[float, float]:
+    """Query (pain, value), passing history only when the value model consumes it."""
+    if getattr(value, "history_dim", 0) > 0:
+        return value.intensities(state, history=history)
+    return value.intensities(state)
+
+
 class RidgeWorldModel:
-    """One-step least-squares predictor over ``[state, action one-hot, 1]``."""
+    """One-step least-squares predictor over ``[state, action one-hot, history, 1]``."""
 
     def __init__(
         self,
@@ -208,9 +222,18 @@ class RidgeWorldModel:
         outcomes: bool = False,
         outcome_ridge: float = 1e-3,
         positive_weight: float = 5.0,
+        history_dim: int = 0,
+        select_history: bool = True,
+        drop_terminal: bool = False,
+        robust_mad: float = 0.0,
     ):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
+        self.history_dim = max(int(history_dim), 0)
+        self.active_history_dim = self.history_dim
+        self.select_history = bool(select_history)
+        self.drop_terminal = bool(drop_terminal)
+        self.robust_mad = float(robust_mad)
         self.ridge = float(ridge)
         self.outcomes = bool(outcomes)
         self.outcome_ridge = float(outcome_ridge)
@@ -222,19 +245,38 @@ class RidgeWorldModel:
     def state_dim(self) -> int:
         return self._state_dim
 
-    def _features(self, states: np.ndarray, actions: np.ndarray) -> np.ndarray:
+    def _history_block(self, histories, count: int) -> np.ndarray:
+        block = np.zeros((count, self.history_dim), dtype=float)
+        if self.history_dim == 0 or histories is None:
+            return block
+        for index, history in enumerate(histories):
+            values = np.asarray(
+                np.zeros(0) if history is None else history, dtype=float,
+            ).reshape(-1)
+            take = min(int(values.size), self.history_dim)
+            if take:
+                block[index, :take] = values[:take]
+        return block
+
+    def _features(
+        self, states: np.ndarray, actions: np.ndarray, histories=None,
+        include_history: bool = True,
+    ) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
         actions = np.asarray(actions, dtype=int).reshape(-1)
         onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
         for column, action in enumerate(self.action_space):
             onehot[actions == action, column] = 1.0
-        return np.concatenate(
-            [states, onehot, np.ones((len(states), 1))], axis=1,
-        )
+        parts = [states, onehot]
+        if include_history and self.history_dim:
+            parts.append(self._history_block(histories, len(actions)))
+        parts.append(np.ones((len(actions), 1)))
+        return np.concatenate(parts, axis=1)
 
-    def _signal_features(self, states: np.ndarray,
-                         actions: np.ndarray) -> np.ndarray:
-        """State, action and their interaction; outcomes are not additive."""
+    def _signal_features(
+        self, states: np.ndarray, actions: np.ndarray, histories=None,
+    ) -> np.ndarray:
+        """State, action, their interaction, and active history when supported."""
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
         actions = np.asarray(actions, dtype=int).reshape(-1)
         onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
@@ -243,26 +285,107 @@ class RidgeWorldModel:
         interactions = (
             states[:, :, None] * onehot[:, None, :]
         ).reshape(len(states), -1)
-        return np.concatenate(
-            [states, onehot, interactions,
-             np.ones((len(states), 1))],
-            axis=1,
+        parts = [states, onehot, interactions]
+        if self.active_history_dim > 0:
+            parts.append(self._history_block(histories, len(actions)))
+        parts.append(np.ones((len(states), 1)))
+        return np.concatenate(parts, axis=1)
+
+    def _solve_ridge(self, features: np.ndarray, targets: np.ndarray) -> np.ndarray:
+        gram = features.T @ features + self.ridge * np.eye(features.shape[1])
+        return np.linalg.solve(gram, features.T @ targets)
+
+    def _embed_no_history_weights(
+        self, weights_no_hist: np.ndarray, base_cols: int,
+    ) -> np.ndarray:
+        if self.history_dim == 0:
+            return weights_no_hist
+        full_rows = base_cols + self.history_dim + 1
+        embedded = np.zeros((full_rows, weights_no_hist.shape[1]), dtype=float)
+        embedded[:base_cols] = weights_no_hist[:base_cols]
+        embedded[-1] = weights_no_hist[-1]
+        return embedded
+
+    def _fit_weights_only(self, fit_rows: Sequence[StateTransition]) -> None:
+        states = np.asarray(
+            [row.state.as_array() for row in fit_rows], dtype=float,
         )
+        actions = np.asarray([row.action for row in fit_rows], dtype=int)
+        targets = np.asarray(
+            [row.next_state.as_array() for row in fit_rows], dtype=float,
+        )
+        histories = [getattr(row, "history", None) for row in fit_rows]
+        full_features = self._features(states, actions, histories, include_history=True)
+        use_history = self.history_dim > 0
+        if use_history and self.select_history and len(fit_rows) >= 16:
+            cut = max(4, int(0.8 * len(fit_rows)))
+            if cut < len(fit_rows):
+                no_hist_features = self._features(
+                    states, actions, None, include_history=False,
+                )
+                w_hist = self._solve_ridge(full_features[:cut], targets[:cut])
+                w_no = self._solve_ridge(no_hist_features[:cut], targets[:cut])
+                mse_hist_col = np.mean(
+                    (full_features[cut:] @ w_hist - targets[cut:]) ** 2, axis=0,
+                )
+                mse_no_col = np.mean(
+                    (no_hist_features[cut:] @ w_no - targets[cut:]) ** 2, axis=0,
+                )
+                var_col = np.maximum(np.var(targets[cut:], axis=0), 1e-12)
+                max_var_gain = float(np.max((mse_no_col - mse_hist_col) / var_col))
+                mse_hist = float(np.mean(mse_hist_col))
+                mse_no = float(np.mean(mse_no_col))
+                use_history = (mse_hist < 0.99 * mse_no) and (max_var_gain > 0.01)
+        if use_history:
+            self.active_history_dim = self.history_dim
+            self.weights = self._solve_ridge(full_features, targets)
+        elif self.history_dim > 0:
+            self.active_history_dim = 0
+            no_hist_features = self._features(
+                states, actions, None, include_history=False,
+            )
+            w_no = self._solve_ridge(no_hist_features, targets)
+            base_cols = states.shape[1] + len(self.action_space)
+            self.weights = self._embed_no_history_weights(w_no, base_cols)
+        else:
+            self.active_history_dim = 0
+            self.weights = self._solve_ridge(full_features, targets)
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         if not transitions:
             return
-        states = np.asarray(
-            [row.state.as_array() for row in transitions], dtype=float,
-        )
-        actions = np.asarray([row.action for row in transitions], dtype=int)
-        targets = np.asarray(
-            [row.next_state.as_array() for row in transitions], dtype=float,
-        )
-        features = self._features(states, actions)
-        gram = features.T @ features + self.ridge * np.eye(features.shape[1])
-        self.weights = np.linalg.solve(gram, features.T @ targets)
+        fit_rows = list(transitions)
+        if self.drop_terminal:
+            kept = [row for row in fit_rows if not bool(row.signal.done)]
+            if kept:
+                fit_rows = kept
+        self._fit_weights_only(fit_rows)
+        if self.robust_mad > 0.0 and len(fit_rows) >= 20 and self.weights is not None:
+            states = np.asarray(
+                [row.state.as_array() for row in fit_rows], dtype=float,
+            )
+            actions = np.asarray([row.action for row in fit_rows], dtype=int)
+            targets = np.asarray(
+                [row.next_state.as_array() for row in fit_rows], dtype=float,
+            )
+            histories = [getattr(row, "history", None) for row in fit_rows]
+            mask = np.ones(len(fit_rows), dtype=bool)
+            for _ in range(2):
+                err = np.abs(self.predict_batch(states, actions, histories) - targets)
+                med = np.median(err[mask], axis=0)
+                mad = np.median(np.abs(err[mask] - med), axis=0)
+                thr = np.maximum(med + self.robust_mad * mad, 1e-3)
+                new_mask = np.all(err <= thr, axis=1)
+                if int(new_mask.sum()) < max(16, int(0.5 * len(fit_rows))):
+                    break
+                mask = new_mask
+                self._fit_weights_only([fit_rows[idx] for idx in np.flatnonzero(mask)])
         if self.outcomes:
+            all_states = np.asarray(
+                [row.state.as_array() for row in transitions], dtype=float,
+            )
+            all_actions = np.asarray([row.action for row in transitions], dtype=int)
+            all_histories = [getattr(row, "history", None) for row in transitions]
             signals = np.asarray(
                 [
                     [
@@ -281,7 +404,9 @@ class RidgeWorldModel:
             weights[:, 2] = np.where(
                 signals[:, 2] > 0.5, self.positive_weight, 1.0,
             )
-            signal_features = self._signal_features(states, actions)
+            signal_features = self._signal_features(
+                all_states, all_actions, all_histories,
+            )
             self.signal_weights = np.zeros(
                 (signal_features.shape[1], 3), dtype=float,
             )
@@ -305,7 +430,7 @@ class RidgeWorldModel:
         if not self.outcomes or self.signal_weights is None:
             return Signal()
         features = self._signal_features(
-            state.as_array()[None], np.asarray([int(action)]),
+            state.as_array()[None], np.asarray([int(action)]), [history],
         )
         raw = (features @ self.signal_weights).reshape(-1)
         return Signal(
@@ -314,6 +439,21 @@ class RidgeWorldModel:
             done=bool(raw[2] >= 0.5),
         )
 
+    def predict_batch(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        histories: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Vectorized one-step next-state prediction over a batch of states."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        if self.weights is None:
+            return states.copy()
+        features = self._features(states, actions, histories)
+        return np.asarray(features @ self.weights, dtype=float)
+
     def predict(
         self, state: State, action: int, history: np.ndarray,
     ) -> State:
@@ -321,7 +461,7 @@ class RidgeWorldModel:
             vector = state.as_array().copy()
         else:
             features = self._features(
-                state.as_array()[None], np.asarray([int(action)]),
+                state.as_array()[None], np.asarray([int(action)]), [history],
             )
             vector = np.asarray(features @ self.weights).reshape(-1)
         return State(
@@ -423,7 +563,8 @@ class FittedQ:
                  tau: float = 0.5, risk_weight: float = 0.0,
                  goal_bonus: float = 0.0,
                  normalize: bool = False, feature_map=None,
-                 error_weighting: bool = False, state_map=None):
+                 error_weighting: bool = False, state_map=None,
+                 history_dim: int = 0, clip_z: float | None = None):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.gamma = float(gamma)
@@ -437,6 +578,8 @@ class FittedQ:
         self.feature_map = feature_map
         self.state_map = state_map
         self.error_weighting = bool(error_weighting)
+        self.history_dim = max(int(history_dim), 0)
+        self.clip_z = None if clip_z is None else float(clip_z)
         self.state_mean = None
         self.state_std = None
         self.weights = None
@@ -452,10 +595,26 @@ class FittedQ:
     def state_dim(self) -> int:
         return self._state_dim
 
+    def _history_block(self, histories, count: int) -> np.ndarray:
+        block = np.zeros((count, self.history_dim), dtype=float)
+        if self.history_dim == 0 or histories is None:
+            return block
+        for index, history in enumerate(histories):
+            values = np.asarray(
+                np.zeros(0) if history is None else history, dtype=float,
+            ).reshape(-1)
+            take = min(int(values.size), self.history_dim)
+            if take:
+                block[index, :take] = values[:take]
+        return block
+
     def _prepare(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
         if self.normalize and self.state_mean is not None:
             states = (states - self.state_mean) / self.state_std
+        if self.clip_z is not None:
+            limit = float(self.clip_z)
+            states = np.clip(states, -limit, limit)
         return states
 
     def _design(self, states: np.ndarray) -> np.ndarray:
@@ -473,13 +632,20 @@ class FittedQ:
         parts.append(np.ones((len(states), 1)))
         return np.concatenate(parts, axis=1)
 
-    def _state_design(self, state: State) -> np.ndarray:
+    def _state_design(
+        self, state: State, history: np.ndarray | None = None,
+    ) -> np.ndarray:
         if self.state_map is not None:
             vector = np.asarray(
                 self.state_map.transform(state), dtype=float,
             ).reshape(1, -1)
             return vector
-        return self._design(state.as_array()[None])
+        vec = state.as_array()[None]
+        if self.history_dim:
+            vec = np.concatenate(
+                [vec, self._history_block([history], 1)], axis=1,
+            )
+        return self._design(vec)
 
     def _q_design(self, design: np.ndarray, weights=None) -> np.ndarray:
         weights = self.weights if weights is None else weights
@@ -498,6 +664,25 @@ class FittedQ:
         next_states = np.asarray(
             [row.next_state.as_array() for row in rows], dtype=float,
         )
+        if self.history_dim and self.state_map is None:
+            cur_hist = [getattr(row, "history", None) for row in rows]
+            nxt_hist = [
+                advance_action_history(
+                    np.asarray(
+                        np.zeros(0) if row.history is None else row.history,
+                        dtype=float,
+                    ).reshape(-1),
+                    int(row.action),
+                    self.history_dim,
+                )
+                for row in rows
+            ]
+            states = np.concatenate(
+                [states, self._history_block(cur_hist, len(rows))], axis=1,
+            )
+            next_states = np.concatenate(
+                [next_states, self._history_block(nxt_hist, len(rows))], axis=1,
+            )
         combined = np.concatenate([states, next_states], axis=0)
         old_design = None
         if self.weights is not None:
@@ -621,22 +806,26 @@ class FittedQ:
                 )
             ]
 
-    def q_values(self, state: State) -> np.ndarray:
+    def q_values(
+        self, state: State, history: np.ndarray | None = None,
+    ) -> np.ndarray:
         if self.weights is None:
             return np.zeros(len(self.action_space), dtype=float)
-        design = self._state_design(state)
+        design = self._state_design(state, history=history)
         return np.asarray(
             [float((design @ weights).reshape(-1)[0])
              for weights in self.weights],
             dtype=float,
         )
 
-    def intensities(self, state: State) -> Tuple[float, float]:
-        q_values = self.q_values(state)
+    def intensities(
+        self, state: State, history: np.ndarray | None = None,
+    ) -> Tuple[float, float]:
+        q_values = self.q_values(state, history=history)
         value = max(0.0, float(np.max(q_values)))
         if self.pain_weights is None:
             return 0.0, value
-        design = self._state_design(state)
+        design = self._state_design(state, history=history)
         pain = float((design @ self.pain_weights).reshape(-1)[0])
         return float(np.clip(pain, 0.0, 1.0)), value
 
@@ -655,7 +844,7 @@ class QPlanner:
     ) -> Plan:
         action_space = tuple(int(a) for a in action_space)
         if hasattr(value, "q_values"):
-            q_values = np.asarray(value.q_values(state), dtype=float)
+            q_values = _eval_q_values(value, state, history)
             index = int(np.argmax(q_values))
             action = int(action_space[index])
             return Plan([action], [state], float(-q_values[index]))
@@ -695,20 +884,32 @@ class RiskAwareQPlanner:
         self.termination = termination
         self.max_history = max_history
 
-    def _termination_risk(self, state: State, action: int):
+    def _termination_risk(
+        self,
+        state: State,
+        action: int,
+        history: np.ndarray | None = None,
+        horizon: int = 1,
+    ):
         if self.termination is None:
             return None
         predict = getattr(self.termination, "predict", None)
         if not callable(predict):
             return None
-        return (predict(state, action) or {}).get(1)
+        if getattr(self.termination, "history_dim", 0) > 0:
+            preds = predict(state, action, history=history) or {}
+        else:
+            preds = predict(state, action) or {}
+        if int(horizon) in preds:
+            return preds[int(horizon)]
+        return preds.get(1)
 
     def _outcome(
         self, state: State, action: int, next_state: State, world, value,
         history: np.ndarray,
     ):
         """Return one-step ``(dopamine, pain, done, goal)`` estimates."""
-        risk = self._termination_risk(state, action)
+        risk = self._termination_risk(state, action, history=history, horizon=1)
         predicted = (
             world.predict_signal(state, action, history)
             if getattr(world, "outcomes", False)
@@ -730,20 +931,25 @@ class RiskAwareQPlanner:
                 else 0.0
             )
             return dopamine, pain, done, goal
-        pain, _value = value.intensities(next_state)
+        next_history = advance_action_history(history, action, self.max_history)
+        pain, _value = _eval_intensities(value, next_state, next_history)
         return dopamine, float(pain), 0.0, 0.0
 
     def _plan_one_step(
         self, state, world, value, objective, actions, history,
     ) -> Plan:
         gamma = float(getattr(objective, "gamma", 0.99))
-        q_current = np.asarray(value.q_values(state), dtype=float)
+        q_current = _eval_q_values(value, state, history)
         best_action = actions[0]
         best_state = state
         best_score = -np.inf
+        next_history_cache = {}
         for index, action in enumerate(actions):
             next_state = world.predict(state, action, history)
-            q_next = np.asarray(value.q_values(next_state), dtype=float)
+            next_hist = next_history_cache.setdefault(
+                action, advance_action_history(history, action, self.max_history),
+            )
+            q_next = _eval_q_values(value, next_state, next_hist)
             dopamine, pain_next, done, goal = self._outcome(
                 state, action, next_state, world, value, history,
             )
@@ -775,6 +981,12 @@ class RiskAwareQPlanner:
         total = 0.0
         discount = 1.0
         max_pain = 0.0
+        if self.horizon > 1 and self.termination is not None:
+            multi = self._termination_risk(
+                state, action, history=history, horizon=self.horizon,
+            )
+            if multi is not None:
+                max_pain = max(max_pain, float(multi.get("pain", 0.0)))
         branch_history = np.array(history, dtype=float, copy=True)
         for step in range(self.horizon):
             next_state = world.predict(current, action, branch_history)
@@ -796,17 +1008,20 @@ class RiskAwareQPlanner:
                 branch_history = advance_action_history(
                     branch_history, action, self.max_history,
                 )
-                q_values = np.asarray(value.q_values(current), dtype=float)
+                q_values = _eval_q_values(value, current, branch_history)
                 action = int(actions[int(np.argmax(q_values))])
         if discount != 0.0:
-            q_values = np.asarray(value.q_values(current), dtype=float)
+            next_history = advance_action_history(
+                branch_history, action, self.max_history,
+            )
+            q_values = _eval_q_values(value, current, next_history)
             total += discount * float(np.max(q_values))
         return total, sequence, states, max_pain
 
     def _plan_horizon(
         self, state, world, value, objective, actions, history,
     ) -> Plan:
-        q_current = np.asarray(value.q_values(state), dtype=float)
+        q_current = _eval_q_values(value, state, history)
         best_action = actions[0]
         best_sequence = [best_action]
         best_states = [state]
@@ -1123,3 +1338,61 @@ class EpsilonGreedy:
         if history is None:
             return int(self.policy.act(state))
         return int(self.policy.act(state, history=history))
+
+
+class DiverseColdStartBehavior:
+    """Before any model fit, sample varied per-episode action rates; then epsilon-greedy."""
+
+    def __init__(
+        self,
+        policy,
+        action_space: Sequence[int],
+        epsilon: float,
+        seed: int = 0,
+        low: float = 0.02,
+        high: float = 0.35,
+    ):
+        self.inner = EpsilonGreedy(policy, action_space, epsilon, seed=seed)
+        self.action_space = self.inner.action_space
+        self.rng = np.random.RandomState(int(seed))
+        self.low = float(low)
+        self.high = float(high)
+        self.fitted = False
+        self._episode_probs: np.ndarray | None = None
+
+    @property
+    def policy(self):
+        return self.inner.policy
+
+    @policy.setter
+    def policy(self, value) -> None:
+        self.inner.policy = value
+
+    @property
+    def epsilon(self) -> float:
+        return self.inner.epsilon
+
+    @epsilon.setter
+    def epsilon(self, value: float) -> None:
+        self.inner.epsilon = float(np.clip(value, 0.0, 1.0))
+
+    def begin_episode(self) -> None:
+        if self.fitted:
+            return
+        n_actions = len(self.action_space)
+        if n_actions == 2:
+            prob = float(self.rng.uniform(self.low, self.high))
+            self._episode_probs = np.asarray([1.0 - prob, prob], dtype=float)
+        else:
+            self._episode_probs = self.rng.dirichlet(np.full(n_actions, 0.5))
+
+    def mark_fitted(self) -> None:
+        self.fitted = True
+
+    def act(self, state: State, history: np.ndarray | None = None) -> int:
+        if not self.fitted:
+            if self._episode_probs is None:
+                self.begin_episode()
+            index = int(self.rng.choice(len(self.action_space), p=self._episode_probs))
+            return int(self.action_space[index])
+        return self.inner.act(state, history=history)

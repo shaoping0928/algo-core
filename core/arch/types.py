@@ -103,6 +103,9 @@ class StateTransition:
     node_error: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=float)
     )
+    history: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=float)
+    )
 
 
 @dataclass

@@ -1,0 +1,236 @@
+"""Batched receding-horizon sequence search planner with action-history rollout.
+
+In delayed environments, the effect of an action arrives ``lag`` frames later,
+so single-step lookahead cannot distinguish actions and greedy beam pruning over
+early frames would drop delayed branches before their consequences appear.
+``SequenceSearchPlanner`` expands macro-steps of ``step_stride`` frames while
+shifting action history into the world model and reserving equal beam quota per
+initial action.
+"""
+from __future__ import annotations
+
+from typing import Sequence
+
+import numpy as np
+
+from .types import Plan, State
+
+
+def _eval_batch_intensities(
+    value,
+    states: np.ndarray,
+    template: State,
+) -> tuple[np.ndarray, np.ndarray]:
+    if hasattr(value, "predict_batch"):
+        return value.predict_batch(states)
+    n = len(states)
+    pains = np.zeros(n, dtype=float)
+    vals = np.zeros(n, dtype=float)
+    for idx in range(n):
+        st = State(
+            states[idx],
+            info=dict(template.info),
+            node_ids=template.node_ids.copy(),
+            observed_mask=template.observed_mask.copy(),
+        )
+        p, v = value.intensities(st)
+        pains[idx] = float(p)
+        vals[idx] = float(v)
+    return pains, vals
+
+
+def _predict_batch_states(
+    world,
+    states: np.ndarray,
+    actions: np.ndarray,
+    histories: np.ndarray | None,
+    template: State,
+) -> np.ndarray:
+    if hasattr(world, "predict_batch"):
+        return world.predict_batch(states, actions, histories)
+    out = np.empty_like(states, dtype=float)
+    for idx in range(len(states)):
+        st = State(
+            states[idx],
+            info=dict(template.info),
+            node_ids=template.node_ids.copy(),
+            observed_mask=template.observed_mask.copy(),
+        )
+        hist = np.zeros(0, dtype=float) if histories is None else histories[idx]
+        out[idx] = world.predict(st, int(actions[idx]), hist).as_array()
+    return out
+
+
+class SequenceSearchPlanner:
+    """Beam search over discrete macro-action sequences with frame-level risk."""
+
+    def __init__(
+        self,
+        horizon: int = 10,
+        step_stride: int = 2,
+        beam_width: int = 64,
+        max_history: int = 4,
+        risk_weight: float = 100.0,
+        sum_pain_weight: float = 0.5,
+        value_weight: float = 1e-4,
+        gamma: float = 0.98,
+        stage_bridge=None,
+        stage_bonus_weight: float = 0.05,
+    ):
+        self.horizon = max(int(horizon), 1)
+        self.step_stride = max(int(step_stride), 1)
+        self.beam_width = max(int(beam_width), 0)
+        self.max_history = max(int(max_history), 0)
+        self.risk_weight = float(risk_weight)
+        self.sum_pain_weight = float(sum_pain_weight)
+        self.value_weight = float(value_weight)
+        self.gamma = float(gamma)
+        self.stage_bridge = stage_bridge
+        self.stage_bonus_weight = float(stage_bonus_weight)
+
+    def _prune_indices(
+        self,
+        cost: np.ndarray,
+        first_action: np.ndarray,
+        actions: tuple[int, ...],
+    ) -> np.ndarray:
+        order = np.argsort(cost, kind="stable")
+        n_actions = len(actions)
+        if self.beam_width <= 0 or len(cost) <= self.beam_width:
+            return order
+        if n_actions > self.beam_width:
+            return order[:self.beam_width]
+        quota = max(1, self.beam_width // n_actions)
+        kept: list[int] = []
+        used = np.zeros(len(cost), dtype=bool)
+        for act in actions:
+            taken = 0
+            for idx in order:
+                if int(first_action[idx]) == act:
+                    kept.append(int(idx))
+                    used[idx] = True
+                    taken += 1
+                    if taken >= quota:
+                        break
+        if len(kept) < self.beam_width:
+            for idx in order:
+                if not used[idx]:
+                    kept.append(int(idx))
+                    used[idx] = True
+                    if len(kept) >= self.beam_width:
+                        break
+        kept_arr = np.asarray(kept, dtype=int)
+        sub_order = np.argsort(cost[kept_arr], kind="stable")
+        return kept_arr[sub_order]
+
+    def plan(
+        self,
+        state: State,
+        world,
+        value,
+        objective,
+        action_space: Sequence[int],
+        history: np.ndarray,
+    ) -> Plan:
+        actions = tuple(int(a) for a in action_space)
+        if not actions:
+            raise ValueError("action_space cannot be empty")
+        hist_dim = max(self.max_history, int(getattr(world, "history_dim", 0) or 0))
+        states = state.as_array()[None].copy()
+        beam_hist = np.zeros((1, hist_dim), dtype=float)
+        if hist_dim and history is not None:
+            hist_arr = np.asarray(history, dtype=float).reshape(-1)
+            take = min(int(hist_arr.size), hist_dim)
+            if take:
+                beam_hist[0, :take] = hist_arr[:take]
+        first_action = np.asarray([actions[0]], dtype=int)
+        first_state = states.copy()
+        max_pain = np.zeros(1, dtype=float)
+        sum_pain = np.zeros(1, dtype=float)
+        sum_val = np.zeros(1, dtype=float)
+        stage_bonus = np.zeros(1, dtype=float)
+        disc = 1.0
+        n_actions = len(actions)
+        action_vec = np.asarray(actions, dtype=int)
+        one_step_by_action: dict[int, np.ndarray] = {}
+
+        for h_step in range(self.horizon):
+            beam_n = len(states)
+            cand_states = np.repeat(states, n_actions, axis=0)
+            cand_hist = np.repeat(beam_hist, n_actions, axis=0)
+            cand_actions = np.tile(action_vec, beam_n)
+            if h_step == 0:
+                cand_first_action = cand_actions.copy()
+                cand_first_state = np.empty_like(cand_states)
+            else:
+                cand_first_action = np.repeat(first_action, n_actions)
+                cand_first_state = np.repeat(first_state, n_actions, axis=0)
+            cand_max_pain = np.repeat(max_pain, n_actions)
+            cand_sum_pain = np.repeat(sum_pain, n_actions)
+            cand_sum_val = np.repeat(sum_val, n_actions)
+            cand_stage = np.repeat(stage_bonus, n_actions)
+
+            for s_idx in range(self.step_stride):
+                cand_states = _predict_batch_states(
+                    world,
+                    cand_states,
+                    cand_actions,
+                    cand_hist if hist_dim else None,
+                    state,
+                )
+                if hist_dim:
+                    if hist_dim > 1:
+                        cand_hist[:, 1:] = cand_hist[:, :-1]
+                    cand_hist[:, 0] = cand_actions
+                if h_step == 0 and s_idx == 0:
+                    cand_first_state = cand_states.copy()
+                    one_step_by_action = {
+                        int(cand_actions[i]): cand_states[i].copy()
+                        for i in range(len(cand_actions))
+                    }
+                p, v = _eval_batch_intensities(value, cand_states, state)
+                cand_max_pain = np.maximum(cand_max_pain, p)
+                cand_sum_pain += disc * p
+                cand_sum_val += disc * v
+                if self.stage_bridge is not None:
+                    cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
+                disc *= self.gamma
+
+            cand_cost = (
+                self.risk_weight * (cand_max_pain + self.sum_pain_weight * cand_sum_pain)
+                - self.value_weight * cand_sum_val
+                - self.stage_bonus_weight * cand_stage
+            )
+            keep = self._prune_indices(cand_cost, cand_first_action, actions)
+            states = cand_states[keep]
+            beam_hist = cand_hist[keep]
+            first_action = cand_first_action[keep]
+            first_state = cand_first_state[keep]
+            max_pain = cand_max_pain[keep]
+            sum_pain = cand_sum_pain[keep]
+            sum_val = cand_sum_val[keep]
+            stage_bonus = cand_stage[keep]
+            cost = cand_cost[keep]
+
+        best = int(np.argmin(cost))
+        if self.stage_bridge is not None and one_step_by_action:
+            self.stage_bridge.record_decision(
+                state.as_array(), int(first_action[best]), one_step_by_action,
+            )
+        chosen_state = State(
+            first_state[best],
+            info=dict(state.info),
+            node_ids=state.node_ids.copy(),
+            observed_mask=state.observed_mask.copy(),
+        )
+        return Plan(
+            [int(first_action[best])],
+            [chosen_state],
+            cost=float(cost[best]),
+            components={
+                "max_pain": float(max_pain[best]),
+                "sum_pain": float(sum_pain[best]),
+                "sum_value": float(sum_val[best]),
+                "stage_bonus": float(stage_bonus[best]),
+            },
+        )

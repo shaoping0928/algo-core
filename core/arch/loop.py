@@ -77,6 +77,8 @@ class SystemConfig:
     local_trace_decay: float = 0.9
     local_trace_max: int = 256
     multi_step_planner: bool = False
+    stage_wiring: bool = False
+    stage_search: bool = False
 
 
 class System:
@@ -95,6 +97,8 @@ class System:
         node_bank=None,
         edge_bank=None,
         termination=None,
+        behavior=None,
+        stage_bridge=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -107,6 +111,7 @@ class System:
         self.node_bank = node_bank
         self.edge_bank = edge_bank
         self.termination = termination
+        self.stage_bridge = stage_bridge
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
             if int(node_bank.dim) < expected:
@@ -139,10 +144,15 @@ class System:
         self.policy = PlannerPolicy(
             planner, world, value, objective, self.action_space,
         )
-        self.behavior: BehaviorPolicy = EpsilonGreedy(
-            self.policy, self.action_space,
-            self.config.epsilon, seed=self.config.seed,
-        )
+        if behavior is not None:
+            if getattr(behavior, "policy", None) is None and hasattr(behavior, "policy"):
+                behavior.policy = self.policy
+            self.behavior: BehaviorPolicy = behavior
+        else:
+            self.behavior = EpsilonGreedy(
+                self.policy, self.action_space,
+                self.config.epsilon, seed=self.config.seed,
+            )
         self._episode_counter = 0
 
     # ---- state composition -------------------------------------------------
@@ -242,6 +252,12 @@ class System:
             self.memory.update(obs)
             if self.local_learner is not None:
                 self.local_learner.reset()
+            begin_ep = getattr(self.behavior, "begin_episode", None)
+            if callable(begin_ep):
+                begin_ep()
+            if self.stage_bridge is not None:
+                self.stage_bridge.begin_episode()
+            self._begin_stage_demand()
             history = np.zeros(0, dtype=float)
             for step in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
@@ -259,6 +275,9 @@ class System:
                 next_obs = np.asarray(next_obs, dtype=float)
                 next_history = advance_action_history(history, action, self.config.max_history)
                 observed_next = self._observed(next_obs, next_history)
+                self._advance_stage_demand(next_obs)
+                if self.stage_bridge is not None:
+                    self.stage_bridge.observe_step(obs, next_obs, signal, done)
                 prediction_error = 0.0
                 if self.predictive_memory:
                     self.memory.correct(
@@ -375,6 +394,7 @@ class System:
                     step=int(row.step),
                     prediction_error=prediction_error,
                     node_error=node_error,
+                    history=np.asarray(row.history, dtype=float).reshape(-1).copy(),
                 ))
         if (
             observe_edges
@@ -390,6 +410,29 @@ class System:
                 }
                 self.edge_bank.retain_regions(live)
         return encoded
+
+    def _install_stage_wiring(self, transitions: Sequence[Transition]) -> None:
+        from .stage_wire import WiredPlanner, wire_from_transitions
+
+        inner = self.planner
+        if isinstance(inner, WiredPlanner):
+            inner = inner.inner
+        wired = wire_from_transitions(
+            inner, transitions, budget=int(self.config.max_episode_steps),
+        )
+        self.planner = wired
+        self.policy.planner = wired
+
+    def _begin_stage_demand(self) -> None:
+        begin = getattr(self.planner, "begin_episode", None)
+        if callable(begin):
+            begin()
+
+    def _advance_stage_demand(self, obs: np.ndarray) -> None:
+        advance = getattr(self.planner, "advance", None)
+        factors_in = getattr(self.planner, "factors_in", None)
+        if callable(advance) and callable(factors_in):
+            advance(factors_in(obs))
 
     def _request_feature_refit(self) -> None:
         request = getattr(self.value, "request_feature_refit", None)
@@ -720,6 +763,13 @@ class System:
                     for region in regions
                 }
                 self.edge_bank.retain_regions(live)
+        if self.config.stage_wiring:
+            self._install_stage_wiring(transitions)
+        if self.stage_bridge is not None:
+            self.stage_bridge.fit(transitions)
+        mark_fitted = getattr(self.behavior, "mark_fitted", None)
+        if callable(mark_fitted):
+            mark_fitted()
         return encoded
 
     # ---- evaluation --------------------------------------------------------
@@ -741,6 +791,7 @@ class System:
             self.encoder.reset()
             self.memory.reset()
             self.memory.update(obs)
+            self._begin_stage_demand()
             history = np.zeros(0, dtype=float)
             steps = 0
             episode_return = 0.0
@@ -755,6 +806,9 @@ class System:
                 next_obs, signal, done = env.step(action)
                 signal, done = _with_terminal_signal(signal, done)
                 next_obs = np.asarray(next_obs, dtype=float)
+                self._advance_stage_demand(next_obs)
+                if self.stage_bridge is not None:
+                    self.stage_bridge.observe_step(obs, next_obs, signal, done)
                 steps += 1
                 episode_return += float(signal.dopamine)
                 if signal.pain > 0.5:
