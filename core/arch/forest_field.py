@@ -201,6 +201,7 @@ class LocalForestValue:
         self.keep_cols: list[int] | None = None
         self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
+        self._doom_rules = BoundaryRuleSet(margin_fraction=0.06) if self.use_boundary_rules else None
         self._pain_packed = None
         self._pre_packed = None
         self._val_packed = None
@@ -232,6 +233,8 @@ class LocalForestValue:
             by_episode.setdefault(int(row.episode), []).append(row)
         xs: list[np.ndarray] = []
         pains_out: list[float] = []
+        doom_out: list[float] = []
+        doom_ignore_out: list[bool] = []
         precursor_out: list[float] = []
         vals_out: list[float] = []
         for ep in sorted(by_episode):
@@ -239,6 +242,27 @@ class LocalForestValue:
             n = len(items)
             pains = [float(r.signal.pain) for r in items]
             dops = [float(r.signal.dopamine) for r in items]
+            ep_died_pain = bool(n > 0 and pains[-1] > 0.5)
+            ep_doom = np.zeros(n, dtype=float)
+            ep_ignore = np.zeros(n, dtype=bool)
+            if ep_died_pain:
+                # Confirm trailing states where planner foresaw all actions doomed
+                # (do not break if an intermediate step took an epsilon-random action).
+                saw_doom = False
+                first_doom = n
+                for idx in range(n - 1, 0, -1):
+                    if bool(items[idx].state.info.get("predicted_doomed", False)):
+                        ep_doom[idx - 1] = 1.0
+                        first_doom = idx - 1
+                        saw_doom = True
+                    elif saw_doom:
+                        break
+                if saw_doom:
+                    # Exclude narrow horizon-cutoff band right before first_doom
+                    ep_ignore[max(0, first_doom - 4):first_doom] = True
+                else:
+                    # Dying episode without predicted_doomed: exclude last 4 steps
+                    ep_ignore[max(0, n - 4):n] = True
             returns = np.zeros(n, dtype=float)
             running = 0.0
             for idx in range(n - 1, -1, -1):
@@ -253,20 +277,36 @@ class LocalForestValue:
                 xs.append(row.next_state.as_array())
                 end = min(n, idx + self.pain_horizon)
                 pains_out.append(max(pains[idx:end]))
+                doom_out.append(float(ep_doom[idx]))
+                doom_ignore_out.append(bool(ep_ignore[idx]))
                 precursor_out.append(float(precursor[idx]))
                 vals_out.append(float(returns[idx]))
         X_raw = np.asarray(xs, dtype=float)
         Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
         X = self._augment(X_raw)
         y_p = np.asarray(pains_out, dtype=float)
+        y_doom = np.asarray(doom_out, dtype=float)
+        doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
         if self._boundary_rules is not None:
             cur_cols = tuple(self.keep_cols) if self.keep_cols is not None else None
             if self._rules_keep_cols is not None and cur_cols != self._rules_keep_cols:
                 self._boundary_rules.rules_ = []
+                if self._doom_rules is not None:
+                    self._doom_rules.rules_ = []
             self._rules_keep_cols = cur_cols
             self._boundary_rules.fit(Z_raw, y_p)
+            if self._doom_rules is not None:
+                doom_fit_mask = (y_p <= 0.5) & (~doom_ignore)
+                if (
+                    doom_fit_mask.any()
+                    and (y_doom[doom_fit_mask] > 0.5).any()
+                    and (y_doom[doom_fit_mask] <= 0.5).any()
+                ):
+                    self._doom_rules.fit(Z_raw[doom_fit_mask], y_doom[doom_fit_mask])
+                else:
+                    self._doom_rules.rules_ = []
         n = len(X)
         pos_idx = np.flatnonzero(y_p > 0.5)
         pm_hi_idx = np.flatnonzero(y_pm > 0.1)
@@ -334,6 +374,8 @@ class LocalForestValue:
         if has_rules:
             Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
             rule_p1 = self._boundary_rules.predict(Z_rule)
+            if self._doom_rules is not None and self._doom_rules.rules_:
+                rule_p1 = np.maximum(rule_p1, self._doom_rules.predict(Z_rule))
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z

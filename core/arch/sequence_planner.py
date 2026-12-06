@@ -264,6 +264,14 @@ class SequenceSearchPlanner:
             node_ids=state.node_ids.copy(),
             observed_mask=state.observed_mask.copy(),
         )
+        all_doomed = bool(
+            actions
+            and all(
+                np.any(first_action == act)
+                and float(np.min(max_pain[first_action == act])) >= 0.99
+                for act in actions
+            )
+        )
         return Plan(
             [int(first_action[best])],
             [chosen_state],
@@ -273,5 +281,6 @@ class SequenceSearchPlanner:
                 "sum_pain": float(sum_pain[best]),
                 "sum_value": float(sum_val[best]),
                 "stage_bonus": float(stage_bonus[best]),
+                "all_doomed": 1.0 if all_doomed else 0.0,
             },
         )

@@ -1313,12 +1313,14 @@ class PlannerPolicy:
         self.objective = objective
         self.action_space = tuple(int(a) for a in action_space)
         self.history = np.zeros(0, dtype=float)
+        self.last_plan = None
 
     def act(self, state: State, history: np.ndarray | None = None) -> int:
         plan = self.planner.plan(
             state, self.world, self.value, self.objective,
             self.action_space, self.history if history is None else history,
         )
+        self.last_plan = plan
         return plan.first_action
 
 

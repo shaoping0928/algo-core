@@ -261,7 +261,14 @@ class System:
             history = np.zeros(0, dtype=float)
             for step in range(self.config.max_episode_steps):
                 state = self.state(obs, history)
+                if hasattr(self.policy, "last_plan"):
+                    self.policy.last_plan = None
                 action = int(self.behavior.act(state, history=history))
+                last_plan = getattr(self.policy, "last_plan", None)
+                predicted_doomed = bool(
+                    last_plan is not None
+                    and float(last_plan.components.get("all_doomed", 0.0)) > 0.5
+                )
                 predicted = (
                     self.world.predict(state, action, history)
                     if self.predictive_memory else None
@@ -302,6 +309,7 @@ class System:
                     step=step,
                     history=history.copy(),
                     prediction_error=prediction_error,
+                    info={"predicted_doomed": predicted_doomed},
                 )
                 transitions.append(transition)
                 self.encoder.observe(transition)
@@ -385,6 +393,8 @@ class System:
                         int(row.action), row.signal,
                         key=transition_key,
                     )
+                if row.info and "predicted_doomed" in row.info:
+                    state.info["predicted_doomed"] = bool(row.info["predicted_doomed"])
                 encoded.append(StateTransition(
                     state=state,
                     action=int(row.action),
