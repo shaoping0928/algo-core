@@ -217,10 +217,20 @@ class SequenceSearchPlanner:
                 disc *= self.gamma
                 frame += 1
 
+            eff_sbw = (
+                10.0 * self.stage_bonus_weight
+                if (
+                    self.stage_bridge is not None
+                    and self.stage_bridge.demand is not None
+                    and self.stage_bridge.demand.stage_signal.startswith("regime_")
+                )
+                else self.stage_bonus_weight
+            )
+            stage_term = np.where(cand_max_pain < 0.99, eff_sbw * cand_stage, 0.0)
             cand_cost = (
                 self.risk_weight * (cand_max_pain + self.sum_pain_weight * cand_sum_pain)
                 - self.value_weight * cand_sum_val
-                - self.stage_bonus_weight * cand_stage
+                - stage_term
             )
             keep = self._prune_indices(cand_cost, cand_first_action, actions)
             states = cand_states[keep]

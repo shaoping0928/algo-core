@@ -245,7 +245,7 @@ class StageBridge:
         lo_mask = R_all <= q25
         hi_mask = R_all >= q60
         best_pred = None
-        best_sep = 0.15
+        best_sep = 0.30
         if lo_mask.any() and hi_mask.any():
             for col in range(self._ext_dim):
                 if (col % self._obs_dim) in drift:
@@ -269,11 +269,12 @@ class StageBridge:
         )
         if len(diffs):
             q70 = np.quantile(diffs, 0.70, axis=0)
-            self._jump_thresholds = np.maximum(2.0 * q70, 0.35)
+            self._jump_thresholds = np.maximum(2.0 * q70, 0.25)
         else:
             self._jump_thresholds = np.full(self._obs_dim, 1e9, dtype=float)
 
-        # First test jump/event cuts; only activate continuous regime cuts if no jump_ cuts exist
+        # First evaluate discrete jump/event cuts cleanly without regime cuts mixing into macro edges;
+        # only if no jump_ signal is admitted on holdout, activate the continuous coupled regime view.
         saved_regime = self._regime_pred
         self._regime_pred = None
         trajs_jump = self._build_trajectories(grouped, instant_ids)
@@ -286,13 +287,7 @@ class StageBridge:
             train_j, holdout_j, instant_ids, min_separation=self.min_separation,
         )
         admitted_jump = _admitted(cuts_jump)
-        has_any_jumps = any(
-            sig.startswith("jump_")
-            for traj in trajs_jump
-            for st in traj.steps
-            for sig in st.signals
-        )
-        if has_any_jumps or any(sig.startswith("jump_") for sig in admitted_jump):
+        if any(sig.startswith("jump_") for sig in admitted_jump):
             trajs = trajs_jump
             self.cuts = cuts_jump
             self.admitted = admitted_jump
