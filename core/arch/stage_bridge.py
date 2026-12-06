@@ -57,6 +57,20 @@ class ActiveStageDemand:
     ledger: StageLedger
 
 
+@dataclass(frozen=True)
+class StageMacroEdge:
+    """One macro transition ``src_stage -> dst_stage`` gated by a factor."""
+
+    src_stage: str
+    dst_stage: str
+    factor_id: int
+    threshold: float
+    above: bool
+    mean_return: float
+    success_prob: float
+    support: int
+
+
 class StageBridge:
     """Maintains stage memory, active demand, and online belief settlement."""
 
@@ -66,15 +80,27 @@ class StageBridge:
         min_separation: float = 0.2,
         min_support: int = 3,
         bonus_scale: float = 0.25,
+        stage_horizon: int = 4,
+        stage_beam_width: int = 8,
+        stage_chunk_size: int = 2,
+        stage_gamma: float = 0.95,
     ):
         self.min_separation = float(min_separation)
         self.min_support = max(int(min_support), 1)
         self.bonus_scale = float(bonus_scale)
+        self.stage_horizon = max(int(stage_horizon), 1)
+        self.stage_beam_width = max(int(stage_beam_width), 1)
+        self.stage_chunk_size = max(int(stage_chunk_size), 1)
+        self.stage_gamma = float(stage_gamma)
         self.cuts: tuple[SignalCut, ...] = ()
         self.admitted: dict[str, float] = {}
         self.memory: StageMemory | None = None
         self.ledger: StageLedger | None = None
         self.demand: ActiveStageDemand | None = None
+        self._default_demand: ActiveStageDemand | None = None
+        self._stage_edges: dict[str, list[StageMacroEdge]] = {}
+        self._medians: np.ndarray | None = None
+        self._current_stage: str = "start"
         self.belief = WiringBelief()
         self._jump_thresholds: np.ndarray | None = None
         self._obs_dim: int = 0
@@ -191,15 +217,19 @@ class StageBridge:
 
         cases: list[TransitionCase] = []
         passage_returns: list[float] = []
+        # Track macro transitions (src_stage, dst_stage, active_factors, reached, ret)
+        raw_macro: list[tuple[str, str, tuple[int, ...], bool, float]] = []
         for ep in sorted(grouped):
             items = sorted(grouped[ep], key=lambda r: int(r.step))
             chunk: list[Transition] = []
+            cur_src = "start"
             for row in items:
                 chunk.append(row)
                 obs = np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
                 nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
                 sigs = self._detect_signals(obs, nobs, row.signal)
-                is_cut = any(sig in self.admitted for sig in sigs)
+                admitted_hits = [sig for sig in sigs if sig in self.admitted]
+                is_cut = bool(admitted_hits)
                 if is_cut or bool(row.signal.done):
                     reached = float(row.signal.pain) <= 0.5
                     ret = sum(float(item.signal.dopamine) for item in chunk)
@@ -217,11 +247,19 @@ class StageBridge:
                             active_factors.append(col)
                         else:
                             active_factors.append(col + self._obs_dim)
+                    dst_stage = admitted_hits[0] if admitted_hits else ("terminal" if bool(row.signal.done) else cur_src)
+                    raw_macro.append((cur_src, dst_stage, tuple(active_factors), reached, ret))
                     cases.append(TransitionCase(tuple(active_factors), reached))
+                    if is_cut and not bool(row.signal.done):
+                        cur_src = dst_stage
                     chunk = []
+
+        self._medians = medians.copy()
+        self._build_stage_edges(raw_macro, medians, drift)
 
         if len(cases) < 2 * self.min_support:
             self.demand = None
+            self._default_demand = None
             return
 
         best_fid = None
@@ -268,7 +306,7 @@ class StageBridge:
         self.belief = self.belief.replace_stage(
             StageBelief(stage_id, stage_val, support),
         )
-        self.demand = ActiveStageDemand(
+        self._default_demand = ActiveStageDemand(
             stage_id=stage_id,
             stage_signal="pass",
             factor_id=col,
@@ -276,6 +314,138 @@ class StageBridge:
             above=above,
             stage_value=stage_val,
             confidence=best_conf,
+            ledger=ledger,
+        )
+        self.demand = self.plan_stage("start") or self._default_demand
+
+    def _build_stage_edges(
+        self,
+        raw_macro: list[tuple[str, str, tuple[int, ...], bool, float]],
+        medians: np.ndarray,
+        drift: set[int],
+    ) -> None:
+        """Build abstract macro-transition graph ``src_stage -> dst_stage``."""
+        self._stage_edges = {}
+        by_src: dict[str, list[tuple[str, tuple[int, ...], bool, float]]] = {}
+        by_src_dst: dict[tuple[str, str], list[tuple[tuple[int, ...], bool, float]]] = {}
+        for src, dst, fids, reached, ret in raw_macro:
+            by_src.setdefault(src, []).append((dst, fids, reached, ret))
+            by_src_dst.setdefault((src, dst), []).append((fids, reached, ret))
+        for (src, dst), items in by_src_dst.items():
+            if len(items) < self.min_support:
+                continue
+            prob = float(np.mean([1.0 if r else 0.0 for _, r, _ in items]))
+            if prob <= 0.0:
+                continue
+            # Compare passages from `src` that safely reached `dst` vs all other outcomes from `src`
+            src_cases = tuple(
+                TransitionCase(fids, (d == dst and r))
+                for d, fids, r, _ in by_src[src]
+            )
+            best_fid = None
+            best_gap = 0.0
+            for fid in range(2 * self._obs_dim):
+                if (fid % self._obs_dim) in drift:
+                    continue
+                lift = factor_lift(src_cases, fid, max(1, min(self.min_support, len(items))))
+                gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
+                if gap > best_gap:
+                    best_gap = gap
+                    best_fid = fid
+            if best_fid is None:
+                # No local lift within `src`: check global factor lift across all passages
+                all_cases = tuple(
+                    TransitionCase(fids, r)
+                    for s_items in by_src.values()
+                    for _d, fids, r, _ret in s_items
+                )
+                for fid in range(2 * self._obs_dim):
+                    if (fid % self._obs_dim) in drift:
+                        continue
+                    lift = factor_lift(all_cases, fid, self.min_support)
+                    gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
+                    if gap > best_gap:
+                        best_gap = gap
+                        best_fid = fid
+            if best_fid is None:
+                continue
+            col = best_fid % self._obs_dim
+            above = best_fid < self._obs_dim
+            prob = float(np.mean([1.0 if r else 0.0 for _, r, _ in items]))
+            mean_ret = float(np.mean([ret for _, _, ret in items]))
+            edge = StageMacroEdge(
+                src_stage=src,
+                dst_stage=dst,
+                factor_id=col,
+                threshold=float(medians[col]),
+                above=above,
+                mean_return=mean_ret,
+                success_prob=prob,
+                support=len(items),
+            )
+            self._stage_edges.setdefault(src, []).append(edge)
+
+    def plan_stage(self, current_stage: str) -> ActiveStageDemand | None:
+        """Multi-step pruned beam search on the stage graph; return 1st-step demand."""
+        edges = self._stage_edges.get(current_stage)
+        if not edges:
+            return self._default_demand
+        # Beam entries: (stage_key, first_edge, cum_score, cum_prob, disc)
+        beam: list[tuple[str, StageMacroEdge | None, float, float, float]] = [
+            (current_stage, None, 0.0, 1.0, 1.0),
+        ]
+        for hop in range(self.stage_horizon):
+            cands: list[tuple[str, StageMacroEdge | None, float, float, float]] = []
+            for st_key, first_e, sc, prob, disc in beam:
+                out_edges = self._stage_edges.get(st_key)
+                if not out_edges:
+                    cands.append((st_key, first_e, sc, prob, disc))
+                    continue
+                for e in out_edges:
+                    fe = e if first_e is None else first_e
+                    new_prob = prob * e.success_prob
+                    step_val = disc * e.success_prob * max(e.mean_return, 0.1)
+                    cands.append((e.dst_stage, fe, sc + step_val, new_prob, disc * self.stage_gamma))
+            if not cands:
+                break
+            cands.sort(key=lambda item: item[2], reverse=True)
+            if (hop + 1) % self.stage_chunk_size == 0 or hop + 1 == self.stage_horizon:
+                # Prune while keeping diversity across first_edge
+                kept: list[tuple[str, StageMacroEdge | None, float, float, float]] = []
+                seen_first: dict[tuple[int, bool, str], int] = {}
+                for item in cands:
+                    fe = item[1]
+                    key = (fe.factor_id, fe.above, fe.dst_stage) if fe is not None else (-1, True, "")
+                    if seen_first.get(key, 0) < max(1, self.stage_beam_width // max(1, len(edges))):
+                        kept.append(item)
+                        seen_first[key] = seen_first.get(key, 0) + 1
+                    if len(kept) >= self.stage_beam_width:
+                        break
+                for item in cands:
+                    if len(kept) >= self.stage_beam_width:
+                        break
+                    if item not in kept:
+                        kept.append(item)
+                beam = kept
+            else:
+                beam = cands
+
+        best = max(beam, key=lambda item: item[2])
+        first_edge = best[1]
+        if first_edge is None:
+            return self._default_demand
+        base = self._default_demand
+        stage_id = base.stage_id if base is not None else 2 * max(self._obs_dim, 1)
+        ledger = base.ledger if base is not None else StageLedger(nodes=(), compositions=(), links=())
+        stage_val = max(0.1, self.bonus_scale * max(first_edge.mean_return, 1.0))
+        return ActiveStageDemand(
+            stage_id=stage_id,
+            stage_signal=first_edge.dst_stage,
+            factor_id=first_edge.factor_id,
+            threshold=first_edge.threshold,
+            above=first_edge.above,
+            stage_value=stage_val,
+            confidence=float(np.clip(first_edge.success_prob, 0.1, 1.0)),
             ledger=ledger,
         )
 
@@ -304,6 +474,9 @@ class StageBridge:
         self._last_trace = None
         self._pending_return = 0.0
         self._pending_nodes = []
+        self._current_stage = "start"
+        if self._default_demand is not None:
+            self.demand = self.plan_stage(self._current_stage) or self._default_demand
 
     def record_decision(
         self,
@@ -349,7 +522,8 @@ class StageBridge:
             if self.demand.factor_id not in self._pending_nodes:
                 self._pending_nodes.append(self.demand.factor_id)
         sigs = self._detect_signals(obs, next_obs, signal)
-        is_cut = any(sig in self.admitted for sig in sigs)
+        admitted_hits = [sig for sig in sigs if sig in self.admitted]
+        is_cut = bool(admitted_hits)
         if not (is_cut or done):
             return
         observed_stage = self.demand.stage_id if float(signal.pain) <= 0.5 and is_cut else None
@@ -367,6 +541,12 @@ class StageBridge:
         self.belief, update = settle(self.belief, goal, rate=0.25, clip=1.0)
         if update.applied:
             self.settlements += 1
+        # Advance stage and re-plan upper-level 1st-step demand for lower planner
+        if is_cut and not done:
+            self._current_stage = admitted_hits[0]
+            planned = self.plan_stage(self._current_stage)
+            if planned is not None:
+                self.demand = planned
         # Re-open for the next stage passage!
         self._pending_return = 0.0
         self._pending_nodes = []

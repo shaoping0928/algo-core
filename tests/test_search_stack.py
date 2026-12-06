@@ -389,6 +389,35 @@ class SearchStackTests(unittest.TestCase):
         )
         self.assertLess(plan.components["max_pain"], 0.5)
 
+    def test_stage_bridge_multistep_stage_search_selects_first_step_for_planner(self):
+        from core.arch import StageBridge
+        from core.arch.stage_bridge import StageMacroEdge
+
+        bridge = StageBridge(stage_horizon=3, stage_beam_width=4, stage_chunk_size=2)
+        bridge._obs_dim = 2
+        bridge._default_demand = None
+        # From "start": factor 1 gives immediate return 0.5 -> "deadend" (no further stage)
+        # From "start": factor 0 gives 0.0 -> "mid", and from "mid": factor 1 gives 10.0 -> "goal"
+        bridge._stage_edges = {
+            "start": [
+                StageMacroEdge("start", "deadend", factor_id=1, threshold=0.5, above=True, mean_return=0.5, success_prob=1.0, support=5),
+                StageMacroEdge("start", "mid", factor_id=0, threshold=0.5, above=True, mean_return=0.0, success_prob=1.0, support=5),
+            ],
+            "mid": [
+                StageMacroEdge("mid", "goal", factor_id=1, threshold=0.5, above=True, mean_return=10.0, success_prob=1.0, support=5),
+            ],
+        }
+        # Multi-step stage search picks "start -> mid -> goal", committing 1st step factor_id=0
+        d1 = bridge.plan_stage("start")
+        self.assertIsNotNone(d1)
+        self.assertEqual(d1.factor_id, 0)
+        self.assertEqual(d1.stage_signal, "mid")
+        # After reaching "mid", upper level replans and commits factor_id=1 -> "goal"
+        d2 = bridge.plan_stage("mid")
+        self.assertIsNotNone(d2)
+        self.assertEqual(d2.factor_id, 1)
+        self.assertEqual(d2.stage_signal, "goal")
+
 
 if __name__ == "__main__":
     unittest.main()
