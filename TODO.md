@@ -590,6 +590,38 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **动作证据后续口径**。摘要先验与无额外门槛的同叶修正作为主要影子对照，`128 × 1` 只作冻结对照。留块误差用于诊断分组。若继续校准，训练留块直接预测将用于决策的融合分布，比较「摘要加修正」与「仅摘要」对实际出口的 NLL，并独立验证相关性和幅度。主指标为全体起点的配对 NLL，另记录实际候选池覆盖。动作修正保持影子模式，`@260M` 继续封存。
 
 ---
+
+## 三、连续控制与长程阶段架构进展（2026-12-07 收口快照）
+
+### 3.1 当前干净基线（`9c24429`，严格任务无关统一默认配置）
+- **核心修复与机制**（`e75cd79` → `9c24429`）：
+  - [boundary_rules.py](core/arch/boundary_rules.py) & [forest_field.py](core/arch/forest_field.py)：`BoundaryRuleSet`（反例证伪 + `margin_fraction=0.12`），分离 `_boundary_rules` 与 `_doom_rules`；
+  - [sequence_planner.py](core/arch/sequence_planner.py)：`fine_steps` 按 `hist_dim` 自适应单步分支 + `step_stride` 宏步延长，`regime_*` 结构尺度自适应缩放与 `cand_max_pain >= 0.99` 危险清零；
+  - [stage_bridge.py](core/arch/stage_bridge.py)：多步阶段图束搜索 + 并行连续耦合稳态视角（`regime_enter` / `regime_exit`），**基础关键特征优先**于 `Z_lead`，`jump_` 模式宏边限定 `_obs_dim`，跨延迟 `lag=0..5` 动作可行性否决；
+  - [world.py](core/arch/world.py)：`connect_world` 默认 `action_space=None` 时自动读取 `world.action_space`（修复 Pendulum 丢失右向力矩 `action=2` 的 bug）。
+- **已验证表现**：
+  - 单元测试：`test_arch*.py`（`96/96`）+ `tests.test_search_stack`（`14/14`）全部通过；
+  - **CartPole**（`lag=0, cap=500, h=8`）：**`mean=500.0, med=500.0, 10/10 cap`**；
+  - **Pendulum**（`lag=0, cap=400, h=8`）：**`mean=400.0, med=400.0, 10/10 cap`**；
+  - **Flappy**（`lag=3, cap=5000, h=8`）：**`mean=4358.5, med=5000.0, 16/20 cap`**（`ceil=0, gnd=0, pipe=4`）。
+
+### 3.2 待接线重构事项（已论证暂不接线，避免引入回归）
+1. **预期差异触发的深搜复盘与跨层状态转移反馈（`System 1 / System 2` 闭环）**：
+   - **触发条件**：不以单一 `pain > 0.5` 触发，而是在按特征加权后的**预测状态/风险/阶段结果与实际展开的偏差超出预测置信度**时触发高精度深搜（`step_stride=1`、深视野）；
+   - **归因边界**：
+     - 高层阶段目标未满足（例如未对齐管口）时，不追究高层阶段转移预测责任，转由帧级反馈定位底层搜索/世界模型误差；
+     - 高层目标已满足却仍出现预期外失败时，才反馈修正高层阶段特征提炼与转移图；
+   - **已验证需避开的坑**：不可拿线性 `RidgeWorldModel` 16 步外推的 `all_doomed` 直接覆写 `_doom_rules` 正样本（会误标安全区导致 `Flappy gnd` 上升与 `CartPole` 下降）；不可用单步状态与终局对比误罚稳态特征。
+2. **旧模块机制整合（需完整闭环后再接线）**：
+   - [feature_gate.py](core/arch/feature_gate.py)（快/慢双速效用衰减）：接入时需隔离 `Z_lead` 线性外推维，防止线性增益再次压过基础关键特征；
+   - [stage_horizon.py](core/arch/stage_horizon.py)（`OpenDemand` + `WiringBelief` 负反馈撤回）：需结合动作可控性/因果杠杆，不能只看 `appeared` 相关性（否则无法撤回 `Flappy factor_id=2` `pipe_x`）；
+   - [predictive_option_quotient.py](core/legacy/predictive_option_quotient.py)（阶段内等价动作轨迹聚类）：需先做等价类合并再扩展 `step_stride`，不可直接把 `stride=2` 扩成全排列 4 分支稀释 `beam_width=64`；
+   - [multiview_transitions.py](core/legacy/multiview_transitions.py)（`history[lag]` 延迟对齐与 `UNKNOWN` 不视为安全）。
+3. **跨任务剩余缺口**：
+   - **Flappy 剩余 `4/20` 撞管**：解决出上一根高管后高惯性 `vy=+0.32` 冲向下一根低管的提前收束，以及 `r=9` `jump_2` 仍选到自指 `factor_id=2`（`pipe_x`）的问题；
+   - **延迟基准补全**：补测 `CartPole` 与 `Pendulum` 在 `lag=2/3` 下的表现。
+
+---
 ## 历史归档索引
 
 2026-11-27 及更早的非近期记录已原样迁出至以下只读归档文档：
