@@ -3,9 +3,10 @@
 In delayed environments, the effect of an action arrives ``lag`` frames later,
 so single-step lookahead cannot distinguish actions and greedy beam pruning over
 early frames would drop delayed branches before their consequences appear.
-``SequenceSearchPlanner`` expands macro-steps of ``step_stride`` frames while
-shifting action history into the world model and reserving equal beam quota per
-initial action.
+``SequenceSearchPlanner`` branches independently at every single frame, prunes
+in shallow ``chunk_size`` hops while reserving equal beam quota per initial
+action, and adaptively deepens up to ``max_horizon`` when action margins are
+close or risk is elevated.
 """
 from __future__ import annotations
 
@@ -76,6 +77,9 @@ class SequenceSearchPlanner:
         gamma: float = 0.98,
         stage_bridge=None,
         stage_bonus_weight: float = 0.05,
+        chunk_size: int = 2,
+        max_horizon: int | None = None,
+        adaptive_margin: float = 0.5,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -87,6 +91,13 @@ class SequenceSearchPlanner:
         self.gamma = float(gamma)
         self.stage_bridge = stage_bridge
         self.stage_bonus_weight = float(stage_bonus_weight)
+        self.chunk_size = max(int(chunk_size), 1)
+        self.max_horizon = (
+            max(self.horizon, int(max_horizon))
+            if max_horizon is not None
+            else max(self.horizon, self.horizon * self.step_stride)
+        )
+        self.adaptive_margin = max(float(adaptive_margin), 0.0)
 
     def _prune_indices(
         self,
@@ -152,14 +163,20 @@ class SequenceSearchPlanner:
         disc = 1.0
         n_actions = len(actions)
         action_vec = np.asarray(actions, dtype=int)
-        one_step_by_action: dict[int, np.ndarray] = {}
-
-        for h_step in range(self.horizon):
+        cost = np.zeros(1, dtype=float)
+        # Fine single-step branching in the near-term control window, then
+        # step_stride macro-steps to reach max_horizon without beam collapse.
+        fine_steps = self.max_horizon if self.step_stride == 1 else min(4, self.horizon)
+        frame = 0
+        step_idx = 0
+        while frame < self.max_horizon:
+            stride = 1 if frame < fine_steps else self.step_stride
+            stride = min(stride, self.max_horizon - frame)
             beam_n = len(states)
             cand_states = np.repeat(states, n_actions, axis=0)
             cand_hist = np.repeat(beam_hist, n_actions, axis=0)
             cand_actions = np.tile(action_vec, beam_n)
-            if h_step == 0:
+            if step_idx == 0:
                 cand_first_action = cand_actions.copy()
                 cand_first_state = np.empty_like(cand_states)
             else:
@@ -170,7 +187,7 @@ class SequenceSearchPlanner:
             cand_sum_val = np.repeat(sum_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
 
-            for s_idx in range(self.step_stride):
+            for s_idx in range(stride):
                 cand_states = _predict_batch_states(
                     world,
                     cand_states,
@@ -182,19 +199,16 @@ class SequenceSearchPlanner:
                     if hist_dim > 1:
                         cand_hist[:, 1:] = cand_hist[:, :-1]
                     cand_hist[:, 0] = cand_actions
-                if h_step == 0 and s_idx == 0:
+                if step_idx == 0 and s_idx == 0:
                     cand_first_state = cand_states.copy()
-                    one_step_by_action = {
-                        int(cand_actions[i]): cand_states[i].copy()
-                        for i in range(len(cand_actions))
-                    }
                 p, v = _eval_batch_intensities(value, cand_states, state)
                 cand_max_pain = np.maximum(cand_max_pain, p)
                 cand_sum_pain += disc * p
                 cand_sum_val += disc * v
-                if self.stage_bridge is not None:
+                if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
+                frame += 1
 
             cand_cost = (
                 self.risk_weight * (cand_max_pain + self.sum_pain_weight * cand_sum_pain)
@@ -211,6 +225,18 @@ class SequenceSearchPlanner:
             sum_val = cand_sum_val[keep]
             stage_bonus = cand_stage[keep]
             cost = cand_cost[keep]
+            step_idx += 1
+
+            if frame >= self.horizon and frame < self.max_horizon and step_idx % self.chunk_size == 0:
+                best_idx = int(np.argmin(cost))
+                if n_actions > 1 and float(max_pain[best_idx]) < 0.2:
+                    act_bests = sorted(
+                        float(np.min(cost[first_action == a]))
+                        for a in actions
+                        if np.any(first_action == a)
+                    )
+                    if len(act_bests) >= 2 and (act_bests[1] - act_bests[0]) >= self.adaptive_margin:
+                        break
 
         best = int(np.argmin(cost))
         if self.stage_bridge is not None:

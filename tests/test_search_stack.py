@@ -357,6 +357,38 @@ class SearchStackTests(unittest.TestCase):
         self.assertTrue(np.all(preds_pos >= 0.99))
         self.assertTrue(np.all(preds_ce < 0.5))
 
+    def test_sequence_planner_single_step_branches_when_stride_gt_1(self):
+        from core.arch import ScalarObjective, SequenceSearchPlanner, State
+
+        # World: x_{t+1} = x_t + (1 if a==1 else -1); pain=1 at |x| != 0 after 2 steps
+        class StepWorld:
+            history_dim = 0
+            def predict(self, st, action, history):
+                dx = 1.0 if int(action) == 1 else -1.0
+                return State(st.as_array() + np.asarray([dx]))
+
+        class TargetZeroValue:
+            def intensities(self, st):
+                x = float(st.as_array()[0])
+                # Only x==0 at step 2 is safe; x==-2 (0,0) and x==+2 (1,1) are painful
+                pain = 1.0 if abs(x) >= 1.5 else 0.0
+                return pain, -abs(x)
+
+        planner = SequenceSearchPlanner(
+            horizon=2, max_horizon=2, step_stride=2, chunk_size=2, beam_width=16, max_history=0,
+        )
+        # Start at x=0: [1,0] -> x=1 -> x=0 (safe); [0,0] -> x=-2 (pain); [1,1] -> x=+2 (pain)
+        # With old action-locking step_stride=2, [1,0] was unreachable.
+        plan = planner.plan(
+            State(np.asarray([0.0])),
+            StepWorld(),
+            TargetZeroValue(),
+            ScalarObjective(0.98),
+            (0, 1),
+            np.zeros(0),
+        )
+        self.assertLess(plan.components["max_pain"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

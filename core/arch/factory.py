@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable
 
+from .edges import EdgeBank
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .forest_field import LocalForestValue
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
+from .nodes import Node, NodeBank
 from .loop import System, SystemConfig
 from .reference import (
     DiverseColdStartBehavior,
@@ -291,13 +293,35 @@ def build_search_system(
     max_pos_weight: float = 150.0,
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
+    node_bank=None,
+    edge_bank=None,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
+    if int(config.replay_size) <= 0:
+        config = replace(
+            config,
+            replay_size=max(int(config.rounds), 1) * max(int(config.steps_per_round), 1),
+        )
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
     memory = memory if memory is not None else NullMemory()
     state_dim = encoder.dim + memory.dim
+    if node_bank is None:
+        nodes = [
+            Node(
+                id=idx,
+                name=("obs_%d" % idx) if idx < encoder.dim else ("mem_%d" % (idx - encoder.dim)),
+                kind="observed" if idx < encoder.dim else "latent",
+                start=idx,
+                stop=idx + 1,
+                observed=idx < encoder.dim,
+            )
+            for idx in range(state_dim)
+        ]
+        node_bank = NodeBank(nodes)
+    if edge_bank is None:
+        edge_bank = EdgeBank()
     world = RidgeWorldModel(
         state_dim, env.action_space,
         ridge=ridge,
@@ -349,5 +373,7 @@ def build_search_system(
         objective=objective,
         config=config,
         behavior=behavior,
+        node_bank=node_bank,
+        edge_bank=edge_bank,
         stage_bridge=bridge,
     )
