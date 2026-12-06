@@ -48,8 +48,10 @@ class ConnectedWorld:
         return np.asarray(obs, dtype=float).reshape(-1), signal, done
 
 
-def connect_world(world, action_space=(0, 1), lag: int = 0) -> ConnectedWorld:
+def connect_world(world, action_space=None, lag: int = 0) -> ConnectedWorld:
     """Return the world in the form ``System`` already collects."""
+    if action_space is None:
+        action_space = getattr(world, "action_space", (0, 1))
     return ConnectedWorld(world, action_space=action_space, lag=lag)
 
 
