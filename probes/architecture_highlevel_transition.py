@@ -84,6 +84,8 @@ def _window_segments(rows, window=WINDOW):
                 "episode": int(episode),
                 "start_step": int(first[0].step),
                 "next_start_step": int(second[0].step),
+                "src_stage": "window",
+                "dst_stage": "window",
                 "state": obs.mean(axis=0),
                 "next": nxt.mean(axis=0),
                 "first": obs[0],
@@ -108,6 +110,7 @@ def _segments(bridge, replay):
     for episode, items in grouped.items():
         items = sorted(items, key=lambda row: int(row.step))
         current = []
+        current_stage = "start"
         for row in items:
             current.append(row)
             obs = np.asarray(row.obs, dtype=float).reshape(-1)
@@ -119,17 +122,24 @@ def _segments(bridge, replay):
             ]
             if hits:
                 if len(current) >= 2:
-                    segments.append((episode, current))
+                    segments.append((
+                        episode, current, current_stage, hits[0],
+                    ))
                 current = []
+                current_stage = hits[0]
         # Deliberately do not append a trailing partial segment: it has no cut
         # and would mix two different high-level states.
     transitions = []
     by_episode = {}
-    for episode, rows in segments:
-        by_episode.setdefault(episode, []).append(rows)
+    for episode, rows, start_stage, end_stage in segments:
+        by_episode.setdefault(episode, []).append(
+            (rows, start_stage, end_stage),
+        )
     for episode, rows_list in by_episode.items():
-        rows_list.sort(key=lambda rows: int(rows[0].step))
-        for first, second in zip(rows_list, rows_list[1:]):
+        rows_list.sort(key=lambda item: int(item[0][0].step))
+        for first_meta, second_meta in zip(rows_list, rows_list[1:]):
+            first, src_stage, _ = first_meta
+            second, dst_stage, _ = second_meta
             obs = np.vstack([np.asarray(row.obs, dtype=float) for row in first])
             nxt = np.vstack([np.asarray(row.obs, dtype=float) for row in second])
             actions = np.asarray([int(row.action) for row in first], dtype=float)
@@ -137,6 +147,8 @@ def _segments(bridge, replay):
                 "episode": int(episode),
                 "start_step": int(first[0].step),
                 "next_start_step": int(second[0].step),
+                "src_stage": str(src_stage),
+                "dst_stage": str(dst_stage),
                 "state": obs.mean(axis=0),
                 "next": nxt.mean(axis=0),
                 "first": obs[0],

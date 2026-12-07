@@ -288,3 +288,63 @@ closed 基选到 21 维；它的 one-step 和 reconstruction 都优于 shared，
 2. view1 的隐藏状态/部分可观测；
 3. value 需要独立的学习目标；
 4. 高层动作 `a_h` 仍只是 flap rate，不是真正的宏动作。
+
+## 14. 机制实现诊断：stage / duration / history / nonlinearity / 时间稳定性
+
+### 14.1 stage identity 与 duration
+
+| 模型 | nmse | view1 |
+|---|---:|---:|
+| global | 0.1316 | 0.4444 |
+| + source-stage one-hot | 0.1244 | 0.4057 |
+| + duration | 0.1321 | 0.4540 |
+| + stage + duration | 0.1222 | 0.4106 |
+| per-stage | 0.1220 | 0.4205 |
+
+- stage 混合有一点影响（约 0.007–0.010 nmse）；
+- duration 没有帮助；
+- per-stage 受小样本限制（regime_exit 只有 12 train / 6 test）。
+
+### 14.2 一段 history
+
+| 模型 | nmse | view1 |
+|---|---:|---:|
+| current | 0.1316 | 0.4444 |
+| + previous segment basis | 0.1344 | 0.4656 |
+
+一段历史没有帮助，view1 反而更差。
+
+### 14.3 非线性
+
+| 模型 | features | train | test | view1 |
+|---|---:|---:|---:|---:|
+| linear | 14 | 0.1696 | **0.1316** | **0.4444** |
+| quadratic | 105 | 0.1296 | 0.1402 | 0.5124 |
+
+quadratic 明显过拟合；在这个数据量下，“非线性”不是答案。
+
+### 14.4 每个 view 的时间稳定性
+
+| view | target std | within std | between std | noise ratio | autocorr | persistence nmse | best corr |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.138 | 0.039 | 0.100 | 0.39 | 0.75 | 1.17 | 0.84 |
+| 1 | 0.069 | 0.058 | 0.140 | 0.42 | **-0.19** | **9.78** | 0.55 |
+| 2 | 0.158 | 0.035 | 0.122 | 0.28 | 0.88 | 0.63 | 0.88 |
+| 3 | 0.149 | 0.039 | 0.122 | 0.32 | 0.80 | 1.00 | 0.86 |
+| 4 | 0.158 | 0.035 | 0.122 | 0.28 | 0.88 | 0.63 | 0.88 |
+| 5 | 0.215 | 0.039 | 0.194 | 0.20 | 0.93 | 0.48 | 0.94 |
+
+关键：
+
+- view1 的 autocorr 是 **-0.19**，persistence nmse 是 **9.78**；
+- 其他 view：autocorr `0.75–0.93`，persistence `0.48–1.17`；
+- view1 的 target std 只有 0.069，within std 0.058，说明它更像快变/振荡量，而不是段均值慢状态；
+- 当前实现把所有 view 都当成“段均值慢变量”来建模，这正是不理想的地方。
+
+结论：
+
+> **高层特征准入缺少时间稳定性判据。**
+>
+> view1 不应该和慢变量一样进入同一个段均值状态；它要么被排除，要么用 phase/oscillator/更高时间分辨率单独建模。
+>
+> 这也解释了为什么加 history、stage、duration、quadratic 都不能救 view1。
