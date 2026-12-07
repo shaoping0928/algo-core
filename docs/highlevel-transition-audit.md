@@ -257,3 +257,34 @@ diff_range_1, mean_diff_1, mean_abs_5, diff_0_5
 > 代价是每个 view 的 one-step 略差，但 rollout/value 更统一、更好。
 >
 > 当前剩余瓶颈是 view1 的可预测性、派生特征的闭合性，以及 value 仍然偏弱。
+
+## 13. 闭合状态基试验
+
+用“one-step + λ × reconstruction”选择闭合基（λ=0.5），与 shared 13D、full 69D 比较：
+
+| 变体 | 维数 | one-step | reconstruction | rollout2 | value nmse |
+|---|---:|---:|---:|---:|---:|
+| shared | 13 | 0.1327 | 0.0288 | **0.3859** | **0.6339** |
+| closed | 21 | **0.1273** | **0.0026** | 0.3939 | 0.6581 |
+| full | 69 | 0.1248 | 0.0019 | 0.3930 | 0.6611 |
+
+closed 基选到 21 维；它的 one-step 和 reconstruction 都优于 shared，但：
+
+- rollout2 没有改善（0.3939 vs 0.3859）；
+- value 反而略差（0.6581 vs 0.6339）；
+- full 69 维的 one-step/reconstruction 最好，但 rollout/value 也不优于 shared。
+
+结论：
+
+> **闭合性不是当前 rollout/value 的主要瓶颈。**
+>
+> 把重建误差从 0.0288 降到 0.0026，并没有让多步或 value 变好。
+>
+> 共享 13 维目前是最平衡的状态基。
+
+这说明瓶颈更可能在：
+
+1. 多步 dynamics 本身（误差累积、训练目标只有 one-step）；
+2. view1 的隐藏状态/部分可观测；
+3. value 需要独立的学习目标；
+4. 高层动作 `a_h` 仍只是 flap rate，不是真正的宏动作。
