@@ -217,3 +217,43 @@ dim 11 diff_0_5    val .145  test .1483
 2. value head 使用独立的 return/credit 目标，不与 transition nmse 混用；
 3. view 1 需要 hidden state 或非线性 dynamics；
 4. planner 接线继续暂停，直到 rollout 和 value 都有稳定收益。
+
+## 12. 共享状态基 vs per-view 特征集
+
+前面的 per-view 选择每个视角一套特征。这里改为选一个 **shared basis**：所有视角共用同一组 universal 特征，目标是最小化所有 view 的平均 one-step 误差。
+
+shared basis 选到 13 维：
+
+```text
+mean_0, diff_0_4, mean_5, diff_1_3, range_1,
+delta_3, delta_1, delta_2, diff_1_4,
+diff_range_1, mean_diff_1, mean_abs_5, diff_0_5
+```
+
+| 指标 | shared 13D | per-view | full 69D |
+|---|---:|---:|---:|
+| 全体 one-step | 0.1312 | — | 0.1247 |
+| view0 | 0.0917 | 0.0865 | — |
+| view1 | 0.4533 | 0.4278 | — |
+| view2 | 0.0575 | 0.0580 | — |
+| view3 | 0.0852 | 0.0779 | — |
+| view4 | 0.0575 | 0.0580 | — |
+| view5 | 0.0419 | 0.0380 | — |
+| rollout2 | 0.3902 | 0.2958–0.5746 | — |
+| value nmse | 0.6339 | 0.644–0.674 | — |
+
+观察：
+
+- shared basis 13 维与 full 69 维的全体 one-step 只差 `0.0065`；
+- 对每个 view，shared 比 per-view 只差 `0.003–0.025`；
+- shared rollout2 `0.3902` 比多数 per-view rollout 更好（view2/4 除外，它们是重复的简单 view）；
+- shared value `0.6339` 略好于 per-view value `0.644–0.674`；
+- view1 仍然是最难的，shared `0.4533`。
+
+结论：
+
+> **一个共享的 13 维高层状态是可行的，不需要每个视角各自一套特征。**
+>
+> 代价是每个 view 的 one-step 略差，但 rollout/value 更统一、更好。
+>
+> 当前剩余瓶颈是 view1 的可预测性、派生特征的闭合性，以及 value 仍然偏弱。
