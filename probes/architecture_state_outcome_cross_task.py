@@ -66,11 +66,15 @@ def _split(episodes, seed=0):
     return set(unique[:train_cut]), set(unique[test_cut:])
 
 
-def _value_risk(states, feedback, terminal, episodes, train_eps, test_eps):
+def _value_risk(
+    states, feedback, terminal, episodes, train_eps, test_eps,
+    feature_mode="linear",
+):
     train = np.isin(episodes, list(train_eps))
     test = np.isin(episodes, list(test_eps))
     head = OutcomeHead(OutcomeHeadConfig(
         gamma=0.99, risk_horizons=HORIZONS, logistic_steps=30,
+        feature_mode=feature_mode,
     )).fit(
         states[train], feedback[train], episodes[train], terminal[train],
     )
@@ -90,8 +94,11 @@ def _value_risk(states, feedback, terminal, episodes, train_eps, test_eps):
 def _run(name, states, actions, feedback, terminal, episodes):
     train_eps, test_eps = _split(episodes)
     train = np.isin(episodes, list(train_eps))
-    raw_value, raw_risk = _value_risk(
-        states, feedback, terminal, episodes, train_eps, test_eps,
+    raw_linear_value, raw_linear_risk = _value_risk(
+        states, feedback, terminal, episodes, train_eps, test_eps, "linear",
+    )
+    raw_quad_value, raw_quad_risk = _value_risk(
+        states, feedback, terminal, episodes, train_eps, test_eps, "quadratic",
     )
     compressor = ContextualPredictiveState(
         ContextualPredictiveStateConfig(
@@ -107,8 +114,11 @@ def _run(name, states, actions, feedback, terminal, episodes):
         ),
     ).fit(states[train], actions[train], episodes[train])
     latent = compressor.encode(states, actions, episodes)
-    latent_value, latent_risk = _value_risk(
-        latent, feedback, terminal, episodes, train_eps, test_eps,
+    latent_linear_value, latent_linear_risk = _value_risk(
+        latent, feedback, terminal, episodes, train_eps, test_eps, "linear",
+    )
+    latent_quad_value, latent_quad_risk = _value_risk(
+        latent, feedback, terminal, episodes, train_eps, test_eps, "quadratic",
     )
     print(
         "%s selected_strides=%s selected_dim=%d"
@@ -119,28 +129,43 @@ def _run(name, states, actions, feedback, terminal, episodes):
         flush=True,
     )
     print(
-        "  value raw=%.4f latent=%.4f mean=%.4f"
+        "  value raw_lin=%.4f raw_quad=%.4f latent_lin=%.4f latent_quad=%.4f mean=%.4f"
         % (
-            raw_value["nmse"], latent_value["nmse"],
-            raw_value["mean_baseline_nmse"],
+            raw_linear_value["nmse"], raw_quad_value["nmse"],
+            latent_linear_value["nmse"], latent_quad_value["nmse"],
+            raw_linear_value["mean_baseline_nmse"],
         ),
         flush=True,
     )
-    for horizon in HORIZONS:
+    for horizon in (1, 10, 20):
         key = str(horizon)
-        if key not in raw_risk or key not in latent_risk:
+        if key not in raw_linear_risk:
             continue
         print(
-            "  risk h=%s raw_auc=%.3f latent_auc=%.3f"
+            "  risk h=%s raw_lin=%.3f raw_quad=%.3f latent_lin=%.3f latent_quad=%.3f"
             % (
-                horizon, raw_risk[key]["auc"], latent_risk[key]["auc"],
+                horizon,
+                raw_linear_risk[key]["auc"],
+                raw_quad_risk[key]["auc"],
+                latent_linear_risk[key]["auc"],
+                latent_quad_risk[key]["auc"],
             ),
             flush=True,
         )
     return {
         "compressor": compressor.diagnostics(),
-        "raw": {"value": raw_value, "risk": raw_risk},
-        "latent": {"value": latent_value, "risk": latent_risk},
+        "raw_linear": {
+            "value": raw_linear_value, "risk": raw_linear_risk,
+        },
+        "raw_quadratic": {
+            "value": raw_quad_value, "risk": raw_quad_risk,
+        },
+        "latent_linear": {
+            "value": latent_linear_value, "risk": latent_linear_risk,
+        },
+        "latent_quadratic": {
+            "value": latent_quad_value, "risk": latent_quad_risk,
+        },
     }
 
 

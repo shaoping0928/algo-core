@@ -25,6 +25,7 @@ class OutcomeHeadConfig:
     gamma: float = 0.99
     risk_horizons: tuple[int, ...] = (1, 5, 10, 20)
     logistic_steps: int = 25
+    feature_mode: str = "linear"  # "linear" or "quadratic"
 
 
 def _ridge_fit(X, Y, ridge):
@@ -167,8 +168,22 @@ class OutcomeHead:
         self.feedback_dim_: int = 0
         self._fitted = False
 
-    def fit(self, states, feedback, episodes, terminal=None):
+    def _expand(self, states):
         states = np.asarray(states, dtype=float)
+        if self.config.feature_mode == "linear":
+            return states
+        if self.config.feature_mode != "quadratic":
+            raise ValueError("feature_mode must be 'linear' or 'quadratic'")
+        columns = [states]
+        for first in range(states.shape[1]):
+            for second in range(first, states.shape[1]):
+                columns.append(
+                    (states[:, first] * states[:, second])[:, None],
+                )
+        return np.column_stack(columns)
+
+    def fit(self, states, feedback, episodes, terminal=None):
+        states = self._expand(states)
         if states.ndim != 2:
             raise ValueError("states must be a 2D array")
         self.mean_ = states.mean(axis=0, keepdims=True)
@@ -198,7 +213,7 @@ class OutcomeHead:
     def predict_value(self, states):
         if not self._fitted:
             raise RuntimeError("fit must be called first")
-        xs = (np.asarray(states, dtype=float) - self.mean_) / self.scale_
+        xs = (self._expand(states) - self.mean_) / self.scale_
         normalized = _ridge_predict(self.value_model_, xs)
         return normalized * self.value_scale_ + self.value_mean_
 
@@ -207,7 +222,7 @@ class OutcomeHead:
             raise RuntimeError("fit must be called first")
         if int(horizon) not in self.risk_models_:
             raise ValueError("risk horizon was not fitted: %s" % horizon)
-        xs = (np.asarray(states, dtype=float) - self.mean_) / self.scale_
+        xs = (self._expand(states) - self.mean_) / self.scale_
         return _logistic_predict(self.risk_models_[int(horizon)], xs)
 
     def diagnostics(self):
@@ -215,6 +230,8 @@ class OutcomeHead:
             raise RuntimeError("fit must be called first")
         return {
             "feedback_dim": int(self.feedback_dim_),
+            "feature_mode": self.config.feature_mode,
+            "feature_dim": int(self.mean_.shape[1]),
             "gamma": float(self.config.gamma),
             "risk_horizons": sorted(self.risk_models_),
             "risk_positive_rates": {

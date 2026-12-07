@@ -1315,3 +1315,23 @@ terminal_risk_t(h) = P(terminal in next h steps | z_t)
 1. 给 CartPole/MountainCar 设计**自监督内在反馈**（prediction error/surprise/uncertainty/controllability），而不是只依赖稀疏的 `dopamine/pain`；
 2. 在压缩状态上试非线性 value/risk 头；
 3. 只有 value/risk 在第二个真实任务上稳定超过 mean baseline，再做 planner 闭环 A/B。
+
+### 30.1 非线性 value/risk（quadratic）
+
+`OutcomeHead` 增加通用 `feature_mode="quadratic"`（平方项 + 交叉项），不引入任务特征。10 个 episode split：
+
+| 数据源 | value linear | value quadratic | mean | risk h1 quad | risk h20 quad |
+|---|---:|---:|---:|---:|---:|
+| Flappy | 0.5288 ± 0.0800 | **0.4766 ± 0.0937** | 1.0000 | 0.952 | 0.837 |
+| CartPole | 0.9428 ± 0.0647 | **0.6511 ± 0.0374** | 1.0000 | 0.953 | 0.579 |
+| DelayedCartPole lag=2 | 0.9513 ± 0.1592 | **0.7034 ± 0.1160** | 1.0000 | 0.952 | 0.608 |
+| PartialCartPole | 0.9311 ± 0.0590 | **0.7281 ± 0.0467** | 1.0000 | 0.925 | 0.562 |
+
+关键：
+
+- quadratic value 在四个数据源上都稳定优于 linear 和 mean baseline；
+- risk AUC 在 h1/h5/h10 明显提高，h20 仍有 `0.56–0.84`；
+- 这说明之前 value 弱很大一部分是**函数形式/校准**问题，不是状态压缩或反馈完全不可用；
+- 但这是离线多 split，仍不是闭环控制证据。
+
+因此 planner 状态从“离线 value 不通过”变成“可以做 opt-in 闭环 A/B，但默认不接”。
