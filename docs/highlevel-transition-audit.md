@@ -177,3 +177,43 @@ dim 11 diff_0_5    val .145  test .1483
 > 时序特征有增益，但 view 1 不是靠加更多段统计特征能解决的。
 >
 > 当前瓶颈更像“这个视角需要隐藏状态/非线性 dynamics”，而不是“特征维数不够”。
+
+## 10. 完整 held-out 评估
+
+在同样 288 transitions（167 train / 60 val / 61 test）上补：
+
+- 统一 test 口径的 action-only baseline；
+- one-step nmse；
+- 两步 feature-space rollout nmse；
+- 高斯 NLL、z-score std、90% coverage；
+- 独立的 return-to-go value head（与 transition 误差分开）。
+
+| view | 维数 | one-step | action-only | rollout2 | coverage90 | value nmse | value mean-baseline |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 11 | 0.0865 | 0.9488 | 0.5240 | 0.92 | 0.657 | 0.842 |
+| 1 | 17 | **0.4278** | 0.7652 | 0.5746 | 0.93 | 0.646 | 0.842 |
+| 2 | 7 | 0.0580 | 0.5062 | 0.2958 | 0.93 | 0.674 | 0.842 |
+| 3 | 15 | 0.0779 | 1.1616 | 0.4591 | 0.92 | 0.644 | 0.842 |
+| 4 | 7 | 0.0580 | 0.5062 | 0.2958 | 0.93 | 0.674 | 0.842 |
+| 5 | 9 | 0.0380 | 1.0545 | 0.3910 | 0.92 | 0.651 | 0.842 |
+
+解释：
+
+- one-step 对多数视角很好，view1 仍明显困难；
+- action-only 统一 test 后仍为 0.51–1.16，说明高层状态特征有实质增益；
+- 两步 rollout 误差 0.30–0.57，明显高于 one-step，多步累积是下一瓶颈；
+- zstd 0.79–0.87、coverage 0.92–0.93，残差方差估计略偏大，但 calibration 尚可；
+- value head 只从均值基线 0.842 降到 0.64–0.67，提升有限。
+
+关键结论：
+
+> 转移预测好，不等于 rollout 好，也不等于 value 判断好。
+>
+> 这三个目标必须分别学习、分别评估。
+
+## 11. 下一步
+
+1. 在训练里加入 multi-step rollout loss，而不是只做 one-step 监督；
+2. value head 使用独立的 return/credit 目标，不与 transition nmse 混用；
+3. view 1 需要 hidden state 或非线性 dynamics；
+4. planner 接线继续暂停，直到 rollout 和 value 都有稳定收益。

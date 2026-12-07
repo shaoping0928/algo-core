@@ -82,6 +82,8 @@ def _window_segments(rows, window=WINDOW):
             actions = np.asarray([int(row.action) for row in first], dtype=float)
             transitions.append({
                 "episode": int(episode),
+                "start_step": int(first[0].step),
+                "next_start_step": int(second[0].step),
                 "state": obs.mean(axis=0),
                 "next": nxt.mean(axis=0),
                 "first": obs[0],
@@ -90,6 +92,7 @@ def _window_segments(rows, window=WINDOW):
                 "max": obs.max(axis=0),
                 "std": obs.std(axis=0),
                 "series": obs.copy(),
+                "next_series": nxt.copy(),
                 "action": float(actions.mean()),
                 "length": float(len(first)),
                 "within_std": obs.std(axis=0),
@@ -132,6 +135,8 @@ def _segments(bridge, replay):
             actions = np.asarray([int(row.action) for row in first], dtype=float)
             transitions.append({
                 "episode": int(episode),
+                "start_step": int(first[0].step),
+                "next_start_step": int(second[0].step),
                 "state": obs.mean(axis=0),
                 "next": nxt.mean(axis=0),
                 "first": obs[0],
@@ -140,6 +145,7 @@ def _segments(bridge, replay):
                 "max": obs.max(axis=0),
                 "std": obs.std(axis=0),
                 "series": obs.copy(),
+                "next_series": nxt.copy(),
                 "action": float(actions.mean()),
                 "length": float(len(first)),
                 "within_std": obs.std(axis=0),
