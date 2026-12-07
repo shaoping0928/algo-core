@@ -695,6 +695,8 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - base channel 的 `survival_lift` 与 `action_gap` 相关系数 `-0.643`；factor 1 的 action gap 0.907 但 survival lift -0.149，factor 5 的 lift +0.053、gap 0.260；最终 selected factor 9 的 lift +0.017、gap 0.227、shuffled gap 0.174，动作效应与负对照接近；
 - 简单的 `lift × action_gap` 联合代理每轮第一名：`5 → 6 → 无正 lift 候选 → 5`，比 lift-only 更集中但仍不稳定；精确 passage-lift 仍需从 `fit` 内部导出；
 - 结论：当前因子选择目标只看 passage lift，credit/动作效应不参与下一轮选择，且 demand 身份不稳定；下一步应先做“联合分数 + 留出验证 + 持久化”，而不是继续调动作接口。默认 `stage_search=False` 不变。
+- **固定因子对照**（同一训练结果、eval 关闭在线 settle、stage value=2.0）：none `2000/5`；joint factor 5 `1725.6/4/5`（一局 628）；action factor 1 `110.8/0/5`；learner factor 9 `2000/5` 但 bonus 非零率仅 1.2%、动作改变 0，属于静默而非有效。adoption：joint bonus 75.8%、动作改变 7.13%；action 78.7%、6.86%。
+- **factor 5 强度扫描**：stage value `2.0/1.0/0.5/0.25` 都是 `1725.6/4/5`（0.25 为 1726.4，seed 203=632），动作改变率 6.4%–7.1%。说明不是幅度问题；只要 factor 5 正影响动作，同一批决策仍被改写。joint 因子选择方向正确但还不足以保证安全，下一步需要 decision-aware/counterfactual 因子准入，或把 stage 限定为诊断/状态抽象。
 
 ---
 ## 历史归档索引

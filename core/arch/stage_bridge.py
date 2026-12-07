@@ -865,14 +865,18 @@ class StageBridge:
             and factor.credit > 0.0
         )
 
+    def _restore_validated_demand(self) -> bool:
+        if not self.persist_validated_demand or not self._validated_demand_alive():
+            return False
+        self.demand = self._validated_demand
+        return True
+
     def begin_episode(self) -> None:
         self._last_trace = None
         self._pending_return = 0.0
         self._pending_nodes = []
         self._current_stage = "start"
-        if self.persist_validated_demand and self._validated_demand_alive():
-            self.demand = self._validated_demand
-        elif self._default_demand is not None:
+        if not self._restore_validated_demand() and self._default_demand is not None:
             self.demand = self.plan_stage(self._current_stage) or self._default_demand
 
     def record_decision(
@@ -984,6 +988,7 @@ class StageBridge:
             planned = self.plan_stage(self._current_stage)
             if planned is not None:
                 self.demand = planned
+            self._restore_validated_demand()
         # Re-open for the next stage passage!
         self._pending_return = 0.0
         self._pending_nodes = []

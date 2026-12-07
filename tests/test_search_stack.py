@@ -523,6 +523,16 @@ class SearchStackTests(unittest.TestCase):
         bridge.begin_episode()
         self.assertIs(bridge.demand, other)
 
+        bridge.belief = WiringBelief(
+            (StageBelief(10, 2.0, 3),),
+            (FactorBelief(10, 0, 3, 3, 3, 1.0),),
+        )
+        bridge.demand = other
+        self.assertTrue(bridge._restore_validated_demand())
+        self.assertIs(bridge.demand, validated)
+        bridge.belief = WiringBelief()
+        self.assertFalse(bridge._restore_validated_demand())
+
     def test_stage_bridge_remembers_positive_settlement_demand(self):
         from core.arch.stage_bridge import ActiveStageDemand, StageBridge
         from core.arch.stage_demand import (

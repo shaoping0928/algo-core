@@ -116,6 +116,43 @@ credit 按 `(stage_id, factor_id)` 存，旧 credit 和新 demand 不对应；`u
 
 在这份日志里，只有 factor 5 是“弱正 lift + 中等 action gap”的候选；factor 1 是“强动作效应 + 负 lift”的典型反例。
 
+## 6.1 固定因子选择试验（同一训练结果，留出 seeds）
+
+用同一训练结果，固定 stage value=2.0、`stage_bonus_weight=0.05`，eval 时关闭在线 settle，只比较因子选择：
+
+| 变体 | factor | mean frames | capped | bonus 非零率 | 动作改变率 |
+|---|---:|---:|---:|---:|---:|
+| none | — | 2000 | 5/5 | 0% | 0% |
+| joint | 5 | 1725.6 | 4/5 | 75.8% | 7.13% |
+| action | 1 | 110.8 | 0/5 | 78.7% | 6.86% |
+| learner | 9 | 2000 | 5/5 | 1.2% | 0% |
+
+解释：
+
+- `learner` factor 9 的“安全”来自 **几乎不触发**（bonus 非零率 1.2%，动作改变 0），不是有效；
+- `action` factor 1 虽然有最强动作效应，但直接崩溃，证明 action-only 不够；
+- `joint` factor 5 明显好于 factor 1，也明显好于 learner 的静默，但仍有 1 个 seed 掉到 628；
+- 因子选择方向是对的，但 joint 准入还需要校准/留出验证/强度控制。
+
+### 6.2 factor 5 的强度扫描
+
+固定 joint factor 5，只改变 stage value：
+
+| stage_value | mean frames | capped | frames | 动作改变率 |
+|---:|---:|---:|---|---:|
+| 2.00 | 1725.6 | 4/5 | 2000,2000,2000,628,2000 | 7.13% |
+| 1.00 | 1725.6 | 4/5 | 2000,2000,2000,628,2000 | 6.76% |
+| 0.50 | 1725.6 | 4/5 | 2000,2000,2000,628,2000 | 6.41% |
+| 0.25 | 1726.4 | 4/5 | 2000,2000,2000,632,2000 | 6.38% |
+
+结论：**不是 stage value 幅度问题**。即使把影响降到 0.25，仍然会改变约 6.4% 的动作，并且 seed 203 仍然在 628 帧左右死亡。只要 factor 5 对动作有正影响，同一批决策就会被改写。
+
+这说明：
+
+- factor 5 比 factor 1 安全得多，但仍不是一个可靠的因果杠杆；
+- “选对因子 + 调小权重”不足以让它安全；
+- 需要 decision-aware / counterfactual 的因子准入，或者把 stage 限定为诊断/状态抽象，不进入动作选择。
+
 一个最简单的联合分数 `lift × action_gap` 在这批 base channel 上是：
 
 | factor | lift × gap |
