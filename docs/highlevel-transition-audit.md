@@ -348,3 +348,40 @@ quadratic 明显过拟合；在这个数据量下，“非线性”不是答案�
 > view1 不应该和慢变量一样进入同一个段均值状态；它要么被排除，要么用 phase/oscillator/更高时间分辨率单独建模。
 >
 > 这也解释了为什么加 history、stage、duration、quadratic 都不能救 view1。
+
+## 15. Hybrid discrete-stage + continuous-feature 模型
+
+当前实现把所有 stage transition 混在一个连续回归里。这里显式拆成：
+
+1. **stage classifier**：从当前 basis/action/source stage 预测 destination stage；
+2. **continuous head**：用 basis + action + destination stage one-hot 预测下一特征。
+
+结果：
+
+```text
+stage classifier accuracy = 0.951
+majority baseline          = 0.557
+```
+
+| 模型 | nmse | view0 | view1 | view2 | view3 | view4 | view5 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| global | 0.1316 | 0.1044 | 0.4444 | 0.0524 | 0.0930 | 0.0524 | 0.0430 |
+| predicted destination | **0.1250** | 0.0938 | 0.4354 | 0.0495 | 0.0831 | 0.0495 | 0.0386 |
+| oracle destination | **0.1035** | 0.0733 | 0.3620 | 0.0451 | 0.0653 | 0.0451 | 0.0301 |
+
+结论：
+
+- 离散 stage transition 本身高度可预测（95.1%）；
+- 显式加入 destination stage 后，连续预测从 `0.1316` 降到 `0.1250`；
+- oracle destination 可到 `0.1035`，说明 predicted 与 oracle 的差距主要来自 5% 的 stage 误分类，以及连续头还没有按 stage 对分别建模；
+- view1 即使 oracle destination 仍是 `0.362`，说明它还有 fast/oscillatory 残差，需要单独状态。
+
+因此正确的机制实现应是：
+
+```text
+discrete stage transition (classifier)
+  + continuous feature update conditioned on destination stage
+  + fast-view separate state
+```
+
+而不是一个全局连续回归。

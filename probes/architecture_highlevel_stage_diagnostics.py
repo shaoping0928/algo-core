@@ -34,7 +34,17 @@ def _basis_matrix(rows, basis):
     ])
 
 
-def _design(rows, basis, stages, use_stage, use_duration):
+def _onehot(rows, names, key):
+    onehot = np.zeros((len(rows), len(names)), dtype=float)
+    index = {name: idx for idx, name in enumerate(names)}
+    for row_idx, row in enumerate(rows):
+        col = index.get(str(row[key]))
+        if col is not None:
+            onehot[row_idx, col] = 1.0
+    return onehot
+
+
+def _design(rows, basis, stages, use_stage, use_duration, use_dst=False):
     parts = [
         _basis_matrix(rows, basis),
         np.asarray([[row["action"]] for row in rows], dtype=float),
@@ -44,18 +54,16 @@ def _design(rows, basis, stages, use_stage, use_duration):
             [[np.log1p(float(row["length"]))] for row in rows], dtype=float,
         ))
     if use_stage:
-        onehot = np.zeros((len(rows), len(stages)), dtype=float)
-        index = {name: idx for idx, name in enumerate(stages)}
-        for row_idx, row in enumerate(rows):
-            col = index.get(str(row["src_stage"]))
-            if col is not None:
-                onehot[row_idx, col] = 1.0
-        parts.append(onehot)
+        parts.append(_onehot(rows, stages, "src_stage"))
+    if use_dst:
+        parts.append(_onehot(rows, stages, "dst_stage"))
     return np.column_stack(parts)
 
 
-def _fit_predict(train, test, basis, stages, use_stage, use_duration):
-    X = _design(train, basis, stages, use_stage, use_duration)
+def _fit_predict(
+    train, test, basis, stages, use_stage, use_duration, use_dst=False,
+):
+    X = _design(train, basis, stages, use_stage, use_duration, use_dst)
     Y = np.vstack([np.asarray(row["next"], dtype=float) for row in train])
     mean_x = X.mean(axis=0, keepdims=True)
     mean_y = Y.mean(axis=0, keepdims=True)
@@ -63,7 +71,9 @@ def _fit_predict(train, test, basis, stages, use_stage, use_duration):
     Yc = Y - mean_y
     gram = Xc.T @ Xc + RIDGE * np.eye(X.shape[1])
     weights = np.linalg.solve(gram, Xc.T @ Yc)
-    X_test = _design(test, basis, stages, use_stage, use_duration)
+    X_test = _design(
+        test, basis, stages, use_stage, use_duration, use_dst,
+    )
     Y_test = np.vstack([np.asarray(row["next"], dtype=float) for row in test])
     pred = (X_test - mean_x) @ weights + mean_y
     return pred, Y_test, Y
@@ -112,7 +122,10 @@ def main():
         row["next_features"] = _values({"series": row["next_series"]}, width)
     train, val, test = _split(transitions)
     basis, _path = _select_shared(train, val, _names(width))
-    stages = sorted({str(row["src_stage"]) for row in train})
+    stages = sorted(
+        {str(row["src_stage"]) for row in train}
+        | {str(row["dst_stage"]) for row in train}
+    )
     print(
         "transitions=%d segmentation=%s train=%d val=%d test=%d basis=%d"
         % (
@@ -135,15 +148,16 @@ def main():
         )
 
     variants = {
-        "global": (False, False),
-        "stage_onehot": (True, False),
-        "duration": (False, True),
-        "stage_duration": (True, True),
+        "global": (False, False, False),
+        "stage_onehot": (True, False, False),
+        "duration": (False, True, False),
+        "stage_duration": (True, True, False),
+        "stage_dst_oracle": (True, False, True),
     }
     reports = {}
-    for name, (use_stage, use_duration) in variants.items():
+    for name, (use_stage, use_duration, use_dst) in variants.items():
         pred, actual, train_y = _fit_predict(
-            train, test, basis, stages, use_stage, use_duration,
+            train, test, basis, stages, use_stage, use_duration, use_dst,
         )
         overall, per_dim = _nmse(pred, actual, train_y)
         reports[name] = {
