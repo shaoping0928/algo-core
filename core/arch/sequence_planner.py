@@ -334,7 +334,10 @@ class SequenceSearchPlanner:
                 - self.value_weight * cand_sum_val
             )
             cand_cost = cand_local - stage_term
-            rank_cost = cand_local if self.stage_tie_break else cand_cost
+            rank_cost = (
+                cand_local
+                if (self.stage_tie_break or self.stage_veto) else cand_cost
+            )
             keep = self._prune_indices(rank_cost, cand_first_action, actions)
             states = cand_states[keep]
             beam_hist = cand_hist[keep]

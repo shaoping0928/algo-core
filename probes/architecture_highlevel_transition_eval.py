@@ -17,6 +17,7 @@ from probes.architecture_highlevel_feature_selection import _split
 from probes.architecture_highlevel_temporal_views import (
     _design,
     _evaluate,
+    _leakage,
     _names,
     _select,
     _values,
@@ -180,10 +181,11 @@ def main():
             train_val, test, [], target_dim,
         )
         full_test, _ = _evaluate(train_val, test, names, target_dim)
-        _, train_residual = _evaluate(train, train, selected, target_dim)
-        calibration = _nll(residual[:, 0], train_residual[:, 0])
+        _, val_residual = _evaluate(train, val, selected, target_dim)
+        calibration = _nll(residual[:, 0], val_residual[:, 0])
         one_feature, rollout = _feature_rollout(train_val, test, selected)
         value = _value_head(train_val, test, selected, value_map)
+        leakage = _leakage(train_val, test, selected, names, residual)
         view = {
             "target_dim": int(target_dim),
             "selected": selected,
@@ -197,7 +199,7 @@ def main():
             ),
             "calibration": calibration,
             "value": value,
-            "leakage": [],
+            "leakage": leakage,
         }
         views.append(view)
         print(
