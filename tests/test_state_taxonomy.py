@@ -106,6 +106,31 @@ class StateTaxonomyTests(unittest.TestCase):
         self.assertGreater(root_abs["with_deep_precision"], root_abs["stable_only_precision"] + 0.05)
         self.assertGreater(len(root_abs["deep_ops"]), 0)
 
+    def test_cross_task_same_api_smoke(self):
+        from core.arch.world import make_flappy_env
+        from core.legacy.env.cartpole_env import DelayedCartPole
+
+        rng = np.random.RandomState(7)
+        for name, make_fn in (
+            ("flappy", make_flappy_env(max_t=200, lag=3)),
+            ("cartpole", lambda s: DelayedCartPole(seed=s, lag=0)),
+        ):
+            states, actions, episodes = [], [], []
+            for ep in range(15):
+                env = make_fn(ep)
+                obs = env.reset()
+                done = False
+                while not done and len(states) < 600:
+                    a = int(rng.randint(0, 2))
+                    states.append(np.asarray(obs, dtype=float))
+                    actions.append(a)
+                    episodes.append(ep)
+                    obs, _, done = env.step(a)
+            tax = StateTaxonomy(precision_target=0.9, min_support=20, max_features=6, auto_split=True)
+            rep = tax.fit(np.asarray(states), np.asarray(actions), np.asarray(episodes))
+            self.assertGreater(rep.total_edges, 0, msg=name)
+            self.assertGreater(rep.weighted_precision, 0.7, msg=name)
+
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
         for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):

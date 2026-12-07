@@ -1,11 +1,14 @@
 """Read-only P0 audit probe for StateTaxonomy per-edge precision & support."""
 from __future__ import annotations
 
+import sys
 import numpy as np
 
 from core.arch.predictive_state import PredictiveState, PredictiveStateConfig
 from core.arch.state_taxonomy import Constraint, StateTaxonomy
 from core.arch.world import make_flappy_env
+from core.legacy.env.cartpole_env import DelayedCartPole
+from core.legacy.env.pendulum_env import DelayedPendulum
 
 
 def _make_switching_system(n_episodes: int = 40, ep_len: int = 30, seed: int = 0):
@@ -45,6 +48,25 @@ def _collect_flappy(steps: int = 4000, lag: int = 3, seed: int = 0):
     return np.asarray(states), np.asarray(actions), np.asarray(episodes)
 
 
+def _collect_env(env_cls, steps: int = 3000, lag: int = 0, seed: int = 0):
+    rng = np.random.RandomState(seed)
+    states, actions, episodes = [], [], []
+    ep = 0
+    while len(states) < steps:
+        env = env_cls(seed=seed + ep, lag=lag)
+        obs = env.reset()
+        done = False
+        n_act = len(getattr(env, "action_space", (0, 1)))
+        while not done and len(states) < steps:
+            a = int(rng.randint(0, n_act))
+            states.append(np.asarray(obs, dtype=float))
+            actions.append(a)
+            episodes.append(ep)
+            obs, _dop, done = env.step(a)
+        ep += 1
+    return np.asarray(states), np.asarray(actions), np.asarray(episodes)
+
+
 def main() -> None:
     print("=== P1 StateTaxonomy Audit: Synthetic Switching System (auto_split=True) ===")
     S_sw, A_sw, E_sw = _make_switching_system()
@@ -72,6 +94,19 @@ def main() -> None:
     ps = PredictiveState(PredictiveStateConfig(horizons=(1, 5, 10), val_fraction=0.3))
     ps.fit(S_fl, A_fl, E_fl)
     print(f"Flat PredictiveState summary: {ps.diagnostics()}")
+
+    for label, env_cls, lag in (
+        ("CartPole(lag=0)", DelayedCartPole, 0),
+        ("DelayedCartPole(lag=2)", DelayedCartPole, 2),
+        ("Pendulum(lag=0)", DelayedPendulum, 0),
+    ):
+        S_t, A_t, E_t = _collect_env(env_cls, steps=3000, lag=lag, seed=10)
+        tax_t = StateTaxonomy(precision_target=0.9, min_support=30, max_features=6, auto_split=True)
+        rep_t = tax_t.fit(S_t, A_t, E_t)
+        print(f"\n=== P2 Cross-Task Audit: {label} (3000f) ===")
+        print(f"  nodes={len(tax_t.nodes)} weighted_precision={rep_t.weighted_precision:.4f} retained={rep_t.retained_edges}/{rep_t.total_edges}")
+        for es in rep_t.edge_summaries:
+            print(f"  edge {es['src']}->{es['dst']}: sup={es['support']} prec={es['precision']:.4f} corr={es['corr']:.4f} rmse={es['rmse']:.4f}")
 
 
 if __name__ == "__main__":
