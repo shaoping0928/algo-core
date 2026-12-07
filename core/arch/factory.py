@@ -293,6 +293,9 @@ def build_search_system(
     max_pos_weight: float = 150.0,
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
+    stage_tie_break: bool = False,
+    stage_tie_margin: float = 0.05,
+    stage_veto: bool = False,
     node_bank=None,
     edge_bank=None,
 ) -> System:
@@ -354,6 +357,9 @@ def build_search_system(
         gamma=float(config.gamma),
         stage_bridge=bridge,
         stage_bonus_weight=stage_bonus_weight,
+        stage_tie_break=stage_tie_break,
+        stage_tie_margin=stage_tie_margin,
+        stage_veto=stage_veto,
     )
     objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
     behavior = (

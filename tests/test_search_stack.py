@@ -400,6 +400,66 @@ class SearchStackTests(unittest.TestCase):
         )
         self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
 
+    def test_sequence_planner_stage_tie_break_requires_local_near_tie(self):
+        planner = SequenceSearchPlanner(
+            stage_tie_break=True, stage_tie_margin=0.2,
+        )
+        first = np.asarray([0, 1], dtype=int)
+        actions = (0, 1)
+
+        near = planner._tie_break_choice(
+            np.asarray([0.10, 0.15]), np.asarray([0.0, 1.0]),
+            first, actions,
+        )
+        self.assertEqual(near, 1)
+
+        flat = planner._tie_break_choice(
+            np.asarray([0.10, 0.10]), np.asarray([0.0, 1.0]),
+            first, actions,
+        )
+        self.assertEqual(flat, 0)
+
+        clear = planner._tie_break_choice(
+            np.asarray([0.10, 0.50]), np.asarray([1.0, 0.0]),
+            first, actions,
+        )
+        self.assertEqual(clear, 0)
+
+        clear_other = planner._tie_break_choice(
+            np.asarray([0.10, 0.50]), np.asarray([0.0, 1.0]),
+            first, actions,
+        )
+        self.assertEqual(clear_other, 0)
+
+    def test_sequence_planner_stage_veto_keeps_local_holder(self):
+        planner = SequenceSearchPlanner(stage_veto=True)
+        first = np.asarray([0, 1], dtype=int)
+        actions = (0, 1)
+
+        replaced = planner._veto_choice(
+            np.asarray([0.1, 0.5]), np.asarray([0.0, 1.0]),
+            first, actions,
+        )
+        self.assertEqual(replaced, 1)
+
+        kept = planner._veto_choice(
+            np.asarray([0.1, 0.5]), np.asarray([1.0, 0.0]),
+            first, actions,
+        )
+        self.assertEqual(kept, 0)
+
+        no_holder = planner._veto_choice(
+            np.asarray([0.1, 0.5]), np.asarray([0.0, 0.0]),
+            first, actions,
+        )
+        self.assertEqual(no_holder, 0)
+
+        local_holder = planner._veto_choice(
+            np.asarray([0.5, 0.1]), np.asarray([0.0, 1.0]),
+            first, actions,
+        )
+        self.assertEqual(local_holder, 1)
+
     def test_regime_factor_gate_maps_extended_column_to_base(self):
         from core.arch.stage_bridge import StageBridge
 

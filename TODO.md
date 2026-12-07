@@ -659,6 +659,19 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **新增实验开关**：`StageBridge.use_regime`（默认 True）和 `persist_validated_demand`（默认 False），默认行为不变。
 - **结论**：support/confidence + 可控性门控可以让 stage 层安全地保持静默，但“已验证因子 + 正 credit”仍可能在 Flappy 上把搜索带离存活路径；下一步应把 stage bonus 限制为局部平局时的 tie-break（或要求更强的动作因果/因果杠杆），而不是继续调 bonus 权重。默认 `stage_search=False` 不变。
 
+#### 3.4.2 StageBridge 动作接口边界：tie-break 与 veto（2026-12-07）
+
+- **实现**（`core/arch/sequence_planner.py`，均 opt-in、默认关闭）：
+  - `stage_tie_break` + `stage_tie_margin`：局部收益差在 `(0, margin]` 内才允许 stage 打破平局；局部分数完全相等时忽略 stage；
+  - `stage_veto`：不添加正 bonus，只在有候选满足已验证因子时把最终选择限制在这些候选内；
+  - `build_search_system` 透传这些开关；新增 `_tie_break_choice` / `_veto_choice` 单测。
+- **Flappy 5 seeds / cap=2000，no-regime + persistence，validated `stage 29 / factor 1`**：
+  - tie-break margin `0.2`：`mean=200`、`0/5 capped`；
+  - tie-break margin `0.01`：`mean=200`、`0/5 capped`；
+  - tie-break margin `0.0`（stage 完全不参与）：`2000/2000`、5/5 capped；
+  - veto：`mean=72.6`、`0/5 capped`，全部约 72 帧死亡。
+- **结论**：在 signed/validated 因子 `stage 29 / factor 1`（support 4–6、credit +0.75~+1.5）上，加性 bonus、近邻 tie-break、硬 veto 三种动作接口都失败；只有让 stage 完全不影响动作才恢复到 2000。说明瓶颈不是接口形式，而是当前因子没有可用的动作因果杠杆。默认 `stage_search=False` 不变；下一步应停止调 bonus/tie-break/veto，转向因子动作因果筛选，或把 stage 限定为诊断/状态抽象而非动作打分。
+
 ---
 ## 历史归档索引
 

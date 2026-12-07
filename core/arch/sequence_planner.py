@@ -77,6 +77,9 @@ class SequenceSearchPlanner:
         gamma: float = 0.98,
         stage_bridge=None,
         stage_bonus_weight: float = 0.05,
+        stage_tie_break: bool = False,
+        stage_tie_margin: float = 0.05,
+        stage_veto: bool = False,
         chunk_size: int = 2,
         max_horizon: int | None = None,
         adaptive_margin: float = 0.5,
@@ -92,6 +95,13 @@ class SequenceSearchPlanner:
         self.gamma = float(gamma)
         self.stage_bridge = stage_bridge
         self.stage_bonus_weight = float(stage_bonus_weight)
+        self.stage_tie_break = bool(stage_tie_break)
+        self.stage_tie_margin = max(float(stage_tie_margin), 0.0)
+        self.stage_veto = bool(stage_veto)
+        self.tie_break_decisions = 0
+        self.tie_break_changes = 0
+        self.veto_decisions = 0
+        self.veto_changes = 0
         self.chunk_size = max(int(chunk_size), 1)
         self.max_horizon = (
             max(self.horizon, int(max_horizon))
@@ -136,6 +146,77 @@ class SequenceSearchPlanner:
         sub_order = np.argsort(cost[kept_arr], kind="stable")
         return kept_arr[sub_order]
 
+    def _tie_break_choice(
+        self,
+        local_cost: np.ndarray,
+        stage_bonus: np.ndarray,
+        first_action: np.ndarray,
+        actions: tuple[int, ...],
+    ) -> int | None:
+        """Choose stage only inside a non-zero local near-tie band.
+
+        Exactly equal local costs are treated as unknown, not as permission
+        for the stage prior to pick an action.  Clear local preferences also
+        stay untouched.
+        """
+        per_action = []
+        for act in actions:
+            mask = first_action == act
+            if not np.any(mask):
+                continue
+            indices = np.flatnonzero(mask)
+            best = int(indices[int(np.argmin(local_cost[indices]))])
+            per_action.append((
+                int(act), float(local_cost[best]),
+                float(stage_bonus[best]), int(best),
+            ))
+        if not per_action:
+            return None
+        per_action.sort(key=lambda item: (item[1], item[0]))
+        local_best = per_action[0]
+        if len(per_action) < 2:
+            return local_best[3]
+        spread = float(per_action[1][1] - local_best[1])
+        if not (0.0 < spread <= self.stage_tie_margin):
+            return local_best[3]
+        near = [
+            item for item in per_action
+            if item[1] <= local_best[1] + self.stage_tie_margin
+        ]
+        chosen = max(near, key=lambda item: (item[2], -item[1], -item[0]))
+        return chosen[3]
+
+    def _veto_choice(
+        self,
+        local_cost: np.ndarray,
+        stage_bonus: np.ndarray,
+        first_action: np.ndarray,
+        actions: tuple[int, ...],
+    ) -> int | None:
+        """Keep the local choice unless a satisfied factor offers an alternative."""
+        per_action = []
+        for act in actions:
+            mask = first_action == act
+            if not np.any(mask):
+                continue
+            indices = np.flatnonzero(mask)
+            best = int(indices[int(np.argmin(local_cost[indices]))])
+            per_action.append((
+                int(act), float(local_cost[best]),
+                float(stage_bonus[best]), int(best),
+            ))
+        if not per_action:
+            return None
+        per_action.sort(key=lambda item: (item[1], item[0]))
+        local_best = per_action[0]
+        holders = [item for item in per_action if item[2] > 0.0]
+        if not holders or holders[0][0] == local_best[0]:
+            return local_best[3]
+        if any(item[0] == local_best[0] for item in holders):
+            return local_best[3]
+        chosen = min(holders, key=lambda item: (item[1], item[0]))
+        return chosen[3]
+
     def plan(
         self,
         state: State,
@@ -166,6 +247,7 @@ class SequenceSearchPlanner:
         n_actions = len(actions)
         action_vec = np.asarray(actions, dtype=int)
         cost = np.zeros(1, dtype=float)
+        local_cost = np.zeros(1, dtype=float)
         # Fine single-step branching in the near-term delay/control window, then
         # step_stride macro-steps to reach max_horizon without beam collapse.
         if self.step_stride == 1:
@@ -227,12 +309,13 @@ class SequenceSearchPlanner:
                 else self.stage_bonus_weight
             )
             stage_term = np.where(cand_max_pain < 0.99, eff_sbw * cand_stage, 0.0)
-            cand_cost = (
+            cand_local = (
                 self.risk_weight * (cand_max_pain + self.sum_pain_weight * cand_sum_pain)
                 - self.value_weight * cand_sum_val
-                - stage_term
             )
-            keep = self._prune_indices(cand_cost, cand_first_action, actions)
+            cand_cost = cand_local - stage_term
+            rank_cost = cand_local if self.stage_tie_break else cand_cost
+            keep = self._prune_indices(rank_cost, cand_first_action, actions)
             states = cand_states[keep]
             beam_hist = cand_hist[keep]
             first_action = cand_first_action[keep]
@@ -242,27 +325,58 @@ class SequenceSearchPlanner:
             sum_val = cand_sum_val[keep]
             stage_bonus = cand_stage[keep]
             cost = cand_cost[keep]
+            local_cost = cand_local[keep]
             step_idx += 1
 
+            rank = (
+                local_cost
+                if (self.stage_tie_break or self.stage_veto) else cost
+            )
             if frame >= self.horizon and frame < self.max_horizon and step_idx % self.chunk_size == 0:
-                best_idx = int(np.argmin(cost))
+                best_idx = int(np.argmin(rank))
                 if n_actions > 1 and float(max_pain[best_idx]) < 0.2:
                     act_bests = sorted(
-                        float(np.min(cost[first_action == a]))
+                        float(np.min(rank[first_action == a]))
                         for a in actions
                         if np.any(first_action == a)
                     )
                     if len(act_bests) >= 2 and (act_bests[1] - act_bests[0]) >= self.adaptive_margin:
                         break
 
-        best = int(np.argmin(cost))
+        rank = (
+            local_cost
+            if (self.stage_tie_break or self.stage_veto) else cost
+        )
+        best = int(np.argmin(rank))
+        if self.stage_tie_break:
+            local_best = int(np.argmin(local_cost))
+            tied = self._tie_break_choice(
+                local_cost, stage_bonus, first_action, actions,
+            )
+            if tied is not None:
+                best = tied
+            self.tie_break_decisions += 1
+            self.tie_break_changes += int(
+                int(first_action[best]) != int(first_action[local_best])
+            )
+        elif self.stage_veto:
+            local_best = int(np.argmin(local_cost))
+            vetoed = self._veto_choice(
+                local_cost, stage_bonus, first_action, actions,
+            )
+            if vetoed is not None:
+                best = vetoed
+            self.veto_decisions += 1
+            self.veto_changes += int(
+                int(first_action[best]) != int(first_action[local_best])
+            )
         if self.stage_bridge is not None:
             horizon_by_action: dict[int, np.ndarray] = {}
             for act in actions:
                 mask = first_action == act
                 if np.any(mask):
                     act_indices = np.flatnonzero(mask)
-                    pick = int(act_indices[int(np.argmin(cost[act_indices]))])
+                    pick = int(act_indices[int(np.argmin(rank[act_indices]))])
                     horizon_by_action[act] = states[pick].copy()
             if horizon_by_action:
                 self.stage_bridge.record_decision(
@@ -290,6 +404,7 @@ class SequenceSearchPlanner:
                 "max_pain": float(max_pain[best]),
                 "sum_pain": float(sum_pain[best]),
                 "sum_value": float(sum_val[best]),
+                "local_cost": float(local_cost[best]),
                 "stage_bonus": float(stage_bonus[best]),
                 "all_doomed": 1.0 if all_doomed else 0.0,
             },
