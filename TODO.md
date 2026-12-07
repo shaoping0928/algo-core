@@ -635,6 +635,17 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 5 seeds / cap=2000，stage off：`2000/2000`；stage on 修复后：`mean=136.4`、`0/5 capped`；stage on 且 `bonus weight=0`：`2000/2000`。
 - **结论**：修复消除了假阳性信用和尺度污染，但 stage-on 仍然失败；`bonus=0` 完全恢复，说明 StageBridge 的记录路径本身无害，问题是阶段 demand 选到的因子（当前为 `regime_exit`）与 Flappy 的存活杠杆不一致，且 20 局仅结算 1 次，阶段价值几乎还是先验。默认 `stage_search=False` 不变；下一步先做“已结算 support/confidence 门控”和“因子动作可控性/因果杠杆门控”，再评估阶段身份稳定化。
 
+### 3.4 StageBridge support/可控性门控试验（2026-12-07）
+
+- **门控**（`core/arch/stage_bridge.py`）：
+  - `stage_bonus` 只有 demand 置信度 ≥ `min_stage_confidence`（默认 0.5）、对应因子已获得 `support ≥ 2` 且 `credit > 0` 时才生效；
+  - regime demand 的因子必须通过动作可行性检查（`_regime_factor_allowed`，把扩展列映射回基础列后检查 `excluded`）；
+  - `best_fid is None` 时同时清空 `_default_demand`，避免上一轮 regime demand 被 `begin_episode` 复活。
+- **Flappy 5 seeds / cap=2000**：
+  - support 门控后：`2000/2000`、5/5 capped；`bonus_calls=80000`、`bonus_nonzero_calls=0`；唯一结算因子 `support=1 credit=-0.25`，未达门控；
+  - 再加可控性门控后：仍 `2000/2000`、5/5 capped；demand factor 从 8 变为 7，但最终 `WiringBelief` 仍只有旧 factor 8 的 `support=1 credit=-0.25`，当前 demand factor 7 没有结算，所以 bonus 仍为 0。
+- **结论**：两个门控成功阻止了未验证阶段先验污染搜索（stage-on 已等价于 stage-off），但阶段层在 Flappy 上仍是静默的；demand factor 在 refit 后变化、旧因子信用保留而新因子没有对应结算，说明**阶段/因子身份连续性**和**结算与 demand 的绑定**是下一处缺口。默认 `stage_search=False` 不变。
+
 ---
 ## 历史归档索引
 

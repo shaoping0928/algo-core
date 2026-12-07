@@ -224,7 +224,9 @@ class SearchStackTests(unittest.TestCase):
                     episode=ep,
                     step=step,
                 ))
-        bridge = StageBridge(min_separation=0.2, min_support=2)
+        bridge = StageBridge(
+            min_separation=0.2, min_support=2, min_stage_confidence=0.0,
+        )
         bridge.fit(rows)
         self.assertIn("jump_0", bridge.admitted)
         self.assertIsNotNone(bridge.memory)
@@ -232,6 +234,13 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(bridge.demand.factor_id, 1)
         self.assertTrue(bridge.demand.above)
 
+        from core.arch.stage_feedback import FactorBelief
+        bridge.belief = bridge.belief.replace_factors((
+            FactorBelief(
+                bridge.demand.stage_id, bridge.demand.factor_id,
+                2, 2, 2, 1.0,
+            ),
+        ))
         bonus = bridge.stage_bonus(np.asarray([[0.0, 1.5], [0.0, -1.5]]))
         self.assertGreater(float(bonus[0]), float(bonus[1]))
 
@@ -322,6 +331,82 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(bridge.belief.value_of(10), 7.0)
         bridge._seed_stage(11, 2.0, 0)
         self.assertEqual(bridge.belief.value_of(11), 2.0)
+
+    def test_stage_bonus_requires_settled_positive_factor(self):
+        from core.arch.stage_bridge import ActiveStageDemand, StageBridge
+        from core.arch.stage_demand import StageLedger
+        from core.arch.stage_feedback import (
+            FactorBelief,
+            StageBelief,
+            WiringBelief,
+        )
+
+        stage_id = 10
+        bridge = StageBridge(min_factor_support=2, min_stage_confidence=0.5)
+        bridge._obs_dim = 1
+        bridge._ext_dim = 1
+        bridge.demand = ActiveStageDemand(
+            stage_id=stage_id, stage_signal="jump_0",
+            factor_id=0, threshold=0.5, above=True,
+            stage_value=3.0, confidence=0.9,
+            ledger=StageLedger((), (), ()),
+        )
+        states = np.asarray([[1.0], [0.0]])
+        self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
+
+        bridge.belief = WiringBelief(
+            (StageBelief(stage_id, 3.0, 2),),
+            (FactorBelief(stage_id, 0, 1, 1, 1, 1.0),),
+        )
+        self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
+
+        bridge.belief = WiringBelief(
+            (StageBelief(stage_id, 3.0, 2),),
+            (FactorBelief(stage_id, 0, 2, 2, 2, 1.0),),
+        )
+        bonus = bridge.stage_bonus(states)
+        self.assertGreater(float(bonus[0]), 0.0)
+        self.assertEqual(float(bonus[1]), 0.0)
+
+        bridge.belief = WiringBelief(
+            (StageBelief(stage_id, 3.0, 2),),
+            (FactorBelief(stage_id, 0, 2, 2, 2, -1.0),),
+        )
+        self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
+
+        bridge.demand = ActiveStageDemand(
+            stage_id=stage_id, stage_signal="jump_0",
+            factor_id=0, threshold=0.5, above=True,
+            stage_value=3.0, confidence=0.2,
+            ledger=StageLedger((), (), ()),
+        )
+        bridge.belief = WiringBelief(
+            (StageBelief(stage_id, 3.0, 2),),
+            (FactorBelief(stage_id, 0, 2, 2, 2, 1.0),),
+        )
+        self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
+
+        # Credit for another factor or another stage must not leak into
+        # the current demand.
+        bridge.demand = ActiveStageDemand(
+            stage_id=stage_id, stage_signal="jump_0",
+            factor_id=0, threshold=0.5, above=True,
+            stage_value=3.0, confidence=0.9,
+            ledger=StageLedger((), (), ()),
+        )
+        bridge.belief = WiringBelief(
+            (StageBelief(stage_id, 3.0, 2),),
+            (FactorBelief(stage_id, 1, 2, 2, 2, 1.0),),
+        )
+        self.assertTrue(np.all(bridge.stage_bonus(states) == 0.0))
+
+    def test_regime_factor_gate_maps_extended_column_to_base(self):
+        from core.arch.stage_bridge import StageBridge
+
+        bridge = StageBridge()
+        bridge._obs_dim = 4
+        self.assertFalse(bridge._regime_factor_allowed(5, {1}))
+        self.assertTrue(bridge._regime_factor_allowed(4, {1}))
 
     def test_build_search_system_with_stage_search_smoke(self):
         flappy_sys = build_search_system(

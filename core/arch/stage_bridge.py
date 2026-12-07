@@ -80,6 +80,8 @@ class StageBridge:
         min_separation: float = 0.2,
         min_support: int = 3,
         bonus_scale: float = 0.25,
+        min_factor_support: int = 2,
+        min_stage_confidence: float = 0.5,
         stage_horizon: int = 4,
         stage_beam_width: int = 8,
         stage_chunk_size: int = 2,
@@ -89,6 +91,8 @@ class StageBridge:
         self.min_separation = float(min_separation)
         self.min_support = max(int(min_support), 1)
         self.bonus_scale = float(bonus_scale)
+        self.min_factor_support = max(int(min_factor_support), 1)
+        self.min_stage_confidence = float(np.clip(min_stage_confidence, 0.0, 1.0))
         self.stage_horizon = max(int(stage_horizon), 1)
         self.stage_beam_width = max(int(stage_beam_width), 1)
         self.stage_chunk_size = max(int(stage_chunk_size), 1)
@@ -458,9 +462,14 @@ class StageBridge:
                 best_conf = float(np.clip(gap, 0.0, 1.0))
 
         mean_ret = float(np.mean(passage_returns)) if passage_returns else 1.0
-        if "regime_enter" in self.admitted and self._regime_pred is not None and not any(
-            sig.startswith("jump_") for sig in self.admitted
-        ):
+        regime_col = None if self._regime_pred is None else int(self._regime_pred[0])
+        regime_allowed = (
+            "regime_enter" in self.admitted
+            and self._regime_pred is not None
+            and not any(sig.startswith("jump_") for sig in self.admitted)
+            and self._regime_factor_allowed(regime_col, excluded)
+        )
+        if regime_allowed:
             col, mag, thr = self._regime_pred
             stage_id = self._stage_id_for("regime_exit")
             nodes = tuple(
@@ -495,6 +504,7 @@ class StageBridge:
         self._regime_mag = False
         if best_fid is None:
             self.demand = None
+            self._default_demand = None
             return
 
         col = best_fid % search_dim
@@ -528,6 +538,10 @@ class StageBridge:
             ledger=ledger,
         )
         self.demand = self.plan_stage("start") or self._default_demand
+
+    def _regime_factor_allowed(self, col: int, excluded: set[int]) -> bool:
+        """A regime demand may only use a channel the actions can move."""
+        return int(col) % max(self._obs_dim, 1) not in excluded
 
     def _stage_id_for(self, stage_name: str) -> int:
         if stage_name not in self._stage_ids:
@@ -706,11 +720,30 @@ class StageBridge:
         return vals <= self.demand.threshold
 
     def stage_bonus(self, states: np.ndarray) -> np.ndarray:
-        """Calibrated stage-value bonus for states satisfying the active demand."""
+        """Calibrated stage-value bonus for validated, supported demands.
+
+        A factor that has not been settled yet, or whose credit is not
+        positive, stays unknown and cannot steer the search.  This keeps the
+        seeded stage prior from acting before the committed wiring has any
+        evidence.
+        """
         if self.demand is None or len(states) == 0:
             return np.zeros(len(states), dtype=float)
+        if self.demand.confidence < self.min_stage_confidence:
+            return np.zeros(len(states), dtype=float)
+        factor = self.belief.factor_of(
+            self.demand.stage_id, self.demand.factor_id,
+        )
+        if (
+            factor is None
+            or factor.support < self.min_factor_support
+            or factor.credit <= 0.0
+        ):
+            return np.zeros(len(states), dtype=float)
         mask = self.factor_satisfied(states)
-        val = float(self.belief.value_of(self.demand.stage_id, self.demand.stage_value))
+        val = float(self.belief.value_of(
+            self.demand.stage_id, self.demand.stage_value,
+        ))
         bonus = max(0.0, val * self.demand.confidence)
         return np.where(mask, bonus, 0.0)
 
