@@ -197,6 +197,7 @@ class StateTaxonomy:
         quantiles: tuple[float, ...] = (0.25, 0.5, 0.75),
         abstract_parents: bool = True,
         min_ablation_gain: float = 0.01,
+        refit_full: bool = True,
     ):
         self.precision_target = float(precision_target)
         self.min_support = max(int(min_support), 1)
@@ -209,12 +210,30 @@ class StateTaxonomy:
         self.quantiles = tuple(float(q) for q in quantiles)
         self.abstract_parents = bool(abstract_parents)
         self.min_ablation_gain = float(min_ablation_gain)
+        self.refit_full = bool(refit_full)
         self.nodes: dict[int, StateNode] = {}
         self.root_id: int = 0
         self.action_space: tuple[int, ...] = (0, 1)
         self.state_dim: int = 0
         self._last_report: PrecisionReport | None = None
         self._parent_reports: tuple[ParentAbstractionReport, ...] = ()
+
+    def _solve_edge_weights(
+        self,
+        src_node: StateNode,
+        dst_node: StateNode,
+        X: np.ndarray,
+        A: np.ndarray,
+        Y: np.ndarray,
+    ) -> np.ndarray:
+        phi = src_node.feature_spec.transform(X)
+        tgt = dst_node.feature_spec.transform(Y)
+        onehot = np.zeros((len(phi), len(self.action_space)), dtype=float)
+        for col, a_val in enumerate(self.action_space):
+            onehot[A == int(a_val), col] = 1.0
+        des = np.hstack([phi, onehot, np.ones((len(phi), 1), dtype=float)])
+        gram = des.T @ des + self.ridge * np.eye(des.shape[1], dtype=float)
+        return np.linalg.solve(gram, des.T @ tgt)
 
     def _fit_edge_model(
         self,
@@ -228,15 +247,12 @@ class StateTaxonomy:
         X_va: np.ndarray,
         A_va: np.ndarray,
         Y_va: np.ndarray,
+        support: int | None = None,
+        refit_X: np.ndarray | None = None,
+        refit_A: np.ndarray | None = None,
+        refit_Y: np.ndarray | None = None,
     ) -> EdgeModel:
-        phi_tr = src_node.feature_spec.transform(X_tr)
-        tgt_tr = dst_node.feature_spec.transform(Y_tr)
-        onehot_tr = np.zeros((len(phi_tr), len(self.action_space)), dtype=float)
-        for col, a_val in enumerate(self.action_space):
-            onehot_tr[A_tr == int(a_val), col] = 1.0
-        des_tr = np.hstack([phi_tr, onehot_tr, np.ones((len(phi_tr), 1), dtype=float)])
-        gram = des_tr.T @ des_tr + self.ridge * np.eye(des_tr.shape[1], dtype=float)
-        weights = np.linalg.solve(gram, des_tr.T @ tgt_tr)
+        weights = self._solve_edge_weights(src_node, dst_node, X_tr, A_tr, Y_tr)
 
         edge = EdgeModel(
             src=src,
@@ -245,7 +261,7 @@ class StateTaxonomy:
             weights=weights,
             action_space=self.action_space,
             precision=0.0,
-            support=int(len(X_tr) + len(X_va)),
+            support=int(support) if support is not None else int(len(X_tr) + len(X_va)),
             residual_summary={},
         )
         eval_X = X_va if len(X_va) >= 2 else X_tr
@@ -270,6 +286,8 @@ class StateTaxonomy:
             "corr": corr,
             "eval_count": int(len(eval_X)),
         }
+        if refit_X is not None and refit_A is not None and refit_Y is not None and len(refit_X) > len(X_tr):
+            edge.weights = self._solve_edge_weights(src_node, dst_node, refit_X, refit_A, refit_Y)
         return edge
 
     def _build_pairs(
@@ -277,7 +295,15 @@ class StateTaxonomy:
         states: np.ndarray,
         actions: np.ndarray,
         episodes: np.ndarray,
+        next_states: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if next_states is not None:
+            return (
+                np.asarray(states, dtype=float),
+                np.asarray(actions, dtype=int).reshape(-1),
+                np.asarray(next_states, dtype=float),
+                np.asarray(episodes, dtype=int).reshape(-1),
+            )
         X_list, A_list, Y_list, E_list = [], [], [], []
         ep_arr = np.asarray(episodes, dtype=int).reshape(-1)
         for idx in range(len(states) - 1):
@@ -305,8 +331,9 @@ class StateTaxonomy:
         states: np.ndarray,
         actions: np.ndarray,
         episodes: np.ndarray,
+        next_states: np.ndarray | None = None,
     ) -> PrecisionReport:
-        X, A, Y, E = self._build_pairs(states, actions, episodes)
+        X, A, Y, E = self._build_pairs(states, actions, episodes, next_states=next_states)
         if len(X) < 2:
             report = PrecisionReport(0.0, 0.0, 0, 0, self.min_support, self.precision_target, ())
             self._last_report = report
@@ -349,6 +376,10 @@ class StateTaxonomy:
                     X[m_va],
                     A[m_va],
                     Y[m_va],
+                    support=int(pair_mask.sum()),
+                    refit_X=X[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
+                    refit_A=A[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
+                    refit_Y=Y[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
                 )
                 self.nodes[src].outgoing[dst] = edge
                 edges_all.append(edge)
@@ -474,6 +505,7 @@ class StateTaxonomy:
         episodes: Sequence[int] | np.ndarray,
         events: Any = None,
         feedback: Any = None,
+        next_states: Sequence[Sequence[float]] | np.ndarray | None = None,
     ) -> PrecisionReport:
         """Fit hierarchical taxonomy with precision-first splitting when ``auto_split=True``."""
         _ = (events, feedback)
@@ -484,6 +516,11 @@ class StateTaxonomy:
             raise ValueError("states must be a 2D array with at least 2 rows")
         if len(A) != len(S) or len(E) != len(S):
             raise ValueError("states, actions, and episodes must have equal length")
+        Y_in: np.ndarray | None = None
+        if next_states is not None:
+            Y_in = np.asarray(next_states, dtype=float)
+            if Y_in.shape != S.shape:
+                raise ValueError("next_states must match states shape")
         self.state_dim = int(S.shape[1])
         self.action_space = tuple(sorted(set(int(a) for a in A))) or (0, 1)
         use_dims = min(self.state_dim, self.max_features)
@@ -499,7 +536,7 @@ class StateTaxonomy:
             )
         }
         if self.auto_split and self.max_depth > 0:
-            X, A_p, Y, E_p = self._build_pairs(S, A, E)
+            X, A_p, Y, E_p = self._build_pairs(S, A, E, next_states=Y_in)
             if len(X) >= 2 * self.min_support:
                 unique_eps = sorted(set(int(ep) for ep in E_p))
                 if len(unique_eps) >= 2 and self.val_fraction > 0.0:
@@ -515,7 +552,7 @@ class StateTaxonomy:
                 self._split_recursive(0, 0, X, A_p, Y, tr_mask, val_mask)
                 if self.abstract_parents and len(self.nodes) > 1:
                     self._abstract_parents(X, A_p, Y, tr_mask, val_mask)
-        return self._refresh_edges(S, A, E)
+        return self._refresh_edges(S, A, E, next_states=Y_in)
 
     def _eval_parent_spec(
         self,

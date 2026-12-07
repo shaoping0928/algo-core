@@ -131,6 +131,24 @@ class StateTaxonomyTests(unittest.TestCase):
             self.assertGreater(rep.total_edges, 0, msg=name)
             self.assertGreater(rep.weighted_precision, 0.7, msg=name)
 
+    def test_explicit_next_states_and_val_zero_support(self):
+        rng = np.random.RandomState(11)
+        n = 60
+        X = rng.randn(n, 3)
+        A = rng.randint(0, 2, size=n)
+        E = np.arange(n) // 10
+        Y = X * 0.9 + np.column_stack([A * 0.2, -A * 0.1, np.zeros(n)])
+
+        tax0 = StateTaxonomy(auto_split=False, val_fraction=0.0, ridge=1e-6)
+        rep0 = tax0.fit(X, A, E, next_states=Y)
+        self.assertEqual(rep0.edge_summaries[0]["support"], n)
+        self.assertGreater(rep0.weighted_precision, 0.999)
+
+        tax_refit = StateTaxonomy(auto_split=False, val_fraction=0.3, ridge=1e-6, refit_full=True)
+        rep_refit = tax_refit.fit(X, A, E, next_states=Y)
+        self.assertEqual(rep_refit.edge_summaries[0]["support"], n)
+        self.assertGreater(rep_refit.weighted_precision, 0.999)
+
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
         for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):
