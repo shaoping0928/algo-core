@@ -903,3 +903,143 @@ raw 6D 段均值，train/test 按 episode 划分，10 个 split：
 3. **方向容易、幅度难**：cosine/sign 几乎都在 `0.96+`，但绝对/delta NMSE 仍高；不要用方向指标代替长程精度。
 4. **iterative rollout 在 h<=2 仍然有竞争力**；direct macro head 只在 endpoint r>=3 的 27 个样本上略好，证据不足。
 5. **下一步不是继续调 long-horizon 模型，而是先造长链数据**：更多 frames、更长 episode、或改变 behavior policy 提高 transition 数；在此之前 h>=3 的机制选择不可信。
+
+## 25. Flappy 长程状态审计：低层有内容，高层表示把它丢了
+
+`probes/architecture_flappy_long_state.py` 换一个角度看同一个问题：不经过 stage 切分，直接用完整 6D 观测学习 Flappy 的 long-horizon dynamics，检查“到底有没有可学的长程状态”。
+
+### 25.1 低层：long-horizon dynamics 几乎完全可学
+
+线性一步模型：
+
+```text
+x_{t+1} = A x_t + B a_t + c
+```
+
+在 12000 帧、508 episodes、按 episode 划分的 10 个 split 上，用 teacher action 做开环 rollout：
+
+| horizon | support（总/平均 test） | persistence | mean | direct h-step | rollout |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 45813 / 4581 | 0.0339 | 1.0018 | 0.0000 | **0.0000** |
+| 5 | 37653 / 3765 | 0.4258 | 1.0009 | 0.0077 | **0.0000** |
+| 10 | 28271 / 2827 | 0.8250 | 0.9934 | 0.0568 | **0.0000** |
+| 20 | 17534 / 1753 | 1.7973 | 0.9998 | 0.2510 | **0.000001** |
+| 40 | 5820 / 582 | 6.8035 | 1.0650 | 0.3161 | **0.000007** |
+
+在 Flappy 中，完整 6D 观测 + 动作已经足够让线性模型把 h=40 的 rollout 做到几乎为零误差。这说明：
+
+- long-horizon dynamics 本身是可学的；
+- 当前 stage 数据“没有长链”，不是环境没有长程结构，而是 stage 切分把长程信息切碎/平均掉了；
+- 这个结论依赖 Flappy 的确定性/线性物理，不能直接外推到所有任务，但它明确说明 Flappy 的长程瓶颈在表示，不在数据量。
+
+学习到的 A 的特征值包含 `1.0`（管道匀速移动）和 `0.998/1.002`（y/vy 振荡）；B 的动作项主要改变 `y, vy, dy, next_dy`，不改变 `dx`。这与 Flappy 物理一致。
+
+### 25.2 动作时序是长程信息的一部分
+
+单次 flap 的 impulse response（从平均 test state 出发，一步 flap 后全 0）：
+
+| step | Δy | Δvy | Δdy |
+|---:|---:|---:|---:|
+| 1 | +0.02 | +0.20 | -0.02 |
+| 5 | +0.10 | +0.20 | -0.10 |
+| 10 | +0.20 | +0.20 | -0.20 |
+| 20 | +0.40 | +0.20 | -0.40 |
+
+flap 对 vy 的影响不会快速衰减，而是通过 `y += vy` 持续累积到 20+ 步。所以 long-horizon action effect 是真实存在的，但 **动作发生的时机** 很关键。
+
+对照：如果只用 horizon 内的平均动作（当前 high-level 的 flap rate 做法）做 direct h-step 预测，h=20 的 NMSE 是 `0.251`，h=40 是 `0.316`，而保留逐步 teacher action 的 rollout 接近 0。也就是说，**平均动作摘要丢掉了长程控制所需的时间信息**。
+
+### 25.3 哪些状态维真正承载长程信息
+
+h=20 direct 模型，逐个去掉一维输入：
+
+| 去掉的 view | NMSE | Δ vs full |
+|---:|---:|---:|
+| full | 0.2402 | — |
+| view0（y） | 0.2533 | +0.0130 |
+| view1（vy） | 0.3786 | **+0.1384** |
+| view2（dx） | 0.2402 | 0.0000 |
+| view3（dy） | 0.2580 | +0.0178 |
+| view4（next_dx） | 0.2402 | 0.0000 |
+| view5（next_dy） | 0.3077 | +0.0675 |
+
+关键：
+
+- **view1（vy）是长程状态的核心**，去掉它误差增加最多；
+- view5（下一根管子的相对高度）次之；
+- view2/4（管道水平位置）在这一步长下完全冗余；
+- view0/3 也有贡献，但小于 vy/next_dy。
+
+这修正了之前“view1 是 fast noise，应该排除”的过强结论：
+
+> view1 的**段均值**确实不适合作为慢状态，但 view1 的**动态特征**（delta/slope/std/range）是长程控制的核心。
+>
+> 不能把 view1 整个丢掉，应该把它作为 fast control state 单独建模。
+
+### 25.4 高层模型实际选了什么
+
+gap=2 下逐 split 共享特征选择的高频项：
+
+```text
+mean_diff_1, delta_1, delta_3, std_1, range_1, slope_1,
+diff_1_5, delta_2, mean_0, mean_abs_1, ...
+```
+
+view1 的派生特征占据主导，说明高层模型并不是没学到长程相关内容；它确实把 vy 的变化/斜率/幅度选进来了。问题在于：
+
+- 这些特征仍被压成 **segment 级摘要**；
+- 动作被压成 **segment 平均 flap rate**；
+- 段均值和段长/相位耦合，长程 rollout 仍会累积误差。
+
+### 25.5 线性压缩：5D 足够保留长程 dynamics
+
+在 train episodes 上做 PCA，再用 latent 空间的一步线性模型 + teacher action 做 rollout，decode 回 6D：
+
+| latent dim | h=1 | h=20 | h=40 |
+|---:|---:|---:|---:|
+| 2 | 0.2308 | 1.4736 | 17.9216 |
+| 3 | 0.1087 | 0.1321 | 0.2503 |
+| 4 | 0.0247 | 0.0387 | 0.0870 |
+| **5** | **0.000000** | **0.000001** | **0.000007** |
+| 6 | 0.000000 | 0.000001 | 0.000007 |
+
+Flappy 的 6D 观测里第 6 个奇异值为 0（view2/4 完全冗余），所以**5D 已经足够**；4D 开始明显损失，3D 基本不够。
+
+这说明“高层状态”不一定要是 stage mean；一个 5D 的线性凝聚就能保留 h=40 的 dynamics。关键不是维数，而是**压缩目标是否保留 long-horizon predictive sufficiency**。
+
+### 25.6 stage 层学到了什么
+
+在同一 replay 上 fit `StageBridge(min_cut_gap=2)`：
+
+```text
+stage edges = 4
+stages = 1
+factors = 0
+```
+
+学到的 edge 只有：
+
+```text
+start        -> regime_enter  factor 6   threshold  0.239  support 500
+regime_enter -> regime_exit   factor 11  threshold -0.269  support 145
+regime_enter -> regime_enter  factor 1   threshold  0.152  support 24
+regime_exit  -> regime_enter  factor 11  threshold -0.269  support 103
+```
+
+所有 edge 的 `success_prob=1.0`，没有 validated factor。这说明 stage 层实际学到的只是**局部 regime 阈值**，不是一个长程状态；它不能替代 vy/管道几何。
+
+### 25.7 结论
+
+1. **Flappy 的长程状态存在且可学**：完整 6D 观测的线性模型在 h=40 上几乎零误差；一个 5D 线性凝聚也能保持 h=40。
+2. **关键内容是连续物理状态**：`y, vy, dy, next_dy`，尤其是 vy；不是 stage identity。
+3. **stage 切分和段均值丢掉了长程信息**：段平均 + flap rate 把动作时序和 vy 相位压掉，导致 high-level rollout 误差大。
+4. **view1 不能整体排除**：它的段均值是坏状态，但它的动态特征是核心控制状态。
+5. **stage 层目前只学到局部 regime 阈值**，没有长程内容；应继续作为事件/信用诊断，而不是长程状态预测的核心。
+
+这给出下一阶段更明确的方向：
+
+> 不要再试图用 stage mean 预测 stage mean。
+>
+> 应该学习一个**保留 y/vy/管道相对几何和动作时序的压缩状态**，stage 只作为事件上下文。
+>
+> Flappy 的长程预测本身不是瓶颈，瓶颈是高层表示是否 Markov-sufficient。
