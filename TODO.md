@@ -698,6 +698,17 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **固定因子对照**（同一训练结果、eval 关闭在线 settle、stage value=2.0）：none `2000/5`；joint factor 5 `1725.6/4/5`（一局 628）；action factor 1 `110.8/0/5`；learner factor 9 `2000/5` 但 bonus 非零率仅 1.2%、动作改变 0，属于静默而非有效。adoption：joint bonus 75.8%、动作改变 7.13%；action 78.7%、6.86%。
 - **factor 5 强度扫描**：stage value `2.0/1.0/0.5/0.25` 都是 `1725.6/4/5`（0.25 为 1726.4，seed 203=632），动作改变率 6.4%–7.1%。说明不是幅度问题；只要 factor 5 正影响动作，同一批决策仍被改写。joint 因子选择方向正确但还不足以保证安全，下一步需要 decision-aware/counterfactual 因子准入，或把 stage 限定为诊断/状态抽象。
 
+#### 3.4.5 高层状态转移学习初探（2026-12-07）
+
+新增 `probes/architecture_highlevel_transition.py` 与 [highlevel-transition-audit.md](docs/highlevel-transition-audit.md)。按“高层是低层特征的凝练、无低层 context”的设计，用阶段段均值作为高层状态，ridge 学习 `T_h(s_h,a_h) -> s_h'`，按 episode 留出评估：
+
+- 数据：12000 帧 behavior 数据，151 episodes，288 transitions，train/test `196/92`；
+- full 6 维：`nmse=0.2272`，no-action `0.2853`，shuffled target `0.9531`；
+- 3 维 `[3,4,5]`：full nmse `0.331`，leakage `0.321`；
+- 4 维 `[1,3,4,5]`：full nmse `0.263`，leakage `0.266`；
+- 5 维 `[0,1,3,4,5]`：full nmse **0.2272**，leakage `0.046`，与 full 6 维打平；
+- 结论：高层转移可学且 action 有增益，但当前段均值特征只能从 6 维压到 5 维，4 维就明显损失；可压缩结构不足。下一步应加入 std/delta/跨维关系等低层特征，目标是 2–3 维且 leakage 低、full nmse 接近 full；在此之前不接默认栈。
+
 ---
 ## 历史归档索引
 
