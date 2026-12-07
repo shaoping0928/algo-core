@@ -385,3 +385,33 @@ discrete stage transition (classifier)
 ```
 
 而不是一个全局连续回归。
+
+## 16. Stage-conditioned 连续头
+
+在 hybrid 基础上试 per-stage 连续头（小样本 stage 自动回退 global）：
+
+| 模型 | nmse | view0 | view1 | view2 | view3 | view4 | view5 | heads |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| global | 0.1316 | 0.1044 | 0.4444 | 0.0524 | 0.0930 | 0.0524 | 0.0430 | — |
+| predicted dst one-hot | 0.1250 | 0.0938 | 0.4354 | 0.0495 | 0.0831 | 0.0495 | 0.0386 | — |
+| oracle dst one-hot | 0.1035 | 0.0733 | 0.3620 | 0.0451 | 0.0653 | 0.0451 | 0.0301 | — |
+| **predicted dst head** | **0.1180** | 0.0843 | 0.4126 | 0.0523 | 0.0724 | 0.0523 | 0.0343 | regime_enter, regime_exit |
+| oracle dst head | **0.0923** | 0.0614 | 0.3223 | 0.0450 | 0.0551 | 0.0450 | 0.0250 | regime_enter, regime_exit |
+| **source head** | **0.1163** | 0.0883 | 0.3875 | 0.0542 | 0.0770 | 0.0542 | 0.0365 | regime_enter, start |
+| soft stage | 0.1903 | 0.1408 | 0.6667 | 0.0741 | 0.1277 | 0.0741 | 0.0583 | — |
+
+关键：
+
+- per-destination head 比 one-hot 条件化更好：`0.1250 → 0.1180`；
+- **source head `0.1163` 是目前最好的可部署变体**，因为 source stage 在决策时已知；
+- oracle destination head 到 `0.0923`，说明 destination stage 预测和连续头还有上限；
+- soft stage 变差，原因是 train 用真 one-hot、test 用预测分布，分布不一致；
+- view1 在 source head 下 `0.3875`，oracle destination 下 `0.3223`，仍然明显高于其他 view。
+
+结论：
+
+> 连续特征更新应至少按 source stage 分头。
+>
+> destination stage 作为离散转移预测仍然有价值，但不应直接把 soft 概率喂给连续头。
+>
+> view1 仍需要单独的 fast state。
