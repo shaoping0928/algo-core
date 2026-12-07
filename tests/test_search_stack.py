@@ -850,6 +850,85 @@ class SearchStackTests(unittest.TestCase):
                 and no_regime.demand.stage_signal == "regime_exit"
             )
 
+    def test_stage_bridge_min_cut_gap_refractory(self):
+        from core.arch import StageBridge
+
+        bridge = StageBridge(min_cut_gap=2)
+        bridge.admitted = {"regime_enter": 1.0, "done": 1.0}
+        self.assertEqual(
+            bridge._gate_cut_signals(("regime_enter",), 0, None),
+            ("regime_enter",),
+        )
+        self.assertEqual(
+            bridge._gate_cut_signals(("regime_enter",), 1, 0),
+            (),
+        )
+        self.assertEqual(
+            bridge._gate_cut_signals(("regime_enter",), 2, 0),
+            ("regime_enter",),
+        )
+        # Terminal signals are never suppressed by the cut refractory.
+        self.assertEqual(
+            bridge._gate_cut_signals(("done",), 1, 0),
+            ("done",),
+        )
+        default = StageBridge()
+        default.admitted = {"regime_enter": 1.0}
+        self.assertEqual(
+            default._gate_cut_signals(("regime_enter",), 1, 0),
+            ("regime_enter",),
+        )
+
+    def test_stage_bridge_min_cut_gap_suppresses_online_cuts(self):
+        from core.arch.stage_bridge import ActiveStageDemand, StageBridge
+        from core.arch.stage_demand import (
+            DemandTrace,
+            PredictedSuccessor,
+            StageLedger,
+            WiredFactor,
+        )
+
+        stage_id = 11
+        demand = ActiveStageDemand(
+            stage_id=stage_id, stage_signal="jump_0",
+            factor_id=0, threshold=0.5, above=True,
+            stage_value=1.0, confidence=1.0,
+            ledger=StageLedger((), (), ()),
+        )
+        trace = DemandTrace(
+            stage_id=stage_id, stage_value=1.0, required_factors=(),
+            successors=(PredictedSuccessor(0, (0,), 1.0),),
+            wired=(WiredFactor(0, 0, stage_id),),
+            unmet_factors=(), unknown_factors=(), scores=(), next_queries=(),
+        )
+        bridge = StageBridge(min_cut_gap=2)
+        bridge._obs_dim = 2
+        bridge._ext_dim = 2
+        bridge.admitted = {"jump_0": 1.0}
+        bridge._jump_thresholds = np.asarray([0.5, 0.5])
+        bridge.demand = demand
+        bridge._last_trace = trace
+        bridge._last_action = 0
+        bridge._pending_return = 1.0
+        bridge._pending_nodes = []
+
+        def fire():
+            bridge.demand = demand
+            bridge._last_trace = trace
+            bridge._pending_return = 1.0
+            bridge._pending_nodes = []
+            bridge.observe_step(
+                np.asarray([0.0, 0.0]), np.asarray([1.0, 0.0]),
+                Signal(dopamine=1.0), False,
+            )
+
+        fire()  # step 0 accepted
+        self.assertEqual(bridge.settlements, 1)
+        fire()  # step 1 suppressed
+        self.assertEqual(bridge.settlements, 1)
+        fire()  # step 2 accepted again
+        self.assertEqual(bridge.settlements, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

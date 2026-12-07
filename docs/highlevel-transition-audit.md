@@ -722,3 +722,85 @@ stage 分类器基本是在学这张确定映射表，而不是一个丰富的 s
 4. **oracle destination 的增益集中在 20 条 skipped 样本**；在 raw 6D 的非 skipped 样本上，它和 source stage 条件完全等价（都是 `0.21935`）。不要把 oracle gap 当成可部署的 headroom。
 5. **source head `0.1163` vs predicted dst head `0.1180` 的 0.0017 差异在噪声范围内**；后续必须用配对多 split 评估，不能用单次 split 选机制。
 6. **下一步优先做 opt-in 的连续 cut refractory（gap=2）**，然后在干净界限上重测 13D/source rollout/beam；同时把 per-source majority 作为 stage 基线，view1 继续单独建模。
+
+## 23. Opt-in cut refractory（gap=2）实现与验证
+
+按第 22 节的结论，给 `StageBridge` 增加 opt-in 的 cut refractory：
+
+```python
+StageBridge(min_cut_gap=2)
+```
+
+- `min_cut_gap=1` 是默认值，保持历史行为；
+- `min_cut_gap=2` 表示两次 non-terminal cut 之间至少间隔 2 个 step，即禁止连续两步各切一次；
+- terminal signal（`done` / `pain`）不经过 gate，始终通过；
+- 在线 `observe_step`、fit 时的 trajectory/memory、macro edge 构建使用同一个 gate；
+- `SystemConfig.stage_min_cut_gap`（默认 1）可通过 `build_search_system` 传入，默认栈不变。
+
+实现位置：`core/arch/stage_bridge.py`、`core/arch/factory.py`、`core/arch/loop.py`。
+
+### 23.1 实际 StageBridge 结果
+
+用同一 replay，分别 fit `min_cut_gap=1` 和 `min_cut_gap=2`：
+
+| 指标 | gap=1（默认） | gap=2 |
+|---|---:|---:|
+| cuts | 835 | 793 |
+| segments | 1322 | 1280 |
+| transitions | 288 | 292 |
+| memory segments | 1321 | 1279 |
+| 段长 <=2 | 31.5% | 27.7% |
+| state | 0.3071 | **0.2461** |
+| +action | 0.2806 | **0.2254** |
+| +source stage | 0.2454 | **0.1923** |
+
+两条路径一致：
+
+- `_segments` canonical transition 数也是 `288 / 292`，与诊断路径完全一致；
+- 实际 gate 得到 `793` cuts，离线过滤是 `792`，差异来自 terminal/admitted 处理顺序，可忽略；
+- fit 后的 `memory.segments` 从 `1321` 降到 `1279`，说明 memory 也使用了同一个 gate。
+
+测试：
+
+- `tests.test_search_stack`：26/26 通过；
+- `tests.test_stage_memory` + `tests.test_stage_feedback`：16/16 通过。
+
+### 23.2 结论
+
+> gap=2 的收益在真实 StageBridge 路径上复现：raw `state + action` 从 `0.2806` 降到 `0.2254`，`+source stage` 从 `0.2454` 降到 `0.1923`，std 也降到约 `0.04`。
+
+但这只是界限清理，不是新 stage 机制；默认行为仍是 `min_cut_gap=1`，需要显式开启。
+
+### 23.3 gap=2 上的 13D / rollout / beam
+
+在 `min_cut_gap=2` 上重跑逐 split 特征选择：
+
+| 模型 | gap=1 | gap=2 |
+|---|---:|---:|
+| basis | 0.1933 ± 0.0669 | **0.1401 ± 0.0322** |
+| basis + action | 0.1820 ± 0.0667 | **0.1305 ± 0.0325** |
+| basis + action + source stage | 0.1714 ± 0.0641 | **0.1246 ± 0.0304** |
+| + oracle destination | 0.1481 ± 0.0509 | **0.1218 ± 0.0309** |
+| raw state + action | 0.2806 ± 0.0770 | **0.2254 ± 0.0405** |
+
+view1 从 `0.635` 降到 `0.394`；basis 维数仍不固定（`11–23`，平均约 `17.5`）。
+
+source rollout / beam：
+
+| 模型 | gap=2 one-step | rollout predicted | rollout teacher |
+|---|---:|---:|---:|
+| global | 0.0804 | **0.2933** | 0.2933 |
+| source head | **0.0771** | 0.3441 | 0.3441 |
+
+```text
+beam gap=2: argmax 0.3441, top2 0.4401, top3 0.3926, teacher 0.3441
+```
+
+解释：
+
+- gap=2 让 one-step 和 rollout 都显著变好（global rollout `0.3757→0.2933`）；
+- source head 仍然 one-step 更好、rollout 更差（`0.3441` vs global `0.2933`），所以“one-step 分头收益不迁移到多步”不是 stage 预测错误造成的；
+- gap=2 下 stage 分类器 test accuracy `0.983`，且没有 skipped transition；oracle destination 相对 source stage 的增益几乎消失（`0.1887` vs `0.1923`）；
+- top-k beam 仍然更差，不能解决 source-head rollout 的问题。
+
+剩余 stage 标签里还有少量 `regime_enter → regime_enter`（6 条），来自“exit cut 被 gate 后再次 enter”的重复同 stage 边界；后续可以考虑把“不改变当前 stage label 的 cut”也作为非转移处理，但这是下一步。

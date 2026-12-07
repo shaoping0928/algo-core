@@ -79,6 +79,7 @@ class SystemConfig:
     multi_step_planner: bool = False
     stage_wiring: bool = False
     stage_search: bool = False
+    stage_min_cut_gap: int = 1
 
 
 class System:

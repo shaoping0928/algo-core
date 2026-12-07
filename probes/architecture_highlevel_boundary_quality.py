@@ -50,10 +50,12 @@ def _group(replay):
     return dict(sorted(grouped.items()))
 
 
-def _hits(bridge, row):
+def _hits(bridge, row, step=None, last_cut_step=None):
     obs = np.asarray(row.obs, dtype=float).reshape(-1)
     nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)
     sigs = bridge._detect_signals(obs, nobs, row.signal)
+    if step is not None:
+        sigs = bridge._gate_cut_signals(sigs, step, last_cut_step)
     return tuple(
         sig for sig in sigs
         if sig in bridge.admitted and sig not in TERMINAL
@@ -63,9 +65,11 @@ def _hits(bridge, row):
 def _detect_events(bridge, replay):
     events = []
     for ep, items in _group(replay).items():
+        last_cut_step = None
         for idx, row in enumerate(items):
-            hits = _hits(bridge, row)
+            hits = _hits(bridge, row, idx, last_cut_step)
             if hits:
+                last_cut_step = idx
                 events.append({
                     "episode": int(ep),
                     "idx": int(idx),
@@ -83,10 +87,12 @@ def _collect_structure(bridge, replay):
         current = []
         current_stage = "start"
         start_idx = 0
+        last_cut_step = None
         for idx, row in enumerate(items):
             current.append(row)
-            hits = _hits(bridge, row)
+            hits = _hits(bridge, row, idx, last_cut_step)
             if hits:
+                last_cut_step = idx
                 signal = str(hits[0])
                 segments.append({
                     "episode": int(ep),

@@ -42,6 +42,8 @@ from .stage_memory import (
 from .stage_rank import TransitionCase, factor_lift
 from .types import Signal, Transition
 
+_TERMINAL_SIGNALS = ("done", "pain")
+
 
 @dataclass(frozen=True)
 class ActiveStageDemand:
@@ -78,6 +80,7 @@ class StageBridge:
         self,
         *,
         min_separation: float = 0.2,
+        min_cut_gap: int = 1,
         min_support: int = 3,
         bonus_scale: float = 0.25,
         min_factor_support: int = 2,
@@ -91,6 +94,12 @@ class StageBridge:
         lead_steps: float = 8.0,
     ):
         self.min_separation = float(min_separation)
+        # Minimum distance between accepted cuts.  1 preserves the historical
+        # behaviour (consecutive cuts are allowed); 2 suppresses the
+        # consecutive-step chatter measured by the boundary audit.
+        self.min_cut_gap = max(int(min_cut_gap), 1)
+        self._step_index = 0
+        self._last_cut_step: int | None = None
         self.min_support = max(int(min_support), 1)
         self.bonus_scale = float(bonus_scale)
         self.min_factor_support = max(int(min_factor_support), 1)
@@ -183,6 +192,31 @@ class StageBridge:
                 tags.append("regime_exit")
         return tuple(tags)
 
+    def _gate_cut_signals(
+        self,
+        sigs: tuple[str, ...],
+        step: int,
+        last_cut_step: int | None,
+    ) -> tuple[str, ...]:
+        """Return admitted hits after the optional refractory gate.
+
+        Terminal tags always pass.  The gate only suppresses non-terminal
+        cuts that are closer than ``min_cut_gap`` steps to the previous
+        accepted cut.  ``min_cut_gap=1`` keeps the historical behaviour.
+        """
+        hits = tuple(sig for sig in sigs if sig in self.admitted)
+        if not hits:
+            return ()
+        if any(sig in _TERMINAL_SIGNALS for sig in hits):
+            return hits
+        if (
+            self.min_cut_gap > 1
+            and last_cut_step is not None
+            and int(step) - int(last_cut_step) < self.min_cut_gap
+        ):
+            return ()
+        return hits
+
     def _build_trajectories(
         self,
         grouped: dict[int, list[Transition]],
@@ -206,6 +240,42 @@ class StageBridge:
                 ))
             trajs.append(Trajectory(tuple(steps)))
         return tuple(trajs)
+
+    def _gated_trajectories(
+        self, trajs: tuple[Trajectory, ...],
+    ) -> tuple[Trajectory, ...]:
+        """Apply the cut refractory after the admitted signal set is known."""
+        if self.min_cut_gap <= 1 or not self.admitted:
+            return trajs
+        output = []
+        for traj in trajs:
+            steps = []
+            last_cut_step = None
+            for step_index, step in enumerate(traj.steps):
+                hits = self._gate_cut_signals(
+                    step.signals, step_index, last_cut_step,
+                )
+                if (
+                    hits
+                    and step.role != "terminal"
+                    and any(sig not in _TERMINAL_SIGNALS for sig in hits)
+                ):
+                    last_cut_step = step_index
+                admitted_nonterminal = {
+                    sig for sig in step.signals
+                    if sig in self.admitted and sig not in _TERMINAL_SIGNALS
+                }
+                suppressed = admitted_nonterminal - set(hits)
+                signals = tuple(
+                    sig for sig in step.signals if sig not in suppressed
+                )
+                steps.append(StageStep(
+                    readings=step.readings,
+                    signals=signals,
+                    role=step.role,
+                ))
+            output.append(Trajectory(tuple(steps)))
+        return tuple(output)
 
     def fit(self, transitions: Sequence[Transition]) -> None:
         rows = list(transitions)
@@ -402,7 +472,8 @@ class StageBridge:
             )
             self.admitted = _admitted(self.cuts)
         if self.admitted:
-            self.memory = build_memory(trajs, self.admitted, instant_ids)
+            gated = self._gated_trajectories(trajs)
+            self.memory = build_memory(gated, self.admitted, instant_ids)
         else:
             self.memory = None
 
@@ -416,12 +487,15 @@ class StageBridge:
             items = sorted(grouped[ep], key=lambda r: int(r.step))
             chunk: list[Transition] = []
             cur_src = "start"
-            for row in items:
+            last_cut_step = None
+            for step_index, row in enumerate(items):
                 chunk.append(row)
                 obs = np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
                 nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
                 sigs = self._detect_signals(obs, nobs, row.signal)
-                admitted_hits = [sig for sig in sigs if sig in self.admitted]
+                admitted_hits = list(self._gate_cut_signals(
+                    sigs, step_index, last_cut_step,
+                ))
                 is_cut = bool(admitted_hits)
                 if is_cut or bool(row.signal.done):
                     reached = float(row.signal.pain) <= 0.5
@@ -446,6 +520,7 @@ class StageBridge:
                     cases.append(TransitionCase(tuple(active_factors), reached))
                     if is_cut and not bool(row.signal.done):
                         cur_src = dst_stage
+                        last_cut_step = step_index
                     chunk = []
 
         search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
@@ -848,6 +923,7 @@ class StageBridge:
                 if self.value_updates else 0.0
             ),
             "min_factor_support": int(self.min_factor_support),
+            "min_cut_gap": int(self.min_cut_gap),
             "min_stage_confidence": float(self.min_stage_confidence),
             "persist_validated_demand": bool(self.persist_validated_demand),
             "use_regime": bool(self.use_regime),
@@ -876,6 +952,8 @@ class StageBridge:
         self._pending_return = 0.0
         self._pending_nodes = []
         self._current_stage = "start"
+        self._step_index = 0
+        self._last_cut_step = None
         if not self._restore_validated_demand() and self._default_demand is not None:
             self.demand = self.plan_stage(self._current_stage) or self._default_demand
 
@@ -916,6 +994,8 @@ class StageBridge:
         done: bool,
     ) -> None:
         """Settle ``GoalTrace`` at stage boundaries or episode end; re-open on cut."""
+        step_index = self._step_index
+        self._step_index += 1
         if self.demand is None or self._last_trace is None:
             return
         settled_demand = self.demand
@@ -924,7 +1004,9 @@ class StageBridge:
             if self.demand.factor_id not in self._pending_nodes:
                 self._pending_nodes.append(self.demand.factor_id)
         sigs = self._detect_signals(obs, next_obs, signal)
-        admitted_hits = [sig for sig in sigs if sig in self.admitted]
+        admitted_hits = list(self._gate_cut_signals(
+            sigs, step_index, self._last_cut_step,
+        ))
         is_cut = bool(admitted_hits)
         if not (is_cut or done):
             return
@@ -985,6 +1067,7 @@ class StageBridge:
         # Advance stage and re-plan upper-level 1st-step demand for lower planner
         if is_cut and not done:
             self._current_stage = admitted_hits[0]
+            self._last_cut_step = step_index
             planned = self.plan_stage(self._current_stage)
             if planned is not None:
                 self.demand = planned

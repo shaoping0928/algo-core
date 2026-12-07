@@ -10,6 +10,7 @@ The probe is read-only and uses the admitted StageBridge cuts from
 ``architecture_highlevel_transition._segments``.
 """
 
+import argparse
 import json
 import sys
 from collections import Counter
@@ -198,7 +199,10 @@ def _run(rows, label):
 
 
 def main():
-    bridge, replay = _collect_bridge()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--min-cut-gap", type=int, default=1)
+    args = parser.parse_args()
+    bridge, replay = _collect_bridge(min_cut_gap=args.min_cut_gap)
     cuts = _segments(bridge, replay)
     windows = _window_segments(replay)
     width = int(bridge._obs_dim)
@@ -215,11 +219,16 @@ def main():
     cuts_report = _run(cuts, "cuts")
     windows_report = _run(windows, "windows")
     report = {
+        "min_cut_gap": int(args.min_cut_gap),
         "width": width,
         "cuts": cuts_report,
         "windows": windows_report,
     }
-    out = ROOT / "results" / "highlevel_basic_accuracy.json"
+    suffix = (
+        "" if int(args.min_cut_gap) <= 1
+        else "_gap%d" % int(args.min_cut_gap)
+    )
+    out = ROOT / "results" / ("highlevel_basic_accuracy%s.json" % suffix)
     out.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("report=%s" % out, flush=True)
 

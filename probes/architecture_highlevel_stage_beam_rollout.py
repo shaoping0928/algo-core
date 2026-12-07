@@ -1,5 +1,6 @@
 """Two-step rollout with top-k destination-stage hypotheses."""
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -133,7 +134,10 @@ def _rollout(train, test, names, stages, mode):
 
 
 def main():
-    bridge, replay = _collect_bridge()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--min-cut-gap", type=int, default=1)
+    args = parser.parse_args()
+    bridge, replay = _collect_bridge(min_cut_gap=args.min_cut_gap)
     transitions = _segments(bridge, replay)
     segmentation = "cuts"
     if len(transitions) < 20:
@@ -169,8 +173,13 @@ def main():
             ),
             flush=True,
         )
-    out = ROOT / "results" / "highlevel_stage_beam_rollout.json"
+    suffix = (
+        "" if int(args.min_cut_gap) <= 1
+        else "_gap%d" % int(args.min_cut_gap)
+    )
+    out = ROOT / "results" / ("highlevel_stage_beam_rollout%s.json" % suffix)
     out.write_text(json.dumps({
+        "min_cut_gap": int(args.min_cut_gap),
         "segmentation": segmentation,
         "transitions": len(transitions),
         "train": len(train),

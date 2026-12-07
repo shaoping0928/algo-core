@@ -345,7 +345,10 @@ def build_search_system(
         ensemble_rounds=ensemble_rounds,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
-    bridge = StageBridge() if use_stage else None
+    bridge = (
+        StageBridge(min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)))
+        if use_stage else None
+    )
     planner = SequenceSearchPlanner(
         horizon=int(config.horizon),
         step_stride=step_stride,

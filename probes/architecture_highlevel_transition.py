@@ -35,7 +35,7 @@ TERMINAL = ("done", "pain")
 WINDOW = 20
 
 
-def _collect_bridge():
+def _collect_bridge(min_cut_gap=1):
     rng = np.random.RandomState(0)
     rows = []
     episode = 0
@@ -60,7 +60,9 @@ def _collect_bridge():
             if done or len(rows) >= FRAMES:
                 break
         episode += 1
-    bridge = StageBridge(min_separation=0.1, min_support=2)
+    bridge = StageBridge(
+        min_separation=0.1, min_support=2, min_cut_gap=min_cut_gap,
+    )
     bridge.fit(rows)
     return bridge, rows
 
@@ -111,13 +113,17 @@ def _segments(bridge, replay):
         items = sorted(items, key=lambda row: int(row.step))
         current = []
         current_stage = "start"
-        for row in items:
+        last_cut_step = None
+        for step_index, row in enumerate(items):
             current.append(row)
             obs = np.asarray(row.obs, dtype=float).reshape(-1)
             nobs = np.asarray(row.next_obs, dtype=float).reshape(-1)
             sigs = bridge._detect_signals(obs, nobs, row.signal)
+            hit_signals = bridge._gate_cut_signals(
+                sigs, step_index, last_cut_step,
+            )
             hits = [
-                sig for sig in sigs
+                sig for sig in hit_signals
                 if sig in bridge.admitted and sig not in TERMINAL
             ]
             if hits:
@@ -127,6 +133,7 @@ def _segments(bridge, replay):
                     ))
                 current = []
                 current_stage = hits[0]
+                last_cut_step = step_index
         # Deliberately do not append a trailing partial segment: it has no cut
         # and would mix two different high-level states.
     transitions = []
