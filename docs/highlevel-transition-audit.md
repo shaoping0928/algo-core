@@ -528,3 +528,197 @@ source-stage-conditioned continuous head
 > 需要更好的 stage transition 学习（多步/校准），以及 view1 的 fast state。
 >
 > 当前不应把 stage beam 当作 rollout 的解决方案。
+
+## 22. 界限质量与最基础转移精度复核
+
+前面的结论都建立在 admitted cuts 切出的 288 条 transition 上。这里先回到最基础的问题：这些界限是否真的切出了稳定状态，以及最基础的 `s_h -> s_h'` 到底有多准。
+
+诊断代码：
+
+- `probes/architecture_highlevel_boundary_quality.py`
+- `probes/architecture_highlevel_basic_accuracy.py`
+- `probes/architecture_highlevel_boundary_cleanup.py`
+
+全部只读，不改默认栈。
+
+### 22.1 界限与数据量
+
+```text
+frames=12000, episodes=508
+segments=1322, accepted=788
+cuts=835 (regime_enter 652, regime_exit 183)
+transitions=288, non-skipped=268
+episodes with transitions=151
+segment length: mean 9.6, median 4, p90 23, max 76
+segment length <=2: 31.5%; <=5: 57.6%
+cut gap <=1: 5.6%; <=2: 31.5%; <=3: 44.1%; <=5: 57.6%
+opposite-signal reversal within 2 steps: 10.7%
+cuts per episode: 1 个 343 局, 2 个 18 局, 3 个 113 局, 4 个 13 局, 5 个 13 局
+```
+
+关键不是“288 条 transition”，而是：
+
+- 只有 `151 / 508` 局产生了 transition；
+- `20 / 288` 条 transition 跨过了一个被丢弃的短段（skipped）；
+- 约三分之一 segment 只有 1–2 步，超过一半不超过 5 步；
+- 10.7% 的 cut 在 2 步内被反向信号撤销。
+
+当前 `min_separation` 是“状态变化幅度阈值”，不是“两次 cut 之间的最小时间间隔”；在线检测没有 refractory/debounce。
+
+### 22.2 界限对比与段内稳定性
+
+1 步变化（按每维平均步长归一化）：
+
+| 指标 | cut | non-cut | ratio |
+|---|---:|---:|---:|
+| 1 步变化（每维归一化） | 2.25 | 1.00 | **2.25** |
+| 3 步窗均值变化 | 3.12 | 2.65 | 1.18 |
+| 5 步窗均值变化 | 2.88 | 2.51 | 1.15 |
+
+按 view 看 1 步 ratio：view1 为 `4.88`，view0/3/5 约 `2.20`，view2/4 为 `1.00`。cut 确实对应一个更大的单步跳变，但把窗口拉到 3–5 步后，非界限位置的状态变化几乎一样大。
+
+相邻段均值差（Cohen's d，按段内 std 归一化）：
+
+| 对比 | mean abs d | 说明 |
+|---|---:|---|
+| 相邻段（boundary） | 3.35 | 跨界 |
+| 段内前后半段 | 2.64 | 同一段内部 |
+| 段内奇偶交替 | 0.22 | 高频噪声 |
+| 非相邻段 | 6.93 | 时间更远 |
+
+边界只比“同一段前后半段”的差异大 27%。段内不是稳定值，而是持续漂移：
+
+| view | linear R² | drift fraction | 段内 autocorr |
+|---:|---:|---:|---:|
+| 0 | 0.78 | 0.50 | 0.92 |
+| 1 | 0.57 | 0.42 | 0.70 |
+| 2 | 1.00 | 0.57 | 1.00 |
+| 3 | 0.78 | 0.50 | 0.92 |
+| 4 | 1.00 | 0.57 | 1.00 |
+| 5 | 0.78 | 0.50 | 0.92 |
+
+view2/4 是严格线性移动通道；view0/3/5 也以线性漂移为主。段均值因此同时编码了“状态”和“段长/相位”，不是稳定的 stage state。view1 的段间 autocorr 为 `-0.53`，仍然是最特殊的快变量。
+
+段均值本身的估计噪声不大：ICC 为 `0.81`（view1）和 `0.99+`（其他 view），noise ratio 为 `0.19`（view1）和 `<0.012`（其他）。所以问题不是“均值估不准”，而是“段内不平稳 / 表示选错”。
+
+界限复现性（用 70% episode 重新 fit StageBridge，再在同一 replay 上检测）：
+
+| tolerance | F1 | signal match |
+|---|---:|---:|
+| 0 步 | 0.753 | 0.994 |
+| 1 步 | 0.882 | 0.991 |
+| 2 步 | **0.897 ± 0.121** | 0.989 |
+| 5 步 | 0.911 | 0.990 |
+
+5 次重拟合里 4 次阈值在 `0.248–0.264`，1 次漂到 `0.411`（F1@2 降到 `0.655`）。界限大体可复现，但阈值选择并不稳。
+
+### 22.3 最基础转移精度（raw 6D 段均值）
+
+10 个 episode split，train 60% / val 20% / test 20%，NMSE 按 train target variance 归一化：
+
+| 模型 | nmse | std | view1 |
+|---|---:|---:|---:|
+| train mean | 1.0624 | 0.1528 | 1.17 |
+| persistence | 2.3623 | 0.2113 | 10.30 |
+| action only | 0.9168 | 0.1378 | 0.90 |
+| state | 0.3071 | 0.0852 | 0.85 |
+| state + action | **0.2806** | 0.0770 | 0.74 |
+| state + source stage | 0.2583 | 0.0750 | 0.69 |
+| state + action + source stage | 0.2454 | 0.0726 | 0.67 |
+| + oracle destination | 0.2157 | 0.0580 | 0.51 |
+| sampling-noise reference | 0.0134 | 0.0010 | — |
+
+配对增益：
+
+- action：`-0.0265 ± 0.0116`，10/10 split 改善；
+- source stage（在 action 之上）：`-0.0352 ± 0.0137`，10/10；
+- oracle destination（在 source stage 之上）：`-0.0297 ± 0.0197`，10/10。
+
+但排除 20 条 skipped transition 后，`state + action + source stage` 与 `+ oracle destination` 完全相等（都是 `0.21935`）。也就是说，oracle destination 的增益全部来自那 20 条“跳过短段”的样本，而不是稳定的 destination 效应。
+
+### 22.4 最基础转移精度（universal basis，逐 split 重选）
+
+每个 split 在 train/val 上重新做共享特征选择，再在 test 上评估；不是固定用 seed 0 的 13 维：
+
+| 模型 | nmse | std | view1 |
+|---|---:|---:|---:|
+| basis | 0.1933 | 0.0669 | 0.70 |
+| basis + action | **0.1820** | 0.0667 | 0.63 |
+| basis + action + source stage | **0.1714** | 0.0641 | 0.58 |
+| + oracle destination | 0.1481 | 0.0509 | 0.49 |
+| raw state + action | 0.2806 | 0.0770 | 0.74 |
+
+配对增益：
+
+- action：`-0.0113 ± 0.0025`，10/10；
+- source stage：`-0.0106 ± 0.0063`，9/10；
+- oracle destination：`-0.0233 ± 0.0147`，10/10。
+
+重要修正：
+
+- 逐 split 选出的 basis 维数是 `11–19`，不是一个稳定的 13 维；
+- 之前单次 split 的 `0.1316` 比 10-split 均值 `0.1820` 低约 `0.75σ`，属于偏乐观的抽样；
+- 因此后续机制收益如果只有 `0.01` 量级，不能仅凭单次 split 判断。
+
+window 分段（20 步）的 `basis + action` 为 `0.3039 ± 0.1001`；随机边界（保持每局 cut 数）raw `state + action` 为 `0.2144 ± 0.0343`，但它平均有 `700.75` 条 transition，且 horizon 分布不同，不能直接和 288 条 cuts 排名。可以确认的是：cuts 并没有在“最基础一步预测”上明显优于任意分段。
+
+### 22.5 离散 stage 的基线修正
+
+正确的 destination 转移矩阵：
+
+```text
+start          -> regime_enter 132
+start          -> regime_exit   19   (全部是 skipped transition)
+regime_enter   -> regime_exit  113
+regime_exit    -> regime_enter  23
+regime_exit    -> regime_exit    1   (skipped)
+```
+
+对比：
+
+| 预测方式 | accuracy |
+|---|---:|
+| global majority | 0.557 |
+| **per-source majority** | **0.931** |
+| 简单交替规则 | 0.931 |
+| 10-split 分类器（raw 6D） | 0.9317 ± 0.0246 |
+| 非 skipped 的 per-source 规则 | 1.000 |
+
+所以之前 `0.951 vs 0.557` 的对比用的是全局 majority；正确的 source-conditional 基线已经是 `0.931`。在 268/288 条非 skipped 样本上，destination 完全由 source 决定：
+
+```text
+start -> regime_enter
+regime_enter -> regime_exit
+regime_exit -> regime_enter
+```
+
+stage 分类器基本是在学这张确定映射表，而不是一个丰富的 stage transition。`oracle destination` 之所以还有增益，是因为它主要在那 20 条 skipped/ambiguous 样本上提供了 source 之外的信息。
+
+### 22.6 最小界限清理试验
+
+只做离线 refractory：如果上一条 cut 距离当前 cut 小于 `gap` 步，就丢弃当前 cut。
+
+| gap | cuts | transitions | 段长 <=2 | state | +action | +stage |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0（原始） | 835 | 288 | 31.5% | 0.3071 | 0.2806 | 0.2454 |
+| **2** | 792 | 292 | 27.7% | **0.2461** | **0.2254** | **0.1923** |
+| 3 | 752 | 252 | 23.1% | 0.3288 | 0.2930 | 0.2671 |
+| 5 | 695 | 195 | 25.0% | 0.3729 | 0.3264 | 0.3076 |
+| 8 | 615 | 115 | 28.3% | 0.4958 | 0.4911 | 0.4821 |
+
+只有“禁止连续两步各切一次”（gap=2）明显改善，而且 std 从 `0.0770` 降到 `0.0405`；更激进的合并会破坏真实短 regime，误差反而上升。
+
+这说明：
+
+> consecutive-step cut chatter 是真实且可廉价修复的误差源；
+>
+> 但 2–3 步的短 regime 也可能是真实结构，不能靠统一最小段长粗暴合并。
+
+### 22.7 结论
+
+1. **界限层是当前第一个需要修的地方**：段太短、连续反向 cut 多、段内非平稳；288 条 transition 并不等于 288 个干净独立样本。
+2. **最基础精度应记为**：raw 6D 段均值 `0.2806`（+action），universal basis 逐 split 重选 `0.1820`（+action）；不是单次 split 的 `0.1316`。
+3. **stage 分类的高准确率主要是基线问题**：正确 per-source 基线 `0.931`，分类器 `0.932`；非 skipped 样本的 destination 是确定的。不要把 `0.951 vs 0.557` 当成学到的 stage transition。
+4. **oracle destination 的增益集中在 20 条 skipped 样本**；在 raw 6D 的非 skipped 样本上，它和 source stage 条件完全等价（都是 `0.21935`）。不要把 oracle gap 当成可部署的 headroom。
+5. **source head `0.1163` vs predicted dst head `0.1180` 的 0.0017 差异在噪声范围内**；后续必须用配对多 split 评估，不能用单次 split 选机制。
+6. **下一步优先做 opt-in 的连续 cut refractory（gap=2）**，然后在干净界限上重测 13D/source rollout/beam；同时把 per-source majority 作为 stage 基线，view1 继续单独建模。

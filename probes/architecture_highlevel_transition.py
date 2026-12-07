@@ -139,6 +139,9 @@ def _segments(bridge, replay):
         rows_list.sort(key=lambda item: int(item[0][0].step))
         for first_meta, second_meta in zip(rows_list, rows_list[1:]):
             first, src_stage, _ = first_meta
+            # ``second_meta`` is (rows, start_stage, end_stage); the
+            # destination is the second segment's start stage.  Using its end
+            # signal would shift every destination label by one boundary.
             second, dst_stage, _ = second_meta
             obs = np.vstack([np.asarray(row.obs, dtype=float) for row in first])
             nxt = np.vstack([np.asarray(row.obs, dtype=float) for row in second])
