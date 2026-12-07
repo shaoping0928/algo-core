@@ -804,3 +804,102 @@ beam gap=2: argmax 0.3441, top2 0.4401, top3 0.3926, teacher 0.3441
 - top-k beam 仍然更差，不能解决 source-head rollout 的问题。
 
 剩余 stage 标签里还有少量 `regime_enter → regime_enter`（6 条），来自“exit cut 被 gate 后再次 enter”的重复同 stage 边界；后续可以考虑把“不改变当前 stage label 的 cut”也作为非转移处理，但这是下一步。
+
+## 24. 宏观长程诊断：先确认有没有长程数据
+
+`probes/architecture_highlevel_long_horizon.py` 只做诊断，不训练新机制。它先回答一个更基本的问题：当前数据里到底有多少条长转移链？
+
+固定 horizon 与 endpoint 模型都使用 teacher action/stage 序列（或 horizon 内的平均动作），所以它们是诊断上界/条件预测，不是“无动作”预测器。
+
+### 24.1 链长支撑
+
+gap=2，292 条 transition，155 个有 transition 的 episode：
+
+```text
+transitions per episode:
+  1 条: 45 局
+  2 条: 88 局
+  3 条: 17 局
+  4 条: 5 局
+  5+ 条: 0 局
+```
+
+固定 horizon 的样本数：
+
+| horizon | 样本数 | 平均 test 样本 |
+|---:|---:|---:|
+| 1 | 292 | 58.3 |
+| 2 | 137 | 27.3 |
+| 3 | 27 | 5.2 |
+| 4 | 5 | 1.2 |
+| 5+ | 0 | 0 |
+
+这是当前最重要的宏观事实：
+
+> 每个 episode 最多只有 4 次 stage transition。
+>
+> h=3 只有 27 个样本，h=4 只有 5 个，h>=5 不存在。
+> 因此“长程 stage 转移准确率”目前没有统计上可用的测试集。
+
+### 24.2 固定 horizon 误差
+
+raw 6D 段均值，train/test 按 episode 划分，10 个 split：
+
+| horizon | 模型 | nmse | delta nmse | cosine | sign acc |
+|---:|---|---:|---:|---:|---:|
+| 1 | direct | **0.1923** | 0.5377 | 0.970 | 0.979 |
+| 1 | rollout | **0.1923** | 0.5377 | 0.970 | 0.979 |
+| 1 | mean | 0.9566 | 4.0092 | 0.559 | 0.828 |
+| 2 | direct | 0.4363 | 0.7377 | 0.961 | 0.969 |
+| 2 | rollout | **0.4222** | **0.7200** | 0.963 | 0.973 |
+| 2 | mean | 0.9988 | 2.0483 | 0.828 | 0.929 |
+| 3 | direct | 1.3419 | 1.4233 | 0.919 | 0.957 |
+| 3 | rollout | **0.6870** | **0.9417** | 0.969 | 1.000 |
+| 3 | mean | 1.2628 | 1.8221 | 0.887 | 0.946 |
+
+观察：
+
+- h=1 → h=2，绝对 NMSE 从 `0.192` 升到 `0.422`，delta NMSE 从 `0.538` 升到 `0.720`；
+- h=2 的 iterative rollout 仍略优于 direct h-step 模型；
+- h=3 的 rollout `0.687` 看似更好，但只有 27 个总样本、平均 5.2 个 test 样本，std 约 `0.49`，不能作为机制结论；
+- “方向”指标（cosine/sign）在所有模型上都很高，连 mean baseline 也有 `0.83–0.89`，因为通道本身有稳定漂移；方向准确不等于长程状态准确。
+
+### 24.3 episode endpoint 预测
+
+从每个中间 stage 预测 episode 最后一个 stage 均值：
+
+| 剩余 transition | 模型 | nmse | delta nmse | cosine | sign acc |
+|---:|---|---:|---:|---:|---:|
+| 1 | rollout | **0.2367** | 0.2578 | 0.973 | 0.985 |
+| 2 | rollout | **0.3780** | 0.5445 | 0.963 | 0.975 |
+| 3+ | direct macro | **0.5224** | **0.8303** | 0.968 | 1.000 |
+| 3+ | rollout | 0.6215 | 1.1346 | 0.969 | 1.000 |
+| 3+ | mean | 1.3212 | 2.4139 | 0.862 | 0.957 |
+| all | rollout | 0.3287 | 0.4513 | 0.969 | 0.983 |
+| all | direct macro | 0.3401 | 0.4344 | 0.967 | 0.983 |
+
+- 剩余 1–2 次 transition 时，iterative rollout 仍最好；
+- 剩余 >=3 次时，带 horizon 特征的 direct macro head 优于 rollout（`0.522` vs `0.622`），但只有 27 个样本，std 约 `0.35`；
+- endpoint 的 mean baseline 仍明显差于学习模型，说明终点不是简单回归到均值；但绝对误差也很大。
+
+相对 mean baseline 的技能（`1 - model_nmse / mean_nmse`）：
+
+| horizon / endpoint | skill |
+|---|---:|
+| h=1 | 0.80 |
+| h=2 | 0.58 |
+| h=3 | 0.46 |
+| endpoint r=1 | 0.76 |
+| endpoint r=2 | 0.58 |
+| endpoint r>=3，direct | 0.61 |
+| endpoint r>=3，rollout | 0.53 |
+
+技能随 horizon 下降，但到 h=3/endpoint r>=3 仍高于 mean baseline；问题是这些长 horizon 桶只有 27 个样本，不能据此选机制。
+
+### 24.4 结论
+
+1. **当前没有长程数据**：最多 4 次 transition，h>=5 为空；h=3 只有 27 个样本。任何 h>=3 的“长程准确率”都只能算 anecdote。
+2. **h=1→2 误差大致翻倍**：绝对 NMSE `0.192→0.422`，delta NMSE `0.538→0.720`；多步 compounding 是真实存在的。
+3. **方向容易、幅度难**：cosine/sign 几乎都在 `0.96+`，但绝对/delta NMSE 仍高；不要用方向指标代替长程精度。
+4. **iterative rollout 在 h<=2 仍然有竞争力**；direct macro head 只在 endpoint r>=3 的 27 个样本上略好，证据不足。
+5. **下一步不是继续调 long-horizon 模型，而是先造长链数据**：更多 frames、更长 episode、或改变 behavior policy 提高 transition 数；在此之前 h>=3 的机制选择不可信。
