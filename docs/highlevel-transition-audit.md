@@ -415,3 +415,60 @@ discrete stage transition (classifier)
 > destination stage 作为离散转移预测仍然有价值，但不应直接把 soft 概率喂给连续头。
 >
 > view1 仍需要单独的 fast state。
+
+## 17. Fast view 分离
+
+shared basis 只用慢 view（0,2,3,4,5）选择，排除 view1：
+
+| basis | 维数 | global nmse | source head nmse | view1 |
+|---|---:|---:|---:|---:|
+| all views | 13 | 0.1316 | 0.1163 | 0.3875 |
+| slow views only | 12 | 0.1286 | 0.1170 | 0.3958 |
+
+- slow views only 让 view0/view3 略好；
+- 整体 source head 反而略差；
+- view1 没有自动变好（单独模型 AR(2)/delta 也只到 0.43–0.49）。
+
+结论：fast view 分离本身收益很小；view1 需要不同表示，而不是仅仅从 shared basis 中移除。
+
+## 18. Stage mixture-of-experts
+
+每个 destination stage 一个连续 head，按 classifier 概率加权：
+
+| 模型 | nmse | view1 |
+|---|---:|---:|
+| global | 0.1316 | 0.4444 |
+| hard predicted dst head | **0.1180** | 0.4126 |
+| oracle dst head | **0.0923** | 0.3223 |
+| mixture t=0.5 | 0.1192 | 0.4190 |
+| mixture t=1.0 | 0.1377 | 0.4991 |
+| mixture t=2.0 | 0.1516 | 0.5598 |
+
+soft mixture 没有优于 hard argmax。原因：
+
+- classifier 概率不够校准；
+- 连续 head 训练在 true stage 上；
+- 加权混合会把错误 stage 的预测带进来。
+
+结论：destination stage 用 hard argmax 或 source head 更稳，不采纳 soft mixture。
+
+## 19. 当前最优可部署形态
+
+```text
+source-stage-conditioned continuous head
+  + destination-stage classifier for discrete forecast only
+  + view1 separate fast state
+```
+
+数值上：
+
+- source head `0.1163`；
+- hard predicted destination head `0.1180`；
+- oracle destination `0.0923` 是上限参考，不是可部署结果。
+
+下一步：
+
+1. 用 source head 做 multi-step rollout；
+2. view1 用 phase/oscillator 或更高时间分辨率单独建模；
+3. value 在 source-conditioned state 上独立学习；
+4. 不采纳 soft mixture，也不继续只做特征扩展。
