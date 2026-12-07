@@ -719,6 +719,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - 选出的特征混合 mean/diff/range/delta/std；omitted `range_5/std_5` 仍有约 `0.269` residual correlation；
 - 结论：高层转移误差已降到 `0.148`（mean-only 为 `0.227`），但低层特征压缩/leakage 仍是瓶颈；下一步分视角/target 选择特征并降低 leakage，再谈 value/planner。
 - **Per-view 选择**（`probes/architecture_highlevel_views.py`）：每个低层 target 维单独选 universal 特征。维数 `6–9`，不同视角选出的特征明显不同；view0/2/3/4/5 test nmse `0.044–0.099`，view1 为 `0.501`（当前特征库不足）；view2 与 view4 完全重复；residual leakage 仍为 `0.227–0.334`。结论：按视角选特征可行且维数自然变化，但需要增加时序/lag/跨段/非线性特征，优先解决 view1 和 leakage。
+- **时序特征 per-view**（`probes/architecture_highlevel_temporal_views.py`）：69 维 universal bank（slope/mean_abs/diff_std/mean_diff/diff_range 等）。view0/3/5 分别改善到 `0.0865/0.0779/0.0380`，view1 从 `0.501` 降到 `0.4278` 但仍最难且需要 17 维；维数 `7–17`，由视角决定；leakage 仍为 `0.21–0.34`，没有随时序特征明显下降。结论：时序特征有增益，但 view1 更像需要隐藏状态/非线性 dynamics，而不是更多段统计。
 
 ---
 ## 历史归档索引
