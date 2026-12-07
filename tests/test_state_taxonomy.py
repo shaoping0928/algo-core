@@ -46,20 +46,35 @@ class StateTaxonomyTests(unittest.TestCase):
         A = np.asarray(actions)
         E = np.asarray(episodes)
 
-        tax = StateTaxonomy(precision_target=0.9, min_support=20, max_features=4)
+        tax = StateTaxonomy(precision_target=0.9, min_support=20, max_features=4, auto_split=False)
         rep_root = tax.fit(S, A, E)
         self.assertLess(rep_root.weighted_precision, 0.8)
 
-        tax.split(0, Constraint(feature=0, op="<=", threshold=0.0))
-        rep_split = tax._refresh_edges(S, A, E)
+        tax_auto = StateTaxonomy(precision_target=0.9, min_support=20, max_features=4, auto_split=True)
+        rep_split = tax_auto.fit(S, A, E)
+        self.assertGreater(len(tax_auto.nodes), 1)
         self.assertGreater(rep_split.weighted_precision, 0.98)
         self.assertGreater(rep_split.retained_edges, 0)
-        pred, dst, prec = tax.predict(S[0], int(A[0]))
+        pred, dst, prec = tax_auto.predict(S[0], int(A[0]))
         self.assertEqual(pred.shape, (2,))
-        self.assertIn(dst, tax.nodes)
+        self.assertIn(dst, tax_auto.nodes)
         self.assertGreater(prec, 0.9)
-        diag = tax.diagnostics()
-        self.assertEqual(diag["nodes"], 3)
+
+    def test_smooth_continuous_system_stops_at_root(self):
+        rng = np.random.RandomState(2)
+        states, actions, episodes = [], [], []
+        for ep in range(25):
+            x = np.asarray([rng.uniform(-1.0, 1.0), rng.uniform(-0.5, 0.5)], dtype=float)
+            for _ in range(20):
+                a = int(rng.randint(0, 2))
+                states.append(x.copy())
+                actions.append(a)
+                episodes.append(ep)
+                x = np.asarray([0.85 * x[0] + 0.2 * a, 0.9 * x[1] - 0.1 * a])
+        tax = StateTaxonomy(precision_target=0.9, min_support=20, max_features=4, auto_split=True)
+        rep = tax.fit(np.asarray(states), np.asarray(actions), np.asarray(episodes))
+        self.assertEqual(len(tax.nodes), 1)
+        self.assertGreater(rep.weighted_precision, 0.99)
 
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()

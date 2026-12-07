@@ -147,7 +147,7 @@ class PrecisionReport:
 
 
 class StateTaxonomy:
-    """Hierarchical state taxonomy (P0: data model + per-edge precision audit)."""
+    """Hierarchical state taxonomy (P0+P1: data model, precision audit, and splitting)."""
 
     def __init__(
         self,
@@ -157,12 +157,20 @@ class StateTaxonomy:
         max_features: int = 8,
         ridge: float = 1e-4,
         val_fraction: float = 0.3,
+        auto_split: bool = True,
+        max_depth: int = 3,
+        min_gain: float = 0.02,
+        quantiles: tuple[float, ...] = (0.25, 0.5, 0.75),
     ):
         self.precision_target = float(precision_target)
         self.min_support = max(int(min_support), 1)
         self.max_features = max(int(max_features), 1)
         self.ridge = float(ridge)
         self.val_fraction = float(np.clip(val_fraction, 0.0, 0.9))
+        self.auto_split = bool(auto_split)
+        self.max_depth = max(int(max_depth), 0)
+        self.min_gain = float(min_gain)
+        self.quantiles = tuple(float(q) for q in quantiles)
         self.nodes: dict[int, StateNode] = {}
         self.root_id: int = 0
         self.action_space: tuple[int, ...] = (0, 1)
@@ -338,6 +346,88 @@ class StateTaxonomy:
         self._last_report = report
         return report
 
+    def _source_precision(
+        self,
+        node: StateNode,
+        X_tr: np.ndarray,
+        A_tr: np.ndarray,
+        Y_tr: np.ndarray,
+        X_va: np.ndarray,
+        A_va: np.ndarray,
+        Y_va: np.ndarray,
+    ) -> tuple[float, int]:
+        min_rows = max(2, node.feature_spec.dim + len(self.action_space) + 1)
+        if len(X_tr) < min_rows:
+            return 0.0, 0
+        edge = self._fit_edge_model(
+            node.node_id, node.node_id, node, node,
+            X_tr, A_tr, Y_tr, X_va, A_va, Y_va,
+        )
+        return float(edge.precision), int(edge.support)
+
+    def _split_recursive(
+        self,
+        node_id: int,
+        depth: int,
+        X: np.ndarray,
+        A: np.ndarray,
+        Y: np.ndarray,
+        tr_mask: np.ndarray,
+        val_mask: np.ndarray,
+    ) -> None:
+        if depth >= self.max_depth:
+            return
+        node = self.nodes[node_id]
+        n_mask = node.matches(X)
+        m_tr = n_mask & tr_mask
+        m_va = n_mask & val_mask
+        if int(n_mask.sum()) < 2 * self.min_support:
+            return
+        parent_prec, parent_sup = self._source_precision(
+            node, X[m_tr], A[m_tr], Y[m_tr], X[m_va], A[m_va], Y[m_va],
+        )
+        if parent_sup < 2 * self.min_support or parent_prec >= self.precision_target:
+            return
+
+        best_gain = self.min_gain
+        best_constraint: Constraint | None = None
+        seen_cands: set[tuple[int, float]] = set()
+        for col in node.feature_spec.indices:
+            col_vals = X[m_tr, col] if m_tr.any() else X[n_mask, col]
+            if len(col_vals) < 4:
+                continue
+            for q in self.quantiles:
+                thr = round(float(np.quantile(col_vals, q)), 6)
+                if (col, thr) in seen_cands:
+                    continue
+                seen_cands.add((col, thr))
+                cand = Constraint(feature=col, op="<=", threshold=thr)
+                l_mask = n_mask & cand.matches(X)
+                r_mask = n_mask & (~cand.matches(X))
+                if int(l_mask.sum()) < self.min_support or int(r_mask.sum()) < self.min_support:
+                    continue
+                l_tr, l_va = l_mask & tr_mask, l_mask & val_mask
+                r_tr, r_va = r_mask & tr_mask, r_mask & val_mask
+                p_l, s_l = self._source_precision(
+                    node, X[l_tr], A[l_tr], Y[l_tr], X[l_va], A[l_va], Y[l_va],
+                )
+                p_r, s_r = self._source_precision(
+                    node, X[r_tr], A[r_tr], Y[r_tr], X[r_va], A[r_va], Y[r_va],
+                )
+                if s_l < self.min_support or s_r < self.min_support:
+                    continue
+                child_prec = (p_l * s_l + p_r * s_r) / float(s_l + s_r)
+                gain = child_prec - parent_prec
+                if gain >= best_gain:
+                    best_gain = gain
+                    best_constraint = cand
+
+        if best_constraint is None:
+            return
+        left_id, right_id = self.split(node_id, best_constraint)
+        self._split_recursive(left_id, depth + 1, X, A, Y, tr_mask, val_mask)
+        self._split_recursive(right_id, depth + 1, X, A, Y, tr_mask, val_mask)
+
     def fit(
         self,
         states: Sequence[Sequence[float]] | np.ndarray,
@@ -346,7 +436,7 @@ class StateTaxonomy:
         events: Any = None,
         feedback: Any = None,
     ) -> PrecisionReport:
-        """Fit root node (P0: data model + per-edge precision audit, no auto-split)."""
+        """Fit hierarchical taxonomy with precision-first splitting when ``auto_split=True``."""
         _ = (events, feedback)
         S = np.asarray(states, dtype=float)
         A = np.asarray(actions, dtype=int).reshape(-1)
@@ -368,6 +458,21 @@ class StateTaxonomy:
                 feature_spec=root_spec,
             )
         }
+        if self.auto_split and self.max_depth > 0:
+            X, A_p, Y, E_p = self._build_pairs(S, A, E)
+            if len(X) >= 2 * self.min_support:
+                unique_eps = sorted(set(int(ep) for ep in E_p))
+                if len(unique_eps) >= 2 and self.val_fraction > 0.0:
+                    val_count = max(1, int(round(len(unique_eps) * self.val_fraction)))
+                    val_eps = set(unique_eps[-val_count:])
+                    val_mask = np.isin(E_p, list(val_eps))
+                    tr_mask = ~val_mask
+                    if not tr_mask.any():
+                        tr_mask = val_mask
+                else:
+                    tr_mask = np.ones(len(X), dtype=bool)
+                    val_mask = np.ones(len(X), dtype=bool)
+                self._split_recursive(0, 0, X, A_p, Y, tr_mask, val_mask)
         return self._refresh_edges(S, A, E)
 
     def split(self, node_id: int, constraint: Constraint) -> tuple[int, int]:

@@ -46,22 +46,25 @@ def _collect_flappy(steps: int = 4000, lag: int = 3, seed: int = 0):
 
 
 def main() -> None:
-    print("=== P0 StateTaxonomy Audit: Synthetic Switching System ===")
+    print("=== P1 StateTaxonomy Audit: Synthetic Switching System (auto_split=True) ===")
     S_sw, A_sw, E_sw = _make_switching_system()
-    tax_sw = StateTaxonomy(precision_target=0.9, min_support=20, max_features=6)
-    rep_root = tax_sw.fit(S_sw, A_sw, E_sw)
-    print(f"Root only: weighted_precision={rep_root.weighted_precision:.4f} edges={rep_root.total_edges}")
-    tax_sw.split(0, Constraint(feature=0, op="<=", threshold=0.0))
-    rep_split = tax_sw._refresh_edges(S_sw, A_sw, E_sw)
-    print(f"After 1 constraint split (f0 <= 0): weighted_precision={rep_split.weighted_precision:.4f} retained={rep_split.retained_edges}/{rep_split.total_edges}")
+    tax_flat = StateTaxonomy(precision_target=0.9, min_support=20, max_features=6, auto_split=False)
+    rep_root = tax_flat.fit(S_sw, A_sw, E_sw)
+    print(f"Flat root only: weighted_precision={rep_root.weighted_precision:.4f} edges={rep_root.total_edges}")
+    tax_sw = StateTaxonomy(precision_target=0.9, min_support=20, max_features=6, auto_split=True)
+    rep_split = tax_sw.fit(S_sw, A_sw, E_sw)
+    print(f"Auto-split taxonomy: nodes={len(tax_sw.nodes)} weighted_precision={rep_split.weighted_precision:.4f} retained={rep_split.retained_edges}/{rep_split.total_edges}")
+    for nid, node in sorted(tax_sw.nodes.items()):
+        if node.constraints:
+            print(f"  node {nid}: constraints={node.constraints}")
     for es in rep_split.edge_summaries:
         print(f"  edge {es['src']}->{es['dst']}: sup={es['support']} prec={es['precision']:.4f} corr={es['corr']:.4f} rmse={es['rmse']:.4f}")
 
-    print("\n=== P0 StateTaxonomy Audit: Flappy (lag=3, 4000f) vs flat PredictiveState ===")
+    print("\n=== P1 StateTaxonomy Audit: Flappy (lag=3, 4000f) vs flat PredictiveState ===")
     S_fl, A_fl, E_fl = _collect_flappy()
-    tax_fl = StateTaxonomy(precision_target=0.9, min_support=30, max_features=6)
+    tax_fl = StateTaxonomy(precision_target=0.9, min_support=30, max_features=6, auto_split=True)
     rep_fl = tax_fl.fit(S_fl, A_fl, E_fl)
-    print(f"Flappy root: weighted_precision={rep_fl.weighted_precision:.4f} retained={rep_fl.retained_edges}/{rep_fl.total_edges}")
+    print(f"Flappy taxonomy: nodes={len(tax_fl.nodes)} weighted_precision={rep_fl.weighted_precision:.4f} retained={rep_fl.retained_edges}/{rep_fl.total_edges}")
     for es in rep_fl.edge_summaries:
         print(f"  edge {es['src']}->{es['dst']}: sup={es['support']} prec={es['precision']:.4f} corr={es['corr']:.4f} rmse={es['rmse']:.4f}")
     ps = PredictiveState(PredictiveStateConfig(horizons=(1, 5, 10), val_fraction=0.3))
