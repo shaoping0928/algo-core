@@ -1285,3 +1285,33 @@ terminal_risk_t(h) = P(terminal in next h steps | z_t)
 4. value/risk 仍需要跨任务改进。
 
 测试：`tests.test_event_context` 4/4 通过。
+
+## 30. 压缩状态上的 value / risk
+
+`probes/architecture_state_outcome_cross_task.py` 比较同一个自监督 `OutcomeHead` 接在原始状态和 `ContextualPredictiveState` 压缩状态上的结果。
+
+| 数据源 | chosen strides / dim | value raw | value latent | mean baseline | risk h1 raw/latent |
+|---|---|---:|---:|---:|---:|
+| Flappy | `[]` / 5 | 0.5166 | 0.5166 | 1.0000 | 0.943 / 0.944 |
+| CartPole | `[]` / 5 | 1.0465 | 1.0465 | 1.0000 | 0.712 / 0.712 |
+| DelayedCartPole lag=2 | `[1,2]` / 10 | 0.8763 | **0.8635** | 1.0000 | 0.776 / 0.767 |
+| PartialCartPole | `[1,2,4]` / 10 | 1.0438 | 1.0330 | 1.0000 | 0.706 / 0.684 |
+
+观察：
+
+- Flappy 压缩状态没有损失，value/risk 与 raw 基本一致；
+- CartPole 压缩状态仍是完整 5D，value 仍然不如 mean baseline，risk 只有 h1 有中等信号；
+- DelayedCartPole 的 history 状态让 value 略好（`0.8763→0.8635`），但 risk 没有同步改善；
+- PartialCartPole 的 history 状态让 value 略好（`1.0438→1.0330`），但仍差于 mean baseline，risk 反而略差。
+
+结论：
+
+> 单靠“压缩状态 + history”不能把 value/risk 变成跨任务可用；
+>
+> 瓶颈更可能在反馈信号本身、value 头的非线性/校准，而不是状态压缩。
+
+因此 planner 继续不接线。下一步应优先：
+
+1. 给 CartPole/MountainCar 设计**自监督内在反馈**（prediction error/surprise/uncertainty/controllability），而不是只依赖稀疏的 `dopamine/pain`；
+2. 在压缩状态上试非线性 value/risk 头；
+3. 只有 value/risk 在第二个真实任务上稳定超过 mean baseline，再做 planner 闭环 A/B。
