@@ -1072,6 +1072,15 @@ x_next = model.rollout(state, action_sequence)
 
 “Flappy 选到 5D、view1 重要”是数据给出的结果，不是组件里的常量。
 
+### 26.0 自监督口径
+
+组件及后续的 value/risk/event 层都必须是自监督的：训练目标只能来自流数据和世界模型自身的反馈，不能有人工标注。这里的“反馈”分两种情况：
+
+- 如果环境流里带有 `dopamine/pain/done` 等标量反馈，它们是**观测信号**，不是人工标签；return-to-go 和 terminal risk 可以由这些信号自动生成；
+- 如果严格只有世界模型自身的预测误差/不确定性，那么 value/risk 必须使用内在目标，例如预测误差、surprise、未来不确定性、可控性或世界模型预测的终止概率；不能偷偷引入人工 reward label。
+
+history、event context、risk 和 value 都不改变这一点：history 是过去观测/动作，event 是自监督变化点/cut，risk/value 是自生成目标。
+
 ### 26.1 跨任务 smoke test
 
 同一个组件、同一套配置，应用到四个不同数据源：
