@@ -686,6 +686,16 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 
 结论：stage 结构只有 4 个 admitted 信号、3 条 edge、1 个 validated factor；大部分阶段机会 `unwired`（77–91 次），value 只有个位数更新且 MAE=1.0；采纳率不高（动作改变 0.88–3.86%）但影响极大。当前定位应为“实验性阶段状态/信用层 + 诊断”，默认保持 `stage_search=False`。
 
+#### 3.4.4 Stage 因子学习算法审计（2026-12-07）
+
+新增 `probes/architecture_factor_causal_audit.py` 与 [learning-algorithm-audit.md](docs/learning-algorithm-audit.md)，在 `stage_bonus_weight=0`（不影响动作）下逐轮输出学习过程：
+
+- 每轮 demand factor：`5 → 10 → 2 → 9`，持续切换；唯一正 credit 因子 `factor 1`（support 3, credit +0.75）从未被选为 demand；
+- `unwired`：`0 → 21 → 61 → 74`，settlements 最终只有 7；
+- base channel 的 `survival_lift` 与 `action_gap` 相关系数 `-0.643`；factor 1 的 action gap 0.907 但 survival lift -0.149，factor 5 的 lift +0.053、gap 0.260；最终 selected factor 9 的 lift +0.017、gap 0.227、shuffled gap 0.174，动作效应与负对照接近；
+- 简单的 `lift × action_gap` 联合代理每轮第一名：`5 → 6 → 无正 lift 候选 → 5`，比 lift-only 更集中但仍不稳定；精确 passage-lift 仍需从 `fit` 内部导出；
+- 结论：当前因子选择目标只看 passage lift，credit/动作效应不参与下一轮选择，且 demand 身份不稳定；下一步应先做“联合分数 + 留出验证 + 持久化”，而不是继续调动作接口。默认 `stage_search=False` 不变。
+
 ---
 ## 历史归档索引
 
