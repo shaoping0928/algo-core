@@ -1043,3 +1043,72 @@ regime_exit  -> regime_enter  factor 11  threshold -0.269  support 103
 > 应该学习一个**保留 y/vy/管道相对几何和动作时序的压缩状态**，stage 只作为事件上下文。
 >
 > Flappy 的长程预测本身不是瓶颈，瓶颈是高层表示是否 Markov-sufficient。
+
+## 26. 通用 PredictiveState 组件
+
+第 25 节的 Flappy 结果只是证据，不是组件设计目标。为避免任务偏袒，新增的是通用组件：
+
+```text
+core/arch/predictive_state.py
+```
+
+接口只接收通用数组：
+
+```python
+model.fit(states, actions, episodes)
+z = model.encode(states)
+x = model.decode(z)
+x_next = model.rollout(state, action_sequence)
+```
+
+组件内部没有 `flappy`、`pipe`、`y/vy`、view 编号或固定维数：
+
+- `states` 是任意低维观测流；
+- `actions` 是离散或连续动作（1D 离散自动 one-hot，1D 连续保留一列）；
+- 投影模式有 `pca` 和 `predictive` 两种，均为通用线性方法；
+- 维数和模式由 **held-out multi-horizon rollout error** 选择，不手工指定；
+- 最终在 train+val 上重拟合，test 不参与选择；
+- 默认栈不接线，需要显式调用。
+
+“Flappy 选到 5D、view1 重要”是数据给出的结果，不是组件里的常量。
+
+### 26.1 跨任务 smoke test
+
+同一个组件、同一套配置，应用到四个不同数据源：
+
+| 数据源 | 观测维 | 动作数 | 选中的 mode/dim | h=20 model NMSE | h=20 persistence |
+|---|---:|---:|---|---:|---:|
+| synthetic linear | 6 | 2 | pca / 3 | 0.0081 | 25.71 |
+| Flappy | 6 | 2 | pca / 5 | <1e-6 | 1.95 |
+| CartPole (lag=0) | 5 | 2 | predictive / 5 | 0.0003 | 1.89 |
+| MountainCar (lag=0) | 3 | 3 | pca / 3 | 0.0003 | 1.60 |
+
+- 四个任务的选中维数不同（3/5/5/3），说明组件不是把 Flappy 的 5D 写死；
+- synthetic 的 ground-truth latent 是 3D，组件选中 3D；
+- Flappy 的 6D 有两维冗余，组件选中 5D；
+- CartPole/MountainCar 是随机策略 smoke test，不是调参结果；它们的短 horizon 线性近似已经足够，但不能据此宣称所有任务都线性可解。
+
+### 26.2 边界与下一步
+
+当前组件是 **linear Markov compressor**：
+
+- 假设输入状态已经包含足够信息（lag=0 / 完全观测）；
+- 对延迟动作、部分观测或强非线性任务，需要调用方先提供通用 history/feature 向量，或后续加入非线性 encoder；
+- 它只解决“压缩状态是否保留 multi-horizon prediction”，不解决 value/credit/planner。
+
+因此接线顺序应为：
+
+```text
+低层观测
+  -> PredictiveState（通用压缩，维数/模式由验证选择）
+  -> 可选 stage/event context
+  -> multi-horizon transition / value
+  -> planner
+```
+
+在接线前至少还要验证：
+
+1. delayed action / partial observation 下，history 输入是否足够；
+2. 压缩状态是否保留 terminal risk 和 return-to-go 信息；
+3. 在第二个真实任务上，压缩状态是否不退化；
+4. 默认栈保持 `stage_search=False`，PredictiveState 只作为 opt-in 组件。

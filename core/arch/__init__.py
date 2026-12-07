@@ -133,6 +133,7 @@ from .reference import (
     ScalarObjective,
     WindowMemory,
 )
+from .predictive_state import PredictiveState, PredictiveStateConfig
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import ActiveStageDemand, StageBridge
 from .termination import TerminationModel
@@ -214,6 +215,8 @@ __all__ = [
     "Planner",
     "PlannerPolicy",
     "PointMass",
+    "PredictiveState",
+    "PredictiveStateConfig",
     "PointMassGoal",
     "PredictedSuccessor",
     "replay_nodes",
