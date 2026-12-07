@@ -115,3 +115,38 @@ dim 11 diff_0_5    val .145  test .1483
 - 分 target/视角做特征选择，而不是只做一个全局 6 维目标；
 - 加入更多 universal 段特征，降低 residual leakage；
 - 在高层转移误差稳定且 leakage 可接受之前，不接 value/planner 默认栈。
+
+## 8. Per-view 特征选择
+
+把每个低层 target 维当成一个“视角”，分别做同样的 universal 特征选择：
+
+| view | 维数 | test nmse | full-bank | action-only | leakage |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 8 | 0.099 | 0.097 | 1.264 | 0.320 |
+| 1 | 6 | **0.501** | 0.491 | 0.679 | 0.244 |
+| 2 | 7 | 0.058 | 0.058 | 0.614 | 0.227 |
+| 3 | 9 | 0.087 | 0.087 | 0.924 | 0.329 |
+| 4 | 7 | 0.058 | 0.058 | 0.614 | 0.227 |
+| 5 | 8 | 0.044 | 0.044 | 0.879 | 0.334 |
+
+选出的特征不同，例如：
+
+- view 0：`mean_0, delta_3, delta_1, mean_1, range_1, range_0, diff_3_5, delta_4`
+- view 1：`range_1, diff_0_1, delta_1, diff_0_2, delta_2, std_1`
+- view 2/4：`mean_4, std_2, mean_0, delta_1, delta_2, diff_3_5, range_1`
+- view 5：`mean_5, delta_3, delta_1, diff_1_5, range_1, diff_0_4, std_0, std_1`
+
+观察：
+
+- 维数不是固定的：每个视角 6–9 维；
+- 不同视角选出的特征明显不同，符合“按视角抽取”；
+- view 1 的转移误差 0.501 远高于其他视角（0.04–0.10），说明当前 universal 段特征不足以描述这个视角；
+- view 2 和 view 4 完全重复，低层存在冗余；
+- residual leakage 仍有 0.227–0.334，说明当前高层状态没有完全吸收 omitted context。
+
+结论：
+
+> “按视角选特征”是可行的，而且维数自然落在 6–9。
+>
+> 但当前特征库对 view 1 不够，对多数视角仍有明显 context leakage。
+> 下一步应增加时序/lag 特征、跨段特征或非线性项，优先解决 view 1 和 leakage，而不是固定维数。
