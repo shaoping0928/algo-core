@@ -728,6 +728,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **Stage-conditioned 连续头**（`probes/architecture_highlevel_hybrid_heads.py`）：per-destination head `0.1180`（view1 `0.4126`），oracle dst head `0.0923`（view1 `0.3223`），**source head `0.1163`（view1 `0.3875`）是目前最好的可部署变体**；soft stage `0.1903` 因 train/test 分布不一致变差。结论：连续更新至少按 source stage 分头；destination stage 仍作为离散转移预测，但不要把 soft 概率直接喂给连续头；view1 仍需单独 fast state。
 - **Fast view 分离 / stage mixture**（`architecture_highlevel_fast_separation.py` / `stage_mixture.py`）：slow-only basis 12D，global `0.1286`（all 13D `0.1316`），source head `0.1170`（all `0.1163`），view1 仍约 `0.40–0.44`；fast view 分离收益很小。stage mixture：hard dst head `0.1180`，mixture t=.5/1/2 为 `0.1192/0.1377/0.1516`，均不优于 hard；oracle dst `0.0923`。结论：destination stage 用 hard argmax 或 source head，不采纳 soft mixture；当前最优可部署形态是 source-conditioned continuous head + destination classifier（离散预测用）+ view1 单独 fast state。
 - **Source-head multi-step rollout**（`architecture_highlevel_source_rollout.py`）：source head one-step `0.1176`（global `0.1339`），但 predicted-stage rollout 变差到 `0.4240`，teacher-stage 仅 `0.3665`；view1 rollout `1.2–1.4`，慢 view 平均 global 约 `0.193`、source teacher 约 `0.197`，无实质提升。结论：one-step source head 会过拟合，多步 rollout 需要显式 multi-step loss + stage 不确定性/beam，不能直接复用 one-step 分头收益。
+- **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。
 
 ---
 ## 历史归档索引

@@ -502,3 +502,29 @@ source-stage-conditioned continuous head
 2. 对 stage 预测保留分布/beam，而不是 argmax；
 3. view1 单独 fast state；
 4. value 独立。
+
+## 21. Top-k stage beam rollout
+
+在 source-head 两步 rollout 上，把 argmax stage 换成 top-k 概率分支：
+
+| mode | nmse | per_dim |
+|---|---:|---|
+| argmax | 0.4240 | [0.3215, 1.3711, 0.2205, 0.2802, 0.2205, 0.1301] |
+| top2 | 0.4829 | [0.3708, 1.6969, 0.2013, 0.2796, 0.2013, 0.1477] |
+| top3 | 0.5049 | [0.3787, 1.5463, 0.2816, 0.3702, 0.2816, 0.1710] |
+| teacher stage | **0.3665** | [0.3216, 1.2162, 0.1961, 0.1567, 0.1961, 0.1123] |
+
+结论：
+
+- top-k/概率加权没有帮助，反而更差；
+- 错误 stage 分支的连续预测会把误差带进来；
+- teacher stage 仍然最好，说明 stage 预测误差是真实瓶颈；
+- view1 仍然主导 rollout 误差。
+
+所以：
+
+> 不能靠 soft/top-k beam 绕过 stage 错误。
+>
+> 需要更好的 stage transition 学习（多步/校准），以及 view1 的 fast state。
+>
+> 当前不应把 stage beam 当作 rollout 的解决方案。
