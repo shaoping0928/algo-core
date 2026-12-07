@@ -54,6 +54,8 @@ def main() -> None:
     tax_sw = StateTaxonomy(precision_target=0.9, min_support=20, max_features=6, auto_split=True)
     rep_split = tax_sw.fit(S_sw, A_sw, E_sw)
     print(f"Auto-split taxonomy: nodes={len(tax_sw.nodes)} weighted_precision={rep_split.weighted_precision:.4f} retained={rep_split.retained_edges}/{rep_split.total_edges}")
+    if tax_sw.diagnostics()["parent_abstractions"]:
+        print(f"  parent_abstractions={tax_sw.diagnostics()['parent_abstractions']}")
     for nid, node in sorted(tax_sw.nodes.items()):
         if node.constraints:
             print(f"  node {nid}: constraints={node.constraints}")

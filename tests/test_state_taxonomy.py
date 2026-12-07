@@ -76,6 +76,36 @@ class StateTaxonomyTests(unittest.TestCase):
         self.assertEqual(len(tax.nodes), 1)
         self.assertGreater(rep.weighted_precision, 0.99)
 
+    def test_parent_abstraction_keeps_deep_features_when_ablation_improves(self):
+        rng = np.random.RandomState(3)
+        states, actions, episodes = [], [], []
+        for ep in range(40):
+            x = np.asarray([rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)], dtype=float)
+            for _ in range(25):
+                a = int(rng.randint(0, 2))
+                states.append(x.copy())
+                actions.append(a)
+                episodes.append(ep)
+                # Coupled bilinear parent transition: x_next depends on x0 * x1
+                nx0 = 0.4 * x[0] + 0.8 * (x[0] * x[1]) + 0.2 * a
+                nx1 = 0.5 * x[1] - 0.3 * (x[0] * x[1]) - 0.1 * a
+                x = np.clip(np.asarray([nx0, nx1]), -1.5, 1.5)
+        tax = StateTaxonomy(
+            precision_target=0.98,
+            min_support=25,
+            max_features=4,
+            auto_split=True,
+            abstract_parents=True,
+            min_ablation_gain=0.05,
+        )
+        tax.fit(np.asarray(states), np.asarray(actions), np.asarray(episodes))
+        diag = tax.diagnostics()
+        self.assertGreater(len(diag["parent_abstractions"]), 0)
+        root_abs = diag["parent_abstractions"][0]
+        self.assertTrue(root_abs["kept_deep"])
+        self.assertGreater(root_abs["with_deep_precision"], root_abs["stable_only_precision"] + 0.05)
+        self.assertGreater(len(root_abs["deep_ops"]), 0)
+
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
         for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):

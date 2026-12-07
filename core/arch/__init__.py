@@ -151,6 +151,7 @@ from .state_taxonomy import (
     EdgeModel,
     FeatureSpec,
     PrecisionReport,
+    ParentAbstractionReport,
     StateNode,
     StateTaxonomy,
 )
@@ -326,6 +327,7 @@ __all__ = [
     "EdgeModel",
     "FeatureSpec",
     "PrecisionReport",
+    "ParentAbstractionReport",
     "StateNode",
     "StateTaxonomy",
     "StageMemory",

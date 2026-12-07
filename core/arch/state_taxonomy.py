@@ -57,10 +57,11 @@ class Constraint:
 
 @dataclass(frozen=True)
 class FeatureSpec:
-    """Static per-node feature extractor over state columns."""
+    """Static per-node feature extractor over state columns and optional deep ops."""
 
     indices: tuple[int, ...]
     names: tuple[str, ...] = ()
+    deep_ops: tuple[tuple[str, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         idx = tuple(int(i) for i in self.indices)
@@ -68,23 +69,43 @@ class FeatureSpec:
             raise ValueError("FeatureSpec.indices cannot be empty")
         if any(i < 0 for i in idx):
             raise ValueError("FeatureSpec indices must be non-negative")
+        ops = tuple((str(op), int(i), int(j)) for op, i, j in self.deep_ops)
+        for op, i, j in ops:
+            if op not in ("prod", "diff", "sq"):
+                raise ValueError("unknown deep_op: %r" % (op,))
+            if i < 0 or j < 0:
+                raise ValueError("deep_op indices must be non-negative")
         object.__setattr__(self, "indices", idx)
+        object.__setattr__(self, "deep_ops", ops)
         if self.names:
-            if len(self.names) != len(idx):
-                raise ValueError("FeatureSpec.names length must match indices")
+            if len(self.names) != len(idx) + len(ops):
+                raise ValueError("FeatureSpec.names length must match indices + deep_ops")
             object.__setattr__(self, "names", tuple(str(n) for n in self.names))
         else:
-            object.__setattr__(self, "names", tuple("f%d" % i for i in idx))
+            base_names = ["f%d" % i for i in idx]
+            deep_names = ["%s(f%d,f%d)" % (op, i, j) for op, i, j in ops]
+            object.__setattr__(self, "names", tuple(base_names + deep_names))
 
     @property
     def dim(self) -> int:
-        return len(self.indices)
+        return len(self.indices) + len(self.deep_ops)
 
     def transform(self, states: np.ndarray) -> np.ndarray:
         arr = np.asarray(states, dtype=float)
         if arr.ndim == 1:
             arr = arr[None, :]
-        return arr[:, self.indices]
+        base = arr[:, self.indices]
+        if not self.deep_ops:
+            return base
+        cols = [base]
+        for op, i, j in self.deep_ops:
+            if op == "prod":
+                cols.append((arr[:, i] * arr[:, j])[:, None])
+            elif op == "diff":
+                cols.append((arr[:, i] - arr[:, j])[:, None])
+            else:
+                cols.append((arr[:, i] ** 2)[:, None])
+        return np.hstack(cols)
 
 
 @dataclass
@@ -146,8 +167,21 @@ class PrecisionReport:
     edge_summaries: tuple[dict[str, Any], ...]
 
 
+@dataclass(frozen=True)
+class ParentAbstractionReport:
+    """Parent-level stable + deep feature ablation summary."""
+
+    parent_id: int
+    stable_indices: tuple[int, ...]
+    deep_ops: tuple[tuple[str, int, int], ...]
+    stable_only_precision: float
+    with_deep_precision: float
+    ablation_gain: float
+    kept_deep: bool
+
+
 class StateTaxonomy:
-    """Hierarchical state taxonomy (P0+P1: data model, precision audit, and splitting)."""
+    """Hierarchical state taxonomy (P0-P2: model, precision split, parent abstraction)."""
 
     def __init__(
         self,
@@ -161,6 +195,8 @@ class StateTaxonomy:
         max_depth: int = 3,
         min_gain: float = 0.02,
         quantiles: tuple[float, ...] = (0.25, 0.5, 0.75),
+        abstract_parents: bool = True,
+        min_ablation_gain: float = 0.01,
     ):
         self.precision_target = float(precision_target)
         self.min_support = max(int(min_support), 1)
@@ -171,11 +207,14 @@ class StateTaxonomy:
         self.max_depth = max(int(max_depth), 0)
         self.min_gain = float(min_gain)
         self.quantiles = tuple(float(q) for q in quantiles)
+        self.abstract_parents = bool(abstract_parents)
+        self.min_ablation_gain = float(min_ablation_gain)
         self.nodes: dict[int, StateNode] = {}
         self.root_id: int = 0
         self.action_space: tuple[int, ...] = (0, 1)
         self.state_dim: int = 0
         self._last_report: PrecisionReport | None = None
+        self._parent_reports: tuple[ParentAbstractionReport, ...] = ()
 
     def _fit_edge_model(
         self,
@@ -450,6 +489,7 @@ class StateTaxonomy:
         use_dims = min(self.state_dim, self.max_features)
         root_spec = FeatureSpec(indices=tuple(range(use_dims)))
         self.root_id = 0
+        self._parent_reports = ()
         self.nodes = {
             0: StateNode(
                 node_id=0,
@@ -473,7 +513,108 @@ class StateTaxonomy:
                     tr_mask = np.ones(len(X), dtype=bool)
                     val_mask = np.ones(len(X), dtype=bool)
                 self._split_recursive(0, 0, X, A_p, Y, tr_mask, val_mask)
+                if self.abstract_parents and len(self.nodes) > 1:
+                    self._abstract_parents(X, A_p, Y, tr_mask, val_mask)
         return self._refresh_edges(S, A, E)
+
+    def _eval_parent_spec(
+        self,
+        src_spec: FeatureSpec,
+        tgt_spec: FeatureSpec,
+        X_tr: np.ndarray,
+        A_tr: np.ndarray,
+        Y_tr: np.ndarray,
+        X_va: np.ndarray,
+        A_va: np.ndarray,
+        Y_va: np.ndarray,
+    ) -> float:
+        src_dummy = StateNode(0, None, (), src_spec)
+        dst_dummy = StateNode(1, None, (), tgt_spec)
+        if len(X_tr) < max(2, src_spec.dim + len(self.action_space) + 1):
+            return 0.0
+        edge = self._fit_edge_model(0, 1, src_dummy, dst_dummy, X_tr, A_tr, Y_tr, X_va, A_va, Y_va)
+        return float(edge.precision)
+
+    def _abstract_parents(
+        self,
+        X: np.ndarray,
+        A: np.ndarray,
+        Y: np.ndarray,
+        tr_mask: np.ndarray,
+        val_mask: np.ndarray,
+    ) -> None:
+        """Extract stable child features + ablated deep features for each parent node."""
+        reports: list[ParentAbstractionReport] = []
+        for nid in sorted(self.nodes):
+            node = self.nodes[nid]
+            if not node.children:
+                continue
+            n_mask = node.matches(X)
+            m_tr = n_mask & tr_mask
+            m_va = n_mask & val_mask
+            if int(m_tr.sum()) < self.min_support:
+                continue
+            base_cols = node.feature_spec.indices
+            # Score base features by cross-child stability (low within-child std / global std)
+            stabilities: list[tuple[float, int]] = []
+            for col in base_cols:
+                g_std = float(np.std(X[m_tr, col])) + 1e-6
+                c_stds = []
+                for cid in node.children:
+                    cm = m_tr & self.nodes[cid].matches(X)
+                    if cm.any():
+                        c_stds.append(float(np.std(X[cm, col])))
+                ratio = (float(np.mean(c_stds)) / g_std) if c_stds else 1.0
+                stabilities.append((ratio, col))
+            stabilities.sort(key=lambda item: (item[0], item[1]))
+            keep_n = len(base_cols) if len(base_cols) <= 2 else max(2, len(base_cols) - 1)
+            stable_cols = tuple(sorted(col for _r, col in stabilities[:keep_n]))
+            stable_spec = FeatureSpec(indices=stable_cols)
+            stable_prec = self._eval_parent_spec(
+                stable_spec, stable_spec,
+                X[m_tr], A[m_tr], Y[m_tr], X[m_va], A[m_va], Y[m_va],
+            )
+            # Candidate generic deep features over base_cols
+            cand_ops: list[tuple[str, int, int]] = []
+            for idx_i, ci in enumerate(base_cols):
+                cand_ops.append(("sq", ci, ci))
+                for cj in base_cols[idx_i + 1:]:
+                    cand_ops.append(("prod", ci, cj))
+                    cand_ops.append(("diff", ci, cj))
+            kept_ops: list[tuple[str, int, int]] = []
+            cur_prec = stable_prec
+            for _step in range(min(2, max(1, self.max_features - len(stable_cols)))):
+                best_op = None
+                best_p = cur_prec
+                for op in cand_ops:
+                    if op in kept_ops:
+                        continue
+                    test_spec = FeatureSpec(indices=stable_cols, deep_ops=tuple(kept_ops + [op]))
+                    p = self._eval_parent_spec(
+                        test_spec, stable_spec,
+                        X[m_tr], A[m_tr], Y[m_tr], X[m_va], A[m_va], Y[m_va],
+                    )
+                    if p > best_p:
+                        best_p = p
+                        best_op = op
+                if best_op is not None and (best_p - cur_prec) >= self.min_ablation_gain:
+                    kept_ops.append(best_op)
+                    cur_prec = best_p
+                else:
+                    break
+            kept_deep = bool(kept_ops) and (cur_prec - stable_prec) >= self.min_ablation_gain
+            final_ops = tuple(kept_ops) if kept_deep else ()
+            node.feature_spec = FeatureSpec(indices=stable_cols, deep_ops=final_ops)
+            reports.append(ParentAbstractionReport(
+                parent_id=nid,
+                stable_indices=stable_cols,
+                deep_ops=final_ops,
+                stable_only_precision=stable_prec,
+                with_deep_precision=cur_prec if kept_deep else stable_prec,
+                ablation_gain=(cur_prec - stable_prec) if kept_deep else 0.0,
+                kept_deep=kept_deep,
+            ))
+        self._parent_reports = tuple(reports)
 
     def split(self, node_id: int, constraint: Constraint) -> tuple[int, int]:
         """Split a leaf node into two child nodes with complementary constraints."""
@@ -553,6 +694,18 @@ class StateTaxonomy:
     def diagnostics(self) -> dict[str, Any]:
         """Return plain summary dict of current taxonomy and edge precision."""
         rep = self._last_report
+        parent_info = tuple(
+            {
+                "parent_id": pr.parent_id,
+                "stable_indices": pr.stable_indices,
+                "deep_ops": pr.deep_ops,
+                "stable_only_precision": pr.stable_only_precision,
+                "with_deep_precision": pr.with_deep_precision,
+                "ablation_gain": pr.ablation_gain,
+                "kept_deep": pr.kept_deep,
+            }
+            for pr in self._parent_reports
+        )
         if rep is None:
             return {
                 "nodes": len(self.nodes),
@@ -561,6 +714,7 @@ class StateTaxonomy:
                 "weighted_precision": 0.0,
                 "retained_precision": 0.0,
                 "edges": (),
+                "parent_abstractions": parent_info,
             }
         return {
             "nodes": len(self.nodes),
@@ -569,4 +723,5 @@ class StateTaxonomy:
             "weighted_precision": rep.weighted_precision,
             "retained_precision": rep.retained_precision,
             "edges": rep.edge_summaries,
+            "parent_abstractions": parent_info,
         }
