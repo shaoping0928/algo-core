@@ -450,6 +450,50 @@ class SearchStackTests(unittest.TestCase):
         )
         self.assertEqual(clear_other, 0)
 
+    def test_stage_veto_prunes_with_local_cost(self):
+        from types import SimpleNamespace
+
+        class _World:
+            history_dim = 0
+
+            def predict_batch(self, states, actions, histories):
+                return np.asarray(states, dtype=float)
+
+        class _Value:
+            def predict_batch(self, states):
+                size = len(states)
+                return np.zeros(size, dtype=float), np.zeros(size, dtype=float)
+
+        bridge = SimpleNamespace(
+            demand=SimpleNamespace(stage_signal="pass"),
+            stage_bonus=lambda states: np.arange(len(states), dtype=float),
+            record_decision=lambda *args, **kwargs: None,
+        )
+
+        def captured_costs(veto):
+            planner = SequenceSearchPlanner(
+                horizon=1, step_stride=1, beam_width=2,
+                risk_weight=0.0, value_weight=0.0,
+                stage_bridge=bridge, stage_bonus_weight=1.0,
+                stage_veto=veto,
+            )
+            costs = []
+            original = planner._prune_indices
+
+            def capture(cost, first_action, actions):
+                costs.append(np.asarray(cost, dtype=float).copy())
+                return original(cost, first_action, actions)
+
+            planner._prune_indices = capture
+            planner.plan(
+                State(np.asarray([0.0])), _World(), _Value(), None,
+                (0, 1), np.zeros(0, dtype=float),
+            )
+            return costs[0]
+
+        self.assertTrue(np.allclose(captured_costs(True), 0.0))
+        self.assertFalse(np.allclose(captured_costs(False), 0.0))
+
     def test_sequence_planner_stage_veto_keeps_local_holder(self):
         planner = SequenceSearchPlanner(stage_veto=True)
         first = np.asarray([0, 1], dtype=int)
