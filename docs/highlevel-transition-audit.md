@@ -472,3 +472,33 @@ source-stage-conditioned continuous head
 2. view1 用 phase/oscillator 或更高时间分辨率单独建模；
 3. value 在 source-conditioned state 上独立学习；
 4. 不采纳 soft mixture，也不继续只做特征扩展。
+
+## 20. Source-head multi-step rollout
+
+用 source heads 预测 next basis，再 decode 到 next means：
+
+| 模型 | one-step | rollout predicted | rollout teacher |
+|---|---:|---:|---:|
+| global | 0.1339 | 0.3757 | 0.3757 |
+| source head | **0.1176** | 0.4240 | 0.3665 |
+
+观察：
+
+- source head 把 one-step 从 `0.1339` 降到 `0.1176`；
+- 但 **predicted-stage rollout 反而变差**（0.4240）；
+- teacher-forced stage rollout 0.3665，只比 global 略好；
+- view1 的 rollout 误差仍在 `1.2–1.4`，主导整体；
+- 排除 view1 的慢 view 平均 rollout：global 约 `0.193`，source teacher 约 `0.197`，没有实质提升。
+
+结论：
+
+> one-step 分头会过拟合；多步 rollout 需要显式 multi-step loss 和 stage 不确定性处理。
+>
+> 不能把 one-step 的 source-head 收益直接当成多步收益。
+
+下一步应：
+
+1. 训练 multi-step loss（stage + feature）；
+2. 对 stage 预测保留分布/beam，而不是 argmax；
+3. view1 单独 fast state；
+4. value 独立。
