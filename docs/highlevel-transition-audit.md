@@ -1121,3 +1121,57 @@ history、event context、risk 和 value 都不改变这一点：history 是过�
 2. 压缩状态是否保留 terminal risk 和 return-to-go 信息；
 3. 在第二个真实任务上，压缩状态是否不退化；
 4. 默认栈保持 `stage_search=False`，PredictiveState 只作为 opt-in 组件。
+
+## 27. 通用 history/context 层
+
+当前 `PredictiveState` 假设输入是 Markov 的：`z_t` 包含决定下一状态的全部信息。delayed action 和 partial observation 会破坏这个假设，所以新增了通用 history/context 层，而不是给某个任务加专用特征。
+
+### 27.1 组件
+
+- `core/arch/history_context.py`
+  - 用通用 lag 集构造 `current + past states + past actions`；
+  - 严格按 episode 边界取历史，不跨 episode；
+  - 边界用 zero/edge padding；
+  - 没有任务名、没有固定 lag。
+
+- `core/arch/contextual_predictive_state.py`
+  - 自动尝试多种 history 配置；
+  - 用 held-out multi-horizon rollout error 选择；
+  - 分数接近时偏好更短 history，避免给完全可观测任务增加无谓复杂度；
+  - 选定后在 train+val 上重拟合，test 不参与选择。
+
+两者都只接收 `states/actions/episodes`，是纯自监督输入适配层。
+
+### 27.2 跨任务 smoke test
+
+| 数据源 | Markov h20 | 固定 history h20 | 自动选择 | auto h20 |
+|---|---:|---:|---|---:|
+| Flappy（完全可观测） | **0.0000** | 0.1768 | `[]`（不选 history） | **0.0000** |
+| DelayedCartPole lag=2 | 2.3092 | 0.1471 | `[1,2]` | **0.0036** |
+| PartialCartPole（隐藏速度） | 1.3040 | 1.4941 | `[1,2,3,4]` | 1.4941 |
+
+短 horizon（h=1/5/10）：
+
+| 数据源 | Markov | 自动 history |
+|---|---:|---:|
+| DelayedCartPole | 0.1426 / 0.3985 / 0.9297 | **0.0010 / 0.0013 / 0.0017** |
+| PartialCartPole | 0.5795 / 0.6706 / 0.8068 | **0.0061 / 0.0433 / 0.1987** |
+
+关键观察：
+
+- **Flappy 不需要 history**：固定加 history 会从 0 退化到 0.177；自动选择 `[]` 避免了这种任务偏袒式地“总是加历史”。
+- **DelayedCartPole 必须加 history**：自动选 `[1,2]`，h20 从 `2.31` 降到 `0.0036`。
+- **PartialCartPole 的短 horizon 大幅改善**，但 h20 仍从 `1.30` 变成 `1.49`。说明 history 帮助推断隐藏状态，但长程 rollout 仍然会累积误差；不能只看 h=1–10。
+- 固定 history `[1,2,3,4]` 在 Flappy 上退化，说明 history 长度/是否使用必须由验证选择，不能默认开启。
+
+### 27.3 结论与下一步
+
+> history/context 层解决了“输入是否 Markov”的问题，但它是 opt-in、数据驱动选择，不是全局默认。
+
+当前状态：
+
+- `PredictiveState` + `HistoryContext` + `ContextualPredictiveState`：8/8 相关测试通过；
+- 默认栈不变；
+- 仍未实现：自监督 value/risk、可选 event context、planner 接线。
+
+下一步优先做自监督 value/risk 头：目标只来自流反馈/世界模型反馈，不使用人工标签；之后再考虑 event context 和闭环接线。

@@ -279,10 +279,12 @@ class PredictiveState:
                     actual = xs[indices[pos + horizon]]
                     errors.append((decoded - actual) ** 2)
             if not errors:
-                return None
+                continue
             variance = self._horizon_var[horizon]
             per_view = np.mean(np.vstack(errors), axis=0) / variance
             scores[horizon] = float(np.mean(per_view))
+        if not scores:
+            return None
         candidate.per_horizon = scores
         candidate.score = float(np.mean(list(scores.values())))
         return candidate.score
@@ -359,6 +361,26 @@ class PredictiveState:
             for item in candidates
         ]
         return self
+
+    def score(self, states, actions, episodes):
+        """Held-out score for the current model on a separate episode set."""
+        if self.chosen_ is None:
+            raise RuntimeError("fit must be called first")
+        states = np.asarray(states, dtype=float)
+        xs = self._standardize_states(states)
+        if self.action_kind_ == "onehot":
+            action_matrix, _kind, _values = _as_action_matrix(
+                actions, self.action_values_,
+            )
+        else:
+            action_matrix = np.asarray(actions, dtype=float)
+            if action_matrix.ndim == 1:
+                action_matrix = action_matrix[:, None]
+        grouped = self._group_episodes(episodes)
+        return self._evaluate_candidate(
+            self.chosen_, xs, action_matrix, grouped,
+            sorted({int(item) for item in episodes}),
+        )
 
     def encode(self, states):
         if self.chosen_ is None:

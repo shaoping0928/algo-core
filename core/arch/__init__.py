@@ -133,6 +133,11 @@ from .reference import (
     ScalarObjective,
     WindowMemory,
 )
+from .contextual_predictive_state import (
+    ContextualPredictiveState,
+    ContextualPredictiveStateConfig,
+)
+from .history_context import HistoryContext, HistoryContextConfig
 from .predictive_state import PredictiveState, PredictiveStateConfig
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import ActiveStageDemand, StageBridge
@@ -189,6 +194,10 @@ __all__ = [
     "FittedQ",
     "HorizonReport",
     "FixedGoal",
+    "ContextualPredictiveState",
+    "ContextualPredictiveStateConfig",
+    "HistoryContext",
+    "HistoryContextConfig",
     "IdentityEncoder",
     "LayerSpec",
     "LineWalk",
