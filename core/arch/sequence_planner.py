@@ -98,6 +98,8 @@ class SequenceSearchPlanner:
         self.stage_tie_break = bool(stage_tie_break)
         self.stage_tie_margin = max(float(stage_tie_margin), 0.0)
         self.stage_veto = bool(stage_veto)
+        self.stage_decisions = 0
+        self.stage_changes = 0
         self.tie_break_decisions = 0
         self.tie_break_changes = 0
         self.veto_decisions = 0
@@ -216,6 +218,24 @@ class SequenceSearchPlanner:
             return local_best[3]
         chosen = min(holders, key=lambda item: (item[1], item[0]))
         return chosen[3]
+
+    def diagnostics(self) -> dict:
+        return {
+            "stage_decisions": int(self.stage_decisions),
+            "stage_changes": int(self.stage_changes),
+            "stage_change_rate": (
+                float(self.stage_changes) / float(self.stage_decisions)
+                if self.stage_decisions else 0.0
+            ),
+            "tie_break_decisions": int(self.tie_break_decisions),
+            "tie_break_changes": int(self.tie_break_changes),
+            "veto_decisions": int(self.veto_decisions),
+            "veto_changes": int(self.veto_changes),
+            "stage_tie_break": bool(self.stage_tie_break),
+            "stage_tie_margin": float(self.stage_tie_margin),
+            "stage_veto": bool(self.stage_veto),
+            "stage_bonus_weight": float(self.stage_bonus_weight),
+        }
 
     def plan(
         self,
@@ -347,9 +367,9 @@ class SequenceSearchPlanner:
             local_cost
             if (self.stage_tie_break or self.stage_veto) else cost
         )
+        local_best = int(np.argmin(local_cost))
         best = int(np.argmin(rank))
         if self.stage_tie_break:
-            local_best = int(np.argmin(local_cost))
             tied = self._tie_break_choice(
                 local_cost, stage_bonus, first_action, actions,
             )
@@ -360,7 +380,6 @@ class SequenceSearchPlanner:
                 int(first_action[best]) != int(first_action[local_best])
             )
         elif self.stage_veto:
-            local_best = int(np.argmin(local_cost))
             vetoed = self._veto_choice(
                 local_cost, stage_bonus, first_action, actions,
             )
@@ -370,6 +389,10 @@ class SequenceSearchPlanner:
             self.veto_changes += int(
                 int(first_action[best]) != int(first_action[local_best])
             )
+        self.stage_decisions += 1
+        self.stage_changes += int(
+            int(first_action[best]) != int(first_action[local_best])
+        )
         if self.stage_bridge is not None:
             horizon_by_action: dict[int, np.ndarray] = {}
             for act in actions:

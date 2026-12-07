@@ -125,6 +125,14 @@ class StageBridge:
         self._pending_return: float = 0.0
         self._pending_nodes: list[int] = []
         self.settlements: int = 0
+        self.goal_hits: int = 0
+        self.goal_misses: int = 0
+        self.factor_missing: int = 0
+        self.goal_censored: int = 0
+        self.goal_unwired: int = 0
+        self.value_updates: int = 0
+        self.value_abs_error: float = 0.0
+        self.value_bias: float = 0.0
 
     def _extend_obs(self, obs_mat: np.ndarray) -> np.ndarray:
         base = obs_mat[:, :self._obs_dim]
@@ -753,6 +761,98 @@ class StageBridge:
         bonus = max(0.0, val * self.demand.confidence)
         return np.where(mask, bonus, 0.0)
 
+    def diagnostics(self) -> dict:
+        """Read-only counters for quantity, quality, adoption and accuracy."""
+        edges = []
+        for src, items in sorted(self._stage_edges.items()):
+            for edge in items:
+                edges.append({
+                    "src": str(src),
+                    "dst": str(edge.dst_stage),
+                    "factor": int(edge.factor_id),
+                    "support": int(edge.support),
+                    "success_prob": float(edge.success_prob),
+                    "mean_return": float(edge.mean_return),
+                })
+        factors = [
+            {
+                "stage_id": int(item.stage_id),
+                "factor_id": int(item.factor_id),
+                "support": int(item.support),
+                "appeared": int(item.appeared),
+                "stage_hits": int(item.stage_hits),
+                "credit": float(item.credit),
+            }
+            for item in self.belief.factors
+        ]
+        validated = [
+            item for item in factors
+            if item["support"] >= self.min_factor_support and item["credit"] > 0.0
+        ]
+        demand = None
+        if self.demand is not None:
+            demand = {
+                "stage_id": int(self.demand.stage_id),
+                "stage_signal": str(self.demand.stage_signal),
+                "factor_id": int(self.demand.factor_id),
+                "confidence": float(self.demand.confidence),
+                "stage_value": float(self.demand.stage_value),
+            }
+        validated_demand = None
+        if self._validated_demand is not None:
+            validated_demand = {
+                "stage_id": int(self._validated_demand.stage_id),
+                "stage_signal": str(self._validated_demand.stage_signal),
+                "factor_id": int(self._validated_demand.factor_id),
+                "confidence": float(self._validated_demand.confidence),
+                "stage_value": float(self._validated_demand.stage_value),
+            }
+        attempts = self.goal_hits + self.goal_misses + self.factor_missing
+        return {
+            "admitted": sorted(self.admitted),
+            "n_admitted": len(self.admitted),
+            "n_cuts": len(self.cuts),
+            "n_stage_names": len(self._stage_ids),
+            "n_stage_edges": len(edges),
+            "stage_edges": edges,
+            "demand": demand,
+            "validated_demand": validated_demand,
+            "belief_stages": [
+                {
+                    "stage_id": int(item.stage_id),
+                    "value": float(item.value),
+                    "support": int(item.support),
+                }
+                for item in self.belief.stages
+            ],
+            "belief_factors": factors,
+            "n_factors": len(factors),
+            "n_validated_factors": len(validated),
+            "validated_factors": validated,
+            "settlements": int(self.settlements),
+            "goal_hits": int(self.goal_hits),
+            "goal_misses": int(self.goal_misses),
+            "factor_missing": int(self.factor_missing),
+            "goal_censored": int(self.goal_censored),
+            "goal_unwired": int(self.goal_unwired),
+            "stage_arrival_precision": (
+                float(self.goal_hits) / float(attempts) if attempts else 0.0
+            ),
+            "value_updates": int(self.value_updates),
+            "value_mae": (
+                float(self.value_abs_error) / float(self.value_updates)
+                if self.value_updates else 0.0
+            ),
+            "value_bias": (
+                float(self.value_bias) / float(self.value_updates)
+                if self.value_updates else 0.0
+            ),
+            "min_factor_support": int(self.min_factor_support),
+            "min_stage_confidence": float(self.min_stage_confidence),
+            "persist_validated_demand": bool(self.persist_validated_demand),
+            "use_regime": bool(self.use_regime),
+        }
+
     def _validated_demand_alive(self) -> bool:
         demand = self._validated_demand
         if demand is None:
@@ -854,6 +954,16 @@ class StageBridge:
         self.belief, update = settle(self.belief, goal, rate=0.25, clip=1.0)
         if update.applied:
             self.settlements += 1
+            if update.reason == "factor_missing":
+                self.factor_missing += 1
+            elif update.reason == "commit":
+                if goal.observed_stage == goal.stage_id:
+                    self.goal_hits += 1
+                else:
+                    self.goal_misses += 1
+                self.value_updates += 1
+                self.value_abs_error += abs(float(update.error))
+                self.value_bias += float(update.error)
             if self.persist_validated_demand:
                 for factor_id in update.factor_ids:
                     factor = self.belief.factor_of(goal.stage_id, factor_id)
@@ -864,6 +974,10 @@ class StageBridge:
                     ):
                         self._validated_demand = settled_demand
                         break
+        elif update.reason == "unwired":
+            self.goal_unwired += 1
+        if goal.censored:
+            self.goal_censored += 1
         # Advance stage and re-plan upper-level 1st-step demand for lower planner
         if is_cut and not done:
             self._current_stage = admitted_hits[0]

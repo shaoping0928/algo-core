@@ -672,6 +672,20 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - veto：`mean=72.6`、`0/5 capped`，全部约 72 帧死亡。
 - **结论**：在 signed/validated 因子 `stage 29 / factor 1`（support 4–6、credit +0.75~+1.5）上，加性 bonus、近邻 tie-break、硬 veto 三种动作接口都失败；只有让 stage 完全不影响动作才恢复到 2000。说明瓶颈不是接口形式，而是当前因子没有可用的动作因果杠杆。默认 `stage_search=False` 不变；下一步应停止调 bonus/tie-break/veto，转向因子动作因果筛选，或把 stage 限定为诊断/状态抽象而非动作打分。
 
+#### 3.4.3 Stage 功能审计（2026-12-07）
+
+新增 `probes/architecture_stage_audit.py` 与 [stage-function-audit.md](docs/stage-function-audit.md)，对 `off/gated/active/tiebreak/veto` 五模式统计数量、质量、采纳和准确率。核心结果：
+
+| 模式 | mean frames | capped | validated factors | settlements | unwired | 到达精度 | value MAE | 动作改变率 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| off | 2000 | 5/5 | — | — | — | — | — | 0% |
+| gated | 2000 | 5/5 | 0 | 1 | 80 | 0.00 | 1.0 | 0% |
+| active | 200 | 0/5 | 1 | 7 | 87 | 0.429 | 1.0 | 3.30% |
+| tiebreak | 200 | 0/5 | 1 | 5 | 91 | 0.600 | 1.0 | 3.86% |
+| veto | 72.6 | 0/5 | 1 | 9 | 77 | 0.778 | 1.0 | 0.88% |
+
+结论：stage 结构只有 4 个 admitted 信号、3 条 edge、1 个 validated factor；大部分阶段机会 `unwired`（77–91 次），value 只有个位数更新且 MAE=1.0；采纳率不高（动作改变 0.88–3.86%）但影响极大。当前定位应为“实验性阶段状态/信用层 + 诊断”，默认保持 `stage_search=False`。
+
 ---
 ## 历史归档索引
 

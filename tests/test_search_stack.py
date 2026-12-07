@@ -318,6 +318,25 @@ class SearchStackTests(unittest.TestCase):
         )
         self.assertEqual(bridge.settlements, 1)
         self.assertGreater(bridge.belief.value_of(stage_id), 0.0)
+        self.assertEqual(bridge.goal_hits, 1)
+        self.assertEqual(bridge.goal_censored, 1)
+
+    def test_stage_bridge_and_planner_diagnostics_keys(self):
+        from core.arch.stage_bridge import StageBridge
+
+        bridge_report = StageBridge().diagnostics()
+        for key in (
+            "n_admitted", "n_stage_edges", "n_factors",
+            "n_validated_factors", "stage_arrival_precision",
+            "value_mae", "settlements",
+        ):
+            self.assertIn(key, bridge_report)
+        planner_report = SequenceSearchPlanner().diagnostics()
+        for key in (
+            "stage_decisions", "stage_changes", "stage_change_rate",
+            "tie_break_changes", "veto_changes",
+        ):
+            self.assertIn(key, planner_report)
 
     def test_stage_bridge_refit_does_not_overwrite_settled_stage_value(self):
         from core.arch.stage_bridge import StageBridge
