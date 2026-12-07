@@ -66,9 +66,52 @@ shuffled:    nmse=0.9531
 3. **“确定的低维高层状态”还没有出现**：5 维子集是统计上充分的，但不像一个强凝练；
 4. 问题不在 success/lift，而在低层特征本身缺少可压缩结构。
 
-## 5. 下一步
+## 5. 通用特征库 + 前向选择
 
-- 在段特征里加入 std、delta、跨维关系（差/比），再重复子集搜索；
-- 目标是找到 2–3 维、leakage 低、full nmse 接近 full 模型的高层状态；
-- 如果加入这些特征后仍然只能压到 5 维，说明当前低层观测本身不适合做强层次抽象，需要先改进低层特征提取；
-- 在高层转移误差稳定之前，不把 stage 价值/动作接入默认栈。
+维数不预设。对每个 segment 计算 universal 特征（任意 segment 都有定义）：
+
+- `mean_d`：段均值；
+- `std_d`：段内标准差；
+- `delta_d`：段末减段首；
+- `range_d`：段内 max-min；
+- `diff_i_j`：两个维度的均值差。
+
+共 39 个候选。按 episode 分 train/val/test（167/60/61），在 val 上做 greedy forward selection，test 只做最终评估。
+
+选择过程：
+
+```text
+dim 1  mean_0      val .645  test .675
+dim 2  diff_0_4    val .441  test .453
+dim 3  mean_5      val .339  test .371
+dim 4  range_1     val .268  test .306
+dim 5  diff_1_3    val .219  test .225
+dim 6  delta_3     val .186  test .196
+dim 7  delta_1     val .171  test .182
+dim 8  delta_2     val .155  test .159
+dim 9  diff_1_4    val .146  test .151
+dim 10 std_1       val .145  test .1482
+dim 11 diff_0_5    val .145  test .1483
+```
+
+对照：
+
+- action-only：test `0.873`；
+- full 39 维库：test `0.1479`；
+- shuffled target：test `1.0001`。
+
+## 6. 解释
+
+- 加入 std/delta/range/跨维差后，高层转移误差从 mean-only 的 `0.227` 降到 `0.148`；
+- 10 维已经接近 39 维全库，之后基本饱和；
+- 所以“相关特征”大致在 **8–10 维**，不是固定的 3–5 维；
+- 选出的特征是混合的：`mean/diff/range/delta/std`，不是原始坐标子集；
+- omitted `range_5/std_5` 等仍有约 `0.269` 的 residual correlation，说明还有上下文没被完全吸收；
+- 当前瓶颈仍是**低层特征提取/压缩**，而不是转移模型本身。
+
+## 7. 下一步
+
+- 用更小的前缀（8–10 维）作为高层状态候选；
+- 分 target/视角做特征选择，而不是只做一个全局 6 维目标；
+- 加入更多 universal 段特征，降低 residual leakage；
+- 在高层转移误差稳定且 leakage 可接受之前，不接 value/planner 默认栈。

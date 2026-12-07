@@ -709,6 +709,16 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - 5 维 `[0,1,3,4,5]`：full nmse **0.2272**，leakage `0.046`，与 full 6 维打平；
 - 结论：高层转移可学且 action 有增益，但当前段均值特征只能从 6 维压到 5 维，4 维就明显损失；可压缩结构不足。下一步应加入 std/delta/跨维关系等低层特征，目标是 2–3 维且 leakage 低、full nmse 接近 full；在此之前不接默认栈。
 
+#### 3.4.6 通用特征库与前向选择（2026-12-07）
+
+新增 `probes/architecture_highlevel_feature_selection.py`：对每个 segment 构造 39 个 universal 特征（mean/std/delta/range/跨维均值差），在 val episodes 上贪心前向选择，test 最终评估，维数不预设。
+
+- 结果：action-only test nmse `0.873`；shuffled target `1.0001`；full 39 维库 `0.1479`；
+- 前缀 test nmse：1 `0.675`、2 `0.453`、3 `0.371`、4 `0.306`、5 `0.225`、6 `0.196`、7 `0.182`、8 `0.159`、9 `0.151`、10 `0.1482`、11 `0.1483`；
+- 10 维基本饱和，说明相关特征约在 8–10 维，不是固定 3–5 维；
+- 选出的特征混合 mean/diff/range/delta/std；omitted `range_5/std_5` 仍有约 `0.269` residual correlation；
+- 结论：高层转移误差已降到 `0.148`（mean-only 为 `0.227`），但低层特征压缩/leakage 仍是瓶颈；下一步分视角/target 选择特征并降低 leakage，再谈 value/planner。
+
 ---
 ## 历史归档索引
 
