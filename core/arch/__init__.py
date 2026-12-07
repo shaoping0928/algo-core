@@ -137,6 +137,7 @@ from .contextual_predictive_state import (
     ContextualPredictiveState,
     ContextualPredictiveStateConfig,
 )
+from .event_context import EventContext, EventContextConfig
 from .history_context import HistoryContext, HistoryContextConfig
 from .outcome_head import (
     OutcomeHead,
@@ -202,6 +203,8 @@ __all__ = [
     "FixedGoal",
     "ContextualPredictiveState",
     "ContextualPredictiveStateConfig",
+    "EventContext",
+    "EventContextConfig",
     "HistoryContext",
     "HistoryContextConfig",
     "IdentityEncoder",

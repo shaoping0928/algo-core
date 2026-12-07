@@ -1218,3 +1218,48 @@ terminal_risk_t(h) = P(terminal in next h steps | z_t)
 - planner 继续不接线，直到 value/risk 在第二个真实任务上稳定优于 mean baseline 且校准合理。
 
 测试：`tests.test_outcome_head` 4/4 通过。
+
+## 29. 可选 event/context 层
+
+新增 `core/arch/event_context.py`，用于把通用事件通道变成可选上下文：
+
+- 事件由调用方通过自监督方式发现（prediction-error 峰值、change point、cut 等）；
+- 组件本身不知道事件语义；
+- 支持 current event、time since event、event×state、event×action 交互；
+- 不默认启用。
+
+### 29.1 正负对照
+
+正对照：episode 级 regime 事件，事件在整个 episode 保持不变。负对照：Flappy 的 stage cut 事件，事件由当前状态推导得到。
+
+| 数据源 | markov h20 | event h20 |
+|---|---:|---:|
+| synthetic episode-regime | 1.1148 | **0.0021** |
+| Flappy stage cuts | **0.0000** | 0.3974 |
+
+短 horizon：
+
+| 数据源 | markov h1/h5/h10 | event h1/h5/h10 |
+|---|---|---|
+| synthetic | 0.0031 / 0.0834 / 0.3172 | **0.0001 / 0.0016 / 0.0023** |
+| Flappy | **0 / 0 / 0** | 0.0842 / 0.1218 / 0.1797 |
+
+解释：
+
+- 当事件携带**当前状态之外的 regime 信息**时，event context 大幅改善 multi-horizon prediction；
+- Flappy 的 stage cut 只是当前状态的函数，没有新增信息；强行加入会扩大特征空间并退化；
+- 因此 event/stage context 必须是**可选、可消融、由验证选择**的，不能默认硬编码。
+
+### 29.2 结论
+
+> event context 的价值取决于事件是否提供状态之外的额外信息。
+>
+> 当前 stage cut 在 Flappy 上没有提供这种信息，反而会伤害 rollout。
+
+下一步：
+
+1. 给 event context 增加自动消融/选择，而不是固定拼接；
+2. 只有 event context 在验证集稳定优于无事件时，才允许进入状态压缩；
+3. planner 继续不接线；value/risk 也还没跨任务通过。
+
+测试：`tests.test_event_context` 3/3 通过。
