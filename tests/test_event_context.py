@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 
 from core.arch import (
+    ContextualPredictiveState,
+    ContextualPredictiveStateConfig,
     EventContext,
     EventContextConfig,
     PredictiveState,
@@ -124,6 +126,40 @@ class EventContextTests(unittest.TestCase):
             model, augmented, actions, episodes, test_eps, states.shape[1],
         )
         self.assertLess(event_error, raw_error)
+
+    def test_auto_event_selection_uses_informative_events(self):
+        states, actions, events, episodes = _switching_episodes()
+        train_eps, test_eps = _split(episodes)
+        train = np.isin(episodes, list(train_eps))
+        model = ContextualPredictiveState(
+            ContextualPredictiveStateConfig(
+                predictive=PredictiveStateConfig(
+                    horizons=(1, 5, 10), max_dim=10,
+                    val_fraction=0.2, seed=0,
+                ),
+                val_fraction=0.2,
+                seed=0,
+            ),
+        ).fit(
+            states[train], actions[train], episodes[train], events[train],
+        )
+        diagnostics = model.diagnostics()
+        self.assertTrue(any(
+            candidate["events"]
+            for candidate in diagnostics["candidates"]
+        ))
+        self.assertTrue(any(
+            not candidate["events"]
+            for candidate in diagnostics["candidates"]
+        ))
+        features = model.transform(
+            states, actions, episodes,
+            events if diagnostics["chosen_events"] else None,
+        )
+        error = _evaluate(
+            model, features, actions, episodes, test_eps, states.shape[1],
+        )
+        self.assertLess(error, 0.35)
 
     def test_source_has_no_task_specific_tokens(self):
         import core.arch.event_context as module

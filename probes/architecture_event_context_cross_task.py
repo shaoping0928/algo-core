@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.arch import (
+    ContextualPredictiveState,
+    ContextualPredictiveStateConfig,
     EventContext,
     EventContextConfig,
     PredictiveState,
@@ -127,33 +129,73 @@ def _evaluate(model, states, actions, episodes, test_eps, raw_dim):
     return reports
 
 
-def _run(name, states, actions, events, episodes, use_events):
+def _run(name, states, actions, events, episodes, mode):
     train_eps, test_eps = _split(episodes)
     train = np.isin(episodes, list(train_eps))
     raw_dim = int(states.shape[1])
-    if use_events:
-        context = EventContext(EventContextConfig(
-            include_interactions=True, include_action_interactions=True,
-        )).fit(states[train], actions[train], events[train], episodes[train])
-        features = context.transform(states, actions, events, episodes)
+    if mode == "auto":
+        model = ContextualPredictiveState(
+            ContextualPredictiveStateConfig(
+                predictive=PredictiveStateConfig(
+                    horizons=HORIZONS,
+                    max_dim=10,
+                    val_fraction=0.2,
+                    seed=0,
+                ),
+                val_fraction=0.2,
+                seed=0,
+                try_events=True,
+            ),
+        ).fit(
+            states[train], actions[train], episodes[train], events[train],
+        )
+        features = model.transform(
+            states, actions, episodes,
+            events if model.diagnostics()["chosen_events"] else None,
+        )
+        diagnostics = model.diagnostics()
+        evaluation = _evaluate(
+            model, features, actions, episodes, test_eps, raw_dim,
+        )
+        print(
+            "%s auto strides=%s events=%s dim=%d mode=%s features=%d"
+            % (
+                name, diagnostics["chosen_strides"],
+                diagnostics["chosen_events"],
+                diagnostics["model"]["dim"], diagnostics["model"]["mode"],
+                features.shape[1],
+            ),
+            flush=True,
+        )
     else:
-        context = None
-        features = states
-    model = PredictiveState(PredictiveStateConfig(
-        horizons=HORIZONS,
-        max_dim=min(int(features.shape[1]), 10),
-        val_fraction=0.2,
-        seed=0,
-    )).fit(features[train], actions[train], episodes[train])
-    evaluation = _evaluate(model, features, actions, episodes, test_eps, raw_dim)
-    print(
-        "%s events=%s dim=%d mode=%s features=%d"
-        % (
-            name, use_events, model.diagnostics()["dim"],
-            model.diagnostics()["mode"], features.shape[1],
-        ),
-        flush=True,
-    )
+        use_events = mode == "event"
+        if use_events:
+            context = EventContext(EventContextConfig(
+                include_interactions=True, include_action_interactions=True,
+            )).fit(
+                states[train], actions[train], events[train], episodes[train],
+            )
+            features = context.transform(states, actions, events, episodes)
+        else:
+            features = states
+        model = PredictiveState(PredictiveStateConfig(
+            horizons=HORIZONS,
+            max_dim=min(int(features.shape[1]), 10),
+            val_fraction=0.2,
+            seed=0,
+        )).fit(features[train], actions[train], episodes[train])
+        evaluation = _evaluate(
+            model, features, actions, episodes, test_eps, raw_dim,
+        )
+        diagnostics = model.diagnostics()
+        print(
+            "%s mode=%s dim=%d selected=%s features=%d"
+            % (
+                name, mode, diagnostics["dim"], diagnostics["mode"],
+                features.shape[1],
+            ),
+            flush=True,
+        )
     for horizon in HORIZONS:
         item = evaluation[str(horizon)]
         if item["support"]:
@@ -163,9 +205,9 @@ def _run(name, states, actions, events, episodes, use_events):
                 flush=True,
             )
     return {
-        "events": bool(use_events),
+        "mode": mode,
         "feature_dim": int(features.shape[1]),
-        "diagnostics": model.diagnostics(),
+        "diagnostics": diagnostics,
         "evaluation": evaluation,
     }
 
@@ -184,18 +226,25 @@ def main():
 
     report = {
         "synthetic_markov": _run(
-            "synthetic", *synthetic, False,
+            "synthetic", *synthetic, "markov",
         ),
         "synthetic_events": _run(
-            "synthetic", *synthetic, True,
+            "synthetic", *synthetic, "event",
+        ),
+        "synthetic_auto": _run(
+            "synthetic", *synthetic, "auto",
         ),
         "flappy_markov": _run(
             "flappy", flappy_states, flappy_actions, flappy_events,
-            flappy_episodes, False,
+            flappy_episodes, "markov",
         ),
         "flappy_events": _run(
             "flappy", flappy_states, flappy_actions, flappy_events,
-            flappy_episodes, True,
+            flappy_episodes, "event",
+        ),
+        "flappy_auto": _run(
+            "flappy", flappy_states, flappy_actions, flappy_events,
+            flappy_episodes, "auto",
         ),
     }
     out = ROOT / "results" / "event_context_cross_task.json"

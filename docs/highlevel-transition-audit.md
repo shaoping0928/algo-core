@@ -1250,16 +1250,38 @@ terminal_risk_t(h) = P(terminal in next h steps | z_t)
 - Flappy 的 stage cut 只是当前状态的函数，没有新增信息；强行加入会扩大特征空间并退化；
 - 因此 event/stage context 必须是**可选、可消融、由验证选择**的，不能默认硬编码。
 
-### 29.2 结论
+### 29.2 自动 event 消融
+
+`ContextualPredictiveState` 现在同时尝试：
+
+- 无 history / 有 history；
+- 无 event / 有 event；
+- 用 held-out multi-horizon error 选择，长 horizon 按 horizon 加权；
+- 分数接近时偏好更短 history、无 event。
+
+选择结果：
+
+| 数据源 | 自动选择 | h20 |
+|---|---|---:|
+| synthetic episode-regime | `strides=[]`, `events=True` | **0.0021** |
+| Flappy stage cuts | `strides=[]`, `events=False` | **0.0000** |
+
+也就是：
+
+- synthetic 上 event context 确实被自动选中；
+- Flappy 上 stage cut event 被自动拒绝，不会把 0 退化到 0.397。
+
+### 29.3 结论
 
 > event context 的价值取决于事件是否提供状态之外的额外信息。
 >
-> 当前 stage cut 在 Flappy 上没有提供这种信息，反而会伤害 rollout。
+> 当前 stage cut 在 Flappy 上没有提供这种信息，所以自动消融会拒绝它。
 
-下一步：
+当前行为：
 
-1. 给 event context 增加自动消融/选择，而不是固定拼接；
-2. 只有 event context 在验证集稳定优于无事件时，才允许进入状态压缩；
-3. planner 继续不接线；value/risk 也还没跨任务通过。
+1. event context 是 opt-in 候选，不是固定拼接；
+2. 只有验证集 multi-horizon 收益足够时才采纳；
+3. planner 继续不接线；
+4. value/risk 仍需要跨任务改进。
 
-测试：`tests.test_event_context` 3/3 通过。
+测试：`tests.test_event_context` 4/4 通过。
