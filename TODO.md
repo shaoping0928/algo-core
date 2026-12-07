@@ -621,6 +621,20 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
    - **Flappy 剩余 `4/20` 撞管**：解决出上一根高管后高惯性 `vy=+0.32` 冲向下一根低管的提前收束，以及 `r=9` `jump_2` 仍选到自指 `factor_id=2`（`pipe_x`）的问题；
    - **延迟基准补全**：补测 `CartPole` 与 `Pendulum` 在 `lag=2/3` 下的表现。
 
+### 3.3 StageBridge 反馈污染修复与阶段层负结果（2026-12-07）
+
+- **修复**（`core/arch/stage_bridge.py`）：
+  - 命名阶段只有在实际命中 `demand.stage_signal` 时才记到达；其他 admitted cut 按 censored 处理，不再产生假阳性阶段信用；
+  - regime 阶段值改用 `max(0.1, bonus_scale × mean_ret)`，不再使用 `max(20, 2 × mean_ret)` 硬下限；
+  - 新增 `_seed_stage`，refit 不覆盖已经通过 `settle` 获得 support 的阶段值。
+- **测试**：新增错误 cut 负对照、refit 保留测试、regime 阶段值尺度断言；`tests.test_architecture + tests.test_search_stack` 112/112，反馈/阶段相关 93/93。
+- **Flappy 对照**（lag=3，2000 帧训练）：
+  - 20 worlds / cap=5000，stage off：`mean=4719.2`、`median=5000`、`18/20 capped`、2 次死亡；
+  - 20 worlds / cap=5000，stage on，修复前：`mean=288.1`、`0/20 capped`；
+  - 20 worlds / cap=5000，stage on，修复后：`mean=264.1`、`0/20 capped`、`settlements=1`；
+  - 5 seeds / cap=2000，stage off：`2000/2000`；stage on 修复后：`mean=136.4`、`0/5 capped`；stage on 且 `bonus weight=0`：`2000/2000`。
+- **结论**：修复消除了假阳性信用和尺度污染，但 stage-on 仍然失败；`bonus=0` 完全恢复，说明 StageBridge 的记录路径本身无害，问题是阶段 demand 选到的因子（当前为 `regime_exit`）与 Flappy 的存活杠杆不一致，且 20 局仅结算 1 次，阶段价值几乎还是先验。默认 `stage_search=False` 不变；下一步先做“已结算 support/confidence 门控”和“因子动作可控性/因果杠杆门控”，再评估阶段身份稳定化。
+
 ---
 ## 历史归档索引
 

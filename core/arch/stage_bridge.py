@@ -123,6 +123,21 @@ class StageBridge:
             return base
         return np.hstack([base, base @ self._lead_proj])
 
+    def _seed_stage(self, stage_id: int, value: float, support: int) -> None:
+        """Seed a stage prior once; later fits keep settled online credit."""
+        existing = next(
+            (
+                stage for stage in self.belief.stages
+                if stage.stage_id == int(stage_id)
+            ),
+            None,
+        )
+        if existing is not None and existing.support > 0:
+            return
+        self.belief = self.belief.replace_stage(
+            StageBelief(int(stage_id), float(value), int(support)),
+        )
+
     def _detect_signals(
         self,
         obs: np.ndarray,
@@ -461,8 +476,8 @@ class StageBridge:
                 links=(),
             )
             self.ledger = ledger
-            stage_val = max(20.0, 2.0 * mean_ret)
-            self.belief = self.belief.replace_stage(StageBelief(stage_id, stage_val, support))
+            stage_val = max(0.1, self.bonus_scale * mean_ret)
+            self._seed_stage(stage_id, stage_val, support)
             self._regime_mag = mag
             self._default_demand = ActiveStageDemand(
                 stage_id=stage_id,
@@ -501,9 +516,7 @@ class StageBridge:
         )
         self.ledger = ledger
         stage_val = max(0.1, self.bonus_scale * mean_ret)
-        self.belief = self.belief.replace_stage(
-            StageBelief(stage_id, stage_val, support),
-        )
+        self._seed_stage(stage_id, stage_val, support)
         self._default_demand = ActiveStageDemand(
             stage_id=stage_id,
             stage_signal="pass",
@@ -757,8 +770,23 @@ class StageBridge:
         is_cut = bool(admitted_hits)
         if not (is_cut or done):
             return
-        observed_stage = self.demand.stage_id if float(signal.pain) <= 0.5 and is_cut else None
-        censored = bool(done and float(signal.pain) <= 0.5 and not is_cut)
+        # A graph stage names the admitted cut that opens it.  Synthetic
+        # default stages ("pass") are not cut signals themselves, so any
+        # admitted boundary is their passage; a named stage must see its own
+        # signal or it is only a censored/withdrawn demand, never an arrival.
+        demanded = self.demand.stage_signal
+        if demanded in self.admitted:
+            stage_hit = demanded in admitted_hits
+        else:
+            # Only the synthetic default stages are opened by any boundary.
+            stage_hit = bool(is_cut and demanded in ("pass", "cruise"))
+        observed_stage = (
+            self.demand.stage_id
+            if float(signal.pain) <= 0.5 and stage_hit else None
+        )
+        censored = bool(
+            float(signal.pain) <= 0.5 and not stage_hit and (done or is_cut)
+        )
         role = "terminal" if float(signal.pain) > 0.5 else "commit"
         goal: GoalTrace = goal_from_demand(
             self._last_trace,

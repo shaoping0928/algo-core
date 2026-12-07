@@ -246,11 +246,82 @@ class SearchStackTests(unittest.TestCase):
         )
         self.assertEqual(bridge.settlements, 1)
         self.assertIsNotNone(bridge.demand)
-        # Second cut settles again
+        # Re-open the default passage demand and record the next decision;
+        # the real loop calls record_decision before every observe_step.
+        bridge.begin_episode()
+        bridge.record_decision(
+            np.asarray([3.0, -1.0]), 1,
+            {0: np.asarray([0.0, -1.0]), 1: np.asarray([0.0, 1.0])},
+        )
         bridge.observe_step(
-            np.asarray([3.0, 1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), True,
+            np.asarray([3.0, -1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), True,
         )
         self.assertEqual(bridge.settlements, 2)
+
+    def test_stage_bridge_does_not_credit_a_different_admitted_cut(self):
+        from core.arch.stage_bridge import ActiveStageDemand, StageBridge
+        from core.arch.stage_demand import (
+            DemandTrace,
+            PredictedSuccessor,
+            StageLedger,
+            WiredFactor,
+        )
+
+        stage_id = 10
+        demand = ActiveStageDemand(
+            stage_id=stage_id, stage_signal="jump_0",
+            factor_id=0, threshold=0.5, above=True,
+            stage_value=1.0, confidence=1.0,
+            ledger=StageLedger((), (), ()),
+        )
+        bridge = StageBridge()
+        bridge._obs_dim = 2
+        bridge._ext_dim = 2
+        bridge.admitted = {"jump_0": 1.0, "jump_1": 1.0}
+        bridge._jump_thresholds = np.asarray([0.5, 0.5])
+        bridge.demand = demand
+        bridge._last_trace = DemandTrace(
+            stage_id=stage_id, stage_value=1.0, required_factors=(),
+            successors=(PredictedSuccessor(0, (0,), 1.0),),
+            wired=(WiredFactor(0, 0, stage_id),),
+            unmet_factors=(), unknown_factors=(), scores=(), next_queries=(),
+        )
+        bridge._last_action = 0
+        bridge._pending_return = 1.0
+        bridge._pending_nodes = []
+
+        # jump_1 fires, but the demand asked for jump_0.  This is a boundary
+        # away from the demanded stage, not a successful arrival.
+        bridge.observe_step(
+            np.asarray([1.0, 0.0]), np.asarray([1.0, 1.0]),
+            Signal(dopamine=1.0), False,
+        )
+        self.assertEqual(bridge.settlements, 0)
+        self.assertEqual(bridge.belief.value_of(stage_id), 0.0)
+        self.assertIsNone(bridge.belief.factor_of(stage_id, 0))
+
+        # Now the demanded signal fires and the factor is present.
+        bridge._pending_return = 1.0
+        bridge._pending_nodes = []
+        bridge.observe_step(
+            np.asarray([0.0, 0.0]), np.asarray([1.0, 0.0]),
+            Signal(dopamine=1.0), False,
+        )
+        self.assertEqual(bridge.settlements, 1)
+        self.assertGreater(bridge.belief.value_of(stage_id), 0.0)
+
+    def test_stage_bridge_refit_does_not_overwrite_settled_stage_value(self):
+        from core.arch.stage_bridge import StageBridge
+        from core.arch.stage_feedback import StageBelief
+
+        bridge = StageBridge()
+        bridge._seed_stage(10, 1.0, 3)
+        self.assertEqual(bridge.belief.value_of(10), 1.0)
+        bridge.belief = bridge.belief.replace_stage(StageBelief(10, 7.0, 4))
+        bridge._seed_stage(10, 1.0, 3)
+        self.assertEqual(bridge.belief.value_of(10), 7.0)
+        bridge._seed_stage(11, 2.0, 0)
+        self.assertEqual(bridge.belief.value_of(11), 2.0)
 
     def test_build_search_system_with_stage_search_smoke(self):
         flappy_sys = build_search_system(
@@ -457,6 +528,9 @@ class SearchStackTests(unittest.TestCase):
         self.assertIsNotNone(bridge._regime_pred)
         if "regime_enter" in bridge.admitted:
             self.assertIsNotNone(bridge.demand)
+            # The regime stage value follows the same bonus scale as the pass
+            # stage; it is not pinned to the old hard floor of 20.
+            self.assertLess(bridge.demand.stage_value, 20.0)
             bonus = bridge.stage_bonus(np.asarray([[0.1, 0.0], [0.75, 0.0]]))
             self.assertGreater(float(bonus[0]), float(bonus[1]))
 
