@@ -1,0 +1,467 @@
+"""Precision-first hierarchical state taxonomy (opt-in, offline audit first).
+
+Each ``StateNode`` holds a conjunction of generic ``Constraint`` predicates, a
+static ``FeatureSpec`` extractor, parent/child links, and per-edge local
+transition models (``EdgeModel``). Precision on held-out episodes—rather than
+fixed dimensionality—governs whether a node's transitions are local and
+reliable.
+
+This is an experimental component (P0: data model + per-edge precision audit).
+It is not wired into the default search/control stack.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Constraint:
+    """Generic scalar threshold constraint over a state coordinate."""
+
+    feature: int
+    op: str
+    threshold: float
+
+    def __post_init__(self) -> None:
+        if self.op not in ("<=", ">="):
+            raise ValueError("Constraint.op must be '<=' or '>=', got %r" % (self.op,))
+        if int(self.feature) < 0:
+            raise ValueError("Constraint.feature must be non-negative")
+        if not np.isfinite(float(self.threshold)):
+            raise ValueError("Constraint.threshold must be finite")
+        object.__setattr__(self, "feature", int(self.feature))
+        object.__setattr__(self, "threshold", float(self.threshold))
+
+    def matches(self, states: np.ndarray) -> np.ndarray:
+        arr = np.asarray(states, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if self.feature >= arr.shape[1]:
+            return np.zeros(len(arr), dtype=bool)
+        col = arr[:, self.feature]
+        if self.op == "<=":
+            return col <= self.threshold
+        return col >= self.threshold
+
+    def negated(self) -> "Constraint":
+        """Return the complementary threshold constraint."""
+        return Constraint(
+            feature=self.feature,
+            op=">=" if self.op == "<=" else "<=",
+            threshold=self.threshold,
+        )
+
+
+@dataclass(frozen=True)
+class FeatureSpec:
+    """Static per-node feature extractor over state columns."""
+
+    indices: tuple[int, ...]
+    names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        idx = tuple(int(i) for i in self.indices)
+        if not idx:
+            raise ValueError("FeatureSpec.indices cannot be empty")
+        if any(i < 0 for i in idx):
+            raise ValueError("FeatureSpec indices must be non-negative")
+        object.__setattr__(self, "indices", idx)
+        if self.names:
+            if len(self.names) != len(idx):
+                raise ValueError("FeatureSpec.names length must match indices")
+            object.__setattr__(self, "names", tuple(str(n) for n in self.names))
+        else:
+            object.__setattr__(self, "names", tuple("f%d" % i for i in idx))
+
+    @property
+    def dim(self) -> int:
+        return len(self.indices)
+
+    def transform(self, states: np.ndarray) -> np.ndarray:
+        arr = np.asarray(states, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        return arr[:, self.indices]
+
+
+@dataclass
+class EdgeModel:
+    """Small local transition model ``[phi_src, action_onehot, 1] -> phi_dst``."""
+
+    src: int
+    dst: int
+    feature_spec: FeatureSpec
+    weights: np.ndarray
+    action_space: tuple[int, ...]
+    precision: float
+    support: int
+    residual_summary: dict[str, float] = field(default_factory=dict)
+
+    def predict(self, states: np.ndarray, actions: np.ndarray | int) -> np.ndarray:
+        phi = self.feature_spec.transform(states)
+        act_arr = np.asarray(actions, dtype=int).reshape(-1)
+        if len(act_arr) == 1 and len(phi) > 1:
+            act_arr = np.full(len(phi), int(act_arr[0]), dtype=int)
+        onehot = np.zeros((len(phi), len(self.action_space)), dtype=float)
+        for col, a_val in enumerate(self.action_space):
+            onehot[act_arr == int(a_val), col] = 1.0
+        design = np.hstack([phi, onehot, np.ones((len(phi), 1), dtype=float)])
+        return design @ self.weights
+
+
+@dataclass
+class StateNode:
+    """One node in the hierarchical state taxonomy."""
+
+    node_id: int
+    parent_id: int | None
+    constraints: tuple[Constraint, ...]
+    feature_spec: FeatureSpec
+    children: tuple[int, ...] = ()
+    outgoing: dict[int, EdgeModel] = field(default_factory=dict)
+
+    def matches(self, states: np.ndarray) -> np.ndarray:
+        arr = np.asarray(states, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        mask = np.ones(len(arr), dtype=bool)
+        for c in self.constraints:
+            mask &= c.matches(arr)
+        return mask
+
+
+@dataclass(frozen=True)
+class PrecisionReport:
+    """Per-edge held-out precision and support summary."""
+
+    weighted_precision: float
+    retained_precision: float
+    total_edges: int
+    retained_edges: int
+    min_support: int
+    precision_target: float
+    edge_summaries: tuple[dict[str, Any], ...]
+
+
+class StateTaxonomy:
+    """Hierarchical state taxonomy (P0: data model + per-edge precision audit)."""
+
+    def __init__(
+        self,
+        *,
+        precision_target: float = 0.9,
+        min_support: int = 30,
+        max_features: int = 8,
+        ridge: float = 1e-4,
+        val_fraction: float = 0.3,
+    ):
+        self.precision_target = float(precision_target)
+        self.min_support = max(int(min_support), 1)
+        self.max_features = max(int(max_features), 1)
+        self.ridge = float(ridge)
+        self.val_fraction = float(np.clip(val_fraction, 0.0, 0.9))
+        self.nodes: dict[int, StateNode] = {}
+        self.root_id: int = 0
+        self.action_space: tuple[int, ...] = (0, 1)
+        self.state_dim: int = 0
+        self._last_report: PrecisionReport | None = None
+
+    def _fit_edge_model(
+        self,
+        src: int,
+        dst: int,
+        src_node: StateNode,
+        dst_node: StateNode,
+        X_tr: np.ndarray,
+        A_tr: np.ndarray,
+        Y_tr: np.ndarray,
+        X_va: np.ndarray,
+        A_va: np.ndarray,
+        Y_va: np.ndarray,
+    ) -> EdgeModel:
+        phi_tr = src_node.feature_spec.transform(X_tr)
+        tgt_tr = dst_node.feature_spec.transform(Y_tr)
+        onehot_tr = np.zeros((len(phi_tr), len(self.action_space)), dtype=float)
+        for col, a_val in enumerate(self.action_space):
+            onehot_tr[A_tr == int(a_val), col] = 1.0
+        des_tr = np.hstack([phi_tr, onehot_tr, np.ones((len(phi_tr), 1), dtype=float)])
+        gram = des_tr.T @ des_tr + self.ridge * np.eye(des_tr.shape[1], dtype=float)
+        weights = np.linalg.solve(gram, des_tr.T @ tgt_tr)
+
+        edge = EdgeModel(
+            src=src,
+            dst=dst,
+            feature_spec=src_node.feature_spec,
+            weights=weights,
+            action_space=self.action_space,
+            precision=0.0,
+            support=int(len(X_tr) + len(X_va)),
+            residual_summary={},
+        )
+        eval_X = X_va if len(X_va) >= 2 else X_tr
+        eval_A = A_va if len(X_va) >= 2 else A_tr
+        eval_Y = Y_va if len(X_va) >= 2 else Y_tr
+        tgt_ev = dst_node.feature_spec.transform(eval_Y)
+        pred_ev = edge.predict(eval_X, eval_A)
+        err = tgt_ev - pred_ev
+        mse = float(np.mean(err ** 2))
+        var = float(np.mean((tgt_ev - tgt_ev.mean(axis=0, keepdims=True)) ** 2))
+        precision = float(1.0 - mse / max(var, 1e-12))
+        rmse = float(np.sqrt(mse))
+        t_flat = (tgt_ev - tgt_ev.mean()).reshape(-1)
+        p_flat = (pred_ev - pred_ev.mean()).reshape(-1)
+        denom = float(np.linalg.norm(t_flat) * np.linalg.norm(p_flat))
+        corr = float(np.dot(t_flat, p_flat) / denom) if denom > 1e-12 else 0.0
+        edge.precision = precision
+        edge.residual_summary = {
+            "mse": mse,
+            "rmse": rmse,
+            "var": var,
+            "corr": corr,
+            "eval_count": int(len(eval_X)),
+        }
+        return edge
+
+    def _build_pairs(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        episodes: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        X_list, A_list, Y_list, E_list = [], [], [], []
+        ep_arr = np.asarray(episodes, dtype=int).reshape(-1)
+        for idx in range(len(states) - 1):
+            if ep_arr[idx] == ep_arr[idx + 1]:
+                X_list.append(states[idx])
+                A_list.append(int(actions[idx]))
+                Y_list.append(states[idx + 1])
+                E_list.append(int(ep_arr[idx]))
+        if not X_list:
+            return (
+                np.zeros((0, states.shape[1]), dtype=float),
+                np.zeros(0, dtype=int),
+                np.zeros((0, states.shape[1]), dtype=float),
+                np.zeros(0, dtype=int),
+            )
+        return (
+            np.asarray(X_list, dtype=float),
+            np.asarray(A_list, dtype=int),
+            np.asarray(Y_list, dtype=float),
+            np.asarray(E_list, dtype=int),
+        )
+
+    def _refresh_edges(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        episodes: np.ndarray,
+    ) -> PrecisionReport:
+        X, A, Y, E = self._build_pairs(states, actions, episodes)
+        if len(X) < 2:
+            report = PrecisionReport(0.0, 0.0, 0, 0, self.min_support, self.precision_target, ())
+            self._last_report = report
+            return report
+        unique_eps = sorted(set(int(ep) for ep in E))
+        if len(unique_eps) >= 2 and self.val_fraction > 0.0:
+            val_count = max(1, int(round(len(unique_eps) * self.val_fraction)))
+            val_eps = set(unique_eps[-val_count:])
+            val_mask = np.isin(E, list(val_eps))
+            tr_mask = ~val_mask
+            if not tr_mask.any():
+                tr_mask = val_mask
+        else:
+            tr_mask = np.ones(len(X), dtype=bool)
+            val_mask = np.ones(len(X), dtype=bool)
+
+        src_ids = self.assign(X)
+        dst_ids = self.assign(Y)
+        for node in self.nodes.values():
+            node.outgoing = {}
+
+        summaries: list[dict[str, Any]] = []
+        edges_all: list[EdgeModel] = []
+        leaf_ids = sorted(nid for nid, node in self.nodes.items() if not node.children)
+        for src in leaf_ids:
+            for dst in leaf_ids:
+                pair_mask = (src_ids == src) & (dst_ids == dst)
+                m_tr = pair_mask & tr_mask
+                m_va = pair_mask & val_mask
+                if int(m_tr.sum()) < max(2, self.nodes[src].feature_spec.dim + len(self.action_space) + 1):
+                    continue
+                edge = self._fit_edge_model(
+                    src,
+                    dst,
+                    self.nodes[src],
+                    self.nodes[dst],
+                    X[m_tr],
+                    A[m_tr],
+                    Y[m_tr],
+                    X[m_va],
+                    A[m_va],
+                    Y[m_va],
+                )
+                self.nodes[src].outgoing[dst] = edge
+                edges_all.append(edge)
+                summaries.append({
+                    "src": src,
+                    "dst": dst,
+                    "support": edge.support,
+                    "precision": edge.precision,
+                    "rmse": float(edge.residual_summary.get("rmse", 0.0)),
+                    "corr": float(edge.residual_summary.get("corr", 0.0)),
+                    "retained": edge.support >= self.min_support,
+                })
+
+        total_sup = sum(e.support for e in edges_all)
+        w_prec = (
+            sum(e.precision * e.support for e in edges_all) / total_sup
+            if total_sup > 0 else 0.0
+        )
+        retained = [e for e in edges_all if e.support >= self.min_support]
+        ret_sup = sum(e.support for e in retained)
+        r_prec = (
+            sum(e.precision * e.support for e in retained) / ret_sup
+            if ret_sup > 0 else 0.0
+        )
+        report = PrecisionReport(
+            weighted_precision=float(w_prec),
+            retained_precision=float(r_prec),
+            total_edges=len(edges_all),
+            retained_edges=len(retained),
+            min_support=self.min_support,
+            precision_target=self.precision_target,
+            edge_summaries=tuple(summaries),
+        )
+        self._last_report = report
+        return report
+
+    def fit(
+        self,
+        states: Sequence[Sequence[float]] | np.ndarray,
+        actions: Sequence[int] | np.ndarray,
+        episodes: Sequence[int] | np.ndarray,
+        events: Any = None,
+        feedback: Any = None,
+    ) -> PrecisionReport:
+        """Fit root node (P0: data model + per-edge precision audit, no auto-split)."""
+        _ = (events, feedback)
+        S = np.asarray(states, dtype=float)
+        A = np.asarray(actions, dtype=int).reshape(-1)
+        E = np.asarray(episodes, dtype=int).reshape(-1)
+        if S.ndim != 2 or len(S) < 2:
+            raise ValueError("states must be a 2D array with at least 2 rows")
+        if len(A) != len(S) or len(E) != len(S):
+            raise ValueError("states, actions, and episodes must have equal length")
+        self.state_dim = int(S.shape[1])
+        self.action_space = tuple(sorted(set(int(a) for a in A))) or (0, 1)
+        use_dims = min(self.state_dim, self.max_features)
+        root_spec = FeatureSpec(indices=tuple(range(use_dims)))
+        self.root_id = 0
+        self.nodes = {
+            0: StateNode(
+                node_id=0,
+                parent_id=None,
+                constraints=(),
+                feature_spec=root_spec,
+            )
+        }
+        return self._refresh_edges(S, A, E)
+
+    def split(self, node_id: int, constraint: Constraint) -> tuple[int, int]:
+        """Split a leaf node into two child nodes with complementary constraints."""
+        if node_id not in self.nodes:
+            raise KeyError("unknown node_id: %d" % node_id)
+        node = self.nodes[node_id]
+        if node.children:
+            raise ValueError("cannot split non-leaf node %d" % node_id)
+        next_id = max(self.nodes) + 1
+        left_id = next_id
+        right_id = next_id + 1
+        self.nodes[left_id] = StateNode(
+            node_id=left_id,
+            parent_id=node_id,
+            constraints=node.constraints + (constraint,),
+            feature_spec=node.feature_spec,
+        )
+        self.nodes[right_id] = StateNode(
+            node_id=right_id,
+            parent_id=node_id,
+            constraints=node.constraints + (constraint.negated(),),
+            feature_spec=node.feature_spec,
+        )
+        node.children = (left_id, right_id)
+        return left_id, right_id
+
+    def merge(self, node_ids: Sequence[int]) -> int:
+        """Placeholder P2 API: collapse sibling leaves back into their shared parent."""
+        ids = tuple(int(i) for i in node_ids)
+        if len(ids) < 2:
+            raise ValueError("merge requires at least two node_ids")
+        parents = {self.nodes[i].parent_id for i in ids}
+        if len(parents) != 1 or None in parents:
+            raise ValueError("merged nodes must share a non-root parent")
+        parent_id = int(next(iter(parents)))
+        for nid in ids:
+            self.nodes.pop(nid, None)
+        self.nodes[parent_id].children = tuple(
+            cid for cid in self.nodes[parent_id].children if cid not in ids
+        )
+        return parent_id
+
+    def assign(self, states: np.ndarray) -> np.ndarray:
+        """Assign each state row to a leaf ``node_id`` by traversing constraints."""
+        arr = np.asarray(states, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if not self.nodes:
+            return np.zeros(len(arr), dtype=int)
+        out = np.full(len(arr), self.root_id, dtype=int)
+        for idx in range(len(arr)):
+            cur = self.root_id
+            row = arr[idx:idx + 1]
+            while self.nodes[cur].children:
+                moved = False
+                for cid in self.nodes[cur].children:
+                    if bool(self.nodes[cid].matches(row)[0]):
+                        cur = cid
+                        moved = True
+                        break
+                if not moved:
+                    break
+            out[idx] = cur
+        return out
+
+    def predict(self, state: np.ndarray, action: int) -> tuple[np.ndarray, int, float]:
+        """Predict next features from assigned source node using best-supported edge."""
+        src = int(self.assign(np.asarray(state, dtype=float).reshape(1, -1))[0])
+        node = self.nodes[src]
+        if not node.outgoing:
+            phi = node.feature_spec.transform(state)[0]
+            return phi, src, 0.0
+        best_edge = max(node.outgoing.values(), key=lambda e: (e.support, e.precision))
+        pred = best_edge.predict(np.asarray(state, dtype=float).reshape(1, -1), int(action))[0]
+        return pred, best_edge.dst, float(best_edge.precision)
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return plain summary dict of current taxonomy and edge precision."""
+        rep = self._last_report
+        if rep is None:
+            return {
+                "nodes": len(self.nodes),
+                "total_edges": 0,
+                "retained_edges": 0,
+                "weighted_precision": 0.0,
+                "retained_precision": 0.0,
+                "edges": (),
+            }
+        return {
+            "nodes": len(self.nodes),
+            "total_edges": rep.total_edges,
+            "retained_edges": rep.retained_edges,
+            "weighted_precision": rep.weighted_precision,
+            "retained_precision": rep.retained_precision,
+            "edges": rep.edge_summaries,
+        }

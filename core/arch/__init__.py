@@ -146,6 +146,14 @@ from .outcome_head import (
     terminal_within,
 )
 from .predictive_state import PredictiveState, PredictiveStateConfig
+from .state_taxonomy import (
+    Constraint,
+    EdgeModel,
+    FeatureSpec,
+    PrecisionReport,
+    StateNode,
+    StateTaxonomy,
+)
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import ActiveStageDemand, StageBridge
 from .termination import TerminationModel
@@ -314,6 +322,12 @@ __all__ = [
     "expand_for_demand",
     "predict_transitions",
     "SignalCut",
+    "Constraint",
+    "EdgeModel",
+    "FeatureSpec",
+    "PrecisionReport",
+    "StateNode",
+    "StateTaxonomy",
     "StageMemory",
     "StageSegment",
     "StageStep",

@@ -1,0 +1,71 @@
+import inspect
+import unittest
+import numpy as np
+
+from core.arch import (
+    Constraint,
+    EdgeModel,
+    FeatureSpec,
+    PrecisionReport,
+    StateNode,
+    StateTaxonomy,
+    state_taxonomy,
+)
+
+
+class StateTaxonomyTests(unittest.TestCase):
+    def test_constraint_matching_and_split_boundary(self):
+        rng = np.random.RandomState(0)
+        states = rng.uniform(-1.0, 1.0, size=(200, 3))
+        actions = rng.randint(0, 2, size=200)
+        episodes = np.repeat(np.arange(10), 20)
+
+        tax = StateTaxonomy(min_support=5, max_features=3)
+        tax.fit(states, actions, episodes)
+        left, right = tax.split(0, Constraint(feature=0, op="<=", threshold=0.0))
+        assigned = tax.assign(states)
+        self.assertTrue(np.all((assigned == left) | (assigned == right)))
+        self.assertTrue(np.all(states[assigned == left, 0] <= 0.0))
+        self.assertTrue(np.all(states[assigned == right, 0] >= 0.0))
+
+    def test_switching_system_precision_jumps_after_split(self):
+        rng = np.random.RandomState(1)
+        states, actions, episodes = [], [], []
+        for ep in range(30):
+            x = np.asarray([rng.uniform(-1.0, 1.0), rng.uniform(-0.5, 0.5)], dtype=float)
+            for _ in range(25):
+                a = int(rng.randint(0, 2))
+                states.append(x.copy())
+                actions.append(a)
+                episodes.append(ep)
+                if x[0] <= 0.0:
+                    x = np.asarray([0.8 * x[0] + 0.3 * a + 0.1, 0.6 * x[1] - 0.2 * a])
+                else:
+                    x = np.asarray([-0.7 * x[0] - 0.4 * a + 0.2, 0.9 * x[1] + 0.3 * a])
+        S = np.asarray(states)
+        A = np.asarray(actions)
+        E = np.asarray(episodes)
+
+        tax = StateTaxonomy(precision_target=0.9, min_support=20, max_features=4)
+        rep_root = tax.fit(S, A, E)
+        self.assertLess(rep_root.weighted_precision, 0.8)
+
+        tax.split(0, Constraint(feature=0, op="<=", threshold=0.0))
+        rep_split = tax._refresh_edges(S, A, E)
+        self.assertGreater(rep_split.weighted_precision, 0.98)
+        self.assertGreater(rep_split.retained_edges, 0)
+        pred, dst, prec = tax.predict(S[0], int(A[0]))
+        self.assertEqual(pred.shape, (2,))
+        self.assertIn(dst, tax.nodes)
+        self.assertGreater(prec, 0.9)
+        diag = tax.diagnostics()
+        self.assertEqual(diag["nodes"], 3)
+
+    def test_source_has_no_task_specific_tokens(self):
+        src = inspect.getsource(state_taxonomy).lower()
+        for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):
+            self.assertNotIn(token, src)
+
+
+if __name__ == "__main__":
+    unittest.main()
