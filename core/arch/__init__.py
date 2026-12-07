@@ -138,6 +138,12 @@ from .contextual_predictive_state import (
     ContextualPredictiveStateConfig,
 )
 from .history_context import HistoryContext, HistoryContextConfig
+from .outcome_head import (
+    OutcomeHead,
+    OutcomeHeadConfig,
+    return_to_go,
+    terminal_within,
+)
 from .predictive_state import PredictiveState, PredictiveStateConfig
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import ActiveStageDemand, StageBridge
@@ -223,6 +229,8 @@ __all__ = [
     "Plan",
     "Planner",
     "PlannerPolicy",
+    "OutcomeHead",
+    "OutcomeHeadConfig",
     "PointMass",
     "PredictiveState",
     "PredictiveStateConfig",
@@ -284,10 +292,12 @@ __all__ = [
     "guided_action",
     "proposed_factors",
     "rank_situation",
+    "return_to_go",
     "roll",
     "separating_instant",
     "settle",
     "settle_all",
+    "terminal_within",
     "connect_world",
     "make_flappy_env",
     "build_memory",

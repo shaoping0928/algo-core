@@ -1175,3 +1175,46 @@ history、event context、risk 和 value 都不改变这一点：history 是过�
 - 仍未实现：自监督 value/risk、可选 event context、planner 接线。
 
 下一步优先做自监督 value/risk 头：目标只来自流反馈/世界模型反馈，不使用人工标签；之后再考虑 event context 和闭环接线。
+
+## 28. 自监督 value / risk 头
+
+新增 `core/arch/outcome_head.py`，只使用流反馈，不使用人工标签：
+
+```text
+return-to-go_t = Σ γ^k · feedback_{t+k}
+terminal_risk_t(h) = P(terminal in next h steps | z_t)
+```
+
+- `feedback` 是观测流里的标量/向量通道；
+- `terminal` 是观测到的 `done/pain` 等终止信号；
+- 如果没有标量反馈，调用方必须提供内在反馈通道（例如 prediction error/surprise），组件不会凭空发明 reward；
+- value 用 ridge，risk 用带 L2 的 logistic regression。
+
+### 28.1 跨任务 smoke test
+
+| 数据源 | value nmse | mean baseline | corr | risk AUC h1/h5/h10/h20 |
+|---|---:|---:|---:|---|
+| Flappy | **0.5166** | 1.0000 | 0.696 | 0.943 / 0.933 / 0.883 / 0.786 |
+| CartPole (lag=0) | 1.0465 | 1.0000 | 0.232 | 0.712 / 0.674 / 0.635 / 0.517 |
+| MountainCar (lag=0) | 0.0000 | 0.0000 | 0.000 | 0.964 / 0.983 / 0.987 / 0.987 |
+
+解释：
+
+- Flappy 上 value/risk 都有明显信号：value 比均值基线好约一半，h1 risk AUC `0.943`；
+- CartPole 随机策略下 value 还没有优于均值，risk 只有 h1 有中等信号，h20 接近随机；
+- MountainCar 的 `dopamine` 在随机策略下几乎恒为 0，value target 退化为 0，只有 terminal risk 有时间结构；这暴露了“反馈通道本身信息不足”的问题，不是 value head 的错。
+
+### 28.2 结论
+
+> value/risk 头已经是自监督的，但还不能作为 planner 的通用打分器。
+
+当前判断：
+
+- Flappy 上可以继续验证 value-guided rollout；
+- CartPole/MountainCar 上需要：
+  - 更有信息量的内在反馈/世界模型反馈；
+  - 在压缩状态 `z` 上而不是原始观测上拟合；
+  - history/context 或非线性 value head；
+- planner 继续不接线，直到 value/risk 在第二个真实任务上稳定优于 mean baseline 且校准合理。
+
+测试：`tests.test_outcome_head` 4/4 通过。
