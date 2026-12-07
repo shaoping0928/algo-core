@@ -630,8 +630,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
 - **测试**：新增错误 cut 负对照、refit 保留测试、regime 阶段值尺度断言；`tests.test_architecture + tests.test_search_stack` 112/112，反馈/阶段相关 93/93。
 - **Flappy 对照**（lag=3，2000 帧训练）：
   - 20 worlds / cap=5000，stage off：`mean=4719.2`、`median=5000`、`18/20 capped`、2 次死亡；
-  - 20 worlds / cap=5000，stage on，修复前：`mean=288.1`、`0/20 capped`；
-  - 20 worlds / cap=5000，stage on，修复后：`mean=264.1`、`0/20 capped`、`settlements=1`；
+  - 20 worlds / cap=2000（当时脚本未覆盖 `probes.architecture_flappy_compare.CAP`）：stage on 修复前 `mean=288.1`；修复后 `mean=264.1`、`0/20 capped`、`settlements=1`；
   - 5 seeds / cap=2000，stage off：`2000/2000`；stage on 修复后：`mean=136.4`、`0/5 capped`；stage on 且 `bonus weight=0`：`2000/2000`。
 - **结论**：修复消除了假阳性信用和尺度污染，但 stage-on 仍然失败；`bonus=0` 完全恢复，说明 StageBridge 的记录路径本身无害，问题是阶段 demand 选到的因子（当前为 `regime_exit`）与 Flappy 的存活杠杆不一致，且 20 局仅结算 1 次，阶段价值几乎还是先验。默认 `stage_search=False` 不变；下一步先做“已结算 support/confidence 门控”和“因子动作可控性/因果杠杆门控”，再评估阶段身份稳定化。
 
@@ -645,6 +644,20 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - support 门控后：`2000/2000`、5/5 capped；`bonus_calls=80000`、`bonus_nonzero_calls=0`；唯一结算因子 `support=1 credit=-0.25`，未达门控；
   - 再加可控性门控后：仍 `2000/2000`、5/5 capped；demand factor 从 8 变为 7，但最终 `WiringBelief` 仍只有旧 factor 8 的 `support=1 credit=-0.25`，当前 demand factor 7 没有结算，所以 bonus 仍为 0。
 - **结论**：两个门控成功阻止了未验证阶段先验污染搜索（stage-on 已等价于 stage-off），但阶段层在 Flappy 上仍是静默的；demand factor 在 refit 后变化、旧因子信用保留而新因子没有对应结算，说明**阶段/因子身份连续性**和**结算与 demand 的绑定**是下一处缺口。默认 `stage_search=False` 不变。
+
+#### 3.4.1 真实 cap=5000 与身份试验（2026-12-07）
+
+- **修正 eval 污染**：`results/flappy_20w_cap5000_stage.py` 之前没有把 `probes.architecture_flappy_compare.CAP` 改成 5000，实际只跑 2000 帧；修正后重新得到真实结果。
+- **真实 20 worlds / cap=5000，gated stage-on**：`mean=4719.2`、`median=5000`、`18/20 capped`、2 次死亡；`bonus_calls=755072`、`bonus_nonzero_calls=0`。frames 与 stage-off 完全相同（seed 213=3592、seed 215=792），证明门控后 stage 层完全静默且无副作用。
+- **20 worlds / cap=2000**：stage-off 与 gated stage-on 都是 `mean=1939.6`、`median=2000`、one 792 death（seed 215），逐帧一致。
+- **pass-only 5 seeds / cap=2000**：`2000/2000`、5/5 capped；`settlements=6`，出现正 credit 因子 `stage 29 / factor 1, support=3, credit=+0.75`；但最终 demand 是 `stage 30 / factor 9`，没有对应结算，`bonus_nonzero_calls=0/80000`。
+- **demand persistence 5 seeds / cap=2000**：
+  - 默认 regime 路径：`2000/2000`、`bonus=0`，没有 validated demand；
+  - no-regime 路径：`mean=200.0`、`0/5 capped`，`validated stage=regime_enter / factor=1`，`bonus_nonzero_calls=5863/8000`、`bonus_sum≈134550`；
+  - no-regime + `stage_bonus_weight=0.001`：frames 与 0.05 完全相同（`200, 0/5`），说明**不是简单幅度问题**；当 pain/value 预测接近零时，stage term 是唯一非零排序信号，缩小权重仍会改变平局。
+- **eval 重置修复**：`System._begin_stage_demand` 现在会调用 `stage_bridge.begin_episode()`，`collect_round` 不再单独重复调用；此前 `evaluate`/probe 的 `play` 不会重置 stage demand，属于评估污染。
+- **新增实验开关**：`StageBridge.use_regime`（默认 True）和 `persist_validated_demand`（默认 False），默认行为不变。
+- **结论**：support/confidence + 可控性门控可以让 stage 层安全地保持静默，但“已验证因子 + 正 credit”仍可能在 Flappy 上把搜索带离存活路径；下一步应把 stage bonus 限制为局部平局时的 tie-break（或要求更强的动作因果/因果杠杆），而不是继续调 bonus 权重。默认 `stage_search=False` 不变。
 
 ---
 ## 历史归档索引

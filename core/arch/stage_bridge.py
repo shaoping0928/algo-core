@@ -82,6 +82,8 @@ class StageBridge:
         bonus_scale: float = 0.25,
         min_factor_support: int = 2,
         min_stage_confidence: float = 0.5,
+        use_regime: bool = True,
+        persist_validated_demand: bool = False,
         stage_horizon: int = 4,
         stage_beam_width: int = 8,
         stage_chunk_size: int = 2,
@@ -93,6 +95,9 @@ class StageBridge:
         self.bonus_scale = float(bonus_scale)
         self.min_factor_support = max(int(min_factor_support), 1)
         self.min_stage_confidence = float(np.clip(min_stage_confidence, 0.0, 1.0))
+        self.use_regime = bool(use_regime)
+        self.persist_validated_demand = bool(persist_validated_demand)
+        self._validated_demand: ActiveStageDemand | None = None
         self.stage_horizon = max(int(stage_horizon), 1)
         self.stage_beam_width = max(int(stage_beam_width), 1)
         self.stage_chunk_size = max(int(stage_chunk_size), 1)
@@ -464,7 +469,8 @@ class StageBridge:
         mean_ret = float(np.mean(passage_returns)) if passage_returns else 1.0
         regime_col = None if self._regime_pred is None else int(self._regime_pred[0])
         regime_allowed = (
-            "regime_enter" in self.admitted
+            self.use_regime
+            and "regime_enter" in self.admitted
             and self._regime_pred is not None
             and not any(sig.startswith("jump_") for sig in self.admitted)
             and self._regime_factor_allowed(regime_col, excluded)
@@ -747,12 +753,26 @@ class StageBridge:
         bonus = max(0.0, val * self.demand.confidence)
         return np.where(mask, bonus, 0.0)
 
+    def _validated_demand_alive(self) -> bool:
+        demand = self._validated_demand
+        if demand is None:
+            return False
+        factor = self.belief.factor_of(demand.stage_id, demand.factor_id)
+        return (
+            (demand.stage_signal in self.admitted or demand.stage_signal in ("pass", "cruise"))
+            and factor is not None
+            and factor.support >= self.min_factor_support
+            and factor.credit > 0.0
+        )
+
     def begin_episode(self) -> None:
         self._last_trace = None
         self._pending_return = 0.0
         self._pending_nodes = []
         self._current_stage = "start"
-        if self._default_demand is not None:
+        if self.persist_validated_demand and self._validated_demand_alive():
+            self.demand = self._validated_demand
+        elif self._default_demand is not None:
             self.demand = self.plan_stage(self._current_stage) or self._default_demand
 
     def record_decision(
@@ -794,6 +814,7 @@ class StageBridge:
         """Settle ``GoalTrace`` at stage boundaries or episode end; re-open on cut."""
         if self.demand is None or self._last_trace is None:
             return
+        settled_demand = self.demand
         self._pending_return += float(signal.dopamine)
         if bool(self.factor_satisfied(next_obs[None])[0]):
             if self.demand.factor_id not in self._pending_nodes:
@@ -833,6 +854,16 @@ class StageBridge:
         self.belief, update = settle(self.belief, goal, rate=0.25, clip=1.0)
         if update.applied:
             self.settlements += 1
+            if self.persist_validated_demand:
+                for factor_id in update.factor_ids:
+                    factor = self.belief.factor_of(goal.stage_id, factor_id)
+                    if (
+                        factor is not None
+                        and factor.support >= self.min_factor_support
+                        and factor.credit > 0.0
+                    ):
+                        self._validated_demand = settled_demand
+                        break
         # Advance stage and re-plan upper-level 1st-step demand for lower planner
         if is_cut and not done:
             self._current_stage = admitted_hits[0]

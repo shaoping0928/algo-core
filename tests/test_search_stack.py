@@ -408,6 +408,90 @@ class SearchStackTests(unittest.TestCase):
         self.assertFalse(bridge._regime_factor_allowed(5, {1}))
         self.assertTrue(bridge._regime_factor_allowed(4, {1}))
 
+    def test_stage_bridge_persist_validated_demand_prioritizes_it(self):
+        from core.arch.stage_bridge import ActiveStageDemand, StageBridge
+        from core.arch.stage_demand import StageLedger
+        from core.arch.stage_feedback import (
+            FactorBelief,
+            StageBelief,
+            WiringBelief,
+        )
+
+        validated = ActiveStageDemand(
+            stage_id=10, stage_signal="jump_0", factor_id=0,
+            threshold=0.5, above=True, stage_value=2.0,
+            confidence=0.9, ledger=StageLedger((), (), ()),
+        )
+        other = ActiveStageDemand(
+            stage_id=11, stage_signal="jump_1", factor_id=1,
+            threshold=0.5, above=True, stage_value=2.0,
+            confidence=0.9, ledger=StageLedger((), (), ()),
+        )
+        bridge = StageBridge(persist_validated_demand=True)
+        bridge._obs_dim = 2
+        bridge._ext_dim = 2
+        bridge.admitted = {"jump_0": 1.0}
+        bridge._validated_demand = validated
+        bridge._default_demand = other
+        bridge.belief = WiringBelief(
+            (StageBelief(10, 2.0, 3),),
+            (FactorBelief(10, 0, 3, 3, 3, 1.0),),
+        )
+        bridge.begin_episode()
+        self.assertIs(bridge.demand, validated)
+
+        bridge.belief = WiringBelief()
+        bridge.begin_episode()
+        self.assertIs(bridge.demand, other)
+
+    def test_stage_bridge_remembers_positive_settlement_demand(self):
+        from core.arch.stage_bridge import ActiveStageDemand, StageBridge
+        from core.arch.stage_demand import (
+            DemandTrace,
+            PredictedSuccessor,
+            StageLedger,
+            WiredFactor,
+        )
+        from core.arch.stage_feedback import (
+            FactorBelief,
+            StageBelief,
+            WiringBelief,
+        )
+
+        demand = ActiveStageDemand(
+            stage_id=10, stage_signal="jump_0", factor_id=0,
+            threshold=0.5, above=True, stage_value=2.0,
+            confidence=0.9, ledger=StageLedger((), (), ()),
+        )
+        bridge = StageBridge(persist_validated_demand=True, min_factor_support=2)
+        bridge._obs_dim = 2
+        bridge._ext_dim = 2
+        bridge.admitted = {"jump_0": 1.0}
+        bridge._jump_thresholds = np.asarray([0.5, 0.5])
+        bridge.demand = demand
+        bridge.belief = WiringBelief(
+            (StageBelief(10, 2.0, 1),),
+            (FactorBelief(10, 0, 1, 1, 1, 0.5),),
+        )
+        bridge._last_trace = DemandTrace(
+            stage_id=10, stage_value=2.0, required_factors=(),
+            successors=(PredictedSuccessor(0, (0,), 1.0),),
+            wired=(WiredFactor(0, 0, 10),),
+            unmet_factors=(), unknown_factors=(), scores=(), next_queries=(),
+        )
+        bridge._last_action = 0
+        bridge._pending_return = 1.0
+        bridge._pending_nodes = []
+        bridge.observe_step(
+            np.asarray([0.0, 0.0]), np.asarray([1.0, 0.0]),
+            Signal(dopamine=1.0), False,
+        )
+        self.assertIs(bridge._validated_demand, demand)
+        self.assertGreaterEqual(
+            bridge.belief.factor_of(10, 0).support,
+            bridge.min_factor_support,
+        )
+
     def test_build_search_system_with_stage_search_smoke(self):
         flappy_sys = build_search_system(
             make_flappy_env(max_t=80, lag=1),
@@ -418,6 +502,11 @@ class SearchStackTests(unittest.TestCase):
             beam_width=32,
         )
         self.assertIsNotNone(flappy_sys.stage_bridge)
+        flappy_sys.stage_bridge._pending_return = 3.0
+        flappy_sys.stage_bridge._pending_nodes = [1]
+        flappy_sys._begin_stage_demand()
+        self.assertEqual(flappy_sys.stage_bridge._pending_return, 0.0)
+        self.assertEqual(flappy_sys.stage_bridge._pending_nodes, [])
         f_hist = flappy_sys.run()
         self.assertEqual(len(f_hist), 2)
         self.assertGreater(f_hist[-1]["mean_steps"], 0.0)
@@ -618,6 +707,15 @@ class SearchStackTests(unittest.TestCase):
             self.assertLess(bridge.demand.stage_value, 20.0)
             bonus = bridge.stage_bonus(np.asarray([[0.1, 0.0], [0.75, 0.0]]))
             self.assertGreater(float(bonus[0]), float(bonus[1]))
+
+            no_regime = StageBridge(
+                min_separation=0.1, min_support=2, use_regime=False,
+            )
+            no_regime.fit(rows)
+            self.assertFalse(
+                no_regime.demand is not None
+                and no_regime.demand.stage_signal == "regime_exit"
+            )
 
 
 if __name__ == "__main__":

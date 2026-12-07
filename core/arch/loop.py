@@ -255,8 +255,6 @@ class System:
             begin_ep = getattr(self.behavior, "begin_episode", None)
             if callable(begin_ep):
                 begin_ep()
-            if self.stage_bridge is not None:
-                self.stage_bridge.begin_episode()
             self._begin_stage_demand()
             history = np.zeros(0, dtype=float)
             for step in range(self.config.max_episode_steps):
@@ -434,6 +432,8 @@ class System:
         self.policy.planner = wired
 
     def _begin_stage_demand(self) -> None:
+        if self.stage_bridge is not None:
+            self.stage_bridge.begin_episode()
         begin = getattr(self.planner, "begin_episode", None)
         if callable(begin):
             begin()
