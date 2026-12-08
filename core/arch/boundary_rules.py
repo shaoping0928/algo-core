@@ -42,6 +42,8 @@ class BoundaryRule:
     support: int
     positives: int
     negatives: int
+    credit: float = 1.0
+    uses: int = 0
 
     def mask(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
@@ -69,6 +71,8 @@ class BoundaryRuleSet:
         max_thresholds: int = 128,
         pure_support_fraction: float = 0.5,
         margin_fraction: float = 0.12,
+        min_credit: float = 0.15,
+        min_uses_to_keep: int = 2,
     ):
         self.max_rules = max(int(max_rules), 1)
         self.max_literals = max(int(max_literals), 1)
@@ -76,8 +80,97 @@ class BoundaryRuleSet:
         self.max_thresholds = max(int(max_thresholds), 8)
         self.pure_support_fraction = float(pure_support_fraction)
         self.margin_fraction = max(float(margin_fraction), 0.0)
+        self.min_credit = float(np.clip(min_credit, 0.0, 1.0))
+        self.min_uses_to_keep = max(int(min_uses_to_keep), 1)
         self.rules_: List[BoundaryRule] = []
+        self._decayed_rules: List[BoundaryRule] = []
+        self._rule_uses: dict[tuple, int] = {}
         self._coord_margins: Optional[np.ndarray] = None
+
+    @staticmethod
+    def _rule_sig(literals: Sequence[BoundaryLiteral]) -> tuple:
+        return tuple(
+            sorted((lit.dim, lit.magnitude, lit.op, round(lit.threshold, 9)) for lit in literals)
+        )
+
+    def _derive_refined_rule(
+        self,
+        rule: BoundaryRule,
+        states: np.ndarray,
+        target: np.ndarray,
+        fp_mask: np.ndarray,
+        cand_literals: Sequence[BoundaryLiteral] | None = None,
+        cand_masks: np.ndarray | None = None,
+    ) -> Optional[BoundaryRule]:
+        """Derive a pure rule inside ``rule`` that excludes ``fp_mask``."""
+        fp_states = states[fp_mask]
+        if len(fp_states) == 0:
+            return None
+        best_lits = None
+        best_score = None
+        # Method A: tighten one literal's threshold just past the counterexamples
+        for idx, lit in enumerate(rule.literals):
+            fp_vals = np.abs(fp_states[:, lit.dim]) if lit.magnitude else fp_states[:, lit.dim]
+            if lit.op == ">":
+                new_thr = float(np.max(fp_vals)) + 1e-6
+                if new_thr <= lit.threshold:
+                    continue
+            else:
+                new_thr = float(np.min(fp_vals)) - 1e-6
+                if new_thr >= lit.threshold:
+                    continue
+            new_lits = list(rule.literals)
+            new_lits[idx] = BoundaryLiteral(lit.dim, lit.magnitude, lit.op, new_thr)
+            cand = BoundaryRule(tuple(new_lits), 0, 0, 0, credit=rule.credit, uses=rule.uses)
+            m = cand.mask(states)
+            neg = int((m & ~target).sum())
+            pos = int((m & target).sum())
+            if neg == 0 and (pos >= 1 or not target.any()):
+                shift = abs(new_thr - lit.threshold)
+                score = (pos, -shift)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_lits = tuple(new_lits)
+                    best_mask = m
+        if best_lits is not None:
+            return BoundaryRule(
+                literals=best_lits,
+                support=int(best_mask.sum()),
+                positives=int((best_mask & target).sum()),
+                negatives=0,
+                credit=float(rule.credit),
+                uses=int(rule.uses),
+            )
+        # Method B: conjoin one additional literal to exclude counterexamples
+        if (
+            target.any()
+            and len(rule.literals) < self.max_literals
+            and cand_literals is not None
+            and cand_masks is not None
+        ):
+            base_mask = rule.mask(states)
+            for l_idx, extra_lit in enumerate(cand_literals):
+                m = base_mask & cand_masks[l_idx]
+                neg = int((m & ~target).sum())
+                pos = int((m & target).sum())
+                if neg == 0 and pos >= 1:
+                    score = (pos, -1.0)
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_lits = self._simplify(
+                            rule.literals + (extra_lit,), states, target,
+                        )
+                        best_mask = m
+            if best_lits is not None:
+                return BoundaryRule(
+                    literals=best_lits,
+                    support=int(best_mask.sum()),
+                    positives=int((best_mask & target).sum()),
+                    negatives=0,
+                    credit=float(rule.credit),
+                    uses=int(rule.uses),
+                )
+        return None
 
     def _thresholds(self, values: np.ndarray, labels: np.ndarray) -> List[float]:
         values = np.asarray(values, dtype=float)
@@ -218,41 +311,89 @@ class BoundaryRuleSet:
         target = np.asarray(labels, dtype=float) > 0.5
         if (~target).sum() == 0:
             self.rules_ = []
+            self._decayed_rules = []
             return self
         q_hi = np.quantile(states, 0.95, axis=0)
         q_lo = np.quantile(states, 0.05, axis=0)
         self._coord_margins = np.maximum(q_hi - q_lo, 1e-3) * self.margin_fraction
 
-        # 1. Counterexample verification: retain existing rules that remain pure
-        # (a rule is only dropped if falsified by a safe state or invalid dims,
-        # not merely because the improved policy stopped hitting that boundary).
+        cand_literals = self._candidate_literals(states, target.astype(float)) if target.any() else []
+        cand_masks = (
+            np.asarray([lit.mask(states) for lit in cand_literals], dtype=bool)
+            if cand_literals else None
+        )
+
+        # 1. Counterexample verification:
+        #    - Unfalsified rules (neg == 0) remain active and recover credit.
+        #    - Falsified rules (neg > 0) decay credit instead of immediate deletion
+        #      (forgotten only when both credit and usage are low), and derive a
+        #      compatible refined rule inheriting the original credit.
         retained: List[BoundaryRule] = []
+        next_decayed: List[BoundaryRule] = []
         covered = np.zeros(len(states), dtype=bool)
-        for rule in self.rules_:
-            # Guard against dimension changes
+        seen_sigs: set[tuple] = set()
+
+        for rule in list(self.rules_) + list(self._decayed_rules):
             if any(lit.dim >= states.shape[1] for lit in rule.literals):
                 continue
+            sig = self._rule_sig(rule.literals)
+            if sig in seen_sigs:
+                continue
+            uses = max(int(rule.uses), self._rule_uses.get(sig, 0))
             m = rule.mask(states)
             neg = int((m & ~target).sum())
             pos = int((m & target).sum())
             if neg == 0:
+                seen_sigs.add(sig)
+                new_credit = min(1.0, float(rule.credit) + 0.1 * (1.0 - float(rule.credit))) if pos > 0 else float(rule.credit)
                 retained.append(
-                    BoundaryRule(rule.literals, max(int(m.sum()), rule.support), max(pos, rule.positives), 0)
+                    BoundaryRule(
+                        rule.literals,
+                        max(int(m.sum()), rule.support),
+                        max(pos, rule.positives),
+                        0,
+                        credit=new_credit,
+                        uses=uses,
+                    )
                 )
                 covered |= m
+            else:
+                seen_sigs.add(sig)
+                derived = self._derive_refined_rule(
+                    rule, states, target, m & ~target, cand_literals, cand_masks,
+                )
+                if derived is not None:
+                    d_sig = self._rule_sig(derived.literals)
+                    if d_sig not in seen_sigs:
+                        seen_sigs.add(d_sig)
+                        retained.append(derived)
+                        covered |= derived.mask(states)
+                decayed_credit = float(rule.credit) * (0.5 ** min(neg, 4))
+                if not (decayed_credit < self.min_credit and uses < self.min_uses_to_keep):
+                    if decayed_credit >= 0.05:
+                        next_decayed.append(
+                            BoundaryRule(
+                                rule.literals,
+                                max(int(m.sum()), rule.support),
+                                max(pos, rule.positives),
+                                neg,
+                                credit=decayed_credit,
+                                uses=uses,
+                            )
+                        )
 
+        self._decayed_rules = next_decayed[: self.max_rules]
         remaining = target & ~covered
         if not target.any() or not remaining.any() or len(retained) >= self.max_rules:
             self.rules_ = retained[: self.max_rules]
             return self
 
         # 2. Induce minimal pure conjunctions on uncovered positives
-        literals = self._candidate_literals(states, target.astype(float))
-        if not literals:
+        if not cand_literals or cand_masks is None:
             self.rules_ = retained
             return self
-        masks = np.asarray([lit.mask(states) for lit in literals], dtype=bool)
-        seen_sigs = {tuple(sorted((lit.dim, lit.magnitude, lit.op, round(lit.threshold, 9)) for lit in r.literals)) for r in retained}
+        literals = cand_literals
+        masks = cand_masks
 
         while remaining.any() and len(retained) < self.max_rules:
             best_rule = None
@@ -292,31 +433,31 @@ class BoundaryRuleSet:
         self.rules_ = retained
         return self
 
+    def _score_rule(self, rule: BoundaryRule, states: np.ndarray, margins: Optional[np.ndarray]) -> np.ndarray:
+        if margins is None or len(margins) != states.shape[1] or self.margin_fraction <= 0.0:
+            raw = rule.mask(states).astype(float)
+        else:
+            raw = np.ones(len(states), dtype=float)
+            for lit in rule.literals:
+                vals = np.abs(states[:, lit.dim]) if lit.magnitude else states[:, lit.dim]
+                dist = np.maximum(0.0, vals - lit.threshold) if lit.op == "<" else np.maximum(0.0, lit.threshold - vals)
+                mg = float(margins[lit.dim])
+                lit_score = np.clip(1.0 - dist / mg, 0.0, 1.0) if mg > 0.0 else (dist <= 0.0).astype(float)
+                raw = np.minimum(raw, lit_score)
+        if np.any(raw > 0.5):
+            sig = self._rule_sig(rule.literals)
+            self._rule_uses[sig] = self._rule_uses.get(sig, 0) + 1
+        return float(np.clip(rule.credit, 0.0, 1.0)) * raw
+
     def predict(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states.reshape(1, -1)
         out = np.zeros(len(states), dtype=float)
-        if not self.rules_:
+        all_rules = list(self.rules_) + list(self._decayed_rules)
+        if not all_rules:
             return out
         margins = self._coord_margins
-        if margins is None or len(margins) != states.shape[1] or self.margin_fraction <= 0.0:
-            for rule in self.rules_:
-                out = np.maximum(out, rule.mask(states).astype(float))
-            return out
-        for rule in self.rules_:
-            rule_score = np.ones(len(states), dtype=float)
-            for lit in rule.literals:
-                vals = np.abs(states[:, lit.dim]) if lit.magnitude else states[:, lit.dim]
-                if lit.op == "<":
-                    dist = np.maximum(0.0, vals - lit.threshold)
-                else:
-                    dist = np.maximum(0.0, lit.threshold - vals)
-                mg = float(margins[lit.dim])
-                if mg > 0.0:
-                    lit_score = np.clip(1.0 - dist / mg, 0.0, 1.0)
-                else:
-                    lit_score = (dist <= 0.0).astype(float)
-                rule_score = np.minimum(rule_score, lit_score)
-            out = np.maximum(out, rule_score)
+        for rule in all_rules:
+            out = np.maximum(out, self._score_rule(rule, states, margins))
         return out

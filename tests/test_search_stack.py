@@ -1434,6 +1434,34 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreaterEqual(len(rs.rules_), 1)
         self.assertTrue(np.all(rs.predict(unsafe) >= 0.99))
 
+    def test_boundary_rule_set_decays_credit_and_derives_refined_rule(self):
+        from core.arch import BoundaryRuleSet
+
+        rng = np.random.RandomState(19)
+        safe = rng.uniform(-0.15, 0.15, size=(100, 2))
+        unsafe = np.asarray([[-0.22, 0.0], [-0.25, 0.1], [0.22, 0.0], [0.25, -0.1]])
+        rs = BoundaryRuleSet(margin_fraction=0.0, min_credit=0.2, min_uses_to_keep=2)
+        rs.fit(np.vstack([safe, unsafe]), np.concatenate([np.zeros(len(safe)), np.ones(len(unsafe))]))
+        self.assertEqual(len(rs.rules_), 1)
+        self.assertAlmostEqual(rs.rules_[0].credit, 1.0)
+
+        # Near-miss safe sample at x0=0.19 falsifies |f0| > ~0.184, while replay now only has x0=-0.22 positive.
+        # Derived rule should tighten |f0| > 0.19+eps (inheriting credit=1.0) and still protect +0.22!
+        safe2 = np.vstack([safe, np.asarray([[0.19, 0.0]])])
+        unsafe2 = np.asarray([[-0.22, 0.0]])
+        rs.fit(np.vstack([safe2, unsafe2]), np.concatenate([np.zeros(len(safe2)), np.ones(len(unsafe2))]))
+        self.assertGreaterEqual(len(rs.rules_), 1)
+        self.assertAlmostEqual(rs.rules_[0].credit, 1.0)
+        self.assertEqual(len(rs._decayed_rules), 1)
+        self.assertAlmostEqual(rs._decayed_rules[0].credit, 0.5)
+        self.assertGreaterEqual(float(rs.predict(np.asarray([[0.22, 0.0]]))[0]), 0.99)
+        self.assertLess(float(rs.predict(np.asarray([[0.19, 0.0]]))[0]), 0.6)
+
+        # Repeated falsifications without usage eventually forget the decayed rule
+        safe3 = np.vstack([safe2, np.asarray([[0.185, 0.0], [0.186, 0.0], [0.187, 0.0]])])
+        rs.fit(np.vstack([safe3, unsafe2]), np.concatenate([np.zeros(len(safe3)), np.ones(len(unsafe2))]))
+        self.assertEqual(len(rs._decayed_rules), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
