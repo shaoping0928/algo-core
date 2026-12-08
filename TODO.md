@@ -789,6 +789,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 新增 `probes/architecture_cartpole_risk_calibration.py`；baseline horizon risk seed0：episode `227.1`，mean risk `.064`，future pain AUC `0.991/0.989/0.985/0.973`（h=1/5/10/20），风险只在 `x<-1.2` 附近升高；
   - TD risk seed1（失败 policy）：episode `118.6`，mean risk `.388`，range `[.366,.785]`，AUC `0.904/0.872/0.841/0.746`；按位置 risk 约 `.38–.42`，对比度很低；
   - 结论：风险监督不是完全没学会；baseline 风险排序很强，TD 风险排序尚可但绝对风险几乎处处一样，planner 的 `max_pain/sum_pain` 对动作区分不足。下一阶段重点是风险对比度/校准和 value 项，而不是继续改 TD 迭代或加动作风险。
+  - **数据量初步扫描（confounded）**：TD risk i8/h12，2000 frames 的 3 seeds 为 `[500.0,118.5,114.6]`；4000 frames 为 `[169.1,150.2,78.2]`；8000 frames seed0 为 `91.4`。但 frames 变化同时改变 `steps_per_round` 和 replay，不能当作纯数据量结论；后续需固定每轮预算再扫 rounds。
 - **价值校准诊断（2026-12-08）**：
   - 对已有轨迹比较 `value(s)` 与实际折扣 return：seed0 baseline `V=29.7 vs return=36.2, MAE=7.3, corr=.781`；seed6 `V=32.0 vs return=44.4, MAE=13.1, corr=.492`；
   - 按位置：seed0 `x∈[0,1.2)` `V=24.3 vs return=48.2`；seed6 `x∈[0,1.2)` `V=33.2 vs return=48.9`；价值场系统性低估中间/安全区域的长期 return；

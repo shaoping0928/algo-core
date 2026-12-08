@@ -412,6 +412,7 @@ seed 4: 460.6 -> 234.2
 - TD 降低了 pain rate（0.85 -> 0.74），但 mean steps 更低、timeout 更少，说明策略更保守但不会把小车带回中心；
 - `td_iters=16` 出现明显退化，fitted value iteration 需要稳定化；
 - 增加 `td_damping=0.5` 后，`td_iters=16` 的 5-seed 结果为 `mean=212.6, median=177.6, min=30.0, pain=.74, timeout=.26`，仍未恢复，说明单纯 damping 不能解决；
+- 初步数据量扫描：2000 frames 的 3 seeds 为 `[500.0, 118.5, 114.6]`，4000 frames 为 `[169.1, 150.2, 78.2]`，8000 frames seed0 为 `91.4`；但 frames 变化同时改变 `steps_per_round` 和 replay，不能当作纯数据量结论；
 - 下一步应优先做状态风险校准/函数表达和数据覆盖，而不是继续加迭代或动作条件化；
 - 仍然不使用 `pain_horizon`、`precursor_weight`、boundary/doom rules 或任务边界特征。
 
