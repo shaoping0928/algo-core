@@ -100,6 +100,31 @@ negative control: flat 已足够 -> 应该保持 flat
 positive control: flat 不足 -> 应该自监督生长
 ```
 
+### 1.6 风险只能从终止 pain 自监督学习
+
+环境只在失败/死亡瞬间给出 pain；不能手工标注：
+
+- “离边界还有多远”；
+- “多少步后会失败”；
+- “哪些状态应该害怕”。
+
+风险必须是**从终止 pain 反传出来的预测**：
+
+```text
+risk(s)   = E[ sum_k gamma^k * pain_{t+k} | s_t = s ]
+risk(s,a) = E[ sum_k gamma^k * pain_{t+k} | s_t = s, a_t = a ]
+```
+
+其中 `pain` 只在终止时刻为 1，其余时刻为 0。训练时用轨迹上的折扣 return-to-go 或 TD 目标，让模型自己学到“接近危险区域时风险升高”。
+
+`pain_horizon`、`precursor_weight`、手工边界距离、手工“危险区”标签都不能作为核心机制；它们只能作为 baseline/diagnostic。任何任务特定的 boundary feature/label 不得进入 core。
+
+验收时要检查：
+
+- 风险是否只由终止 pain 监督；
+- risk 是否随经验增加而提前升高；
+- 是否没有使用任务名、边界距离、手工危险区等标注。
+
 ---
 
 ## 2. 当前进度
@@ -787,5 +812,7 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 - 不要把 `val_fraction=0` 的 in-sample precision 当成 held-out 精度；
 - 不要把节点数、深度或“是否分层”当作优化目标；
 - 不要为了让任务出现层级而强行拆分；flat 高精度是合法结果；
+- 不要手工给中间状态标注 pain/风险，或把“离边界多远”编码成任务特征；
+- 不要把 `pain_horizon` / `precursor_weight` / 手工危险区当成核心风险机制；
 - 不要在 taxonomy 未稳定前接 planner；
 - 不要用一次 split 或单 seed 闭环结果选机制。
