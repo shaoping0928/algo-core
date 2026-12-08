@@ -201,7 +201,7 @@ scripted:          74.6 frames
    - 支持 `--workers` 并行多个训练 seed；
    - 只替换 search stack 的 world model，planner/value/config 保持不变；
    - smoke 结果：Flappy `72/72`、Pendulum `500/500` 与 baseline 持平；
-   - CartPole 3 seeds × 10 worlds 探索性结果：taxonomy `310.2` vs baseline `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 仍不足以作为验收结论）；
+   - CartPole 3 seeds × 10 worlds 探索性结果：taxonomy `310.2` vs baseline `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（后续 10-seed 复核未稳定复现，见 2.8）；
    - 多 seed 并行命令：`python -m probes.architecture_state_taxonomy_closed_loop --task cartpole --train-seeds 10 --eval-worlds 20 --workers 5`。
 
 4. **held-out 诊断更严格**
@@ -223,7 +223,31 @@ DelayedCartPole(lag=2): nodes=1, precision=0.9988
 Pendulum:      nodes=1, precision=1.0000
 ```
 
-仍需注意：真实任务仍然全部停在根节点，`parent_model` 还没有接入默认 planner；CartPole 的闭环差异需要更多 seed 复核，不能只凭单次 10-world 结果选机制。
+仍需注意：真实任务仍然全部停在根节点，`parent_model` 还没有接入默认 planner；CartPole 的闭环差异需要更多 seed 复核，不能只凭单次 20-world 结果选机制。
+
+### 2.8 多 seed 闭环复核（2026-12-08）
+
+CartPole，10 个训练 seed × 20 个 eval world，5 workers 并行：
+
+| 指标 | baseline | taxonomy |
+|---|---:|---:|
+| mean steps | 250.6 | 286.5 |
+| median steps | 195.5 | 227.4 |
+| pain rate | 0.830 | 0.790 |
+| timeout rate | 0.170 | 0.210 |
+| 每 seed 胜负 | — | 5 胜 / 5 负 / 0 平 |
+
+配对差值：
+
+```text
+mean delta = +35.9 steps
+median delta = -2.5 steps
+std(delta) = 121.7
+```
+
+结论：**3-seed 的正向结果没有稳定复现**。均值被少数大胜 seed 拉高，但 5/5 胜负和负的中位数说明目前还不能把 taxonomy world 作为稳定改进。所有 seed 仍然是 `tax_nodes=1`。
+
+另外发现一个需要先排除的混杂因素：该轮 baseline 使用 `ridge=1e-6`，而 `StateTaxonomy` 默认是 `ridge=1e-4`。两者都会拟合 flat 线性模型，正则化差异可能放大 planner 的敏感度。已将 probe 的 taxonomy ridge 对齐到 `1e-6`，正在复跑同样的 10 seeds × 20 worlds；在结果出来前不把上一轮差异归因于层级机制。
 
 ---
 
@@ -668,22 +692,28 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 
 下一步按顺序：
 
-1. **更多 seed 复核闭环 probe**
-   - 至少 10 个训练 seed × 20 个 eval world；
-   - 分开报告 `mean_steps / success / pain / timeout`；
-   - 目标不是马上接 planner，而是确认 taxonomy world 是否稳定不劣于 baseline。
+1. **先诊断 10-seed 混合结果**
+   - 当前 10 seeds × 20 worlds 为 5 胜 / 5 负，mean delta `+35.9`，median delta `-2.5`；
+   - 扩大到 10 seeds × 100 worlds，降低 eval 噪声；
+   - 同时记录每个 seed 的 one-step/rollout prediction error、action distribution、pain/timeout；
+   - 判断是 world model 差异、planner 敏感性，还是单纯 seed 方差。
 
 2. **真实多模态任务触发 `tax_nodes > 1`**
    - 合成 switching system 已能拆；
    - 需要找/构造一个闭环多 regime 任务，验证拆分带来的 per-edge precision 和闭环收益；
    - 不能在根节点精度已 1.0 的任务上强行拆分。
 
-3. **P3：节点/edge 级 value/risk + 多步 lookahead**
+3. **层级必要性审计 + multi-step/control-aware 拆分**
+   - 先量化 one-step / rollout / control 三种增益；
+   - 再决定是否扩展 `split_objective`；
+   - 这一步在 10-seed 混合结果解释清楚前不启动。
+
+4. **P3：节点/edge 级 value/risk + 多步 lookahead**
    - 先离线比较节点条件化的 quadratic value/risk；
    - 再用 multi-step lookahead 替代 greedy one-step；
    - 只有多 seed、跨任务、闭环 A/B 同时通过才接 planner。
 
-4. **默认栈仍不接线**
+5. **默认栈仍不接线**
    - `stage_search=False`；
    - `TaxonomyWorldModel` 仅由显式 probe 使用。
 

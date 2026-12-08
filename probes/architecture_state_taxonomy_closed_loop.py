@@ -180,6 +180,7 @@ def main() -> None:
         precision_target=0.9,
         min_support=20,
         max_features=6,
+        ridge=1e-6,
         auto_split=True,
         abstract_parents=True,
         refit_full=True,
