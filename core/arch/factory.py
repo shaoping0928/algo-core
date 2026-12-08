@@ -382,6 +382,7 @@ def build_search_system(
         value_weight=value_weight,
         risk_stat=risk_stat,
         value_aggregation=value_aggregation,
+        value_gamma=value_gamma,
         gamma=float(config.gamma),
         stage_bridge=bridge,
         stage_bonus_weight=stage_bonus_weight,

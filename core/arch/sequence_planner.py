@@ -76,6 +76,7 @@ class SequenceSearchPlanner:
         value_weight: float = 1e-4,
         risk_stat: str = "max_plus_sum",
         value_aggregation: str = "terminal",
+        value_gamma: float | None = None,
         gamma: float = 0.98,
         stage_bridge=None,
         stage_bonus_weight: float = 0.05,
@@ -105,6 +106,11 @@ class SequenceSearchPlanner:
             )
         self.risk_stat = str(risk_stat)
         self.value_aggregation = str(value_aggregation)
+        self.value_gamma = float(
+            gamma if value_gamma is None else value_gamma
+        )
+        if not 0.0 <= self.value_gamma <= 1.0:
+            raise ValueError("value_gamma must be in [0, 1]")
         self.gamma = float(gamma)
         self.stage_bridge = stage_bridge
         self.stage_bonus_weight = float(stage_bonus_weight)
@@ -279,6 +285,7 @@ class SequenceSearchPlanner:
         last_val = np.zeros(1, dtype=float)
         stage_bonus = np.zeros(1, dtype=float)
         disc = 1.0
+        disc_value = 1.0
         n_actions = len(actions)
         action_vec = np.asarray(actions, dtype=int)
         cost = np.zeros(1, dtype=float)
@@ -331,11 +338,12 @@ class SequenceSearchPlanner:
                 p, v = _eval_batch_intensities(value, cand_states, state)
                 cand_max_pain = np.maximum(cand_max_pain, p)
                 cand_sum_pain += disc * p
-                cand_sum_val += disc * v
-                cand_last_val = disc * v
+                cand_sum_val += disc_value * v
+                cand_last_val = disc_value * v
                 if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
+                disc_value *= self.value_gamma
                 frame += 1
 
             eff_sbw = (

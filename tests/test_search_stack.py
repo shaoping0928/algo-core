@@ -1031,10 +1031,11 @@ class SearchStackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SequenceSearchPlanner(value_aggregation="bad")
         planner = SequenceSearchPlanner(
-            risk_stat="sum", value_aggregation="terminal",
+            risk_stat="sum", value_aggregation="terminal", value_gamma=1.0,
         )
         self.assertEqual(planner.risk_stat, "sum")
         self.assertEqual(planner.value_aggregation, "terminal")
+        self.assertEqual(planner.value_gamma, 1.0)
 
     def test_build_search_system_smoke_linewalk_and_flappy(self):
         lw = build_search_system(

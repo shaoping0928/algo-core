@@ -590,12 +590,13 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 | B-6 run 重入 | 新增 `reset_run_state()`；重置 behavior/snapshots/planner 计数（node/edge bank 仍未完全重置） | 部分修 |
 | B-7 replay 语义 | `replay_size<=0` 仍被替换为 total | 未修 |
 | B-11 region learning | `predicted is None` 时仍不更新 | 未修 |
-| E-2/E-3/E-4/E-6..E-10 | taxonomy 维度/action space/precision/selection 等 | 未修（opt-in） |
-| A-9 value_gamma vs planner gamma | 仍未统一折扣语义 | 未修 |
+| E-2/E-4/E-9/E-10 | taxonomy 根 spec 覆盖全维；拒绝未观测 action；declared action space 传入；PredictiveState 只用 train episodes 归一化；TaxonomyWorldModel 未 fit/predict_signal 直接报错 | 已修 |
+| E-3/E-6/E-7/E-8 | taxonomy precision 仍统计 oracle edges；selection/reporting 复用；parent deep 目标不一致；history serve 仍 zero-pad | 未修（opt-in） |
+| A-9 value_gamma vs planner gamma | planner 现在用独立 `value_gamma` 折扣 value 项；risk 项仍用 planner `gamma`，与 `pain_gamma` 目标仍有语义差 | 部分修 |
 
-**当前测试**：70/70 通过。
+**当前测试**：89/89 通过。
 
-**注意**：P0-4/P1-9 只是加了机制，默认没有改；要得到“修复后的默认值”，还需要跑 5/10-seed A/B（legacy vs `risk_stat=sum` + `value_aggregation=terminal` + 合理 risk_weight），不能直接宣布已修。
+**注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10）。P0-4 的 `risk_stat`/risk 默认值没有改。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**，terminal + risk（5 seeds）是 **474.5 / pain .10**；**risk 是必需组件**，不是可选项。
 
 ---
 

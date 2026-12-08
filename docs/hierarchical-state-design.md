@@ -933,7 +933,7 @@ mean +45.6, sd 156.0, 6W/4L
 
 #### 结论
 
-- CartPole 的 dopamine 是稠密的每步存活奖励，return/value 已经直接编码“活得久”；risk 不是这个任务的稳健瓶颈；
+- CartPole 的 dopamine 是稠密的每步存活奖励，return/value 已经直接编码“活得久”；risk 不是这个任务的稳健瓶颈（**2026-12-08 修正：该结论基于错误的 planner value 聚合；见 2.23，修正后 risk 是必需组件**）；
 - forest risk 在部分 seed 上完全失效，quadratic 是更好的 head，但不足以稳定改善控制；
 - `risk_weight=100` 明显压过 value；`@10` 在 5 seeds 上很好，但 10 seeds 不复现；
 - **默认保持 `risk_model="forest"` / `risk_weight=100` 不变**；`linear`/`quadratic` 与 `risk_weight` 继续作为 opt-in 诊断面；
@@ -1073,6 +1073,28 @@ value_aggregation="terminal"  # disc^H * V(s_H)
 - 之前所有 value 容量、value_weight、quadratic value 的闭环结论都建立在错误 value 项上，需要重跑；
 - `risk_weight=0` 的对照也需要用 terminal 重跑，才能判断 risk 是否真的有用；
 - 10-seed 复确认在跑。
+
+#### Risk 消融（terminal value 下）
+
+| 配置 | seeds | mean | median | min | pain |
+|---|---:|---:|---:|---:|---:|
+| terminal + risk（forest/horizon/100） | 5 | **474.5** | **500.0** | **385.6** | **0.10** |
+| terminal + no risk | 10 | 139.8 | 101.8 | 22.9 | 0.86 |
+| sum + no risk（旧默认） | 10 | 327.7 | 351.5 | 123.5 | 0.585 |
+| sum + risk（旧默认） | 5 | 303.1 | 277.1 | 185.6 | 0.74 |
+
+结论发生反转：
+
+- **正确 value 聚合下，risk 是必需的**：去掉 risk 后 474.5 → 139.8，pain .10 → .86；
+- 之前的 `none`（sum value、risk=0）有 327.7，是因为错误的 value-sum 本身提供了一种粗糙的“累积价值”信号，掩盖了 risk 的作用；
+- 当前默认 `forest + horizon + risk_weight=100 + terminal value` 是第一个在 CartPole 上接近 cap 的组合；
+- 之前“CartPole 上 risk 不是稳健瓶颈”的结论（2.21）应修正为：**在错误的 value 聚合下，risk 的效果无法被正确归因；修正 value 后 risk 是关键组件。**
+
+#### 修正后的默认
+
+- `value_aggregation="terminal"`：默认（本次修复）；
+- `risk_model="forest"`、`risk_target="horizon"`、`risk_weight=100`：暂时保持；
+- discounted/ridge risk 与 `risk_stat="sum"` 仍是 opt-in，需要重新做 A/B；当前 5-seed 证据不支持替换默认 risk。
 
 ## 3. 与目标设计的差距
 
