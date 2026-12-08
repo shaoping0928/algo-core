@@ -82,7 +82,11 @@ def main() -> None:
         if node.constraints:
             print(f"  node {nid}: constraints={node.constraints}")
     for es in rep_split.edge_summaries:
-        print(f"  edge {es['src']}->{es['dst']}: sup={es['support']} prec={es['precision']:.4f} corr={es['corr']:.4f} rmse={es['rmse']:.4f}")
+        print(f"  edge {es['src']}->{es['dst']}: sup={es['support']} prec={es['precision']:.4f} corr={es['corr']:.4f} rmse={es['rmse']:.4f} held_out={es['held_out']}")
+    for es in tax_sw.diagnostics()["source_edges"]:
+        print(f"  source {es['src']}: sup={es['support']} prec={es['precision']:.4f} held_out={es['held_out']}")
+    for es in tax_sw.diagnostics()["parent_edges"]:
+        print(f"  parent {es['src']}: sup={es['support']} prec={es['precision']:.4f} held_out={es['held_out']}")
 
     print("\n=== P1 StateTaxonomy Audit: Flappy (lag=3, 4000f) vs flat PredictiveState ===")
     S_fl, A_fl, E_fl = _collect_flappy()

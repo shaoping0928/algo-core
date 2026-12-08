@@ -82,7 +82,7 @@ parent: φ_parent(x) = g(多个 child 的稳定特征) + 可能的更深层特�
 
 ## 2. 当前进度
 
-截至提交 `77f2a31`，本地 `main` 领先 origin 29 个提交。默认栈未接新组件。
+截至提交 `1a9bf30`（2026-12-08），本地 `main` 与 origin 同步。默认栈未接新组件；远端已完成 StateTaxonomy P0–P2，本文档在 2.7 补充实现与验证状态。
 
 ### 2.1 界限质量与 gap=2 refractory
 
@@ -164,27 +164,89 @@ scripted:          74.6 frames
 
 ### 2.6 测试与状态
 
-- 43/43 相关测试通过（predictive state、history、event、outcome、search stack）；
+- StateTaxonomy 10/10 测试通过；连同 predictive state、history、event、outcome、search stack 共 53/53 通过；
 - 默认栈不变；
-- push 仍被网络阻塞，本地 `ahead 29`。
+- 本地与 origin 已同步；直连 SSH 不稳定时可用本地 7897 的 SOCKS5 + `connect.exe -S` 完成 fetch。
+
+### 2.7 StateTaxonomy P0–P2 实现状态（2026-12-08）
+
+远端提交：
+
+| 提交 | 内容 |
+|---|---|
+| `d85d815` | P0：`Constraint`、`FeatureSpec`、`EdgeModel`、`StateNode`、`PrecisionReport`、`StateTaxonomy` |
+| `11f900d` | P1：precision-first 自动递归拆分 |
+| `3c0759b` | P2：父节点稳定特征 + 深层特征 ablation |
+| `b25e38a` | 跨任务 smoke + 测试 |
+| `1a9bf30` | 显式 `next_states`、`refit_full`、精确 `support` |
+
+本地在此基础上补了四点：
+
+1. **严格的 child 边界**
+   - `Constraint` 支持 `< / <= / > / >=`；
+   - `negated()` 使用严格补集，例如 `<= t` 的补集是 `> t`；
+   - 左右 child 不再在阈值点重叠。
+
+2. **source / parent 模型进入真实预测路径**
+   - 每个叶子节点存储 `source_model`：`[phi_leaf, action, 1] -> phi_leaf(next)`；
+   - 每个内部节点存储 `parent_model`：父特征（含 stable/deep）上的局部转移；
+   - `predict()` 现在使用 source model，而不是按 support 选一条 dst edge；
+   - `predict_state()` / `predict_batch()` 把节点特征映射回完整状态向量；
+   - `predict_parent()` 暴露父层转移预测；
+   - parent deep features 不再只是 diagnostic。
+
+3. **可复现的闭环 A/B probe**
+   - 新增 `core/arch/taxonomy_world.py` 的 `TaxonomyWorldModel`；
+   - 新增 `probes/architecture_state_taxonomy_closed_loop.py`；
+   - 只替换 search stack 的 world model，planner/value/config 保持不变；
+   - smoke 结果：Flappy `72/72`、Pendulum `500/500` 与 baseline 持平；
+   - CartPole 3 seeds × 10 worlds 探索性结果：taxonomy `310.2` vs baseline `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 仍不足以作为验收结论）。
+
+4. **held-out 诊断更严格**
+   - edge summary 增加 `held_out` / `eval_count`；
+   - `require_held_out=True` 时只有验证样本足够（`min_eval_count`）的 edge 才算 retained；
+   - `val_fraction=0` 不再被误标为 held-out。
+
+当前验证数值：
+
+```text
+合成 switching system:
+  nodes=3, weighted_precision 0.1924 -> 0.9992, 4/4 retained
+  source models 1.0000 / 0.9978
+  parent model 0.3435 (stable+deep)
+
+Flappy:        nodes=1, sup=3902, precision=0.9846
+CartPole:      nodes=1, precision=1.0000
+DelayedCartPole(lag=2): nodes=1, precision=0.9988
+Pendulum:      nodes=1, precision=1.0000
+```
+
+仍需注意：真实任务仍然全部停在根节点，`parent_model` 还没有接入默认 planner；CartPole 的闭环差异需要更多 seed 复核，不能只凭单次 10-world 结果选机制。
 
 ---
 
 ## 3. 与目标设计的差距
 
-当前组件仍是 flat compressor + flat outcome head，和目标层级设计有四个差距：
+P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
 
-1. **没有真正的 parent/child taxonomy**
-   - 现在只有全局压缩状态，没有“父约束更少、子约束更多”的节点。
+1. **真实任务还没有形成层级**
+   - 合成 switching system 能拆到 `nodes=3`；
+   - Flappy / CartPole / DelayedCartPole / Pendulum 都停在 `nodes=1`；
+   - 还没有在多模态闭环任务上验证 `tax_nodes > 1` 的收益。
 
-2. **没有逐节点静态特征提取**
-   - 现在是全局 feature/projection；没有 child 局部表层/少数深层、parent 再抽象的机制。
+2. **逐节点静态特征仍不完整**
+   - 父节点已有 stable + deep 特征；
+   - 叶子节点仍继承全局根特征，没有“只提取局部表层和少数深层”的 child 特征选择；
+   - 约束目前只作用于原始状态列，还不能直接作用于父节点稳定特征。
 
-3. **没有 per-edge 小而精转移**
-   - 现在是全局 ridge/logistic；没有每条 edge 独立的小模型、precision/support 门控。
+3. **per-edge 结构仍偏向 source 侧**
+   - leaf→leaf edge、source model、parent model 都已存在；
+   - 但 destination 由低层 assignment 决定，没有真正的 destination taxonomy / 联合 edge 学习；
+   - edge 还共享同一个动作 one-hot，没有 per-edge 动作子集选择。
 
-4. **没有 parent 深层特征**
-   - 现在父层没有“从多个 child 稳定特征继续深挖”的能力；特征维度也没有按节点自适应。
+4. **parent 还没有进入默认决策**
+   - `parent_model` 现在可以预测父层特征，但 planner 仍然只使用 leaf→full-state 的 source model；
+   - parent/child 约束一致性和 parent 预测对控制的增益还没有闭环验收。
 
 ---
 
@@ -286,33 +348,42 @@ parent：
 
 ## 5. 实施阶段
 
-### P0：taxonomy 数据模型 + precision 审计
+### P0：taxonomy 数据模型 + precision 审计（已完成）
 
-- 在 Flappy 的 5D 充分状态上，定义通用 child 约束候选（变化点/相位/对齐等，但特征本身通用）；
-- 为每条 child→child 转移拟合小的局部模型；
-- 输出 per-edge precision/support；
-- 与 flat `PredictiveState` 对比；
-- 验收：per-edge 高精度 edge 占比、support 分布、是否出现明确的可拆分结构。
+- `Constraint` / `FeatureSpec` / `EdgeModel` / `StateNode` / `PrecisionReport` / `StateTaxonomy`；
+- 按 held-out episode 输出 per-edge `precision / support / rmse / corr`；
+- 支持显式 `next_states`、`refit_full`、精确 `support`；
+- 验收：合成系统可拆分；Flappy/CartPole/Pendulum 根节点单步精度 `0.985–1.000`。
 
-### P1：precision-first 拆分/合并
+### P1：precision-first 拆分/合并（已完成拆分）
 
-- 低精度 edge 拆分 child；
-- 高精度、共享特征的 child 合并/抽象成 parent；
-- 对比拆分前后的 per-edge precision 和全局误差；
-- 验收：拆分后目标 edge precision 提升，且 support 足够。
+- 训练集分位点生成通用阈值约束；
+- 子支持度 ≥ `min_support`、加权 precision 增益 ≥ `min_gain` 才拆分；
+- 合成 switching system：`0.1924 → 0.9992`；
+- 合并/抽象仍是基础版；真实任务未触发拆分。
 
-### P2：parent 静态特征再提取
+### P2：parent 静态特征再提取（已完成基础版）
 
 - parent 从 child 稳定特征中提取共性；
-- 允许新增深层特征；
-- 做 parent 深层特征 ablation；
-- 验收：parent 转移精度/覆盖率优于“只用 child 特征”的基线。
+- 允许 `prod / diff / sq` 深层特征；
+- deep feature ablation 通过；
+- `parent_model` 已把父层特征用于局部转移预测；
+- 合成系统父层 deep gain `+0.1189`，parent model precision `0.3435`；
+- 父层本身的预测精度仍远低于 child edge，需要继续改进。
 
-### P3：value/risk 与闭环
+### P2.5：source/parent 转移与闭环适配（已完成基础版）
+
+- 叶子 `source_model`：action-aware、用于 `predict / predict_state / predict_batch`；
+- 内部 `parent_model`：父特征上的局部转移；
+- `TaxonomyWorldModel`：把 taxonomy 接入 search stack 的 world 接口；
+- `probes/architecture_state_taxonomy_closed_loop.py`：同配置 baseline/taxonomy A/B；
+- 目前只做探索性 smoke，不作为 planner 接线门槛。
+
+### P3：value/risk 与闭环（未开始）
 
 - value/risk 按节点/edge 训练或条件化；
 - 多步 lookahead 替代 greedy one-step；
-- 只在闭环 A/B 不劣于 baseline 时接 planner；
+- 只在多 seed、跨任务闭环 A/B 不劣于 baseline 时接 planner；
 - 默认仍不接线。
 
 ---
@@ -320,8 +391,11 @@ parent：
 ## 6. 当前未决与风险
 
 - stage transition 链长仍不足，h>=4 统计支撑弱；
-- child 约束的通用发现方式还未定；
-- parent 深层特征容易过拟合，需要 support/ablation；
+- 真实多模态闭环任务尚未触发 `tax_nodes > 1`；
+- child 特征仍继承全局根特征，局部表层/少数深层提取未实现；
+- 约束只作用于原始状态列，还不能直接作用于父节点稳定特征；
+- parent deep 特征容易过拟合，需要更大 support/ablation；
+- `val_fraction=0` 或验证样本不足时 precision 会退化为 in-sample，必须看 `held_out`；
 - 自监督反馈在稀疏任务上信息不足；
 - 闭环 greedy 已证明“离线 value 好 ≠ 控制好”；
 - 默认栈不能因实验机制被污染。
@@ -335,11 +409,13 @@ parent：
 - 界限清理与基础转移精度复核；
 - 通用状态压缩、history/event 消融；
 - 自监督 value/risk（quadratic 已跨任务优于 mean）；
-- 长程状态与闭环诊断。
+- 长程状态与闭环诊断；
+- StateTaxonomy P0–P2：数据模型、per-edge 审计、precision-first 拆分、父层 stable/deep 特征；
+- source/parent 局部模型、`TaxonomyWorldModel` 和可复现闭环 A/B probe。
 
-下一阶段的主线不是继续加 flat head，而是：
+下一阶段的主线：
 
-> **建立 precision-first 的 parent/child 状态 taxonomy：每个 child 转移小而精；parent 从多个 child 的稳定特征中再抽象、继续深挖；特征维度与层级由 precision/support 决定，而不是由固定降维目标决定。**
+> **让层级在真实多模态闭环任务上真正出现：每个 child 转移小而精；parent 从多个 child 的稳定特征中再抽象、继续深挖；父层转移进入预测路径，但只有在多 seed、跨任务、闭环 A/B 通过后才接 planner。**
 
 这与默认栈保持隔离；任何 planner 接线都必须等 taxonomy、value/risk 和闭环 A/B 同时通过。
 
@@ -353,16 +429,22 @@ parent：
 
 ```text
 core/arch/state_taxonomy.py
-  StateNode            节点：约束、父/子、特征提取器、边
+  StateNode            节点：约束、父/子、特征提取器、source/parent 模型
   EdgeModel            单条 edge 的局部模型
-  StateTaxonomy        构建、拆分、合并、诊断
+  StateTaxonomy        构建、拆分、合并、诊断、predict_state/predict_batch
   PrecisionReport      per-edge precision/support
 
+core/arch/taxonomy_world.py
+  TaxonomyWorldModel   把 taxonomy 适配成 search stack 的 world 接口
+
 probes/architecture_state_taxonomy.py
-  合成 switching system + Flappy + 对比 flat PredictiveState
+  合成 switching system + Flappy + 跨任务 precision 审计
+
+probes/architecture_state_taxonomy_closed_loop.py
+  baseline RidgeWorldModel vs TaxonomyWorldModel 闭环 A/B
 
 tests/test_state_taxonomy.py
-  约束边界、per-edge precision、拆分/合并、无任务 token
+  约束边界、per-edge precision、source/parent 模型、闭环适配、无任务 token
 ```
 
 ### 8.2 最小 API
@@ -376,21 +458,32 @@ class StateNode:
     feature_spec: FeatureSpec
     children: tuple[int, ...]
     outgoing: dict[int, EdgeModel]   # dst_node -> edge
+    depth: int
+    source_model: EdgeModel | None   # leaf: [phi, action] -> phi(next)
+    parent_model: EdgeModel | None   # internal: parent local transition
 
 @dataclass
 class EdgeModel:
     src: int
     dst: int
     feature_spec: FeatureSpec
-    model: object
+    target_spec: FeatureSpec | None
+    weights: np.ndarray
+    action_space: tuple[int, ...]
     precision: float
     support: int
     residual_summary: dict
 
 class StateTaxonomy:
-    def fit(self, states, actions, episodes, events=None, feedback=None): ...
+    def fit(
+        self, states, actions, episodes, events=None, feedback=None,
+        next_states=None,
+    ): ...
     def assign(self, states) -> np.ndarray: ...
     def predict(self, state, action): ...
+    def predict_state(self, state, action): ...
+    def predict_batch(self, states, actions): ...
+    def predict_parent(self, state, action, node_id=None): ...
     def split(self, node_id, constraint): ...
     def merge(self, node_ids): ...
     def diagnostics(self) -> dict: ...
@@ -400,10 +493,12 @@ class StateTaxonomy:
 
 ```text
 Constraint(feature, op, threshold)
-op ∈ {"<=", ">="}
+op ∈ {"<", "<=", ">", ">="}
 ```
 
-feature 可以是低层维、通用派生特征、或父节点稳定特征；不能是任务语义 token。
+`negated()` 使用严格补集，保证 child 边界不重叠。feature 目前是原始状态列；后续应允许父节点稳定特征和通用派生特征，不能是任务语义 token。
+
+`StateTaxonomy.fit` 的 `next_states` 是显式对齐的下一状态；不传时从相邻行构造。`refit_full=True` 会在 held-out 精度审计后用全量 clean 转移重拟合权重。
 
 ### 8.3 与现有组件的职责边界
 
@@ -413,6 +508,7 @@ feature 可以是低层维、通用派生特征、或父节点稳定特征；不
 | `HistoryContext` | 当 child/edge 输入非 Markov 时的可选输入 |
 | `EventContext` | 当事件提供状态外信息时的可选 edge 输入 |
 | `OutcomeHead` | 节点/edge 级 value/risk；先离线，后闭环 |
+| `TaxonomyWorldModel` | 把 `StateTaxonomy` 适配成 world 接口；仅 opt-in probe 使用 |
 | `SequenceSearchPlanner` | 最后接线；默认不接 |
 
 ---
@@ -496,7 +592,8 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 4. 用 parent edge precision 对比：
    - 不加 deep features；
    - 加 deep features；
-5. 只有 ablation 证明 deep features 有增益时才保留。
+5. 只有 ablation 证明 deep features 有增益时才保留；
+6. 当前实现会把父特征上的局部模型存入 `StateNode.parent_model`，并通过 `predict_parent()` 暴露；它还不直接驱动默认 planner。
 
 ### 9.6 目标节点
 
@@ -522,8 +619,16 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
    - 无约束可拆时，taxonomy 不应强行拆分；
    - 根节点 precision 已足够时直接停止。
 3. 约束边界：
+   - 左右 child 必须严格不相交，并覆盖父节点可表示的范围；
    - child 必须满足 parent；不能出现跨父约束的样本。
-4. 源码守卫：
+4. source/parent 模型：
+   - `predict()` 必须 action-aware；
+   - `predict_state()` / `predict_batch()` 必须回到完整状态形状；
+   - `parent_model` 必须能使用父层 deep features。
+5. 闭环适配：
+   - `TaxonomyWorldModel` 只替换 world，不改变 planner/value/config；
+   - 未拟合时必须是 identity prediction。
+6. 源码守卫：
    - core taxonomy 不包含任务名/任务特征。
 
 ### 10.2 真实任务 smoke
@@ -539,44 +644,46 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 
 - retained edge 的 precision ≥ `precision_target`（建议先 0.9）；
 - support ≥ `min_support`（建议先 30–50）；
+- 验收时设置 `require_held_out=True`，且 `eval_count >= min_eval_count`；
 - 拆分后加权 precision 提升 ≥ `min_gain`（建议 0.02–0.05）；
-- parent deep feature ablation 有稳定增益；
+- parent deep feature ablation 有稳定增益，且 parent model 的 held-out precision 报告完整；
 - 两任务都不退化；
 - 默认栈仍未接线；
-- 闭环 A/B 通过后才允许 planner opt-in。
+- 多 seed、跨任务闭环 A/B 通过后才允许 planner opt-in。
 
 ---
 
-## 11. 近期提交计划
+## 11. 提交与下一步
 
-按可独立 review 的小步走：
+已完成：
 
-1. **Commit 1：数据模型 + precision 审计**
-   - `core/arch/state_taxonomy.py` 的 dataclass/API；
-   - 只读 probe：在合成系统和 Flappy 上输出 per-edge precision/support；
-   - 不实现拆分。
+1. **数据模型 + precision 审计**（`d85d815`）
+2. **precision-first 拆分**（`11f900d`）
+3. **父节点特征抽象**（`3c0759b`）
+4. **跨任务 smoke + 测试**（`b25e38a`）
+5. **显式 `next_states` / `refit_full` / 精确 support**（`1a9bf30`）
+6. **source/parent 模型 + `TaxonomyWorldModel` + 闭环 probe**（本次提交）
 
-2. **Commit 2：precision-first 拆分**
-   - 通用 `Constraint` 生成；
-   - split gain/support 门控；
-   - 合成 switching system 测试；
-   - 对比 flat 模型。
+下一步按顺序：
 
-3. **Commit 3：父节点特征抽象**
-   - stable child features；
-   - parent deep features；
-   - ablation；
-   - 验证“父不是子的简单子集”。
+1. **更多 seed 复核闭环 probe**
+   - 至少 10 个训练 seed × 20 个 eval world；
+   - 分开报告 `mean_steps / success / pain / timeout`；
+   - 目标不是马上接 planner，而是确认 taxonomy world 是否稳定不劣于 baseline。
 
-4. **Commit 4：Flappy/第二任务 smoke + 文档**
-   - 同一 API 跨任务；
-   - 失败边界和 support 报告；
-   - 不接 planner。
+2. **真实多模态任务触发 `tax_nodes > 1`**
+   - 合成 switching system 已能拆；
+   - 需要找/构造一个闭环多 regime 任务，验证拆分带来的 per-edge precision 和闭环收益；
+   - 不能在根节点精度已 1.0 的任务上强行拆分。
 
-5. **Commit 5（仅当门槛通过）：opt-in planner A/B**
-   - 多步 lookahead / value/risk；
-   - 同 seed 闭环对照；
-   - 默认仍关闭。
+3. **P3：节点/edge 级 value/risk + 多步 lookahead**
+   - 先离线比较节点条件化的 quadratic value/risk；
+   - 再用 multi-step lookahead 替代 greedy one-step；
+   - 只有多 seed、跨任务、闭环 A/B 同时通过才接 planner。
+
+4. **默认栈仍不接线**
+   - `stage_search=False`；
+   - `TaxonomyWorldModel` 仅由显式 probe 使用。
 
 ---
 
@@ -587,5 +694,7 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 - 不要用全局 NMSE 代替 per-edge precision；
 - 不要把低 support edge 混进平均指标；
 - 不要用任务特定 token 生成约束；
+- 不要把 parent 深层特征只当成 ablation 数字，却不进入任何预测路径；
+- 不要把 `val_fraction=0` 的 in-sample precision 当成 held-out 精度；
 - 不要在 taxonomy 未稳定前接 planner；
-- 不要用一次 split 的结果选机制。
+- 不要用一次 split 或单 seed 闭环结果选机制。

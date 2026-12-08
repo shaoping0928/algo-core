@@ -155,6 +155,7 @@ from .state_taxonomy import (
     StateNode,
     StateTaxonomy,
 )
+from .taxonomy_world import TaxonomyWorldModel
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import ActiveStageDemand, StageBridge
 from .termination import TerminationModel
@@ -330,6 +331,7 @@ __all__ = [
     "ParentAbstractionReport",
     "StateNode",
     "StateTaxonomy",
+    "TaxonomyWorldModel",
     "StageMemory",
     "StageSegment",
     "StageStep",

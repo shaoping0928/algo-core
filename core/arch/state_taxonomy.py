@@ -26,8 +26,11 @@ class Constraint:
     threshold: float
 
     def __post_init__(self) -> None:
-        if self.op not in ("<=", ">="):
-            raise ValueError("Constraint.op must be '<=' or '>=', got %r" % (self.op,))
+        if self.op not in ("<", "<=", ">", ">="):
+            raise ValueError(
+                "Constraint.op must be one of '<', '<=', '>', '>=', got %r"
+                % (self.op,)
+            )
         if int(self.feature) < 0:
             raise ValueError("Constraint.feature must be non-negative")
         if not np.isfinite(float(self.threshold)):
@@ -42,15 +45,29 @@ class Constraint:
         if self.feature >= arr.shape[1]:
             return np.zeros(len(arr), dtype=bool)
         col = arr[:, self.feature]
+        if self.op == "<":
+            return col < self.threshold
         if self.op == "<=":
             return col <= self.threshold
+        if self.op == ">":
+            return col > self.threshold
         return col >= self.threshold
 
     def negated(self) -> "Constraint":
-        """Return the complementary threshold constraint."""
+        """Return the strict complementary threshold constraint.
+
+        ``<= t`` and ``> t`` (and ``>= t`` / ``< t``) partition the axis
+        without putting a boundary sample into both children.
+        """
+        complement = {
+            "<": ">=",
+            "<=": ">",
+            ">": "<=",
+            ">=": "<",
+        }[self.op]
         return Constraint(
             feature=self.feature,
-            op=">=" if self.op == "<=" else "<=",
+            op=complement,
             threshold=self.threshold,
         )
 
@@ -120,6 +137,7 @@ class EdgeModel:
     precision: float
     support: int
     residual_summary: dict[str, float] = field(default_factory=dict)
+    target_spec: FeatureSpec | None = None
 
     def predict(self, states: np.ndarray, actions: np.ndarray | int) -> np.ndarray:
         phi = self.feature_spec.transform(states)
@@ -143,6 +161,9 @@ class StateNode:
     feature_spec: FeatureSpec
     children: tuple[int, ...] = ()
     outgoing: dict[int, EdgeModel] = field(default_factory=dict)
+    depth: int = 0
+    source_model: EdgeModel | None = None
+    parent_model: EdgeModel | None = None
 
     def matches(self, states: np.ndarray) -> np.ndarray:
         arr = np.asarray(states, dtype=float)
@@ -198,6 +219,8 @@ class StateTaxonomy:
         abstract_parents: bool = True,
         min_ablation_gain: float = 0.01,
         refit_full: bool = True,
+        require_held_out: bool = False,
+        min_eval_count: int = 2,
     ):
         self.precision_target = float(precision_target)
         self.min_support = max(int(min_support), 1)
@@ -211,12 +234,16 @@ class StateTaxonomy:
         self.abstract_parents = bool(abstract_parents)
         self.min_ablation_gain = float(min_ablation_gain)
         self.refit_full = bool(refit_full)
+        self.require_held_out = bool(require_held_out)
+        self.min_eval_count = max(int(min_eval_count), 1)
         self.nodes: dict[int, StateNode] = {}
         self.root_id: int = 0
         self.action_space: tuple[int, ...] = (0, 1)
         self.state_dim: int = 0
         self._last_report: PrecisionReport | None = None
         self._parent_reports: tuple[ParentAbstractionReport, ...] = ()
+        self._source_reports: tuple[dict[str, Any], ...] = ()
+        self._parent_edge_reports: tuple[dict[str, Any], ...] = ()
 
     def _solve_edge_weights(
         self,
@@ -251,6 +278,7 @@ class StateTaxonomy:
         refit_X: np.ndarray | None = None,
         refit_A: np.ndarray | None = None,
         refit_Y: np.ndarray | None = None,
+        held_out: bool | None = None,
     ) -> EdgeModel:
         weights = self._solve_edge_weights(src_node, dst_node, X_tr, A_tr, Y_tr)
 
@@ -263,10 +291,14 @@ class StateTaxonomy:
             precision=0.0,
             support=int(support) if support is not None else int(len(X_tr) + len(X_va)),
             residual_summary={},
+            target_spec=dst_node.feature_spec,
         )
-        eval_X = X_va if len(X_va) >= 2 else X_tr
-        eval_A = A_va if len(X_va) >= 2 else A_tr
-        eval_Y = Y_va if len(X_va) >= 2 else Y_tr
+        held_out = (len(X_va) >= 2) if held_out is None else bool(
+            held_out and len(X_va) >= 2
+        )
+        eval_X = X_va if held_out else X_tr
+        eval_A = A_va if held_out else A_tr
+        eval_Y = Y_va if held_out else Y_tr
         tgt_ev = dst_node.feature_spec.transform(eval_Y)
         pred_ev = edge.predict(eval_X, eval_A)
         err = tgt_ev - pred_ev
@@ -285,6 +317,8 @@ class StateTaxonomy:
             "var": var,
             "corr": corr,
             "eval_count": int(len(eval_X)),
+            "held_out": 1.0 if held_out else 0.0,
+            "held_out_enough": 1.0 if len(X_va) >= self.min_eval_count else 0.0,
         }
         if refit_X is not None and refit_A is not None and refit_Y is not None and len(refit_X) > len(X_tr):
             edge.weights = self._solve_edge_weights(src_node, dst_node, refit_X, refit_A, refit_Y)
@@ -346,14 +380,73 @@ class StateTaxonomy:
             tr_mask = ~val_mask
             if not tr_mask.any():
                 tr_mask = val_mask
+                has_holdout = False
+            else:
+                has_holdout = True
         else:
             tr_mask = np.ones(len(X), dtype=bool)
             val_mask = np.ones(len(X), dtype=bool)
+            has_holdout = False
 
         src_ids = self.assign(X)
         dst_ids = self.assign(Y)
         for node in self.nodes.values():
             node.outgoing = {}
+            node.source_model = None
+            node.parent_model = None
+
+        def _retained(edge: EdgeModel) -> bool:
+            if edge.support < self.min_support:
+                return False
+            if not self.require_held_out:
+                return True
+            return bool(
+                edge.residual_summary.get("held_out", 0.0) >= 1.0
+                and edge.residual_summary.get("held_out_enough", 0.0) >= 1.0
+            )
+
+        def _summary(kind: str, edge: EdgeModel) -> dict[str, Any]:
+            return {
+                "kind": kind,
+                "src": edge.src,
+                "dst": edge.dst,
+                "support": edge.support,
+                "precision": edge.precision,
+                "rmse": float(edge.residual_summary.get("rmse", 0.0)),
+                "corr": float(edge.residual_summary.get("corr", 0.0)),
+                "eval_count": int(edge.residual_summary.get("eval_count", 0)),
+                "held_out": bool(edge.residual_summary.get("held_out", 0.0) >= 1.0),
+                "retained": _retained(edge),
+            }
+
+        def _fit_node_model(
+            node_id: int, node: StateNode, mask: np.ndarray,
+        ) -> EdgeModel | None:
+            m_tr = mask & tr_mask
+            m_va = mask & val_mask
+            min_rows = max(
+                2, node.feature_spec.dim + len(self.action_space) + 1,
+            )
+            if int(m_tr.sum()) < min_rows:
+                return None
+            use_refit = self.refit_full and int(mask.sum()) > int(m_tr.sum())
+            return self._fit_edge_model(
+                node_id,
+                node_id,
+                node,
+                node,
+                X[m_tr],
+                A[m_tr],
+                Y[m_tr],
+                X[m_va],
+                A[m_va],
+                Y[m_va],
+                support=int(mask.sum()),
+                refit_X=X[mask] if use_refit else None,
+                refit_A=A[mask] if use_refit else None,
+                refit_Y=Y[mask] if use_refit else None,
+                held_out=has_holdout,
+            )
 
         summaries: list[dict[str, Any]] = []
         edges_all: list[EdgeModel] = []
@@ -380,25 +473,39 @@ class StateTaxonomy:
                     refit_X=X[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
                     refit_A=A[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
                     refit_Y=Y[pair_mask] if (self.refit_full and int(pair_mask.sum()) > int(m_tr.sum())) else None,
+                    held_out=has_holdout,
                 )
                 self.nodes[src].outgoing[dst] = edge
                 edges_all.append(edge)
-                summaries.append({
-                    "src": src,
-                    "dst": dst,
-                    "support": edge.support,
-                    "precision": edge.precision,
-                    "rmse": float(edge.residual_summary.get("rmse", 0.0)),
-                    "corr": float(edge.residual_summary.get("corr", 0.0)),
-                    "retained": edge.support >= self.min_support,
-                })
+                summaries.append(_summary("leaf_edge", edge))
+
+        source_summaries: list[dict[str, Any]] = []
+        for src in leaf_ids:
+            edge = _fit_node_model(src, self.nodes[src], src_ids == src)
+            if edge is None:
+                continue
+            self.nodes[src].source_model = edge
+            source_summaries.append(_summary("source_edge", edge))
+
+        parent_summaries: list[dict[str, Any]] = []
+        for nid in sorted(self.nodes):
+            node = self.nodes[nid]
+            if not node.children:
+                continue
+            edge = _fit_node_model(nid, node, node.matches(X))
+            if edge is None:
+                continue
+            node.parent_model = edge
+            parent_summaries.append(_summary("parent_edge", edge))
+        self._source_reports = tuple(source_summaries)
+        self._parent_edge_reports = tuple(parent_summaries)
 
         total_sup = sum(e.support for e in edges_all)
         w_prec = (
             sum(e.precision * e.support for e in edges_all) / total_sup
             if total_sup > 0 else 0.0
         )
-        retained = [e for e in edges_all if e.support >= self.min_support]
+        retained = [e for e in edges_all if _retained(e)]
         ret_sup = sum(e.support for e in retained)
         r_prec = (
             sum(e.precision * e.support for e in retained) / ret_sup
@@ -527,6 +634,8 @@ class StateTaxonomy:
         root_spec = FeatureSpec(indices=tuple(range(use_dims)))
         self.root_id = 0
         self._parent_reports = ()
+        self._source_reports = ()
+        self._parent_edge_reports = ()
         self.nodes = {
             0: StateNode(
                 node_id=0,
@@ -668,12 +777,14 @@ class StateTaxonomy:
             parent_id=node_id,
             constraints=node.constraints + (constraint,),
             feature_spec=node.feature_spec,
+            depth=node.depth + 1,
         )
         self.nodes[right_id] = StateNode(
             node_id=right_id,
             parent_id=node_id,
             constraints=node.constraints + (constraint.negated(),),
             feature_spec=node.feature_spec,
+            depth=node.depth + 1,
         )
         node.children = (left_id, right_id)
         return left_id, right_id
@@ -694,6 +805,22 @@ class StateTaxonomy:
         )
         return parent_id
 
+    def _assign_into(
+        self, node_id: int, mask: np.ndarray, arr: np.ndarray, out: np.ndarray,
+    ) -> None:
+        node = self.nodes[node_id]
+        if not node.children:
+            out[mask] = node_id
+            return
+        remaining = mask.copy()
+        for child_id in node.children:
+            child_mask = remaining & self.nodes[child_id].matches(arr)
+            if child_mask.any():
+                self._assign_into(child_id, child_mask, arr, out)
+                remaining &= ~child_mask
+        # A state that falls through a malformed/disjoint boundary stays at
+        # the parent.  Its parent_model can still provide a prediction.
+
     def assign(self, states: np.ndarray) -> np.ndarray:
         """Assign each state row to a leaf ``node_id`` by traversing constraints."""
         arr = np.asarray(states, dtype=float)
@@ -702,31 +829,95 @@ class StateTaxonomy:
         if not self.nodes:
             return np.zeros(len(arr), dtype=int)
         out = np.full(len(arr), self.root_id, dtype=int)
-        for idx in range(len(arr)):
-            cur = self.root_id
-            row = arr[idx:idx + 1]
-            while self.nodes[cur].children:
-                moved = False
-                for cid in self.nodes[cur].children:
-                    if bool(self.nodes[cid].matches(row)[0]):
-                        cur = cid
-                        moved = True
-                        break
-                if not moved:
-                    break
-            out[idx] = cur
+        self._assign_into(self.root_id, np.ones(len(arr), dtype=bool), arr, out)
         return out
 
+    def _node_model(self, node_id: int) -> EdgeModel | None:
+        node = self.nodes[int(node_id)]
+        if node.source_model is not None:
+            return node.source_model
+        return node.parent_model
+
     def predict(self, state: np.ndarray, action: int) -> tuple[np.ndarray, int, float]:
-        """Predict next features from assigned source node using best-supported edge."""
-        src = int(self.assign(np.asarray(state, dtype=float).reshape(1, -1))[0])
+        """Predict next node features from the assigned source node and action."""
+        arr = np.asarray(state, dtype=float).reshape(1, -1)
+        src = int(self.assign(arr)[0])
         node = self.nodes[src]
-        if not node.outgoing:
-            phi = node.feature_spec.transform(state)[0]
+        edge = self._node_model(src)
+        if edge is None:
+            phi = node.feature_spec.transform(arr)[0]
             return phi, src, 0.0
-        best_edge = max(node.outgoing.values(), key=lambda e: (e.support, e.precision))
-        pred = best_edge.predict(np.asarray(state, dtype=float).reshape(1, -1), int(action))[0]
-        return pred, best_edge.dst, float(best_edge.precision)
+        pred = edge.predict(arr, int(action))[0]
+        return pred, src, float(edge.precision)
+
+    def predict_parent(
+        self, state: np.ndarray, action: int, node_id: int | None = None,
+    ) -> tuple[np.ndarray, int, float]:
+        """Predict features on the nearest available parent edge."""
+        arr = np.asarray(state, dtype=float).reshape(1, -1)
+        if node_id is None:
+            current: int | None = int(self.assign(arr)[0])
+            while current is not None and self.nodes[current].parent_model is None:
+                current = self.nodes[current].parent_id
+            if current is None:
+                leaf = int(self.assign(arr)[0])
+                return self.nodes[leaf].feature_spec.transform(arr)[0], leaf, 0.0
+            node_id = current
+        node = self.nodes[int(node_id)]
+        if node.parent_model is None:
+            return node.feature_spec.transform(arr)[0], node.node_id, 0.0
+        pred = node.parent_model.predict(arr, int(action))[0]
+        return pred, node.node_id, float(node.parent_model.precision)
+
+    def predict_state(
+        self, state: np.ndarray, action: int,
+    ) -> tuple[np.ndarray, int, float]:
+        """Predict a full state vector by overwriting the node's raw coordinates."""
+        arr = np.asarray(state, dtype=float).reshape(-1)
+        pred, src, precision = self.predict(arr, action)
+        edge = self._node_model(src)
+        spec = (
+            edge.target_spec
+            if edge is not None and edge.target_spec is not None
+            else self.nodes[src].feature_spec
+        )
+        out = arr.copy()
+        count = min(len(spec.indices), len(pred))
+        if count:
+            out[np.asarray(spec.indices[:count], dtype=int)] = pred[:count]
+        return out, src, precision
+
+    def predict_batch(
+        self, states: np.ndarray, actions: np.ndarray | int,
+    ) -> np.ndarray:
+        """Vectorized full-state prediction for an assigned leaf node."""
+        arr = np.asarray(states, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        act = np.asarray(actions, dtype=int).reshape(-1)
+        if len(act) == 1 and len(arr) > 1:
+            act = np.full(len(arr), int(act[0]), dtype=int)
+        out = arr.copy()
+        if len(arr) == 0:
+            return out
+        src_ids = self.assign(arr)
+        for src in np.unique(src_ids):
+            edge = self._node_model(int(src))
+            if edge is None:
+                continue
+            rows = np.flatnonzero(src_ids == src)
+            pred = edge.predict(arr[rows], act[rows])
+            spec = (
+                edge.target_spec
+                if edge.target_spec is not None
+                else self.nodes[int(src)].feature_spec
+            )
+            count = min(len(spec.indices), pred.shape[1])
+            if count:
+                out[np.ix_(rows, np.asarray(spec.indices[:count], dtype=int))] = (
+                    pred[:, :count]
+                )
+        return out
 
     def diagnostics(self) -> dict[str, Any]:
         """Return plain summary dict of current taxonomy and edge precision."""
@@ -751,6 +942,8 @@ class StateTaxonomy:
                 "weighted_precision": 0.0,
                 "retained_precision": 0.0,
                 "edges": (),
+                "source_edges": (),
+                "parent_edges": (),
                 "parent_abstractions": parent_info,
             }
         return {
@@ -760,5 +953,7 @@ class StateTaxonomy:
             "weighted_precision": rep.weighted_precision,
             "retained_precision": rep.retained_precision,
             "edges": rep.edge_summaries,
+            "source_edges": self._source_reports,
+            "parent_edges": self._parent_edge_reports,
             "parent_abstractions": parent_info,
         }

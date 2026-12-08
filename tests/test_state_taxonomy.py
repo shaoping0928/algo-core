@@ -7,8 +7,12 @@ from core.arch import (
     EdgeModel,
     FeatureSpec,
     PrecisionReport,
+    Signal,
+    State,
     StateNode,
     StateTaxonomy,
+    StateTransition,
+    TaxonomyWorldModel,
     state_taxonomy,
 )
 
@@ -26,7 +30,11 @@ class StateTaxonomyTests(unittest.TestCase):
         assigned = tax.assign(states)
         self.assertTrue(np.all((assigned == left) | (assigned == right)))
         self.assertTrue(np.all(states[assigned == left, 0] <= 0.0))
-        self.assertTrue(np.all(states[assigned == right, 0] >= 0.0))
+        self.assertTrue(np.all(states[assigned == right, 0] > 0.0))
+        left_mask = tax.nodes[left].matches(states)
+        right_mask = tax.nodes[right].matches(states)
+        self.assertFalse(np.any(left_mask & right_mask))
+        self.assertTrue(np.all(left_mask | right_mask))
 
     def test_switching_system_precision_jumps_after_split(self):
         rng = np.random.RandomState(1)
@@ -59,6 +67,58 @@ class StateTaxonomyTests(unittest.TestCase):
         self.assertEqual(pred.shape, (2,))
         self.assertIn(dst, tax_auto.nodes)
         self.assertGreater(prec, 0.9)
+
+    def test_source_and_parent_models_are_fitted_and_action_aware(self):
+        rng = np.random.RandomState(4)
+        states, actions, episodes = [], [], []
+        for ep in range(30):
+            x = np.asarray([rng.uniform(-1.0, 1.0), rng.uniform(-0.5, 0.5)])
+            for _ in range(25):
+                a = int(rng.randint(0, 2))
+                states.append(x.copy())
+                actions.append(a)
+                episodes.append(ep)
+                if x[0] <= 0.0:
+                    x = np.asarray([0.8 * x[0] + 0.3 * a + 0.1, 0.6 * x[1] - 0.2 * a])
+                else:
+                    x = np.asarray([-0.7 * x[0] - 0.4 * a + 0.2, 0.9 * x[1] + 0.3 * a])
+        S = np.asarray(states)
+        A = np.asarray(actions)
+        E = np.asarray(episodes)
+
+        tax = StateTaxonomy(
+            precision_target=0.9, min_support=20, max_features=4,
+            auto_split=True, abstract_parents=True,
+        )
+        tax.fit(S, A, E)
+        diag = tax.diagnostics()
+        self.assertGreater(len(diag["source_edges"]), 0)
+        self.assertGreater(len(diag["parent_edges"]), 0)
+        root_parent = [
+            row for row in diag["parent_edges"] if row["src"] == 0
+        ]
+        self.assertEqual(len(root_parent), 1)
+        self.assertGreater(root_parent[0]["precision"], 0.25)
+        self.assertGreater(len(tax.nodes[0].parent_model.feature_spec.deep_ops), 0)
+
+        state = np.asarray([-0.5, 0.1])
+        pred0, src0, _ = tax.predict(state, 0)
+        pred1, src1, _ = tax.predict(state, 1)
+        self.assertEqual(src0, src1)
+        self.assertGreater(float(np.linalg.norm(pred0 - pred1)), 0.0)
+        full0, _, _ = tax.predict_state(state, 0)
+        full1, _, _ = tax.predict_state(state, 1)
+        self.assertEqual(full0.shape, state.shape)
+        self.assertGreater(float(np.linalg.norm(full0 - full1)), 0.0)
+        parent_pred, parent_id, parent_prec = tax.predict_parent(state, 0)
+        self.assertEqual(parent_id, 0)
+        self.assertEqual(
+            parent_pred.shape[0], tax.nodes[0].feature_spec.dim,
+        )
+        self.assertGreater(parent_prec, 0.25)
+        batch = tax.predict_batch(np.vstack([state, state]), np.asarray([0, 1]))
+        self.assertEqual(batch.shape, (2, 2))
+        self.assertGreater(float(np.linalg.norm(batch[0] - batch[1])), 0.0)
 
     def test_smooth_continuous_system_stops_at_root(self):
         rng = np.random.RandomState(2)
@@ -142,12 +202,85 @@ class StateTaxonomyTests(unittest.TestCase):
         tax0 = StateTaxonomy(auto_split=False, val_fraction=0.0, ridge=1e-6)
         rep0 = tax0.fit(X, A, E, next_states=Y)
         self.assertEqual(rep0.edge_summaries[0]["support"], n)
+        self.assertFalse(rep0.edge_summaries[0]["held_out"])
         self.assertGreater(rep0.weighted_precision, 0.999)
 
         tax_refit = StateTaxonomy(auto_split=False, val_fraction=0.3, ridge=1e-6, refit_full=True)
         rep_refit = tax_refit.fit(X, A, E, next_states=Y)
         self.assertEqual(rep_refit.edge_summaries[0]["support"], n)
+        self.assertTrue(rep_refit.edge_summaries[0]["held_out"])
         self.assertGreater(rep_refit.weighted_precision, 0.999)
+
+        tax_strict = StateTaxonomy(
+            auto_split=False, val_fraction=0.0, ridge=1e-6,
+            require_held_out=True,
+        )
+        rep_strict = tax_strict.fit(X, A, E, next_states=Y)
+        self.assertEqual(rep_strict.retained_edges, 0)
+
+    def test_taxonomy_world_model_maps_predictions_back_to_full_state(self):
+        rng = np.random.RandomState(12)
+        transitions = []
+        for ep in range(12):
+            x = rng.randn(3) * 0.5
+            for step in range(15):
+                action = int(rng.randint(0, 2))
+                nxt = 0.9 * x + np.asarray([0.2 * action, -0.1 * action, 0.0])
+                transitions.append(StateTransition(
+                    state=State(x.copy()),
+                    action=action,
+                    next_state=State(nxt.copy()),
+                    signal=Signal(),
+                    episode=ep,
+                    step=step,
+                ))
+                x = nxt
+        world = TaxonomyWorldModel(
+            3, (0, 1), drop_terminal=True,
+            auto_split=False, val_fraction=0.25, ridge=1e-6,
+        )
+        world.fit(transitions)
+        self.assertEqual(world.last_fit_rows, len(transitions))
+        state = State(np.asarray([0.2, -0.3, 0.4]))
+        pred0 = world.predict(state, 0, np.zeros(0)).as_array()
+        pred1 = world.predict(state, 1, np.zeros(0)).as_array()
+        self.assertEqual(pred0.shape, state.as_array().shape)
+        self.assertGreater(float(np.linalg.norm(pred0 - pred1)), 0.0)
+        batch = world.predict_batch(
+            np.vstack([state.as_array(), state.as_array()]),
+            np.asarray([0, 1]),
+        )
+        self.assertEqual(batch.shape, (2, 3))
+        self.assertGreater(float(np.linalg.norm(batch[0] - batch[1])), 0.0)
+
+    def test_taxonomy_world_model_robust_filter_drops_outlier(self):
+        rng = np.random.RandomState(13)
+        transitions = []
+        for index in range(24):
+            state = rng.randn(3) * 0.1
+            nxt = 0.9 * state
+            transitions.append(StateTransition(
+                state=State(state),
+                action=int(index % 2),
+                next_state=State(nxt),
+                signal=Signal(),
+                episode=index // 8,
+                step=index % 8,
+            ))
+        transitions.append(StateTransition(
+            state=State(np.zeros(3)),
+            action=0,
+            next_state=State(np.asarray([100.0, 100.0, 100.0])),
+            signal=Signal(),
+            episode=99,
+            step=0,
+        ))
+        world = TaxonomyWorldModel(
+            3, (0, 1), drop_terminal=True, robust_mad=8.0,
+            auto_split=False, val_fraction=0.25, ridge=1e-6,
+        )
+        world.fit(transitions)
+        self.assertLess(world.last_fit_rows, len(transitions))
 
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
