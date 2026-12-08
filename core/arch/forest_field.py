@@ -361,6 +361,9 @@ class LocalForestValue:
         for row in rows:
             by_episode.setdefault(int(row.episode), []).append(row)
         xs: list[np.ndarray] = []
+        current_xs: list[np.ndarray] = []
+        next_xs: list[np.ndarray] = []
+        actions_out: list[int] = []
         pains_out: list[float] = []
         doom_out: list[float] = []
         doom_ignore_out: list[bool] = []
@@ -414,6 +417,12 @@ class LocalForestValue:
                 discounted[idx] = running_discounted
             for idx, row in enumerate(items):
                 xs.append(row.next_state.as_array())
+                current_xs.append(row.state.as_array())
+                if idx + 1 < n:
+                    next_xs.append(items[idx + 1].next_state.as_array())
+                else:
+                    next_xs.append(np.zeros_like(xs[-1]))
+                actions_out.append(int(row.action))
                 discounted_out.append(float(discounted[idx]))
                 done_out.append(bool(done_ep[idx]))
                 if td_risk:
@@ -436,6 +445,8 @@ class LocalForestValue:
         X_raw = np.asarray(xs, dtype=float)
         Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
         X = self._augment(X_raw)
+        X_state = self._augment(np.asarray(current_xs, dtype=float))
+        X_next = self._augment(np.asarray(next_xs, dtype=float))
         y_p = np.asarray(pains_out, dtype=float)
         y_doom = np.asarray(doom_out, dtype=float)
         doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
@@ -479,14 +490,14 @@ class LocalForestValue:
             targets = np.asarray(discounted_out, dtype=float)
             immediate = np.asarray(pains_out, dtype=float)
             done = np.asarray(done_out, dtype=bool).astype(float)
-            actions = np.asarray([int(row.action) for row in rows], dtype=int)
+            actions = np.asarray(actions_out, dtype=int)
             onehot = np.zeros(
                 (len(rows), len(self.action_space)), dtype=float,
             )
             for column, action in enumerate(self.action_space):
                 onehot[actions == action, column] = 1.0
             X_risk = (
-                np.hstack([X, onehot]) if self.risk_action else X
+                np.hstack([X_state, onehot]) if self.risk_action else X
             )
             self._action_onehot = onehot if self.risk_action else None
             rng = np.random.RandomState(self.seed)
@@ -504,7 +515,7 @@ class LocalForestValue:
                         ))
                     next_risk = np.clip(np.min(np.vstack(next_values), axis=0), 0.0, 1.0)
                 else:
-                    next_risk = np.clip(_predict_forest(packed, X), 0.0, 1.0)
+                    next_risk = np.clip(_predict_forest(packed, X_next), 0.0, 1.0)
                 new_targets = np.clip(
                     immediate
                     + self.pain_gamma * (1.0 - done) * next_risk,

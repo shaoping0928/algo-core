@@ -74,6 +74,8 @@ class SequenceSearchPlanner:
         risk_weight: float = 100.0,
         sum_pain_weight: float = 0.5,
         value_weight: float = 1e-4,
+        risk_stat: str = "max_plus_sum",
+        value_aggregation: str = "sum",
         gamma: float = 0.98,
         stage_bridge=None,
         stage_bonus_weight: float = 0.05,
@@ -93,6 +95,16 @@ class SequenceSearchPlanner:
         self.risk_weight = float(risk_weight)
         self.sum_pain_weight = float(sum_pain_weight)
         self.value_weight = float(value_weight)
+        if risk_stat not in ("max", "sum", "max_plus_sum"):
+            raise ValueError(
+                "risk_stat must be 'max', 'sum', or 'max_plus_sum'"
+            )
+        if value_aggregation not in ("sum", "terminal"):
+            raise ValueError(
+                "value_aggregation must be 'sum' or 'terminal'"
+            )
+        self.risk_stat = str(risk_stat)
+        self.value_aggregation = str(value_aggregation)
         self.gamma = float(gamma)
         self.stage_bridge = stage_bridge
         self.stage_bonus_weight = float(stage_bonus_weight)
@@ -264,6 +276,7 @@ class SequenceSearchPlanner:
         max_pain = np.zeros(1, dtype=float)
         sum_pain = np.zeros(1, dtype=float)
         sum_val = np.zeros(1, dtype=float)
+        last_val = np.zeros(1, dtype=float)
         stage_bonus = np.zeros(1, dtype=float)
         disc = 1.0
         n_actions = len(actions)
@@ -275,9 +288,11 @@ class SequenceSearchPlanner:
         if self.step_stride == 1:
             fine_steps = self.max_horizon
         elif self.fine_steps is not None:
-            fine_steps = min(self.fine_steps, self.horizon)
+            fine_steps = min(self.fine_steps, self.max_horizon)
         else:
-            fine_steps = min(self.horizon, max(hist_dim, 1))
+            fine_steps = min(
+                self.max_horizon, max(self.horizon, hist_dim, 1),
+            )
         frame = 0
         step_idx = 0
         while frame < self.max_horizon:
@@ -296,6 +311,7 @@ class SequenceSearchPlanner:
             cand_max_pain = np.repeat(max_pain, n_actions)
             cand_sum_pain = np.repeat(sum_pain, n_actions)
             cand_sum_val = np.repeat(sum_val, n_actions)
+            cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
 
             for s_idx in range(stride):
@@ -316,6 +332,7 @@ class SequenceSearchPlanner:
                 cand_max_pain = np.maximum(cand_max_pain, p)
                 cand_sum_pain += disc * p
                 cand_sum_val += disc * v
+                cand_last_val = disc * v
                 if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
@@ -331,9 +348,22 @@ class SequenceSearchPlanner:
                 else self.stage_bonus_weight
             )
             stage_term = np.where(cand_max_pain < 0.99, eff_sbw * cand_stage, 0.0)
+            if self.risk_stat == "max":
+                cand_risk = cand_max_pain
+            elif self.risk_stat == "sum":
+                cand_risk = cand_sum_pain
+            else:
+                cand_risk = (
+                    cand_max_pain + self.sum_pain_weight * cand_sum_pain
+                )
+            cand_value = (
+                cand_last_val
+                if self.value_aggregation == "terminal"
+                else cand_sum_val
+            )
             cand_local = (
-                self.risk_weight * (cand_max_pain + self.sum_pain_weight * cand_sum_pain)
-                - self.value_weight * cand_sum_val
+                self.risk_weight * cand_risk
+                - self.value_weight * cand_value
             )
             cand_cost = cand_local - stage_term
             rank_cost = (
@@ -348,6 +378,7 @@ class SequenceSearchPlanner:
             max_pain = cand_max_pain[keep]
             sum_pain = cand_sum_pain[keep]
             sum_val = cand_sum_val[keep]
+            last_val = cand_last_val[keep]
             stage_bonus = cand_stage[keep]
             cost = cand_cost[keep]
             local_cost = cand_local[keep]
@@ -383,16 +414,32 @@ class SequenceSearchPlanner:
                 value.predict_risk_actions(state.as_array()[None]),
                 dtype=float,
             ).reshape(-1)
-            if q_risk.size == len(actions):
-                q_map = {
-                    int(action): float(q_risk[index])
-                    for index, action in enumerate(actions)
-                }
-                risk_term = np.asarray(
-                    [q_map[int(action)] for action in first_action],
-                    dtype=float,
+            if q_risk.size != len(actions):
+                raise ValueError(
+                    "risk_action head returned %d columns for %d actions"
+                    % (q_risk.size, len(actions))
                 )
-                rank = rank + self.risk_action_weight * risk_term
+            value_actions = tuple(
+                int(item) for item in getattr(value, "action_space", ())
+            )
+            if value_actions:
+                if set(value_actions) != set(int(a) for a in actions):
+                    raise ValueError(
+                        "risk_action head action space %r does not match %r"
+                        % (value_actions, tuple(actions))
+                    )
+                q_risk = q_risk[
+                    [value_actions.index(int(action)) for action in actions]
+                ]
+            q_map = {
+                int(action): float(q_risk[index])
+                for index, action in enumerate(actions)
+            }
+            risk_term = np.asarray(
+                [q_map[int(action)] for action in first_action],
+                dtype=float,
+            )
+            rank = rank + self.risk_action_weight * risk_term
         local_best = int(np.argmin(local_cost))
         best = int(np.argmin(rank))
         if self.stage_tie_break:
@@ -453,6 +500,7 @@ class SequenceSearchPlanner:
                 "max_pain": float(max_pain[best]),
                 "sum_pain": float(sum_pain[best]),
                 "sum_value": float(sum_val[best]),
+                "last_value": float(last_val[best]),
                 "local_cost": float(local_cost[best]),
                 "stage_bonus": float(stage_bonus[best]),
                 "all_doomed": 1.0 if all_doomed else 0.0,

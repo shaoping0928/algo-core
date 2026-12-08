@@ -735,7 +735,9 @@ class System:
         }
         if accepted is None:
             return None
-        return self.node_bank.activate(int(accepted["slot"]))
+        activated = self.node_bank.activate(int(accepted["slot"]))
+        self._request_feature_refit()
+        return activated
 
     # ---- learning ----------------------------------------------------------
     def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:

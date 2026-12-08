@@ -46,7 +46,7 @@ class OutcomeHeadTests(unittest.TestCase):
         terminal = np.asarray([0, 1, 0, 0, 1])
         np.testing.assert_array_equal(
             terminal_within(terminal, episodes, 2),
-            [True, False, False, True, False],
+            [True, True, False, True, True],
         )
 
     def test_value_and_risk_beat_baselines(self):

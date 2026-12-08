@@ -572,6 +572,33 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 
 ---
 
+## 4.7 第二批修复（2026-12-08）
+
+| 修复 | 说明 | 状态 |
+|---|---|---|
+| P0-4 / P1-9 planner 目标函数 | 新增 `risk_stat="max"/"sum"/"max_plus_sum"`、`value_aggregation="sum"/"terminal"`；默认仍是旧行为，A/B 后决定 | 机制已加，默认待验证 |
+| P1-11 / A-1 TD risk | 非 action TD 的 bootstrap 改用下一行 `s_{t+2}`，不再自环；新增“two-row episode”回归测试 | 已修 |
+| A-2 / B-1 action risk | 训练改用 `current_state + current_action`，serve 的 `predict_risk_actions` 与训练一致；beam 仍用 `min_a`，聚合策略待定 | 训练已修；聚合待定 |
+| B-9 q_risk 映射 | 按 `value.action_space` 重排；size/set 不匹配直接报错，不再静默丢弃 | 已修 |
+| B-5 fine_steps | 上限改为 `max_horizon`，延迟 > horizon 时保留细分支 | 已修 |
+| B-8 grow_slots | prediction-gate 分支激活后调用 `_request_feature_refit()` | 已修 |
+| E-1 outcome risk 标签 | `terminal_within` 包含当前 transition；测试期望更新 | 已修 |
+| E-5 degenerate risk | `diagnostics()` 增加 `risk_degenerate` | 已修（仅可见性） |
+| P1-6 augment_quadratic | 仍未拆分 risk/value 特征 | 未修 |
+| P1-7 precursor 默认 | 构造器 0.35 vs factory 0.0 仍未统一 | 未修 |
+| B-2 eval 修改 stage belief | 仍未实现 read-only eval | 未修 |
+| B-6 run 重入 | 仍未重置 behavior/snapshots/banks | 未修 |
+| B-7 replay 语义 | `replay_size<=0` 仍被替换为 total | 未修 |
+| B-11 region learning | `predicted is None` 时仍不更新 | 未修 |
+| E-2/E-3/E-4/E-6..E-10 | taxonomy 维度/action space/precision/selection 等 | 未修（opt-in） |
+| A-9 value_gamma vs planner gamma | 仍未统一折扣语义 | 未修 |
+
+**当前测试**：70/70 通过。
+
+**注意**：P0-4/P1-9 只是加了机制，默认没有改；要得到“修复后的默认值”，还需要跑 5/10-seed A/B（legacy vs `risk_stat=sum` + `value_aggregation=terminal` + 合理 risk_weight），不能直接宣布已修。
+
+---
+
 ## 5. 修复顺序
 
 1. ~~P0-2 + P1-1：forest fallback + early break 解耦~~ **已完成，68 单测通过**；

@@ -123,9 +123,9 @@ def terminal_within(terminal, episodes, horizon):
     for index, episode in enumerate(episodes):
         grouped.setdefault(int(episode), []).append(index)
     for indices in grouped.values():
-        for position, index in enumerate(indices[:-1]):
-            stop = min(len(indices), position + 1 + int(horizon))
-            output[index] = bool(np.any(terminal[indices[position + 1:stop]] > 0.5))
+        for position, index in enumerate(indices):
+            stop = min(len(indices), position + int(horizon))
+            output[index] = bool(np.any(terminal[indices[position:stop]] > 0.5))
     return output
 
 
@@ -237,6 +237,10 @@ class OutcomeHead:
             "risk_positive_rates": {
                 str(key): float(value)
                 for key, value in sorted(self.risk_rates_.items())
+            },
+            "risk_degenerate": {
+                str(key): bool(model["degenerate"])
+                for key, model in sorted(self.risk_models_.items())
             },
         }
 

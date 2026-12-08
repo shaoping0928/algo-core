@@ -387,6 +387,35 @@ class SearchStackTests(unittest.TestCase):
         field.fit(rows)
         self.assertNotIn(1, field.keep_cols)
 
+    def test_forest_value_td_risk_bootstraps_next_state(self):
+        rows = []
+        for episode in range(8):
+            rows.append(StateTransition(
+                State(np.asarray([0.0])),
+                0,
+                State(np.asarray([1.0])),
+                Signal(dopamine=0.0, pain=0.0, done=False),
+                episode=episode,
+                step=0,
+            ))
+            rows.append(StateTransition(
+                State(np.asarray([1.0])),
+                0,
+                State(np.asarray([2.0])),
+                Signal(dopamine=0.0, pain=1.0, done=True),
+                episode=episode,
+                step=1,
+            ))
+        field = LocalForestValue(
+            n_trees=16, max_depth=4, min_leaf=1, drop_drift=False,
+            use_boundary_rules=False, risk_target="td",
+            td_iters=8, td_damping=1.0, pain_gamma=1.0, seed=0,
+        )
+        field.fit(rows)
+        pains, _ = field.predict_batch(np.asarray([[1.0], [2.0]]))
+        self.assertGreater(float(pains[0]), 0.5)
+        self.assertGreater(float(pains[1]), 0.5)
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,
@@ -995,6 +1024,17 @@ class SearchStackTests(unittest.TestCase):
             np.asarray([0.0, 0.0]),
         )
         self.assertEqual(plan.first_action, 1)
+
+    def test_planner_risk_and_value_aggregation_options(self):
+        with self.assertRaises(ValueError):
+            SequenceSearchPlanner(risk_stat="bad")
+        with self.assertRaises(ValueError):
+            SequenceSearchPlanner(value_aggregation="bad")
+        planner = SequenceSearchPlanner(
+            risk_stat="sum", value_aggregation="terminal",
+        )
+        self.assertEqual(planner.risk_stat, "sum")
+        self.assertEqual(planner.value_aggregation, "terminal")
 
     def test_build_search_system_smoke_linewalk_and_flappy(self):
         lw = build_search_system(
