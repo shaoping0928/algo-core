@@ -753,7 +753,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - `Constraint` 支持 `< / <= / > / >=`，`negated()` 改为严格补集，左右 child 不再在阈值点重叠；
   - 叶子节点新增 `source_model`（action-aware，`predict/predict_state/predict_batch` 实际使用），内部节点新增 `parent_model`（父层 stable+deep 特征上的局部转移），`predict_parent()` 可显式取父层预测；
   - 新增 `core/arch/taxonomy_world.py::TaxonomyWorldModel`，把 taxonomy 适配为 search stack 的 world 接口；
-  - 新增 `probes/architecture_state_taxonomy_closed_loop.py`，同配置 baseline/taxonomy A/B；smoke：Flappy `72/72`、Pendulum `500/500` 持平；CartPole 3 seeds × 10 worlds 探索性 `310.2` vs `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 不足以作为验收结论）；
+  - 新增 `probes/architecture_state_taxonomy_closed_loop.py`，同配置 baseline/taxonomy A/B，支持 `--workers` 并行多 seed；smoke：Flappy `72/72`、Pendulum `500/500` 持平；CartPole 3 seeds × 10 worlds 探索性 `310.2` vs `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 不足以作为验收结论）；
   - 合成 switching system：`nodes=3`，`weighted_precision 0.1924→0.9992`，source models `1.0000/0.9978`，parent model `0.3435`；Flappy/CartPole/DelayedCartPole/Pendulum 仍为 `nodes=1`；
   - `held_out` / `eval_count` 写入 edge summary，新增 `require_held_out` 与 `min_eval_count`；`tests/test_state_taxonomy.py` 10/10，相关测试 53/53 通过。
 - **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。

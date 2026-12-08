@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -132,6 +133,26 @@ def _run_arm(
     return metrics
 
 
+def _run_job(job: dict) -> dict:
+    """Run one (train_seed, arm) job; kept top-level for process pools."""
+    metrics = _run_arm(
+        job["task"],
+        job["arm"],
+        frames=job["frames"],
+        rounds=job["rounds"],
+        cap=job["cap"],
+        lag=job["lag"],
+        horizon=job["horizon"],
+        beam_width=job["beam_width"],
+        eval_worlds=job["eval_worlds"],
+        eval_seed_base=job["eval_seed_base"],
+        seed=job["train_seed"],
+        tax_kwargs=job["tax_kwargs"],
+    )
+    metrics["train_seed"] = int(job["train_seed"])
+    return metrics
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", choices=("flappy", "cartpole", "pendulum"), default="flappy")
@@ -145,6 +166,7 @@ def main() -> None:
     parser.add_argument("--eval-seed-base", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-seeds", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
@@ -178,46 +200,63 @@ def main() -> None:
     train_seeds = [
         int(args.seed) + offset for offset in range(max(int(args.train_seeds), 1))
     ]
-    for train_seed in train_seeds:
-        for arm in ("baseline", "taxonomy"):
-            metrics = _run_arm(
-                args.task,
-                arm,
-                frames=args.frames,
-                rounds=args.rounds,
-                cap=args.cap,
-                lag=args.lag,
-                horizon=args.horizon,
-                beam_width=args.beam_width,
-                eval_worlds=args.eval_worlds,
-                eval_seed_base=args.eval_seed_base,
-                seed=train_seed,
-                tax_kwargs=tax_kwargs,
+    jobs = [
+        dict(
+            task=args.task,
+            arm=arm,
+            train_seed=train_seed,
+            frames=args.frames,
+            rounds=args.rounds,
+            cap=args.cap,
+            lag=args.lag,
+            horizon=args.horizon,
+            beam_width=args.beam_width,
+            eval_worlds=args.eval_worlds,
+            eval_seed_base=args.eval_seed_base,
+            tax_kwargs=tax_kwargs,
+        )
+        for train_seed in train_seeds
+        for arm in ("baseline", "taxonomy")
+    ]
+    workers = max(1, min(int(args.workers), len(jobs)))
+    report["workers"] = workers
+
+    def _record(metrics: dict) -> None:
+        report["runs"].append(metrics)
+        print(
+            "seed=%d %s: mean_steps=%.1f success=%.3f pain=%.3f timeout=%.3f"
+            % (
+                metrics["train_seed"],
+                metrics["arm"],
+                metrics["mean_steps"],
+                metrics["success_rate"],
+                metrics["pain_rate"],
+                metrics["timeout_rate"],
             )
-            metrics["train_seed"] = train_seed
-            report["runs"].append(metrics)
+        )
+        if metrics["arm"] == "taxonomy":
+            diag = metrics["taxonomy"]
             print(
-                "seed=%d %s: mean_steps=%.1f success=%.3f pain=%.3f timeout=%.3f"
+                "  taxonomy: nodes=%d total_edges=%d retained=%d weighted=%.4f"
                 % (
-                    train_seed,
-                    arm,
-                    metrics["mean_steps"],
-                    metrics["success_rate"],
-                    metrics["pain_rate"],
-                    metrics["timeout_rate"],
+                    diag["nodes"],
+                    diag["total_edges"],
+                    diag["retained_edges"],
+                    diag["weighted_precision"],
                 )
             )
-            if arm == "taxonomy":
-                diag = metrics["taxonomy"]
-                print(
-                    "  taxonomy: nodes=%d total_edges=%d retained=%d weighted=%.4f"
-                    % (
-                        diag["nodes"],
-                        diag["total_edges"],
-                        diag["retained_edges"],
-                        diag["weighted_precision"],
-                    )
-                )
+
+    if workers == 1:
+        for job in jobs:
+            _record(_run_job(job))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_job, job) for job in jobs]
+            for future in as_completed(futures):
+                _record(future.result())
+    report["runs"].sort(
+        key=lambda row: (int(row["train_seed"]), row["arm"] != "baseline")
+    )
     for arm in ("baseline", "taxonomy"):
         rows = [row for row in report["runs"] if row["arm"] == arm]
         if not rows:
@@ -239,6 +278,50 @@ def main() -> None:
                 summary["success_rate"],
                 summary["pain_rate"],
                 summary["timeout_rate"],
+            )
+        )
+
+    baseline = {
+        int(row["train_seed"]): row
+        for row in report["runs"] if row["arm"] == "baseline"
+    }
+    taxonomy = {
+        int(row["train_seed"]): row
+        for row in report["runs"] if row["arm"] == "taxonomy"
+    }
+    paired = sorted(set(baseline) & set(taxonomy))
+    if paired:
+        step_deltas = [
+            float(taxonomy[seed]["mean_steps"] - baseline[seed]["mean_steps"])
+            for seed in paired
+        ]
+        pain_deltas = [
+            float(taxonomy[seed]["pain_rate"] - baseline[seed]["pain_rate"])
+            for seed in paired
+        ]
+        report["comparison"] = {
+            "paired_seeds": len(paired),
+            "mean_steps_delta": float(np.mean(step_deltas)),
+            "taxonomy_step_wins": sum(delta > 0.0 for delta in step_deltas),
+            "taxonomy_step_losses": sum(delta < 0.0 for delta in step_deltas),
+            "taxonomy_step_ties": sum(delta == 0.0 for delta in step_deltas),
+            "mean_pain_delta": float(np.mean(pain_deltas)),
+            "taxonomy_lower_pain": sum(delta < 0.0 for delta in pain_deltas),
+            "taxonomy_higher_pain": sum(delta > 0.0 for delta in pain_deltas),
+        }
+        comparison = report["comparison"]
+        print(
+            "comparison: seeds=%d step_delta=%+.1f wins/losses/ties=%d/%d/%d "
+            "pain_delta=%+.3f lower/higher=%d/%d"
+            % (
+                comparison["paired_seeds"],
+                comparison["mean_steps_delta"],
+                comparison["taxonomy_step_wins"],
+                comparison["taxonomy_step_losses"],
+                comparison["taxonomy_step_ties"],
+                comparison["mean_pain_delta"],
+                comparison["taxonomy_lower_pain"],
+                comparison["taxonomy_higher_pain"],
             )
         )
     path = Path(args.out) if args.out else (

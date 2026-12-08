@@ -198,9 +198,11 @@ scripted:          74.6 frames
 3. **可复现的闭环 A/B probe**
    - 新增 `core/arch/taxonomy_world.py` 的 `TaxonomyWorldModel`；
    - 新增 `probes/architecture_state_taxonomy_closed_loop.py`；
+   - 支持 `--workers` 并行多个训练 seed；
    - 只替换 search stack 的 world model，planner/value/config 保持不变；
    - smoke 结果：Flappy `72/72`、Pendulum `500/500` 与 baseline 持平；
-   - CartPole 3 seeds × 10 worlds 探索性结果：taxonomy `310.2` vs baseline `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 仍不足以作为验收结论）。
+   - CartPole 3 seeds × 10 worlds 探索性结果：taxonomy `310.2` vs baseline `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 仍不足以作为验收结论）；
+   - 多 seed 并行命令：`python -m probes.architecture_state_taxonomy_closed_loop --task cartpole --train-seeds 10 --eval-worlds 20 --workers 5`。
 
 4. **held-out 诊断更严格**
    - edge summary 增加 `held_out` / `eval_count`；
