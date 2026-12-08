@@ -293,6 +293,7 @@ def build_search_system(
     max_pos_weight: float = 150.0,
     risk_target: str = "horizon",
     td_iters: int = 4,
+    td_damping: float = 1.0,
     risk_action: bool = False,
     risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
@@ -349,6 +350,7 @@ def build_search_system(
         ensemble_rounds=ensemble_rounds,
         risk_target=risk_target,
         td_iters=td_iters,
+        td_damping=td_damping,
         risk_action=risk_action,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)

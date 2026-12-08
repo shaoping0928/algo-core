@@ -186,6 +186,7 @@ class LocalForestValue:
         use_boundary_rules: bool = True,
         risk_target: str = "horizon",
         td_iters: int = 4,
+        td_damping: float = 1.0,
         risk_action: bool = False,
     ):
         self.n_trees = max(int(n_trees), 1)
@@ -208,6 +209,7 @@ class LocalForestValue:
             )
         self.risk_target = str(risk_target)
         self.td_iters = max(int(td_iters), 0)
+        self.td_damping = float(np.clip(td_damping, 0.0, 1.0))
         self.risk_action = bool(risk_action)
         if self.risk_action and self.risk_target != "td":
             raise ValueError("risk_action requires risk_target='td'")
@@ -390,11 +392,15 @@ class LocalForestValue:
                     next_risk = np.clip(np.min(np.vstack(next_values), axis=0), 0.0, 1.0)
                 else:
                     next_risk = np.clip(_predict_forest(packed, X), 0.0, 1.0)
-                targets = np.clip(
+                new_targets = np.clip(
                     immediate
                     + self.pain_gamma * (1.0 - done) * next_risk,
                     0.0,
                     1.0,
+                )
+                targets = (
+                    (1.0 - self.td_damping) * targets
+                    + self.td_damping * new_targets
                 )
             p_trees = self._build_pain_trees(X_risk, targets, rng)
             val_rng = np.random.RandomState(self.seed + 1)
