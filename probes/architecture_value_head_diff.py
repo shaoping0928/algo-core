@@ -36,7 +36,8 @@ def _factory(env_seed):
     )
 
 
-def _build(seed, value_trees=24, value_depth=6, augment_quadratic=False):
+def _build(seed, value_trees=24, value_depth=6, augment_quadratic=False,
+           risk_weight=100.0, value_gamma=None):
     config = SystemConfig(
         rounds=ROUNDS,
         steps_per_round=FRAMES // ROUNDS,
@@ -55,10 +56,12 @@ def _build(seed, value_trees=24, value_depth=6, augment_quadratic=False):
         beam_width=64, step_stride=2, ridge=1e-6,
         drop_terminal=True, robust_mad=8.0,
         pain_horizon=1, pain_gamma=0.99, precursor_weight=0.0,
-        value_weight=0.01, risk_weight=100.0, sum_pain_weight=0.5,
+        value_weight=0.01, risk_weight=float(risk_weight),
+        sum_pain_weight=0.5,
         n_trees=24, max_depth=6, min_leaf=2,
         ensemble_rounds=3, max_pos_weight=150.0,
         value_trees=int(value_trees), value_depth=int(value_depth),
+        value_gamma=value_gamma,
         augment_quadratic=bool(augment_quadratic),
         risk_target="horizon", td_iters=0, td_damping=1.0,
         risk_action=False, risk_action_weight=0.0,
@@ -88,11 +91,14 @@ def _value_metrics(system, holdout):
     for row in holdout:
         by_episode.setdefault(int(row.episode), []).append(row)
     returns = {}
+    value_gamma = float(getattr(
+        system.value, "value_gamma", system.config.gamma,
+    ))
     for episode, rows in by_episode.items():
         rows = sorted(rows, key=lambda row: int(row.step))
         running = 0.0
         for row in reversed(rows):
-            running = float(row.signal.dopamine) + float(system.config.gamma) * running
+            running = float(row.signal.dopamine) + value_gamma * running
             returns[(episode, int(row.step))] = running
     targets = np.asarray(
         [returns[(int(row.episode), int(row.step))] for row in encoded],
@@ -114,17 +120,23 @@ def _value_metrics(system, holdout):
     }
 
 
-def run_seed(seed):
-    collector = _build(seed, 24, 6)
+def run_seed(seed, risk_weight=100.0, value_gamma=None):
+    collector = _build(seed, 24, 6, False, risk_weight, value_gamma)
     replay = _train(collector, [])
     episodes = sorted({int(row.episode) for row in replay})
     holdout_count = max(1, len(episodes) // 5)
     holdout_eps = set(episodes[-holdout_count:])
     train_rows = [row for row in replay if int(row.episode) not in holdout_eps]
     holdout_rows = [row for row in replay if int(row.episode) in holdout_eps]
-    report = {"seed": int(seed), "train_rows": len(train_rows), "holdout_rows": len(holdout_rows)}
+    report = {
+        "seed": int(seed),
+        "risk_weight": float(risk_weight),
+        "value_gamma": value_gamma,
+        "train_rows": len(train_rows),
+        "holdout_rows": len(holdout_rows),
+    }
     for name, (trees, depth, quadratic) in VALUE_CONFIGS.items():
-        system = _build(seed, trees, depth, quadratic)
+        system = _build(seed, trees, depth, quadratic, risk_weight, value_gamma)
         system.fit(train_rows)
         metrics = system.evaluate(worlds=EVAL_WORLDS, seed_base=10_000)
         report[name] = {
@@ -138,16 +150,26 @@ def run_seed(seed):
     return report
 
 
+def _run_job(payload):
+    seed, risk_weight, value_gamma = payload
+    return run_seed(seed, risk_weight, value_gamma)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", default="0,1,2,3,4")
     parser.add_argument("--workers", type=int, default=5)
+    parser.add_argument("--risk-weight", type=float, default=100.0)
+    parser.add_argument("--value-gamma", type=float, default=None)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     seeds = [int(value) for value in args.seeds.split(",") if value.strip()]
     reports = []
+    payloads = [
+        (seed, args.risk_weight, args.value_gamma) for seed in seeds
+    ]
     with ProcessPoolExecutor(max_workers=min(int(args.workers), len(seeds))) as pool:
-        for report in pool.map(run_seed, seeds):
+        for report in pool.map(_run_job, payloads):
             reports.append(report)
             print(json.dumps(report, sort_keys=True), flush=True)
     summary = {}

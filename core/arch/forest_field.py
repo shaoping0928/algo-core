@@ -193,11 +193,17 @@ class LocalForestValue:
         risk_action: bool = False,
         risk_model: str = "forest",
         risk_ridge: float = 1e-2,
+        value_gamma: float | None = None,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
         self.gamma = float(gamma)
+        self.value_gamma = float(
+            self.gamma if value_gamma is None else value_gamma
+        )
+        if not 0.0 < self.value_gamma <= 1.0:
+            raise ValueError("value_gamma must be in (0, 1]")
         self.pain_horizon = max(int(pain_horizon), 1)
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
@@ -232,15 +238,23 @@ class LocalForestValue:
             )
         self.risk_model = str(risk_model)
         self.risk_ridge = float(risk_ridge)
+        if self.risk_ridge < 0.0:
+            raise ValueError("risk_ridge must be non-negative")
         if self.risk_model != "forest" and (
             self.risk_action or self.risk_target == "td"
         ):
             raise ValueError(
                 "ridge risk_model does not support risk_action/risk_target='td'"
             )
+        self.effective_risk_target = (
+            "discounted_pain"
+            if self.risk_model != "forest"
+            else self.risk_target
+        )
         self._risk_weights = None
         self._risk_mean = None
         self._risk_std = None
+        self._risk_bias = 0.0
         self.action_space: tuple[int, ...] = ()
         self._action_onehot = None
         self.keep_cols: list[int] | None = None
@@ -288,7 +302,9 @@ class LocalForestValue:
         if self._risk_weights is None or self._risk_mean is None:
             return np.zeros(len(states), dtype=float)
         standardized = (design - self._risk_mean) / self._risk_std
-        return np.clip(standardized @ self._risk_weights, 0.0, 1.0)
+        return np.clip(
+            standardized @ self._risk_weights + self._risk_bias, 0.0, 1.0,
+        )
 
     def _build_pain_trees(
         self, X: np.ndarray, targets: np.ndarray, rng: np.random.RandomState,
@@ -379,7 +395,7 @@ class LocalForestValue:
             returns = np.zeros(n, dtype=float)
             running = 0.0
             for idx in range(n - 1, -1, -1):
-                running = dops[idx] + self.gamma * running
+                running = dops[idx] + self.value_gamma * running
                 returns[idx] = running
             precursor = np.zeros(n, dtype=float)
             running_pain = 0.0
@@ -428,12 +444,14 @@ class LocalForestValue:
             self._risk_mean = design.mean(axis=0)
             self._risk_std = design.std(axis=0) + 1e-8
             standardized = (design - self._risk_mean) / self._risk_std
+            self._risk_bias = float(targets.mean())
+            centered_targets = targets - self._risk_bias
             gram = (
                 standardized.T @ standardized
                 + self.risk_ridge * np.eye(standardized.shape[1])
             )
             self._risk_weights = np.linalg.solve(
-                gram, standardized.T @ targets,
+                gram, standardized.T @ centered_targets,
             )
             val_rng = np.random.RandomState(self.seed + 1)
             v_trees = []

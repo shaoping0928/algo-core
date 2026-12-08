@@ -937,6 +937,99 @@ mean +45.6, sd 156.0, 6W/4L
 - **默认保持 `risk_model="forest"` / `risk_weight=100` 不变**；`linear`/`quadratic` 与 `risk_weight` 继续作为 opt-in 诊断面；
 - 下一步应转向 value/长程规划瓶颈（在 `risk_weight=0` 下重做 value 容量、数据量、planner horizon），或换一个 terminal pain 稀疏、return 不稠密的任务来验证 risk 机制。
 
+### 2.22 risk 根因复盘：默认实现仍是 myopic boundary detector（2026-12-08）
+
+新增 `probes/architecture_cartpole_risk_root_cause.py`，直接打印规则、风险墙、planner cost 分解和两种 risk target。
+
+#### 证据 1：规则只覆盖训练分布里的终态特征
+
+默认 `forest` / `horizon` / `risk_weight=100`，seed0/1：
+
+```text
+seed0 rules: ['f2 > 0.209', 'f2 < -0.209', 'f0 < -2.399']
+seed1 rules: ['f2 > 0.209', 'f2 < -0.210']
+pain_forest_present: False（两个 seed）
+```
+
+`f0=x, f2=theta`。规则学到的是两侧杆角边界，以及 seed0 单侧（左）小车边界。
+seed1 的失败是向右漂到 `x=2.38`、杆角很小；规则里没有右侧 x 边界，所以在 `theta=0, x_dot=0` 的 x 轴上 **risk 全为 0**。
+
+`BoundaryRuleSet` 是“零假阳性纯合取规则”的覆盖算法：它只覆盖训练数据中观察到的正例，不负责外推到新的失败模式。训练 behavior 的失败以杆角为主，eval planner 的失败以小车慢漂为主，于是规则对后者完全沉默。
+
+#### 证据 2：target 有 lead time，默认 head 把它丢掉了
+
+同一条 seed1 失败轨迹：
+
+| t | x | risk | 1-step target | discounted target |
+|---:|---:|---:|---:|---:|
+| 10 | -0.08 | 0.00 | 0.00 | **0.19** |
+| 50 | 0.38 | 0.00 | 0.00 | **0.28** |
+| 120 | 1.28 | 0.00 | 0.00 | **0.58** |
+| 150 | 1.95 | 0.00 | 0.00 | **0.78** |
+| 175 | 2.38 | 0.00 | 1.00 | 1.00 |
+
+默认 forest target 是：
+
+```python
+end = min(n, idx + self.pain_horizon)
+pains_out.append(max(pains[idx:end]))   # pain_horizon=1
+```
+
+它只在进入终点的最后一步为 1。`discounted_out` 早已存在，但只被 opt-in 的 ridge / `discounted_pain` 使用。
+
+#### 证据 3：planner 把风险变成硬约束
+
+同一 seed0 失败轨迹 t=279：
+
+```text
+risk_term = 954.17
+value_term = 2.22
+risk_value_ratio = 430.7
+```
+
+planner cost：
+
+```python
+risk_weight * (cand_max_pain + sum_pain_weight * cand_sum_pain)
+- value_weight * cand_sum_val
+```
+
+`risk_weight=100`、`value_weight=0.01`，风险项系数是 value 的 10^4 倍；`max_pain` 是 rollout 内最坏值。
+risk head 拟合的是 discounted terminal pain（期望值），planner 却用 `max_pain` 做 minimax 硬约束——**目标函数不一致**。
+
+#### 证据 4：只换 discounted target 也不够
+
+`forest` + `risk_target="discounted_pain"`（无规则，pain forest 存在）seed0：
+
+```text
+risk_wall: x=-2.5 → 0.89, x=0 → 0.775, x=+2.5 → 0.76
+trajectory: t=10 risk=0.775, t=50 0.429, t=150 0.576
+```
+
+risk 不再恒 0，但中心也高、左右不对称。原因是训练 replay 的失败率很高，discounted pain 的**条件均值在几乎所有状态都高**；模型学到的是“这个 policy 下平均会失败”，不是“当前状态离不可恢复有多远”。
+seed1 在这个配置下 20 个 eval world 都没有失败轨迹，可能是高风险让 planner 变得保守，但这不是可解释的风险梯度。
+
+#### 证据 5：ridge risk head 缺少 intercept（已修）
+
+`_risk_design` 标准化后均值为 0，但 solve 没有 bias；预测在均值状态恒为 0，而 discounted target 均值 >0。
+AUC 不受影响，但绝对风险被系统性压低——这解释了 quadratic head risk range 经常只有 0–0.5、需要 `risk_weight=10` 才有效。
+已改为中心化 target + 加回 `_risk_bias`，并新增测试；之前的 quadratic 权重结论需要用修复后的 head 重新验证。
+
+#### 根因总结
+
+1. **目标层**：默认用 1-step hazard（`pain_horizon=1`）而不是 discounted future pain；前者没有 lead time。
+2. **模型层**：规则存在时完全不训练 pain forest（`need_p_trees=False`），规则没覆盖就返回精确 0；没有 fallback。
+3. **决策层**：`max_pain` + `risk_weight=100` vs `value_weight=0.01`，把期望风险变成硬 veto；绝对 risk 的 policy-dependent base rate 被放大。
+4. **数据/理论层**：risk 是 policy-dependent value，不是 state-intrinsic hazard；训练 behavior 与 eval planner 的失败模式不同，纯规则无法外推；CartPole 的稠密 dopamine 又让 value 已经编码存活。三层错配叠加，导致“risk 要么为 0（太晚），要么处处高（太泛）”。
+
+#### 修复方向
+
+- **A. 禁止静默零风险**：规则存在时仍训练 pain forest，并在预测时与规则组合（fallback 或 max），不让 `_pain_packed=None`。
+- **B. 默认改用 discounted terminal pain**：移除 `pain_horizon=1` 作为默认核心机制；至少让 `effective_risk_target` 显式可见，不再让 ridge 配置静默忽略 `risk_target`。
+- **C. 对齐 planner 聚合**：用 `sum_pain`（期望）而不是 `max_pain` 作为梯度项；`max_pain` 只做校准后的 veto，不用 100 倍权重。
+- **D. 中心化风险**：用相对风险/基线校准，去掉 policy-dependent base rate；绝对 risk 不能直接当 cost。
+- **E. 重新验证**：intercept 修复后重跑 fixed replay AUC/校准和 `risk_weight` 扫描；之前的 quadratic@10 结论暂时视为“biased head 下的结果”。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：

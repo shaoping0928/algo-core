@@ -243,6 +243,62 @@ class SearchStackTests(unittest.TestCase):
         np.testing.assert_allclose(values["linear"], values["forest"])
         np.testing.assert_allclose(values["quadratic"], values["forest"])
 
+    def test_forest_value_gamma_extends_target_horizon(self):
+        rows = []
+        for episode in range(4):
+            for step in range(8):
+                rows.append(StateTransition(
+                    State(np.asarray([float(step)])),
+                    0,
+                    State(np.asarray([float(step + 1)])),
+                    Signal(dopamine=1.0, pain=0.0, done=step == 7),
+                    episode=episode,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=16, max_depth=4, min_leaf=1, drop_drift=False,
+            use_boundary_rules=False, value_gamma=1.0, seed=0,
+        )
+        field.fit(rows)
+        _pains, values = field.predict_batch(
+            np.asarray([[1.0], [8.0]])
+        )
+        self.assertEqual(field.value_gamma, 1.0)
+        self.assertGreater(float(values[0] - values[1]), 5.0)
+
+    def test_forest_value_ridge_risk_has_target_bias(self):
+        rows = []
+        for episode in range(4):
+            rows.append(StateTransition(
+                State(np.asarray([float(episode)])),
+                0,
+                State(np.asarray([float(episode + 1)])),
+                Signal(dopamine=0.0, pain=0.5, done=True),
+                episode=episode,
+                step=0,
+            ))
+        field = LocalForestValue(
+            n_trees=8, max_depth=4, drop_drift=False,
+            use_boundary_rules=False, risk_model="quadratic",
+            risk_ridge=1e-6, seed=0,
+        )
+        field.fit(rows)
+        self.assertAlmostEqual(field._risk_bias, 0.5, places=6)
+        pains, _ = field.predict_batch(np.asarray([[2.5]]))
+        self.assertAlmostEqual(float(pains[0]), 0.5, places=2)
+
+    def test_ridge_risk_reports_effective_target(self):
+        ridge = LocalForestValue(
+            risk_model="linear", risk_target="horizon",
+        )
+        self.assertEqual(ridge.effective_risk_target, "discounted_pain")
+        forest = LocalForestValue(
+            risk_model="forest", risk_target="horizon",
+        )
+        self.assertEqual(forest.effective_risk_target, "horizon")
+        with self.assertRaises(ValueError):
+            LocalForestValue(risk_model="linear", risk_ridge=-1.0)
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,

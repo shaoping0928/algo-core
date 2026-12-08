@@ -191,6 +191,9 @@ def main() -> None:
         risk_model=args.risk_model, risk_ridge=args.risk_ridge,
     )
     _train(system, args.frames, args.rounds)
+    effective_target = getattr(
+        system.value, "effective_risk_target", risk_target,
+    )
 
     risks = []
     values = []
@@ -250,7 +253,8 @@ def main() -> None:
         value_corr = float(np.corrcoef(values, returns)[0, 1])
     report = {
         "seed": args.seed,
-        "risk_target": risk_target,
+        "risk_target": effective_target,
+        "configured_risk_target": risk_target,
         "risk_model": args.risk_model,
         "risk_ridge": float(args.risk_ridge),
         "td_iters": td_iters,

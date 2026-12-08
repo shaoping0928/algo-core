@@ -65,6 +65,9 @@ def run_one(job):
         "label": label,
         "model": model,
         "risk_weight": float(build_risk_weight),
+        "effective_risk_target": getattr(
+            system.value, "effective_risk_target", "horizon",
+        ),
         "seed": int(seed),
         "mean_steps": float(metrics["mean_steps"]),
         "pain_rate": float(metrics["pain_rate"]),
