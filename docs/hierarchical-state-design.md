@@ -571,8 +571,12 @@ by position:
   - `24 trees/depth 6/ensemble 3`：mean `270.7`, median `227.1`, pain `.85`；
   - `48 trees/depth 7/ensemble 3`：mean `333.9`, median `391.9`, pain `.63`, per seed `[262.9,391.9,121.9,500.0,392.9]`，3 胜 / 2 负；
   - `64 trees/depth 8/ensemble 5`：mean `267.8`, median `244.9`, pain `.82`；
-- 说明价值容量确实是一个杠杆，但不是“越大越好”；48/7 明显改善，64/8/5 反而退化；
-- 下一步应做 10-seed 复核、value 校准和正则化，而不是继续无脑加容量；
+- 10-seed 复核（补 seeds 5–9）：
+  - baseline `mean=278.9, median=242.1`；
+  - value48 `mean=292.7, median=252.5`；
+  - 配对差值 `mean=+13.7`、`median=-8.1`，`4 胜 / 6 负`；
+- 说明 5-seed 的 48/7 正向结果没有稳定复现；价值容量不是稳定的杠杆，单纯加树/深度不能解决；
+- 下一步应转向 value target / 校准 / 特征表达（quadratic、interaction），而不是继续调容量；
 - 仍然不使用任务特定状态标签或手工风险区。
 
 ---
