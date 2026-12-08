@@ -666,6 +666,35 @@ seed 4: MAE 32.59 -> 32.69, steps 482.1 -> 467.8
 - 下一步应固定 replay，比较 `augment_quadratic` / interaction features / TD value target，而不是继续加容量；
 - 固定 replay 的 holdout 是按 episode 切的，部分 seed 的 train rows 很少（443–1327），绝对误差偏高；后续应增加总 replay 或改用 transition-level cross-validation。
 
+### 2.16 固定 replay 的 quadratic value 对比（2026-12-08）
+
+在同一 collector replay 上比较：
+
+| 指标 | value24 | value48 | value24 + quadratic |
+|---|---:|---:|---:|
+| held-out MAE | 18.63 | 18.44 | **18.33** |
+| held-out RMSE | 21.56 | 21.43 | 21.36 |
+| held-out corr | 0.4398 | **0.4421** | 0.4397 |
+| closed-loop mean steps | 229.6 | **249.3** | 209.9 |
+| pain | 0.84 | 0.85 | 0.96 |
+
+逐 seed 控制：
+
+```text
+seed 0: 127.4 / 165.0 / 179.5
+seed 1: 227.1 / 303.8 / 302.2
+seed 2: 140.9 / 140.7 / 140.9
+seed 3: 170.6 / 169.4 / 169.2
+seed 4: 482.1 / 467.8 / 257.9
+```
+
+结论：
+
+- quadratic 只带来极小的 MAE/RMSE 改善，**corr 没有改善**；
+- 控制反而更差，pain 上升到 0.96，主要因为 seed4；
+- 这也说明 value 的问题不是简单的“容量/交互特征不足”；
+- 下一步应改 **value target**（TD/Bellman value）或 planner 的使用方式，而不是继续加特征。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
