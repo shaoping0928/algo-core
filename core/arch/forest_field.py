@@ -191,6 +191,8 @@ class LocalForestValue:
         td_iters: int = 4,
         td_damping: float = 1.0,
         risk_action: bool = False,
+        risk_model: str = "forest",
+        risk_ridge: float = 1e-2,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -223,6 +225,22 @@ class LocalForestValue:
         self.risk_action = bool(risk_action)
         if self.risk_action and self.risk_target != "td":
             raise ValueError("risk_action requires risk_target='td'")
+        if risk_model not in ("forest", "linear", "quadratic"):
+            raise ValueError(
+                "risk_model must be 'forest', 'linear', or 'quadratic', got %r"
+                % (risk_model,)
+            )
+        self.risk_model = str(risk_model)
+        self.risk_ridge = float(risk_ridge)
+        if self.risk_model != "forest" and (
+            self.risk_action or self.risk_target == "td"
+        ):
+            raise ValueError(
+                "ridge risk_model does not support risk_action/risk_target='td'"
+            )
+        self._risk_weights = None
+        self._risk_mean = None
+        self._risk_std = None
         self.action_space: tuple[int, ...] = ()
         self._action_onehot = None
         self.keep_cols: list[int] | None = None
@@ -251,6 +269,26 @@ class LocalForestValue:
     def _augment(self, X: np.ndarray) -> np.ndarray:
         Z = X[:, self.keep_cols] if self.keep_cols is not None else X
         return self._expand(Z)
+
+    def _risk_design(self, Z: np.ndarray) -> np.ndarray:
+        Z = np.asarray(Z, dtype=float)
+        if self.risk_model == "linear":
+            return Z
+        parts = [Z]
+        for index in range(Z.shape[1]):
+            parts.append((Z[:, index] ** 2)[:, None])
+        for first in range(Z.shape[1]):
+            for second in range(first + 1, Z.shape[1]):
+                parts.append((Z[:, first] * Z[:, second])[:, None])
+        return np.concatenate(parts, axis=1)
+
+    def _predict_ridge_risk(self, states: np.ndarray) -> np.ndarray:
+        Z = states[:, self.keep_cols] if self.keep_cols is not None else states
+        design = self._risk_design(Z)
+        if self._risk_weights is None or self._risk_mean is None:
+            return np.zeros(len(states), dtype=float)
+        standardized = (design - self._risk_mean) / self._risk_std
+        return np.clip(standardized @ self._risk_weights, 0.0, 1.0)
 
     def _build_pain_trees(
         self, X: np.ndarray, targets: np.ndarray, rng: np.random.RandomState,
@@ -384,6 +422,38 @@ class LocalForestValue:
         doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
+        if self.risk_model != "forest":
+            targets = np.asarray(discounted_out, dtype=float)
+            design = self._risk_design(Z_raw)
+            self._risk_mean = design.mean(axis=0)
+            self._risk_std = design.std(axis=0) + 1e-8
+            standardized = (design - self._risk_mean) / self._risk_std
+            gram = (
+                standardized.T @ standardized
+                + self.risk_ridge * np.eye(standardized.shape[1])
+            )
+            self._risk_weights = np.linalg.solve(
+                gram, standardized.T @ targets,
+            )
+            rng = np.random.RandomState(self.seed + 2)
+            v_trees = []
+            val_min_leaf = max(self.min_leaf, 4)
+            for _ in range(self.value_trees):
+                idx_v = rng.randint(0, len(X), size=len(X))
+                v_trees.append(_build_flat_tree(
+                    X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
+                    self.value_depth, val_min_leaf, rng,
+                    n_thresh=12, include_positive_quantiles=False,
+                ))
+            self._pain_packed = None
+            self._pre_packed = None
+            self._val_packed = _pack_forest(v_trees, self.value_depth)
+            self._snapshots.append((
+                list(self.keep_cols), None, None, self._val_packed,
+            ))
+            if len(self._snapshots) > self.ensemble_rounds:
+                self._snapshots = self._snapshots[-self.ensemble_rounds:]
+            return
         if td_risk:
             targets = np.asarray(discounted_out, dtype=float)
             immediate = np.asarray(pains_out, dtype=float)
@@ -527,6 +597,13 @@ class LocalForestValue:
         n = len(states)
         if not self._snapshots:
             return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
+        if self.risk_model != "forest":
+            pain = self._predict_ridge_risk(states)
+            val_total = np.zeros(n, dtype=float)
+            for keep_cols, _pain, _pre, val_packed in self._snapshots:
+                Z = states[:, keep_cols] if keep_cols is not None else states
+                val_total += _predict_forest(val_packed, self._expand(Z))
+            return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
         has_rules = bool(self._boundary_rules is not None and self._boundary_rules.rules_)

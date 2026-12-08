@@ -181,6 +181,37 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(err_plain, 0.5)
         self.assertLess(err_robust, 1e-4)
 
+    def test_forest_value_ridge_risk_head(self):
+        rows = []
+        for episode in range(8):
+            for step in range(8):
+                is_terminal = step == 7
+                rows.append(StateTransition(
+                    State(np.asarray([float(step), 0.0])),
+                    0,
+                    State(np.asarray([float(step + 1), 0.0])),
+                    Signal(
+                        dopamine=0.0 if is_terminal else 1.0,
+                        pain=1.0 if is_terminal else 0.0,
+                        done=is_terminal,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        for model in ("linear", "quadratic"):
+            field = LocalForestValue(
+                n_trees=8, max_depth=4, drop_drift=False,
+                use_boundary_rules=False, risk_model=model,
+                risk_ridge=1e-4, seed=0,
+            )
+            field.fit(rows)
+            pains, _ = field.predict_batch(
+                np.asarray([[1.0, 0.0], [6.0, 0.0], [7.0, 0.0]])
+            )
+            self.assertGreater(float(pains[1]), float(pains[0]))
+            self.assertGreaterEqual(float(pains[2]), float(pains[1]))
+            self.assertEqual(field._pain_packed, None)
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,

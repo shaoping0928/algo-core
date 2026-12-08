@@ -298,6 +298,8 @@ def build_search_system(
     td_iters: int = 4,
     td_damping: float = 1.0,
     risk_action: bool = False,
+    risk_model: str = "forest",
+    risk_ridge: float = 1e-2,
     risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
@@ -358,6 +360,8 @@ def build_search_system(
         td_iters=td_iters,
         td_damping=td_damping,
         risk_action=risk_action,
+        risk_model=risk_model,
+        risk_ridge=risk_ridge,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
