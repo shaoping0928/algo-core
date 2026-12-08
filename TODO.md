@@ -836,6 +836,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 结论：CartPole 的稠密 dopamine 让 return/value 已直接编码存活，risk 不是稳健瓶颈；forest risk 部分 seed 完全失效；默认保持 forest/100 不变，q@10 仅 opt-in；下一步在 risk_weight=0 下重做 value 容量/数据量/planner horizon，或换稀疏 terminal pain 任务验证 risk。
 - **risk/planner 逻辑 bug 审计（2026-12-08，进行中）**：
   - 文档：`docs/logic-bug-audit.md`；
+  - 当前状态总览：`docs/current-status-and-config.md`（默认配置、机制解释、跨任务结果、待查问题）；
   - 已修：ridge risk head 缺 intercept（commit `10123ad`）、`effective_risk_target` 报告、`risk_ridge` 校验；
   - 待修：boundary rules 静默替换 pain forest（risk 可为 0）、默认 `pain_horizon=1` / `pain_gamma=0.80` 太 myopic、planner `max_pain` + `risk_weight=100` 压过 value、`risk_weight=0` 时 early break 仍依赖 `max_pain`、discounted risk 是 policy-dependent value 而非 hazard、rule/forest 的 off-policy 覆盖缺口；
   - 5 个只读审查 agent（forest、planner/loop、probes、recent commits、taxonomy/history）结果已并回；修复前 `quadratic@10`、`none`、`eval@0` 的数值只作诊断线索。

@@ -1,0 +1,521 @@
+# 当前状态、配置与机制说明
+
+日期：2026-12-08  
+范围：`core/arch` search stack（CartPole / Flappy / Pendulum / DelayedCartPole）  
+用途：把当前实现、默认配置、机制解释、实验结果和待查问题集中到一处，方便后续定位。
+
+---
+
+## 0. 一句话状态
+
+- **CartPole**：generic 默认 5-seed `456.3` / pain `.14`；terminal 峰值 5-seed `485.7`、10-seed `459.8`。
+- **Flappy**：generic 默认 seeds 0–2 `1550.4` / median `1847.2` / seed0 `1975.3`；seed100 为 `1301–1429`。旧归档 2000 是单 seed。
+- **Pendulum lag0**：`400/400/400`。
+- **DelayedCartPole lag2**：`386.4`（per-seed `[376.5, 282.7, 500.0]`）。
+- **测试**：`90/90` 通过。
+- **结论**：没有任务级失效；Flappy 剩余差距主要是 seed 方差、单 seed 基线不可比，以及 generic 折中 vs 每任务峰值。
+
+---
+
+## 1. 代码入口与数据流
+
+```
+env collector (collect_round)
+  -> StateTransition rows
+  -> System.fit
+       -> RidgeWorldModel.fit
+       -> LocalForestValue.fit
+            -> boundary rules
+            -> pain forest / ridge risk
+            -> value forest
+  -> SequenceSearchPlanner.plan
+       -> world.predict / value.predict_batch
+       -> risk cost + value cost
+  -> System.evaluate
+```
+
+关键文件：
+
+| 文件 | 作用 |
+|---|---|
+| `core/arch/loop.py` | `SystemConfig`、`System.run`、`collect_round`、`fit`、`evaluate`、`reset_run_state` |
+| `core/arch/factory.py` | `build_search_system`、默认参数、组件接线 |
+| `core/arch/forest_field.py` | `LocalForestValue`：risk/value head、rules/forest/gated、ridge risk、TD、drift |
+| `core/arch/boundary_rules.py` | `BoundaryRuleSet`：纯合取规则、阈值、margin |
+| `core/arch/sequence_planner.py` | beam search、risk/value 聚合、early break、fine steps |
+| `core/arch/reference.py` | `DiverseColdStartBehavior`、`EpsilonGreedy`、`PlannerPolicy` |
+| `core/arch/stage_bridge.py` | stage belief（当前 CartPole 默认关闭） |
+| `probes/architecture_cartpole_risk_*` | risk 根因、校准、消融 |
+| `probes/architecture_cross_task_regression.py` | Flappy/Pendulum/DelayedCartPole 回归 |
+
+---
+
+## 2. 库默认配置（`build_search_system`）
+
+这些是**代码默认值**，不是所有实验都使用；实验配置见第 3 节。
+
+```text
+step_stride = 2
+beam_width = 64
+n_trees = 24
+max_depth = 6
+min_leaf = 2
+
+pain_horizon = 1
+risk_weight = 100.0
+sum_pain_weight = 0.5
+risk_stat = "max_plus_sum"          # max | sum | max_plus_sum
+risk_target = "horizon"             # horizon | discounted_pain | td
+risk_model = "forest"               # forest | linear | quadratic
+risk_ridge = 1e-2
+risk_combine = "gated"              # fallback | max | rules_only | gated
+risk_forest_threshold = 0.8
+risk_action = False
+td_iters = 4
+td_damping = 1.0
+
+value_weight = 1e-4
+value_aggregation = "blend"         # sum | terminal | blend
+value_blend = 0.25
+value_gamma = None                  # None -> config.gamma
+value_trees = 0                     # 0 -> n_trees
+value_depth = 0                     # 0 -> max_depth
+augment_quadratic = False
+
+drop_terminal = True
+drop_decreasing_drift = False
+diverse_cold_start = True
+cold_start_mode = "alternate"       # random | first | alternate
+cold_start_low = 0.02
+cold_start_high = 0.35
+ridge = 1e-6
+robust_mad = 8.0
+pain_gamma = 0.80
+precursor_weight = 0.0
+ensemble_rounds = 3
+max_pos_weight = 150.0
+```
+
+`SystemConfig` 库默认：
+
+```text
+rounds=3, steps_per_round=300, max_episode_steps=50,
+horizon=3, gamma=0.99, epsilon=0.2, epsilon_decay=0.5,
+min_epsilon=0.05, seed=0, max_history=4, replay_size=0
+```
+
+注意：**库默认 `horizon=3` / cap=50 是 smoke 级**；真实实验都显式覆盖（见下）。
+
+---
+
+## 3. 实验配置
+
+### CartPole（DelayedCartPole lag=0, cap=500）
+
+```text
+rounds=4, steps_per_round=500, max_episode_steps=500
+horizon=12, gamma=.98
+epsilon=.25, epsilon_decay=.65, min_epsilon=.05
+max_history=0
+replay_size=2000
+seed=0..9
+
+build_search_system:
+  beam_width=64, step_stride=2, ridge=1e-6,
+  drop_terminal=True, robust_mad=8.0,
+  pain_horizon=1, pain_gamma=.99, precursor_weight=0,
+  value_weight=.01, risk_weight=100, sum_pain_weight=.5,
+  n_trees=24, max_depth=6, ensemble_rounds=3, max_pos_weight=150,
+  risk_target="horizon", td_iters=0,
+  risk_model="forest", risk_combine="gated", risk_forest_threshold=.8
+```
+
+Generic 默认额外：
+
+```text
+value_aggregation="blend", value_blend=.25
+cold_start_mode="alternate"
+```
+
+### Flappy（lag=3）
+
+```text
+rounds=4, steps_per_round=500, max_episode_steps=2000
+horizon=8（旧基线）/ 12（generic 回归）
+gamma=.98, epsilon=.25/.65/.05
+max_history=4
+replay_size=2000
+train seed=100（归档基线）/ 0,1,2（回归）
+eval_seed_base=2_000_000
+```
+
+旧归档基线（`architecture_flappy_compare.py`）：
+
+```text
+value_aggregation="sum"
+risk_combine="rules_only"
+cold_start_mode="first"（当时是固定 action 0 偏向）
+```
+
+当前 generic：
+
+```text
+value_aggregation="blend", value_blend=.25
+risk_combine="gated", threshold=.8
+cold_start_mode="alternate"
+```
+
+### Pendulum（lag=0, cap=400）
+
+```text
+rounds=4, steps_per_round=500, max_episode_steps=400
+horizon=8/12, gamma=.98, action_space=(0,1,2)
+max_history=4
+```
+
+### DelayedCartPole（lag=2, cap=500）
+
+```text
+rounds=4, steps_per_round=500, max_episode_steps=500
+horizon=12, gamma=.98
+max_history=4
+env lag=2（wrapper lag=0）
+```
+
+---
+
+## 4. 机制解释
+
+### 4.1 Forest risk：1-step pain + boundary rules + gated forest
+
+`LocalForestValue.fit` 默认 `risk_target="horizon"`：
+
+```python
+end = min(n, idx + pain_horizon)     # pain_horizon=1
+pains_out.append(max(pains[idx:end]))
+```
+
+- 目标只在失败 transition 上为 1；
+- `BoundaryRuleSet` 从 `(state, 1-step pain)` 学纯合取规则（零假阳性、带 margin）；
+- `pain forest` 用同样的 1-step target 训练回归树；
+- 预测时按 `risk_combine` 组合：
+
+```text
+rules_only: 规则命中则规则，否则 0（旧行为）
+fallback:   规则命中则规则，否则 forest
+max:        max(rule, forest)
+gated:      规则命中则规则；否则 forest >= threshold 才用 forest（默认 .8）
+```
+
+默认 `gated`：保留规则的高精度，同时避免“规则静默 → risk 精确 0”；只有高置信 forest 才补位。
+
+### 4.2 Ridge/quadratic risk：discounted terminal pain
+
+`risk_model="linear"|"quadratic"` 时：
+
+- `effective_risk_target` 固定为 `discounted_pain`；
+- 目标为 `pains[idx] + pain_gamma*pains[idx+1] + ...`；
+- 特征标准化 + **intercept bias**（`_risk_bias = targets.mean()`）；
+- 不使用 rules / `pain_horizon`；
+- 默认 `risk_ridge=1e-2`，必须 >0。
+
+这条路径的 AUC 比 forest 高，但绝对风险受 policy/base rate 影响；默认未启用。
+
+### 4.3 Planner risk 聚合
+
+`SequenceSearchPlanner` 的 cost：
+
+```python
+risk_cost =
+    max_pain                     if risk_stat == "max"
+    sum_pain                     if risk_stat == "sum"
+    max_pain + sum_pain_weight * sum_pain   # default
+value_cost =
+    last_val                     if value_aggregation == "terminal"
+    sum_val                      if value_aggregation == "sum"
+    (1-b)*last_val + b*mean_val  if value_aggregation == "blend"
+cost = risk_weight * risk_cost - value_weight * value_cost
+```
+
+- `max_pain`：rollout 内最坏风险；
+- `sum_pain`：折扣期望风险；
+- `risk_weight=100`、`value_weight=1e-4`（库默认）或 `.01`（CartPole 探针）；
+- early break 只在 `risk_weight>0` 时看 `max_pain`；`risk_weight<=0` 直接允许 break。
+
+### 4.4 Value 聚合
+
+- `sum`：`Σ_t γ^t V(s_t)`，实际等价于 `Σ_k (k+1) γ^k r_k`；**重复计数、偏向延迟 reward**，是旧默认；
+- `terminal`：`γ^H V(s_H)`，数学上正确的有限 horizon bootstrap；
+- `blend`：`(1-b)*V(s_H) + b*mean_t V(s_t)`，其中 `mean = sum_val / sum_disc`；
+- 默认 `blend .25`：CartPole 保留大部分 terminal 收益，Flappy 保留 sum 的方差缩减。
+
+### 4.5 Cold start
+
+`DiverseColdStartBehavior`：
+
+```text
+random:     prob ~ U(low, high)，随机决定哪个 action 是少数派
+first:      固定 action 0 是多数派（旧行为）
+alternate:  每个 episode 交替 favored index（当前默认）
+```
+
+- 当前默认 `alternate`：跨 episode 平衡两个 action，避免固定单侧偏置；
+- 旧 Flappy 基线用 `first`（action 0 多数），对 Flappy 更好，但会造成单侧数据；
+- `cold_start_low/high` 可调；`0.35/0.65` 的 balanced 版本在 Flappy 上反而更差。
+
+### 4.6 Drift 与 fine steps
+
+`_detect_monotone_drift`：
+
+- 默认只丢**递增 + 跨 episode 同一步完全一致**的纯 clock（如 alive counter）；
+- **递减通道默认保留**，因为 Flappy 的 pipe-distance 是递减但关键的控制特征；
+- `drop_decreasing_drift=True` 才丢递减 clock（opt-in）。
+
+`fine_steps`：
+
+```python
+step_stride==1      -> max_horizon
+fine_steps 显式     -> min(fine_steps, max_horizon)
+default             -> min(max_horizon, max(hist_dim, 1))
+```
+
+对 `max_history=0` 的 CartPole，默认 fine_steps=1（旧行为）；对 Flappy `max_history=4`，fine_steps=4。
+
+### 4.7 训练/评估回路
+
+- 第一轮：`DiverseColdStartBehavior` 生成多样数据；
+- `System.fit` 后 `mark_fitted()`，后续 behavior 是围绕 `PlannerPolicy` 的 epsilon-greedy；
+- 因此 risk/value/planner 会改变后续 replay 分布，比较是**系统级**，不是纯 planner 消融；
+- `System.evaluate` 现在会把 `StageBridge` 设为 `read_only`，评估不改 belief/counters；
+- `System.run` 开头 `reset_run_state()`，避免第二次 run 继承 behavior/snapshots/risk 状态。
+
+---
+
+## 5. 关键结果
+
+### CartPole（5 seeds × 20 worlds，cap 500）
+
+| 配置 | mean | median | min | pain |
+|---|---:|---:|---:|---:|
+| 旧 sum value + random/fallback risk | 303.1 | 277.1 | 185.6 | .74 |
+| terminal + random/fallback（峰值） | 485.7 | 500 | 438.6 | .08 |
+| **generic：blend .25 + alternate + gated .8** | **456.3** | **500** | **281.6** | **.14** |
+| terminal + alternate + gated .8 | 480.0 | 500 | 415.3 | .06 |
+
+10-seed terminal：`459.8` / median `500` / min `181.8` / pain `.14`。  
+10-seed no-risk（terminal, random/fallback）：`139.8` / pain `.86` → **risk 是必需组件**。  
+注意：该 no-risk 结果是在 `fine_steps` 默认恢复前采集的（`max_history=0` 时 fine=12）；当前默认 fine=1，no-risk 数值需要重测，但“risk 必不可少”的方向不变。
+
+### Flappy（seed100，10 worlds）
+
+| 配置 | mean frames |
+|---|---:|
+| terminal + alternate + gated .8 | 177 |
+| blend .5 + alternate + gated .8 | 1106 |
+| blend .25 + alternate + gated .8 | 1301 |
+| sum + alternate + gated .8 | 1429 |
+| sum + first + rules_only（旧口径） | 1421 |
+
+### Flappy generic（seeds 0–2，cap 2000）
+
+```text
+mean 1550.4, median 1847.2, min 828.8
+per_seed [1975.3, 828.8, 1847.2]
+```
+
+seed100 单独为 1301–1429（generic）；旧归档 2000 是 seed100 的历史结果。  
+因此 Flappy 的“回归”不能只看 seed100：seeds0–2 均值 1550，seed0 1975。
+
+### 其他任务
+
+| 任务 | generic 默认 |
+|---|---:|
+| Pendulum lag0 | 400 / 400 / 400（cap 400） |
+| DelayedCartPole lag2 | 386.4（per-seed 376.5 / 282.7 / 500） |
+
+---
+
+## 6. 已修的关键 bug（本轮）
+
+| 修复 | 说明 |
+|---|---|
+| ridge risk 缺 intercept | 绝对风险被压低；中心化 target + bias |
+| boundary rules 静默替换 forest | 现在始终训练 pain forest，默认 gated 组合 |
+| doom rules 被忽略 | 独立 max |
+| 规则消失后旧 snapshot 无 pain forest | 始终训练，避免稀释 |
+| `risk_weight=0` early break 仍看 max_pain | 已解耦 |
+| cold start 固定偏向 action 0 | `alternate` 默认 |
+| `risk_ridge=0` 奇异 / `gamma=0` 误伤 | 已修 |
+| boundary rule `max_thresholds` 失效 | 最终截断 |
+| drift 把递减控制特征当 clock | 只丢跨 episode 完全一致的纯 clock；递减默认保留 |
+| TD risk 自环 | 非 action TD 改用下一行 `s_{t+2}` bootstrap |
+| action-conditioned risk 晚一帧 | 训练改用 `current_state + current_action` |
+| q_risk 映射静默错位 | 按 `value.action_space` 重排，不匹配报错 |
+| planner value 项错误 | 新增 sum/terminal/blend；默认 blend .25 |
+| eval 修改 stage belief | `StageBridge.read_only` |
+| run 不可重入 | `reset_run_state()` |
+| taxonomy 只覆盖前 max_features 维 | root spec 覆盖全维 |
+| taxonomy 未见 action 静默 intercept | 未观测 action 直接报错 |
+| predictive state 验证集泄漏 | 只用 train episodes 归一化 |
+| outcome risk 标签晚一帧 | 包含当前 transition |
+| 诊断 risk/value 标签错位 | 查 successor state；标签包含当前 transition |
+| degenerate AUC 当 0 平均 | 返回 NaN，summary `nanmean` |
+
+提交（已 push）：
+
+```text
+c2cf9a8 Record final cross-task regression with generic defaults
+0d78162 Add cross-task defaults: blend value, alternate cold start, gated risk
+081abaf Align planner value discount and record risk ablation
+2d57af8 Default planner to terminal value and fix state layers
+899dda6 Fix eval mutation, run reset, and precursor default
+427f50e Fix planner aggregation, TD bootstrap, and outcome labels
+e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
+10123ad Fix ridge risk intercept and record risk root cause
+```
+
+---
+
+## 7. 已知问题 / 待查
+
+### 7.1 Flappy 峰值 vs generic
+
+- 旧 2000 是**单 seed100**；generic seed100 是 1301–1429，seeds0–2 均值 1550、seed0 1975。
+- 当前判断：不是任务级失效，是 seed 方差 + 单 seed 基线不可比 + generic 折中。
+- 若要每任务峰值：需要 held-out 自动选择 `terminal/sum/blend`、`rules/gated`、`alternate/first`。
+
+### 7.2 仍未修/研究级
+
+| 项 | 位置 | 状态 |
+|---|---|---|
+| discounted risk 是 policy-dependent value，不是 hazard | `forest_field` + planner | 未修；绝对风险仍受 base rate 影响 |
+| `augment_quadratic` 同时改 value/risk forest | `forest_field._expand` | 未修；risk-on 的 value 对比仍混淆 |
+| `replay_size<=0` 被替换为 total | `factory` | 未修；replay 语义 |
+| region learning 在 `predicted=None` 不更新 | `loop` | 未修；node/region growth opt-in |
+| taxonomy precision 统计 oracle edges | `state_taxonomy` | 未修；serve precision 仍可能低 |
+| taxonomy selection/reporting 复用 validation | `state_taxonomy` | 未修 |
+| parent abstraction 目标与 serve spec 不一致 | `state_taxonomy` | 未修 |
+| history context serve 时 zero-pad | `history_context` | 未修 |
+| risk 项仍用 planner `gamma`，不是 `pain_gamma` | `sequence_planner` | 部分修（value_gamma 已独立；risk_gamma 未接） |
+| `pain_gamma` 默认 .80、`pain_horizon=1` | `factory` / `forest_field` | 默认仍是 myopic；gated rules 补偿 |
+| `risk_weight=100` 仍压过 value | planner | 默认未改；terminal/blend 下 CartPole 可工作 |
+
+### 7.3 默认值值得怀疑的点
+
+1. **`value_weight`**：库默认 `1e-4`，CartPole 探针用 `.01`；两者相差 100×，但因为 `risk_weight=100`，value 仍常被压过。
+2. **`pain_gamma=0.80`**：比诊断使用的 `.99` 更 myopic；默认 forest 的 1-step target 更短。
+3. **`risk_target="horizon"`**：默认仍是 1-step + rules；discounted 风险是 opt-in。
+4. **`risk_weight=100`**：不是标定后的比例，是历史默认；`blend` 下能工作，但不一定最优。
+5. **`cold_start_mode`**：库默认 `alternate`，直接 `DiverseColdStartBehavior` 默认仍是 `random`；两者不一致，注意调用路径。
+
+---
+
+## 8. 问题定位指南
+
+### 症状：CartPole 早期失败 / 不居中
+
+检查：
+
+1. `risk_combine` 是否 `gated`/`fallback`，`risk_forest_threshold`；
+2. `_pain_packed` 是否为 None（规则静默）；
+3. `value_aggregation` 是否 `blend`/`terminal`，`value_blend`；
+4. `fine_steps` 是否 1（max_history=0）；
+5. 运行 `probes/architecture_cartpole_risk_root_cause.py` 看 risk wall + planner cost。
+
+### 症状：Flappy 帧数低
+
+检查：
+
+1. `max_history` 是否 4（不能用 0）；
+2. `value_aggregation` 试 `sum` / `blend .25`（terminal 对 Flappy 差）；
+3. `risk_combine` 试 `rules_only` / `gated .8`；
+4. `cold_start_mode` 试 `first`/`alternate`；
+5. seed100 vs seeds0–2 的方差。
+
+### 症状：risk 恒 0
+
+检查：
+
+1. `rules_` 是否非空但未命中；
+2. `_pain_packed` 是否 None；
+3. `risk_combine` 是否为 `rules_only`；
+4. `effective_risk_target` 是否是 `horizon`（ridge 会强制 discounted）；
+5. 用 root-cause probe 打印 `risk_wall`。
+
+### 症状：planner 行为像纯 risk / 纯 value
+
+检查：
+
+1. `risk_weight` vs `value_weight`（默认 100 vs 1e-4/.01）；
+2. `risk_stat`（max/sum/max_plus_sum）；
+3. `value_aggregation`（sum/terminal/blend）；
+4. 打印 `Plan.components` 的 `max_pain/sum_pain/sum_value/last_value`。
+
+### 症状：eval 与训练不一致
+
+检查：
+
+1. `StageBridge.read_only` 是否在 `evaluate` 中生效；
+2. `reset_run_state()` 是否清空 snapshots/behavior；
+3. `System.evaluate` 的 `seed_base` 是否与训练 seed 冲突。
+
+---
+
+## 9. 复现命令
+
+```powershell
+# CartPole 根因
+$env:PYTHONPATH='D:\workspace\code\algo-core'
+.venv\Scripts\python.exe -u -m probes.architecture_cartpole_risk_root_cause `
+  --seeds 0,1 --workers 2
+
+# CartPole generic 5-seed
+.venv\Scripts\python.exe -u -m probes.architecture_cartpole_risk_head_compare `
+  --seeds 0,1,2,3,4 --models forest --risk-weight 100 `
+  --risk-target horizon --risk-stat max_plus_sum `
+  --value-aggregation blend --value-blend 0.25 `
+  --risk-combine gated --risk-forest-threshold 0.8 `
+  --cold-start-mode alternate `
+  --workers 5 --worlds 20
+
+# 跨任务回归（建议 --worlds 3-5，10 会很慢）
+.venv\Scripts\python.exe -u -m probes.architecture_cross_task_regression `
+  --tasks flappy,pendulum,cartpole_lag2 `
+  --seeds 0,1,2 --workers 9 --worlds 3
+
+# 全部相关单测
+.venv\Scripts\python.exe -m unittest `
+  tests.test_state_taxonomy tests.test_outcome_head tests.test_event_context `
+  tests.test_history_context tests.test_predictive_state tests.test_search_stack `
+  tests.test_stage_memory tests.test_stage_feedback
+```
+
+关键结果文件：
+
+```text
+results/cartpole_terminal_fine1_10seed.json
+results/cartpole_alt_gated8.json
+results/cartpole_alt_gated8_blend25.json
+results/cartpole_terminal_risk0_10seed.json
+results/flappy_seed100_ab.log
+results/flappy_cold_gate_ab.log
+results/flappy_value_ab.log
+results/cross_task_regression_final.json
+```
+
+---
+
+## 10. 结论与建议
+
+1. **核心机制可用**：本地 transition + terminal pain 自监督 risk + terminal/blend value 在 CartPole 稳定接近 cap；Pendulum 全通。
+2. **generic 默认是折中，不是每任务峰值**：CartPole 456 vs terminal 485；Flappy 1550 vs 旧单 seed 2000。
+3. **下一步最值得做的不是再调一个固定默认，而是 held-out 选择器**：
+   - 同一套代码评估 `terminal/sum/blend`、`rules/gated`、`alternate/first`；
+   - 用验证 rollouts 选择；
+   - 这样才是真正的 task-agnostic adaptation。
+4. **如果要继续查 Flappy**：优先看 value endpoint 误差和 seed 方差，而不是继续改 risk 权重；`terminal` 对 Flappy 的失败是 value head 误差，不是 reward 缺失。
+5. **默认栈保持当前 generic**；所有旧行为（sum/rules_only/first）仍可 opt-in，便于复现旧基线。
+
+---
+
+*本文档与 `docs/logic-bug-audit.md`、`docs/hierarchical-state-design.md` 2.23/2.24 配套。*
