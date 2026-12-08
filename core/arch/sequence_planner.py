@@ -80,6 +80,7 @@ class SequenceSearchPlanner:
         stage_tie_break: bool = False,
         stage_tie_margin: float = 0.05,
         stage_veto: bool = False,
+        risk_action_weight: float = 0.0,
         chunk_size: int = 2,
         max_horizon: int | None = None,
         adaptive_margin: float = 0.5,
@@ -98,6 +99,7 @@ class SequenceSearchPlanner:
         self.stage_tie_break = bool(stage_tie_break)
         self.stage_tie_margin = max(float(stage_tie_margin), 0.0)
         self.stage_veto = bool(stage_veto)
+        self.risk_action_weight = float(risk_action_weight)
         self.stage_decisions = 0
         self.stage_changes = 0
         self.tie_break_decisions = 0
@@ -370,6 +372,23 @@ class SequenceSearchPlanner:
             local_cost
             if (self.stage_tie_break or self.stage_veto) else cost
         )
+        if self.risk_action_weight != 0.0 and hasattr(
+            value, "predict_risk_actions"
+        ):
+            q_risk = np.asarray(
+                value.predict_risk_actions(state.as_array()[None]),
+                dtype=float,
+            ).reshape(-1)
+            if q_risk.size == len(actions):
+                q_map = {
+                    int(action): float(q_risk[index])
+                    for index, action in enumerate(actions)
+                }
+                risk_term = np.asarray(
+                    [q_map[int(action)] for action in first_action],
+                    dtype=float,
+                )
+                rank = rank + self.risk_action_weight * risk_term
         local_best = int(np.argmin(local_cost))
         best = int(np.argmin(rank))
         if self.stage_tie_break:

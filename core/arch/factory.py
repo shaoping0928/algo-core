@@ -293,6 +293,8 @@ def build_search_system(
     max_pos_weight: float = 150.0,
     risk_target: str = "horizon",
     td_iters: int = 4,
+    risk_action: bool = False,
+    risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
@@ -347,6 +349,7 @@ def build_search_system(
         ensemble_rounds=ensemble_rounds,
         risk_target=risk_target,
         td_iters=td_iters,
+        risk_action=risk_action,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
@@ -367,6 +370,7 @@ def build_search_system(
         stage_tie_break=stage_tie_break,
         stage_tie_margin=stage_tie_margin,
         stage_veto=stage_veto,
+        risk_action_weight=risk_action_weight,
     )
     objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
     behavior = (

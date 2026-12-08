@@ -186,6 +186,7 @@ class LocalForestValue:
         use_boundary_rules: bool = True,
         risk_target: str = "horizon",
         td_iters: int = 4,
+        risk_action: bool = False,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -207,6 +208,11 @@ class LocalForestValue:
             )
         self.risk_target = str(risk_target)
         self.td_iters = max(int(td_iters), 0)
+        self.risk_action = bool(risk_action)
+        if self.risk_action and self.risk_target != "td":
+            raise ValueError("risk_action requires risk_target='td'")
+        self.action_space: tuple[int, ...] = ()
+        self._action_onehot = None
         self.keep_cols: list[int] | None = None
         self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
@@ -250,6 +256,9 @@ class LocalForestValue:
         rows = list(transitions) + list(imagined)
         if not rows:
             return
+        self.action_space = tuple(sorted({int(row.action) for row in rows}))
+        if not self.action_space:
+            self.action_space = (0,)
         discounted_pain = self.risk_target == "discounted_pain"
         td_risk = self.risk_target == "td"
         if discounted_pain or td_risk:
@@ -355,19 +364,39 @@ class LocalForestValue:
             targets = np.asarray(discounted_out, dtype=float)
             immediate = np.asarray(pains_out, dtype=float)
             done = np.asarray(done_out, dtype=bool).astype(float)
+            actions = np.asarray([int(row.action) for row in rows], dtype=int)
+            onehot = np.zeros(
+                (len(rows), len(self.action_space)), dtype=float,
+            )
+            for column, action in enumerate(self.action_space):
+                onehot[actions == action, column] = 1.0
+            X_risk = (
+                np.hstack([X, onehot]) if self.risk_action else X
+            )
+            self._action_onehot = onehot if self.risk_action else None
             rng = np.random.RandomState(self.seed)
             p_trees = []
             for _ in range(max(self.td_iters, 1)):
-                p_trees = self._build_pain_trees(X, targets, rng)
+                p_trees = self._build_pain_trees(X_risk, targets, rng)
                 packed = _pack_forest(p_trees, self.max_depth)
-                next_risk = np.clip(_predict_forest(packed, X), 0.0, 1.0)
+                if self.risk_action:
+                    next_values = []
+                    for action in self.action_space:
+                        oh = np.zeros((len(X), len(self.action_space)), dtype=float)
+                        oh[:, self.action_space.index(action)] = 1.0
+                        next_values.append(_predict_forest(
+                            packed, np.hstack([X, oh]),
+                        ))
+                    next_risk = np.clip(np.min(np.vstack(next_values), axis=0), 0.0, 1.0)
+                else:
+                    next_risk = np.clip(_predict_forest(packed, X), 0.0, 1.0)
                 targets = np.clip(
                     immediate
                     + self.pain_gamma * (1.0 - done) * next_risk,
                     0.0,
                     1.0,
                 )
-            p_trees = self._build_pain_trees(X, targets, rng)
+            p_trees = self._build_pain_trees(X_risk, targets, rng)
             val_rng = np.random.RandomState(self.seed + 1)
             v_trees = []
             val_min_leaf = max(self.min_leaf, 4)
@@ -482,6 +511,17 @@ class LocalForestValue:
             X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
             if rule_p1 is not None:
                 p1 = rule_p1
+            elif pain_packed is not None and self.risk_action:
+                values = []
+                for column, _action in enumerate(self.action_space):
+                    onehot = np.zeros(
+                        (len(X), len(self.action_space)), dtype=float,
+                    )
+                    onehot[:, column] = 1.0
+                    values.append(_predict_forest(
+                        pain_packed, np.hstack([X, onehot]),
+                    ))
+                p1 = np.clip(np.min(np.vstack(values), axis=0), 0.0, 1.0)
             elif pain_packed is not None:
                 p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
             else:
@@ -495,6 +535,29 @@ class LocalForestValue:
             val_total += _predict_forest(val_packed, X)
         count = float(len(self._snapshots))
         return pain_total / count, val_total / count
+
+    def predict_risk_actions(self, states: np.ndarray) -> np.ndarray:
+        """Return action-conditioned risk ``Q_risk(s, a)``."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        n = len(states)
+        output = np.zeros((n, len(self.action_space)), dtype=float)
+        if not self.risk_action or not self._snapshots:
+            return output
+        for keep_cols, pain_packed, _pre_packed, _val_packed in self._snapshots:
+            if pain_packed is None:
+                continue
+            Z = states[:, keep_cols] if keep_cols is not None else states
+            X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
+            for column, _action in enumerate(self.action_space):
+                onehot = np.zeros((n, len(self.action_space)), dtype=float)
+                onehot[:, column] = 1.0
+                output[:, column] += _predict_forest(
+                    pain_packed, np.hstack([X, onehot]),
+                )
+        output /= max(len(self._snapshots), 1)
+        return np.clip(output, 0.0, 1.0)
 
     def intensities(self, state: State) -> Tuple[float, float]:
         pains, values = self.predict_batch(state.as_array()[None])

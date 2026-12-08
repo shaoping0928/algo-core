@@ -237,6 +237,38 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(float(pains[1]), float(pains[0]) + 0.1)
         self.assertGreater(float(pains[2]), float(pains[1]))
 
+    def test_forest_value_action_conditioned_td_risk(self):
+        rows = []
+        for ep in range(8):
+            bad = ep % 2 == 0
+            for step in range(8):
+                is_terminal = step == 7
+                action = (1 if bad else 0) if is_terminal else 0
+                signal = Signal(
+                    dopamine=0.0 if (is_terminal and bad) else 1.0,
+                    pain=1.0 if (is_terminal and bad) else 0.0,
+                    done=is_terminal,
+                )
+                rows.append(StateTransition(
+                    State(np.asarray([float(step), 0.0])),
+                    action,
+                    State(np.asarray([float(step + 1), 0.0])),
+                    signal,
+                    episode=ep,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=16, max_depth=4, min_leaf=2, drop_drift=False,
+            pain_gamma=0.9, precursor_weight=0.0,
+            risk_target="td", td_iters=8, risk_action=True, seed=0,
+        )
+        field.fit(rows)
+        q_risk = field.predict_risk_actions(np.asarray([[7.0, 0.0]]))
+        self.assertEqual(q_risk.shape, (1, 2))
+        self.assertGreater(float(q_risk[0, 1]), float(q_risk[0, 0]) + 0.1)
+        pains, _ = field.predict_batch(np.asarray([[7.0, 0.0]]))
+        self.assertAlmostEqual(float(pains[0]), float(q_risk[0, 0]), places=6)
+
     def test_forest_value_precursor_pain_creates_smooth_margin(self):
         rows = []
         for ep in range(6):
