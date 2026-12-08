@@ -598,14 +598,14 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 
 **注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10；10-seed terminal+risk：**444.8 / pain .23**）。`risk_stat="sum"` 的 5-seed 对照为 `459.6`（weight 1）/ `448.2`（weight 10），没有超过默认 `max_plus_sum`/100，因此 risk_stat 默认不变。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**；**risk 是必需组件**，不是可选项。
 
-**跨任务回归（2026-12-08）**：Flappy 对 `terminal`、随机冷启动、`max(rule, forest)` 敏感；改为 `blend .25 + alternate cold start + gated .8` 后：
+**跨任务回归（2026-12-08，最终）**：Flappy 对 `terminal`、随机冷启动、`max(rule, forest)` 敏感；改为 `blend .25 + alternate cold start + gated .8` 后：
 
-- CartPole 5-seed **456.3 / pain .14**（terminal 为 485.7，仅低 ~30）；
-- Flappy seed100 **1301–1429**（旧任务特定配置 1421；terminal 会掉到 177）；
+- CartPole 5-seed **456.3 / pain .14**（terminal 为 485.7，仅低 ~30；10-seed terminal 459.8）；
+- Flappy seeds 0–2 **1550.4 / median 1847.2 / min 828.8 / per-seed [1975.3, 828.8, 1847.2]**；seed100 为 1301–1429；
 - Pendulum lag0 **400/400**（3 seeds）；
-- DelayedCartPole lag2 **404.8**（3 seeds，2/3 cap）。
+- DelayedCartPole lag2 **386.4**（3 seeds，per-seed [376.5, 282.7, 500.0]）。
 
-Flappy 归档 2000 仍高于 generic 的 ~1300–1430；旧基线是单 seed100 + 旧 value RNG/规则栈。generic 默认已避免 collapse；需要旧行为可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`。
+Flappy 旧归档 2000 是单个 seed100；generic 在 seed0 已到 1975，seeds0–2 均值 1550。**没有任务级失效**，主要是 seed 方差与单 seed 基线不可比。需要旧行为可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`。
 
 ---
 

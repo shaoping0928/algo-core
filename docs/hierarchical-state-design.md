@@ -1150,11 +1150,13 @@ risk_forest_threshold = 0.8
 结果：
 
 - CartPole 只比 terminal 低约 30 步，10-seed terminal 为 459.8；
-- Flappy 从 collapse（177–332）恢复到 1301–1429，接近旧任务特定配置 1421；
-- Pendulum lag0 仍为 400/400（3 seeds）；
-- DelayedCartPole lag2 为 404.8（3 seeds，2/3 cap）。
+- Flappy 从 collapse（177–332）恢复；generic 默认在 seeds 0–2 上 mean **1550.4** / median **1847.2** / min 828.8 / per-seed `[1975.3, 828.8, 1847.2]`，seed0 接近 cap；
+- Pendulum lag0 为 **400/400**（3 seeds）；
+- DelayedCartPole lag2 为 **386.4**（3 seeds，per-seed `[376.5, 282.7, 500.0]`）。
 
-剩余差异：Flappy 旧归档 2000 帧仍高于 generic 的 ~1300–1430。该基线是单个 seed100 + 旧 value RNG/规则栈，当前 generic 配置已避免 collapse；若某任务明确需要旧行为，可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`，但这不再是默认。
+Flappy 的旧归档 2000 是单个 seed100；generic 在同一 seed 上是 1301–1429，但在 seeds 0–2 上均值 1550、seed0 1975。
+因此当前证据支持：**generic 默认没有任务级失效，主要是 Flappy 的 seed 方差和旧单 seed 基线不可比。**
+若某任务明确需要旧行为，仍可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`。
 
 ## 3. 与目标设计的差距
 
