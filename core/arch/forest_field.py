@@ -179,6 +179,7 @@ class LocalForestValue:
         max_pos_weight: float = 150.0,
         drop_drift: bool = True,
         augment_abs: bool = True,
+        augment_quadratic: bool = False,
         seed: int = 0,
         pain_gamma: float = 0.80,
         precursor_weight: float = 0.35,
@@ -197,6 +198,7 @@ class LocalForestValue:
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
         self.augment_abs = bool(augment_abs)
+        self.augment_quadratic = bool(augment_quadratic)
         self.seed = int(seed)
         self.pain_gamma = float(pain_gamma)
         self.precursor_weight = float(precursor_weight)
@@ -224,11 +226,23 @@ class LocalForestValue:
         self._val_packed = None
         self._snapshots: list[tuple] = []
 
+    def _expand(self, Z: np.ndarray) -> np.ndarray:
+        parts = [Z]
+        if self.augment_abs:
+            parts.append(np.abs(Z))
+        if self.augment_quadratic:
+            for index in range(Z.shape[1]):
+                parts.append((Z[:, index] ** 2)[:, None])
+            for first in range(Z.shape[1]):
+                for second in range(first + 1, Z.shape[1]):
+                    parts.append(
+                        (Z[:, first] * Z[:, second])[:, None]
+                    )
+        return np.concatenate(parts, axis=1)
+
     def _augment(self, X: np.ndarray) -> np.ndarray:
         Z = X[:, self.keep_cols] if self.keep_cols is not None else X
-        if self.augment_abs:
-            return np.concatenate([Z, np.abs(Z)], axis=1)
-        return Z
+        return self._expand(Z)
 
     def _build_pain_trees(
         self, X: np.ndarray, targets: np.ndarray, rng: np.random.RandomState,
@@ -514,7 +528,7 @@ class LocalForestValue:
                 rule_p1 = np.maximum(rule_p1, self._doom_rules.predict(Z_rule))
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
-            X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
+            X = self._expand(Z)
             if rule_p1 is not None:
                 p1 = rule_p1
             elif pain_packed is not None and self.risk_action:
@@ -555,7 +569,7 @@ class LocalForestValue:
             if pain_packed is None:
                 continue
             Z = states[:, keep_cols] if keep_cols is not None else states
-            X = np.concatenate([Z, np.abs(Z)], axis=1) if self.augment_abs else Z
+            X = self._expand(Z)
             for column, _action in enumerate(self.action_space):
                 onehot = np.zeros((n, len(self.action_space)), dtype=float)
                 onehot[:, column] = 1.0

@@ -181,6 +181,20 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(err_plain, 0.5)
         self.assertLess(err_robust, 1e-4)
 
+    def test_forest_value_quadratic_features_expand_design(self):
+        field = LocalForestValue(
+            augment_abs=False, augment_quadratic=True,
+        )
+        expanded = field._expand(np.asarray([[1.0, 2.0], [3.0, 4.0]]))
+        self.assertEqual(expanded.shape, (2, 5))
+        np.testing.assert_allclose(
+            expanded,
+            np.asarray([
+                [1.0, 2.0, 1.0, 4.0, 2.0],
+                [3.0, 4.0, 9.0, 16.0, 12.0],
+            ]),
+        )
+
     def test_forest_value_discounted_terminal_pain_risk(self):
         rows = []
         for ep in range(8):
