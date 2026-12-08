@@ -635,6 +635,37 @@ seed 4:  8.12 -> 6.78
 - 下一步必须做 **固定 replay 的 value head 对比**：同一批 transitions 上拟合 value24/value48，在 held-out episodes 上比较 MAE/RMSE/corr，再在相同 world/planner 下闭环；
 - 只有固定数据下 value 更准且 corr 更高，才能进一步判断 planner 是否没有用好 value。
 
+### 2.15 固定 replay 的 value head 对比（2026-12-08）
+
+同一 collector replay、同一 train transitions、同一 world/risk/planner：
+
+| 指标 | value24 | value48 |
+|---|---:|---:|
+| held-out MAE | 18.63 | 18.44 |
+| held-out RMSE | 21.56 | 21.43 |
+| held-out corr | 0.4398 | 0.4421 |
+| closed-loop mean steps | 229.6 | 249.3 |
+| pain | 0.84 | 0.85 |
+
+逐 seed：
+
+```text
+seed 0: MAE 14.64 -> 14.19, steps 127.4 -> 165.0
+seed 1: MAE  7.29 ->  7.01, steps 227.1 -> 303.8
+seed 2: MAE  6.20 ->  6.02, steps 140.9 -> 140.7
+seed 3: MAE 32.46 -> 32.27, steps 170.6 -> 169.4
+seed 4: MAE 32.59 -> 32.69, steps 482.1 -> 467.8
+```
+
+结论：
+
+- 固定数据后，48/7 的 MAE/RMSE/corr 改善都**非常小**；
+- 控制变化仍是 2 胜 / 3 负，主要由 seed1 的大波动贡献；
+- 说明 **value 容量不是主要杠杆**；之前的 5-seed 提升主要是 online-data/seed 方差；
+- 也说明问题更可能在 **value target 或特征表达**，而不是树的数量/深度；
+- 下一步应固定 replay，比较 `augment_quadratic` / interaction features / TD value target，而不是继续加容量；
+- 固定 replay 的 holdout 是按 episode 切的，部分 seed 的 train rows 很少（443–1327），绝对误差偏高；后续应增加总 replay 或改用 transition-level cross-validation。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
