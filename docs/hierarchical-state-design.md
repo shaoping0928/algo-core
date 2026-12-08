@@ -396,6 +396,45 @@ seed 4: 460.6 -> 234.2
 - 下一步应做 **action-conditioned `Q_risk(s,a)` / risk advantage**，让 planner 知道哪个动作能降低风险，而不是只看到“这个状态危险”；
 - 仍然不使用 `pain_horizon`、`precursor_weight`、boundary/doom rules 或任务边界特征。
 
+### 2.10 action-conditioned Q_risk 初测（2026-12-08）
+
+`LocalForestValue(risk_target="td", risk_action=True)` 学习：
+
+```text
+Q_risk(s,a) = E[ pain_t + gamma * V_risk(s_{t+1}) | s_t=s, a_t=a ]
+```
+
+planner 在最终动作排序中加入 `risk_action_weight * Q_risk(s,a)`。
+
+5 个训练 seed × 20 eval worlds，`risk_action_weight=1000`：
+
+| 指标 | baseline | Q_risk |
+|---|---:|---:|
+| mean steps | 270.7 | **310.1** |
+| median | 227.1 | 197.4 |
+| min | 148.3 | 164.9 |
+| pain | 0.850 | **0.610** |
+| timeout | 0.150 | **0.390** |
+| 每 seed | — | 3 胜 / 2 负 |
+
+逐 seed：
+
+```text
+seed 0: 227.1 -> 500.0
+seed 1: 221.3 -> 190.2
+seed 2: 148.2 -> 164.9
+seed 3: 296.4 -> 498.0
+seed 4: 460.6 -> 197.4
+```
+
+结论：
+
+- 动作级风险显著降低 pain（`0.85 -> 0.61`），mean steps 提升；
+- 但方差仍然很大，两个 seed 接近 cap，两个 seed 明显变差；
+- `risk_action_weight` 的尺度很敏感（seed 0 上 `1/10/100` 约 `332`，`1000` 才到 `500`）；
+- 这不是稳定验收结果；正在复核 `w=100/300` 以及 Q_risk 校准；
+- 下一阶段若仍不稳定，应做 Q_risk 的 held-out 校准、动作覆盖统计和 TD 稳定化，而不是继续加大权重。
+
 ---
 
 ## 3. 与目标设计的差距
