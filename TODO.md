@@ -838,7 +838,13 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 文档：`docs/logic-bug-audit.md`；
   - 已修：ridge risk head 缺 intercept（commit `10123ad`）、`effective_risk_target` 报告、`risk_ridge` 校验；
   - 待修：boundary rules 静默替换 pain forest（risk 可为 0）、默认 `pain_horizon=1` / `pain_gamma=0.80` 太 myopic、planner `max_pain` + `risk_weight=100` 压过 value、`risk_weight=0` 时 early break 仍依赖 `max_pain`、discounted risk 是 policy-dependent value 而非 hazard、rule/forest 的 off-policy 覆盖缺口；
-  - 5 个只读审查 agent（forest、planner/loop、probes、recent commits、taxonomy/history）结果待并回；修复前 `quadratic@10`、`none`、`eval@0` 的数值只作诊断线索。
+  - 5 个只读审查 agent（forest、planner/loop、probes、recent commits、taxonomy/history）结果已并回；修复前 `quadratic@10`、`none`、`eval@0` 的数值只作诊断线索。
+- **planner value 聚合 bug（2026-12-08）**：
+  - `cand_sum_val += disc * v` 实际是 `Σ_t γ^t V(s_t)`，等价于 `Σ_k (k+1) γ^k r_k`，重复计数并偏向延迟 reward；`objective` 参数未使用；
+  - 新增 `value_aggregation="sum"/"terminal"`，`terminal` 设为默认；`cand_last_val=disc*V(s_H)`；
+  - 5 seeds × 20 worlds（forest/horizon/risk100）：`sum` mean `303.1` / pain `.74`；`terminal` mean **`474.5`** / median `500` / pain **`.10`**，per-seed `[487,500,500,500,385.7]`；
+  - theory-aligned risk（forest/discounted/sum/risk1/terminal）只有 `268.6`，说明当前主因是 value 目标，不是 risk target/权重；
+  - 10-seed 复确认在跑；之前 value 容量/weight/quadratic 的闭环结论需用 terminal 重跑。
 - **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。
 - **界限质量与最基础精度复核**（`architecture_highlevel_boundary_quality.py` / `architecture_highlevel_basic_accuracy.py` / `architecture_highlevel_boundary_cleanup.py`）：835 cuts / 1322 segments / 288 transitions，但只有 151/508 局有 transition，20/288 条跨过被丢弃的短段；segment 长度中位数 4，31.5% ≤2、57.6% ≤5，10.7% 的 cut 在 2 步内被反向撤销。cut 的 1 步变化是 non-cut 的 2.25×，但 3–5 步窗只有 1.15–1.18×；相邻段差异 3.35，只比段内前后半段 2.64 大 27%；view2/4 段内线性 R²≈1。raw 6D 最基础精度：state `0.3071`、+action `0.2806`、+source stage `0.2454`；universal basis 逐 split 重选：+action `0.1820±0.0667`、+source stage `0.1714±0.0641`、oracle dst `0.1481±0.0509`。单次 split 的 `0.1316` 偏乐观约 `0.75σ`；view1 仍为 `0.63`。结论：界限层是真实瓶颈，段均值同时编码状态与段长/相位；后续机制差异 <0.01 时不能只用单 split 判断。
 - **stage 基线修正**：正确 destination 矩阵为 `start→regime_enter 132`（另有 19 条 skipped `start→regime_exit`）、`regime_enter→regime_exit 113`、`regime_exit→regime_enter 23`；per-source majority 已是 `0.931`，分类器 `0.9317±0.0246`，非 skipped 样本 destination 完全由 source 决定（1.000）。之前 `0.951 vs 0.557` 用的是全局 majority，不能当作学到的 stage transition；oracle destination 的增益集中在 20 条 skipped 样本，非 skipped 上等于 source stage 条件。

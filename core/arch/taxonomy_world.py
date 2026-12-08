@@ -65,6 +65,7 @@ class TaxonomyWorldModel:
         episodes = np.asarray([int(row.episode) for row in rows], dtype=int)
         self.taxonomy.fit(
             states, actions, episodes, next_states=next_states,
+            action_space=self.action_space,
         )
         return states, actions, next_states
 
@@ -104,14 +105,18 @@ class TaxonomyWorldModel:
         self, state: State, action: int, history: np.ndarray,
     ) -> Signal:
         _ = (state, action, history)
-        return Signal()
+        raise NotImplementedError(
+            "TaxonomyWorldModel does not model terminal signals; "
+            "use a world model that predicts pain/done"
+        )
 
     def predict(
         self, state: State, action: int, history: np.ndarray,
     ) -> State:
+        if not self._fitted:
+            raise RuntimeError("TaxonomyWorldModel.fit must be called first")
         vector = state.as_array()
-        if self._fitted:
-            vector = self.taxonomy.predict_state(vector, int(action))[0]
+        vector = self.taxonomy.predict_state(vector, int(action))[0]
         return State(
             vector,
             info=dict(state.info),
@@ -129,5 +134,5 @@ class TaxonomyWorldModel:
         if arr.ndim != 2:
             raise ValueError("states must be a 2D array")
         if not self._fitted:
-            return arr.copy()
+            raise RuntimeError("TaxonomyWorldModel.fit must be called first")
         return self.taxonomy.predict_batch(arr, actions)

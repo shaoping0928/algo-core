@@ -1032,6 +1032,48 @@ AUC 在 clip 前排序不变；但 bias 会把分数推入 `[0,1]` 的 clip 边�
 - **D. 中心化风险**：用相对风险/基线校准，去掉 policy-dependent base rate；绝对 risk 不能直接当 cost。
 - **E. 重新验证**：intercept 修复后重跑 fixed replay AUC/校准和 `risk_weight` 扫描；之前的 quadratic@10 结论暂时视为“biased head 下的结果”。
 
+### 2.23 planner value 聚合 bug：terminal bootstrap 修复（2026-12-08）
+
+#### 问题
+
+`SequenceSearchPlanner` 的 value 项是：
+
+```python
+cand_sum_val += disc * v   # v = V(cand_state)
+```
+
+对确定性轨迹，`Σ_t γ^t V(s_t)` 等价于 `Σ_k (k+1) γ^k r_k`：每个 reward 被之前所有状态重复计一次，越晚的 reward 权重越大。
+这不是 return，也不是 terminal bootstrap；它会奖励“延迟 reward”，在 CartPole 上把 planner 推向错误动作。
+
+#### 修复
+
+新增 `value_aggregation`：
+
+```python
+value_aggregation="sum"       # legacy
+value_aggregation="terminal"  # disc^H * V(s_H)
+```
+
+`terminal` 现在是默认值；`sum` 保留为 opt-in 诊断。
+
+#### A/B（5 seeds × 20 worlds，forest/horizon/risk_weight=100）
+
+| value 聚合 | mean | median | min | pain | per-seed |
+|---|---:|---:|---:|---:|---|
+| `sum`（旧） | 303.1 | 277.1 | 185.6 | 0.74 | 185.6 / 500 / 308 / 244.9 / 277.2 |
+| `terminal`（新） | **474.5** | **500.0** | **385.6** | **0.10** | 487.0 / 500 / 500 / 500 / 385.7 |
+
+只改 value 聚合，risk 配置完全不变（forest/horizon/100），CartPole 从 303 步、pain .74 提升到 474.5 步、pain .10。
+
+同时对照了 theory-aligned risk 配置（forest/discounted/sum/risk_weight=1/terminal）：5-seed 268.6，反而更差。
+说明当前 CartPole 的主要缺口是 **planner value 目标错误**，不是 risk target/权重；risk 默认保持 forest/horizon/100。
+
+#### 影响
+
+- 之前所有 value 容量、value_weight、quadratic value 的闭环结论都建立在错误 value 项上，需要重跑；
+- `risk_weight=0` 的对照也需要用 terminal 重跑，才能判断 risk 是否真的有用；
+- 10-seed 复确认在跑。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：

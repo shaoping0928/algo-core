@@ -323,6 +323,49 @@ class StateTaxonomyTests(unittest.TestCase):
         self.assertEqual(tax_weights.shape, ridge_weights.shape)
         self.assertLess(float(np.max(np.abs(tax_weights - ridge_weights))), 1e-9)
 
+    def test_taxonomy_rejects_unobserved_actions(self):
+        rng = np.random.RandomState(0)
+        states = rng.uniform(-1.0, 1.0, size=(40, 3))
+        episodes = np.repeat(np.arange(4), 10)
+        actions = np.zeros(40, dtype=int)
+        tax = StateTaxonomy(
+            min_support=3, max_features=3, auto_split=False,
+        )
+        tax.fit(states, actions, episodes, action_space=(0, 1))
+        tax.predict(states[0], 0)
+        with self.assertRaises(ValueError):
+            tax.predict(states[0], 1)
+        with self.assertRaises(ValueError):
+            tax.predict_batch(states[:2], np.asarray([0, 1]))
+
+    def test_root_model_covers_all_state_dimensions(self):
+        rng = np.random.RandomState(1)
+        states = rng.normal(size=(100, 10))
+        next_states = states + 1.0
+        actions = rng.randint(0, 2, size=100)
+        episodes = np.repeat(np.arange(5), 20)
+        tax = StateTaxonomy(
+            min_support=3, max_features=3, auto_split=False,
+        )
+        tax.fit(
+            states, actions, episodes, next_states=next_states,
+        )
+        predicted = tax.predict_batch(states[:5], actions[:5])
+        self.assertFalse(
+            np.allclose(predicted[:, 9], states[:5, 9])
+        )
+
+    def test_taxonomy_world_fails_loudly_when_unfitted(self):
+        world = TaxonomyWorldModel(3, (0, 1))
+        state = State(np.zeros(3))
+        history = np.zeros(0)
+        with self.assertRaises(RuntimeError):
+            world.predict(state, 0, history)
+        with self.assertRaises(RuntimeError):
+            world.predict_batch(np.zeros((1, 3)), np.asarray([0]))
+        with self.assertRaises(NotImplementedError):
+            world.predict_signal(state, 0, history)
+
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
         for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):

@@ -613,6 +613,7 @@ class StateTaxonomy:
         events: Any = None,
         feedback: Any = None,
         next_states: Sequence[Sequence[float]] | np.ndarray | None = None,
+        action_space: Sequence[int] | None = None,
     ) -> PrecisionReport:
         """Fit hierarchical taxonomy with precision-first splitting when ``auto_split=True``."""
         _ = (events, feedback)
@@ -629,8 +630,19 @@ class StateTaxonomy:
             if Y_in.shape != S.shape:
                 raise ValueError("next_states must match states shape")
         self.state_dim = int(S.shape[1])
-        self.action_space = tuple(sorted(set(int(a) for a in A))) or (0, 1)
-        use_dims = min(self.state_dim, self.max_features)
+        self.observed_actions = tuple(sorted(set(int(a) for a in A)))
+        declared = (
+            tuple(sorted(set(int(item) for item in action_space)))
+            if action_space is not None else self.observed_actions
+        )
+        if not set(self.observed_actions).issubset(set(declared)):
+            raise ValueError(
+                "action_space must contain every action observed during fit"
+            )
+        self.action_space = declared or (0, 1)
+        # The root source model must cover every state dimension; max_features
+        # only limits split/parent feature selection, not the served state.
+        use_dims = self.state_dim
         root_spec = FeatureSpec(indices=tuple(range(use_dims)))
         self.root_id = 0
         self._parent_reports = ()
@@ -841,6 +853,10 @@ class StateTaxonomy:
     def predict(self, state: np.ndarray, action: int) -> tuple[np.ndarray, int, float]:
         """Predict next node features from the assigned source node and action."""
         arr = np.asarray(state, dtype=float).reshape(1, -1)
+        if int(action) not in self.observed_actions:
+            raise ValueError(
+                "action %d was not observed during fit" % int(action)
+            )
         src = int(self.assign(arr)[0])
         node = self.nodes[src]
         edge = self._node_model(src)
@@ -897,6 +913,12 @@ class StateTaxonomy:
         act = np.asarray(actions, dtype=int).reshape(-1)
         if len(act) == 1 and len(arr) > 1:
             act = np.full(len(arr), int(act[0]), dtype=int)
+        unknown = set(int(item) for item in act) - set(self.observed_actions)
+        if unknown:
+            raise ValueError(
+                "actions %s were not observed during fit"
+                % sorted(unknown)
+            )
         out = arr.copy()
         if len(arr) == 0:
             return out

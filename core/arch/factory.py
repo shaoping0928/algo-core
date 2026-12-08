@@ -284,7 +284,7 @@ def build_search_system(
     sum_pain_weight: float = 0.5,
     value_weight: float = 1e-4,
     risk_stat: str = "max_plus_sum",
-    value_aggregation: str = "sum",
+    value_aggregation: str = "terminal",
     drop_terminal: bool = True,
     diverse_cold_start: bool = True,
     ridge: float = 1e-6,

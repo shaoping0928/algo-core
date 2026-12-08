@@ -576,7 +576,7 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 
 | 修复 | 说明 | 状态 |
 |---|---|---|
-| P0-4 / P1-9 planner 目标函数 | 新增 `risk_stat="max"/"sum"/"max_plus_sum"`、`value_aggregation="sum"/"terminal"`；默认仍是旧行为，A/B 后决定 | 机制已加，默认待验证 |
+| P0-4 / P1-9 planner 目标函数 | 新增 `risk_stat="max"/"sum"/"max_plus_sum"`、`value_aggregation="sum"/"terminal"`；默认仍是旧行为，A/B 后决定 | 机制已加；seed0 A/B：sum 185.6 vs terminal 487.0（forest/horizon/100），terminal 是候选默认 |
 | P1-11 / A-1 TD risk | 非 action TD 的 bootstrap 改用下一行 `s_{t+2}`，不再自环；新增“two-row episode”回归测试 | 已修 |
 | A-2 / B-1 action risk | 训练改用 `current_state + current_action`，serve 的 `predict_risk_actions` 与训练一致；beam 仍用 `min_a`，聚合策略待定 | 训练已修；聚合待定 |
 | B-9 q_risk 映射 | 按 `value.action_space` 重排；size/set 不匹配直接报错，不再静默丢弃 | 已修 |

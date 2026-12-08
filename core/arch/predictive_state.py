@@ -101,7 +101,7 @@ class PredictiveState:
     # ------------------------------------------------------------------
     # data preparation
     # ------------------------------------------------------------------
-    def _prepare(self, states, actions):
+    def _prepare(self, states, actions, mask=None):
         states = np.asarray(states, dtype=float)
         action_matrix, action_kind, action_values = _as_action_matrix(actions)
         if states.ndim != 2:
@@ -110,10 +110,17 @@ class PredictiveState:
             raise ValueError("states and actions must have the same length")
         self.action_kind_ = action_kind
         self.action_values_ = action_values
-        self.mean_ = states.mean(axis=0, keepdims=True)
-        self.scale_ = states.std(axis=0, keepdims=True) + 1e-8
-        self.action_mean_ = action_matrix.mean(axis=0, keepdims=True)
-        self.action_scale_ = action_matrix.std(axis=0, keepdims=True) + 1e-8
+        reference = states if mask is None else states[np.asarray(mask, dtype=bool)]
+        reference_actions = (
+            action_matrix if mask is None
+            else action_matrix[np.asarray(mask, dtype=bool)]
+        )
+        if len(reference) == 0:
+            raise ValueError("predictive-state fit has no training rows")
+        self.mean_ = reference.mean(axis=0, keepdims=True)
+        self.scale_ = reference.std(axis=0, keepdims=True) + 1e-8
+        self.action_mean_ = reference_actions.mean(axis=0, keepdims=True)
+        self.action_scale_ = reference_actions.std(axis=0, keepdims=True) + 1e-8
         return states, action_matrix
 
     def _standardize_states(self, states):
@@ -293,10 +300,11 @@ class PredictiveState:
     # public API
     # ------------------------------------------------------------------
     def fit(self, states, actions, episodes):
-        states, action_matrix = self._prepare(states, actions)
-        xs = self._standardize_states(states)
         grouped = self._group_episodes(episodes)
         train_eps, val_eps = self._split_episodes(episodes)
+        train_mask = np.isin(np.asarray(episodes), train_eps)
+        states, action_matrix = self._prepare(states, actions, train_mask)
+        xs = self._standardize_states(states)
         self._episodes = grouped
         self._train_episodes = train_eps
         self._val_episodes = val_eps

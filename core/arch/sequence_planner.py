@@ -75,7 +75,7 @@ class SequenceSearchPlanner:
         sum_pain_weight: float = 0.5,
         value_weight: float = 1e-4,
         risk_stat: str = "max_plus_sum",
-        value_aggregation: str = "sum",
+        value_aggregation: str = "terminal",
         gamma: float = 0.98,
         stage_bridge=None,
         stage_bonus_weight: float = 0.05,
