@@ -23,8 +23,9 @@ FRAMES = 2000
 ROUNDS = 4
 EVAL_WORLDS = 20
 VALUE_CONFIGS = {
-    "value24": (24, 6),
-    "value48": (48, 7),
+    "value24": (24, 6, False),
+    "value48": (48, 7, False),
+    "value24_quad": (24, 6, True),
 }
 
 
@@ -35,7 +36,7 @@ def _factory(env_seed):
     )
 
 
-def _build(seed, value_trees=24, value_depth=6):
+def _build(seed, value_trees=24, value_depth=6, augment_quadratic=False):
     config = SystemConfig(
         rounds=ROUNDS,
         steps_per_round=FRAMES // ROUNDS,
@@ -58,6 +59,7 @@ def _build(seed, value_trees=24, value_depth=6):
         n_trees=24, max_depth=6, min_leaf=2,
         ensemble_rounds=3, max_pos_weight=150.0,
         value_trees=int(value_trees), value_depth=int(value_depth),
+        augment_quadratic=bool(augment_quadratic),
         risk_target="horizon", td_iters=0, td_damping=1.0,
         risk_action=False, risk_action_weight=0.0,
     )
@@ -121,8 +123,8 @@ def run_seed(seed):
     train_rows = [row for row in replay if int(row.episode) not in holdout_eps]
     holdout_rows = [row for row in replay if int(row.episode) in holdout_eps]
     report = {"seed": int(seed), "train_rows": len(train_rows), "holdout_rows": len(holdout_rows)}
-    for name, (trees, depth) in VALUE_CONFIGS.items():
-        system = _build(seed, trees, depth)
+    for name, (trees, depth, quadratic) in VALUE_CONFIGS.items():
+        system = _build(seed, trees, depth, quadratic)
         system.fit(train_rows)
         metrics = system.evaluate(worlds=EVAL_WORLDS, seed_base=10_000)
         report[name] = {
