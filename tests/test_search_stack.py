@@ -1382,6 +1382,42 @@ class SearchStackTests(unittest.TestCase):
         sys_obj.reset_run_state()
         self.assertEqual(sys_obj.behavior._episode_count, 0)
 
+    def test_td_value_propagates_surviving_continuation_over_stale_crash(self):
+        from core.arch import LocalForestValue, Signal, State, StateTransition
+
+        # Episode 0 crashes at x=1.0 after 1 step; Episode 1 passes x=1.0 -> x=2.0 -> x=3.0 safely.
+        rows = [
+            StateTransition(
+                state=State([0.0]), action=0, next_state=State([1.0]),
+                signal=Signal(dopamine=1.0, pain=1.0, done=True), episode=0, step=0,
+            ),
+            StateTransition(
+                state=State([0.0]), action=0, next_state=State([1.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=0,
+            ),
+            StateTransition(
+                state=State([1.0]), action=0, next_state=State([2.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=1,
+            ),
+            StateTransition(
+                state=State([2.0]), action=0, next_state=State([3.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=2,
+            ),
+            StateTransition(
+                state=State([3.0]), action=0, next_state=State([3.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=3,
+            ),
+        ]
+        val_td = LocalForestValue(
+            n_trees=8, max_depth=3, min_leaf=1, gamma=0.9,
+            value_target="td", value_td_iters=6, value_td_damping=0.5,
+            drop_drift=False, seed=0,
+        )
+        val_td.fit(rows)
+        _, v_preds = val_td.predict_batch(np.asarray([[1.0], [3.0]]))
+        self.assertGreater(float(v_preds[0]), 2.0)
+        self.assertGreater(float(v_preds[1]), 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

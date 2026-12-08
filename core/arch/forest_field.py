@@ -233,6 +233,9 @@ class LocalForestValue:
         risk_combine: str = "gated",
         risk_forest_threshold: float = 0.8,
         value_gamma: float | None = None,
+        value_target: str = "mc",
+        value_td_iters: int = 4,
+        value_td_damping: float = 0.5,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -243,6 +246,13 @@ class LocalForestValue:
         )
         if not 0.0 <= self.value_gamma <= 1.0:
             raise ValueError("value_gamma must be in [0, 1]")
+        if value_target not in ("mc", "td"):
+            raise ValueError(
+                "value_target must be 'mc' or 'td', got %r" % (value_target,)
+            )
+        self.value_target = str(value_target)
+        self.value_td_iters = max(int(value_td_iters), 0)
+        self.value_td_damping = float(np.clip(value_td_damping, 0.0, 1.0))
         self.pain_horizon = max(int(pain_horizon), 1)
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
@@ -373,6 +383,46 @@ class LocalForestValue:
             ))
         return trees
 
+    def _fit_value_packed(
+        self,
+        X: np.ndarray,
+        y_v: np.ndarray,
+        dops_arr: np.ndarray,
+        done_arr: np.ndarray,
+        has_next: np.ndarray,
+        X_next: np.ndarray,
+        val_rng: np.random.RandomState,
+    ) -> tuple:
+        val_min_leaf = max(self.min_leaf, 4)
+        targets = y_v.copy()
+        n = len(X)
+        ones = np.ones(n, dtype=float)
+        def _build(tgt: np.ndarray) -> tuple:
+            trees = []
+            for _ in range(self.value_trees):
+                idx_v = val_rng.randint(0, n, size=n)
+                trees.append(_build_flat_tree(
+                    X[idx_v], tgt[idx_v], ones,
+                    self.value_depth, val_min_leaf, val_rng,
+                    n_thresh=12, include_positive_quantiles=False,
+                ))
+            return _pack_forest(trees, self.value_depth)
+        packed = _build(targets)
+        if self.value_target == "td" and self.value_td_iters > 0:
+            for _ in range(self.value_td_iters):
+                next_v = np.where(
+                    has_next,
+                    _predict_forest(packed, X_next),
+                    _predict_forest(packed, X),
+                )
+                new_targets = dops_arr + self.value_gamma * (1.0 - done_arr) * next_v
+                targets = (
+                    (1.0 - self.value_td_damping) * targets
+                    + self.value_td_damping * new_targets
+                )
+                packed = _build(targets)
+        return packed
+
     def fit(
         self,
         transitions: Sequence[StateTransition],
@@ -417,6 +467,7 @@ class LocalForestValue:
         discounted_out: list[float] = []
         done_out: list[bool] = []
         has_next_out: list[bool] = []
+        dops_out: list[float] = []
         vals_out: list[float] = []
         for ep in sorted(by_episode):
             items = sorted(by_episode[ep], key=lambda r: int(r.step))
@@ -474,6 +525,7 @@ class LocalForestValue:
                 actions_out.append(int(row.action))
                 discounted_out.append(float(discounted[idx]))
                 done_out.append(bool(done_ep[idx]))
+                dops_out.append(float(dops[idx]))
                 if td_risk:
                     pains_out.append(float(pains[idx]))
                     doom_out.append(0.0)
@@ -501,6 +553,9 @@ class LocalForestValue:
         doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
+        dops_arr = np.asarray(dops_out, dtype=float)
+        done_arr = np.asarray(done_out, dtype=bool).astype(float)
+        has_next_arr = np.asarray(has_next_out, dtype=bool)
         if self.risk_model != "forest":
             targets = np.asarray(discounted_out, dtype=float)
             design = self._risk_design(Z_raw)
@@ -517,18 +572,11 @@ class LocalForestValue:
                 gram, standardized.T @ centered_targets,
             )
             val_rng = np.random.RandomState(self.seed + 1)
-            v_trees = []
-            val_min_leaf = max(self.min_leaf, 4)
-            for _ in range(self.value_trees):
-                idx_v = val_rng.randint(0, len(X), size=len(X))
-                v_trees.append(_build_flat_tree(
-                    X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
-                    self.value_depth, val_min_leaf, val_rng,
-                    n_thresh=12, include_positive_quantiles=False,
-                ))
             self._pain_packed = None
             self._pre_packed = None
-            self._val_packed = _pack_forest(v_trees, self.value_depth)
+            self._val_packed = self._fit_value_packed(
+                X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+            )
             self._snapshots.append((
                 list(self.keep_cols), None, None, self._val_packed,
             ))
@@ -582,18 +630,11 @@ class LocalForestValue:
                 )
             p_trees = self._build_pain_trees(X_risk, targets, rng)
             val_rng = np.random.RandomState(self.seed + 1)
-            v_trees = []
-            val_min_leaf = max(self.min_leaf, 4)
-            for _ in range(self.value_trees):
-                idx_v = val_rng.randint(0, len(X), size=len(X))
-                v_trees.append(_build_flat_tree(
-                    X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
-                    self.value_depth, val_min_leaf, val_rng,
-                    n_thresh=12, include_positive_quantiles=False,
-                ))
             self._pain_packed = _pack_forest(p_trees, self.max_depth)
             self._pre_packed = None
-            self._val_packed = _pack_forest(v_trees, self.value_depth)
+            self._val_packed = self._fit_value_packed(
+                X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+            )
             self._snapshots.append((
                 list(self.keep_cols), self._pain_packed,
                 self._pre_packed, self._val_packed,
@@ -631,43 +672,36 @@ class LocalForestValue:
         val_rng = np.random.RandomState(self.seed + 1)
         p_trees = []
         pm_trees = []
-        v_trees = []
         val_min_leaf = max(self.min_leaf, 4)
         use_precursor = (
             self.precursor_weight > 0.0 and not discounted_pain
         )
         pm_lo_cap = min(len(pm_lo_idx), max(500, 4 * max(len(pm_hi_idx), 1)))
-        for tree_index in range(max(self.n_trees, self.value_trees)):
-            if tree_index < self.n_trees:
-                boot = rng.randint(0, n, size=n)
-                idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
-                p_trees.append(_build_flat_tree(
-                    X[idx_p], y_p[idx_p], w_p[idx_p],
-                    self.max_depth, self.min_leaf, rng,
-                    n_thresh=12, include_positive_quantiles=True,
-                ))
-                if use_precursor:
-                    lo_sub = (
-                        rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
-                        if len(pm_lo_idx) else np.arange(n)
-                    )
-                    idx_pm = np.concatenate([lo_sub, pm_hi_idx]) if len(pm_hi_idx) else lo_sub
-                    w_pm = 1.0 + 4.0 * y_pm[idx_pm]
-                    pm_trees.append(_build_flat_tree(
-                        X[idx_pm], y_pm[idx_pm], w_pm,
-                        self.max_depth, val_min_leaf, rng,
-                        n_thresh=12, include_positive_quantiles=False,
-                    ))
-            if tree_index < self.value_trees:
-                idx_v = val_rng.randint(0, n, size=n)
-                v_trees.append(_build_flat_tree(
-                    X[idx_v], y_v[idx_v], np.ones(n, dtype=float),
-                    self.value_depth, val_min_leaf, val_rng,
+        for _ in range(self.n_trees):
+            boot = rng.randint(0, n, size=n)
+            idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+            p_trees.append(_build_flat_tree(
+                X[idx_p], y_p[idx_p], w_p[idx_p],
+                self.max_depth, self.min_leaf, rng,
+                n_thresh=12, include_positive_quantiles=True,
+            ))
+            if use_precursor:
+                lo_sub = (
+                    rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
+                    if len(pm_lo_idx) else np.arange(n)
+                )
+                idx_pm = np.concatenate([lo_sub, pm_hi_idx]) if len(pm_hi_idx) else lo_sub
+                w_pm = 1.0 + 4.0 * y_pm[idx_pm]
+                pm_trees.append(_build_flat_tree(
+                    X[idx_pm], y_pm[idx_pm], w_pm,
+                    self.max_depth, val_min_leaf, rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
         self._pain_packed = _pack_forest(p_trees, self.max_depth) if p_trees else None
         self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
-        self._val_packed = _pack_forest(v_trees, self.value_depth)
+        self._val_packed = self._fit_value_packed(
+            X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+        )
         self._snapshots.append((
             list(self.keep_cols), self._pain_packed, self._pre_packed, self._val_packed,
         ))
