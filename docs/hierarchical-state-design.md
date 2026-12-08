@@ -808,6 +808,45 @@ seed0 .979 / seed1 .975 / seed2 .988 / seed3 .951 / seed4 .987
 - 可能原因：risk target（terminal/discounted、pain_horizon=1、boundary rules）、训练分布、单侧覆盖、模型表达/优化，而不是缺少 stage/history 输入；
 - 下一步应做 risk target 对照：同一 state 上比较 terminal/discounted、n-step future pain、learned ridge/forest 的 AUC/校准，找出 risk 头为什么输给简单 probe。
 
+### 2.20 risk target 对照：问题在 risk 模型，不在 target/feature（2026-12-08）
+
+固定同一批状态和 episode split，比较：
+
+- 当前 learned risk；
+- ridge 拟合 discounted future terminal pain；
+- ridge 拟合 n-step future pain。
+
+5 seeds × 20 worlds：
+
+| 指标 | h=10 | h=20 | h=50 |
+|---|---:|---:|---:|
+| current risk | 0.825 | 0.767 | 0.632 |
+| ridge, discounted terminal pain | **0.980** | **0.981** | **0.974** |
+| ridge, n-step future pain | 0.983 | 0.971 | 0.976 |
+
+逐 seed h=50：
+
+```text
+seed0: current .792 / ridge_terminal .986 / ridge_nstep .979
+seed1: current .682 / ridge_terminal .985 / ridge_nstep .975
+seed2: current .635 / ridge_terminal .986 / ridge_nstep .988
+seed3: current .549 / ridge_terminal .932 / ridge_nstep .951
+seed4: current .500 / ridge_terminal .979 / ridge_nstep .987
+```
+
+结论非常明确：
+
+- **不是 state 特征缺失**：同一 state 上 ridge 可到 `.97+`；
+- **不是 risk target 不对**：只用 discounted terminal pain 的 ridge 也到 `.974`；
+- **是当前 risk 模型/学习/规则没有把这个信息学出来**：
+  - forest + boundary rules + `pain_horizon=1` 的当前 risk 头在 h=50 只有 `.632`；
+  - seed4 当前 risk 甚至 `.500`，而同一状态 ridge 是 `.979`；
+- 因此优先级应从“加 history/手工 stage 特征”转向“修 risk 模型”：
+  - 用平滑的 ridge/quadratic risk head 拟合 discounted terminal pain；
+  - 对比 forest/rule risk；
+  - 固定 replay 校准 + 闭环验证；
+  - 仍然只使用终止 pain，不加任务标签。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：

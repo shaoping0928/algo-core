@@ -821,6 +821,11 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 逐 seed current risk h50：`.792/.682/.635/.549/.500`；state probe h50：`.979/.975/.988/.951/.987`；
   - 结论：原始 history 几乎不增加信息；当前 state 已足够预测未来 pain；真正的差距是 risk head 没有学到/泛化出状态里已有的风险信息，不是 stage 特征缺失；
   - 下一步：在同一 state 上比较 risk target（terminal/discounted、n-step future pain、ridge/forest）的 AUC/校准，定位 risk 头为什么输给简单 probe；再决定是否改 target/模型，而不是继续加 history/手工特征。
+- **risk target 对照（2026-12-08）**：
+  - 同一批 states / episode split，5 seeds：current risk AUC h10/20/50 = `.825/.767/.632`；ridge 拟合 discounted terminal pain = `.980/.981/.974`；ridge 拟合 n-step future pain = `.983/.971/.976`；
+  - 逐 seed h50：current `.792/.682/.635/.549/.500`；ridge_terminal `.986/.985/.986/.932/.979`；ridge_nstep `.979/.975/.988/.951/.987`；
+  - 结论：不是 state 特征缺失，也不是 target 不对；是当前 forest + boundary rules + pain_horizon=1 的 risk 模型/学习没有学出同一状态上可达到的风险映射；seed4 current risk 甚至 .500，而 ridge .979；
+  - 下一步：实现 opt-in 平滑 ridge/quadratic risk head（discounted terminal pain），与 forest/rule risk 做固定 replay AUC/校准和闭环对照；不加任务标签/history 手工特征。
 - **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。
 - **界限质量与最基础精度复核**（`architecture_highlevel_boundary_quality.py` / `architecture_highlevel_basic_accuracy.py` / `architecture_highlevel_boundary_cleanup.py`）：835 cuts / 1322 segments / 288 transitions，但只有 151/508 局有 transition，20/288 条跨过被丢弃的短段；segment 长度中位数 4，31.5% ≤2、57.6% ≤5，10.7% 的 cut 在 2 步内被反向撤销。cut 的 1 步变化是 non-cut 的 2.25×，但 3–5 步窗只有 1.15–1.18×；相邻段差异 3.35，只比段内前后半段 2.64 大 27%；view2/4 段内线性 R²≈1。raw 6D 最基础精度：state `0.3071`、+action `0.2806`、+source stage `0.2454`；universal basis 逐 split 重选：+action `0.1820±0.0667`、+source stage `0.1714±0.0641`、oracle dst `0.1481±0.0509`。单次 split 的 `0.1316` 偏乐观约 `0.75σ`；view1 仍为 `0.63`。结论：界限层是真实瓶颈，段均值同时编码状态与段长/相位；后续机制差异 <0.01 时不能只用单 split 判断。
 - **stage 基线修正**：正确 destination 矩阵为 `start→regime_enter 132`（另有 19 条 skipped `start→regime_exit`）、`regime_enter→regime_exit 113`、`regime_exit→regime_enter 23`；per-source majority 已是 `0.931`，分类器 `0.9317±0.0246`，非 skipped 样本 destination 完全由 source 决定（1.000）。之前 `0.951 vs 0.557` 用的是全局 majority，不能当作学到的 stage transition；oracle destination 的增益集中在 20 条 skipped 样本，非 skipped 上等于 source stage 条件。
