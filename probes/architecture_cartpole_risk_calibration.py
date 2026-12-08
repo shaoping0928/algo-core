@@ -143,6 +143,11 @@ def main() -> None:
     parser.add_argument("--ensemble", type=int, default=3)
     parser.add_argument("--value-trees", type=int, default=0)
     parser.add_argument("--value-depth", type=int, default=0)
+    parser.add_argument(
+        "--risk-model", default="forest",
+        choices=("forest", "linear", "quadratic"),
+    )
+    parser.add_argument("--risk-ridge", type=float, default=1e-2)
     parser.add_argument("--eval-seed-base", type=int, default=10_000)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
@@ -152,6 +157,12 @@ def main() -> None:
             DelayedCartPole(seed=env_seed, lag=0, cap=args.cap),
             action_space=(0, 1), lag=0,
         )
+
+    risk_target = args.risk_target
+    td_iters = args.td_iters
+    if args.risk_model != "forest":
+        risk_target = "horizon"
+        td_iters = 0
 
     config = SystemConfig(
         rounds=args.rounds,
@@ -175,15 +186,16 @@ def main() -> None:
         sum_pain_weight=0.5, n_trees=args.trees, max_depth=args.depth,
         ensemble_rounds=args.ensemble, max_pos_weight=150.0,
         value_trees=args.value_trees, value_depth=args.value_depth,
-        risk_target=args.risk_target, td_iters=args.td_iters,
+        risk_target=risk_target, td_iters=td_iters,
         td_damping=args.td_damping,
+        risk_model=args.risk_model, risk_ridge=args.risk_ridge,
     )
     _train(system, args.frames, args.rounds)
 
     risks = []
     values = []
     returns = []
-    future_pain = {h: [] for h in (1, 5, 10, 20)}
+    future_pain = {h: [] for h in (1, 5, 10, 20, 50)}
     step_index = []
     positions = []
     velocity = []
@@ -238,8 +250,10 @@ def main() -> None:
         value_corr = float(np.corrcoef(values, returns)[0, 1])
     report = {
         "seed": args.seed,
-        "risk_target": args.risk_target,
-        "td_iters": args.td_iters,
+        "risk_target": risk_target,
+        "risk_model": args.risk_model,
+        "risk_ridge": float(args.risk_ridge),
+        "td_iters": td_iters,
         "td_damping": args.td_damping,
         "value_head": {
             "risk_trees": int(args.trees),
@@ -286,7 +300,8 @@ def main() -> None:
     print(json.dumps(report, indent=2))
     path = Path(args.out) if args.out else (
         ROOT / "results" / (
-            "cartpole_risk_calibration_seed%d.json" % args.seed
+            "cartpole_risk_calibration_%s_seed%d.json"
+            % (args.risk_model, args.seed)
         )
     )
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -212,6 +212,37 @@ class SearchStackTests(unittest.TestCase):
             self.assertGreaterEqual(float(pains[2]), float(pains[1]))
             self.assertEqual(field._pain_packed, None)
 
+    def test_forest_value_predictions_match_across_risk_models(self):
+        rows = []
+        for episode in range(8):
+            for step in range(8):
+                is_terminal = step == 7
+                rows.append(StateTransition(
+                    State(np.asarray([float(step), 0.0])),
+                    0,
+                    State(np.asarray([float(step + 1), 0.0])),
+                    Signal(
+                        dopamine=0.0 if is_terminal else 1.0,
+                        pain=1.0 if is_terminal else 0.0,
+                        done=is_terminal,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        states = np.asarray([[1.0, 0.0], [6.0, 0.0], [7.0, 0.0]])
+        values = {}
+        for model in ("forest", "linear", "quadratic"):
+            field = LocalForestValue(
+                n_trees=8, max_depth=4, drop_drift=False,
+                use_boundary_rules=False, risk_model=model,
+                risk_ridge=1e-4, seed=0,
+            )
+            field.fit(rows)
+            _, predicted = field.predict_batch(states)
+            values[model] = predicted
+        np.testing.assert_allclose(values["linear"], values["forest"])
+        np.testing.assert_allclose(values["quadratic"], values["forest"])
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,

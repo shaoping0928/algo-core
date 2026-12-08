@@ -435,14 +435,14 @@ class LocalForestValue:
             self._risk_weights = np.linalg.solve(
                 gram, standardized.T @ targets,
             )
-            rng = np.random.RandomState(self.seed + 2)
+            val_rng = np.random.RandomState(self.seed + 1)
             v_trees = []
             val_min_leaf = max(self.min_leaf, 4)
             for _ in range(self.value_trees):
-                idx_v = rng.randint(0, len(X), size=len(X))
+                idx_v = val_rng.randint(0, len(X), size=len(X))
                 v_trees.append(_build_flat_tree(
                     X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
-                    self.value_depth, val_min_leaf, rng,
+                    self.value_depth, val_min_leaf, val_rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
             self._pain_packed = None
@@ -542,6 +542,7 @@ class LocalForestValue:
         pos_w = min(float(neg_n / pos_n), self.max_pos_weight)
         w_p = np.where(y_p > 0.5, pos_w, 1.0)
         rng = np.random.RandomState(self.seed)
+        val_rng = np.random.RandomState(self.seed + 1)
         p_trees = []
         pm_trees = []
         v_trees = []
@@ -574,10 +575,10 @@ class LocalForestValue:
                         n_thresh=12, include_positive_quantiles=False,
                     ))
             if tree_index < self.value_trees:
-                idx_v = rng.randint(0, n, size=n)
+                idx_v = val_rng.randint(0, n, size=n)
                 v_trees.append(_build_flat_tree(
                     X[idx_v], y_v[idx_v], np.ones(n, dtype=float),
-                    self.value_depth, val_min_leaf, rng,
+                    self.value_depth, val_min_leaf, val_rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
         self._pain_packed = _pack_forest(p_trees, self.max_depth) if p_trees else None

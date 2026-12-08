@@ -1,0 +1,166 @@
+"""Compare risk-head choices in closed-loop CartPole.
+
+The default ``risk_model="forest"`` combines a forest with boundary rules and
+``pain_horizon=1``.  The ``linear`` and ``quadratic`` options fit a smooth
+ridge model directly on discounted future terminal pain.  This probe trains
+each option on the same seeds and evaluates the resulting search system on
+the same fresh worlds.
+
+No task-specific risk labels are used by the learner; the only supervision is
+terminal pain.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+from core.arch import SystemConfig, build_search_system, connect_world
+from core.legacy.env.cartpole_env import DelayedCartPole
+from probes.architecture_cartpole_risk_calibration import _train
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_one(job):
+    label, model, seed, frames, rounds, worlds, cap, horizon, ridge, risk_weight = job
+    build_model = "forest" if model == "none" else model
+    build_risk_weight = 0.0 if model == "none" else risk_weight
+
+    def factory(env_seed):
+        return connect_world(
+            DelayedCartPole(seed=env_seed, lag=0, cap=cap),
+            action_space=(0, 1), lag=0,
+        )
+
+    config = SystemConfig(
+        rounds=rounds,
+        steps_per_round=max(1, frames // max(rounds, 1)),
+        max_episode_steps=cap,
+        horizon=horizon,
+        gamma=0.98,
+        epsilon=0.25,
+        epsilon_decay=0.65,
+        min_epsilon=0.05,
+        max_history=0,
+        replay_size=frames,
+        seed=seed,
+    )
+    system = build_search_system(
+        factory, config,
+        beam_width=64, step_stride=2, ridge=1e-6,
+        drop_terminal=True, robust_mad=8.0,
+        pain_horizon=1, pain_gamma=0.99, precursor_weight=0.0,
+        value_weight=0.01, risk_weight=build_risk_weight, sum_pain_weight=0.5,
+        n_trees=24, max_depth=6, ensemble_rounds=3, max_pos_weight=150.0,
+        risk_target="horizon", td_iters=0, td_damping=1.0,
+        risk_model=build_model, risk_ridge=ridge,
+    )
+    _train(system, frames, rounds)
+    metrics = system.evaluate(worlds=worlds, seed_base=10_000)
+    return {
+        "label": label,
+        "model": model,
+        "risk_weight": float(build_risk_weight),
+        "seed": int(seed),
+        "mean_steps": float(metrics["mean_steps"]),
+        "pain_rate": float(metrics["pain_rate"]),
+        "timeout_rate": float(metrics["timeout_rate"]),
+        "success_rate": float(metrics["success_rate"]),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seeds", default="0,1,2,3,4")
+    parser.add_argument(
+        "--models", default="forest,linear,quadratic,none",
+    )
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--frames", type=int, default=2000)
+    parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--worlds", type=int, default=20)
+    parser.add_argument("--cap", type=int, default=500)
+    parser.add_argument("--horizon", type=int, default=12)
+    parser.add_argument("--risk-ridge", type=float, default=1e-2)
+    parser.add_argument("--risk-weight", type=float, default=100.0)
+    parser.add_argument(
+        "--risk-weights", default="",
+        help="Comma-separated sweep; overrides --risk-weight when set.",
+    )
+    parser.add_argument("--out", default="")
+    args = parser.parse_args()
+
+    seeds = [int(item) for item in args.seeds.split(",") if item.strip()]
+    models = [item.strip() for item in args.models.split(",") if item.strip()]
+    weights = (
+        [float(item) for item in args.risk_weights.split(",") if item.strip()]
+        if args.risk_weights else [float(args.risk_weight)]
+    )
+    configs = []
+    for model in models:
+        if model == "none":
+            configs.append(("none", model, 0.0))
+            continue
+        for weight in weights:
+            label = (
+                model if len(weights) == 1
+                else "%s@%g" % (model, weight)
+            )
+            configs.append((label, model, weight))
+    jobs = [
+        (
+            label, model, seed, args.frames, args.rounds, args.worlds,
+            args.cap, args.horizon, args.risk_ridge, weight,
+        )
+        for seed in seeds for label, model, weight in configs
+    ]
+    labels = [label for label, _model, _weight in configs]
+    rows = []
+    with ProcessPoolExecutor(max_workers=max(1, min(args.workers, len(jobs)))) as pool:
+        for row in pool.map(run_one, jobs):
+            rows.append(row)
+            print(
+                "%-12s seed=%d mean=%6.1f pain=%.2f timeout=%.2f success=%.2f"
+                % (
+                    row["label"], row["seed"], row["mean_steps"],
+                    row["pain_rate"], row["timeout_rate"], row["success_rate"],
+                ),
+                flush=True,
+            )
+    summary = {}
+    for label in labels:
+        selected = [row for row in rows if row["label"] == label]
+        if not selected:
+            continue
+        lengths = np.asarray([row["mean_steps"] for row in selected], dtype=float)
+        summary[label] = {
+            "seeds": len(selected),
+            "mean_steps": float(lengths.mean()),
+            "median_steps": float(np.median(lengths)),
+            "min_steps": float(lengths.min()),
+            "max_steps": float(lengths.max()),
+            "per_seed": lengths.tolist(),
+            "pain_rate": float(np.mean([row["pain_rate"] for row in selected])),
+            "timeout_rate": float(np.mean([row["timeout_rate"] for row in selected])),
+            "success_rate": float(np.mean([row["success_rate"] for row in selected])),
+        }
+        print(label, json.dumps(summary[label]), flush=True)
+    print("\nSUMMARY")
+    print(json.dumps(summary, indent=2))
+    path = Path(args.out) if args.out else (
+        ROOT / "results" / "cartpole_risk_head_compare.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"rows": rows, "summary": summary}, indent=2),
+        encoding="utf-8",
+    )
+    print("report=%s" % path)
+
+
+if __name__ == "__main__":
+    main()
