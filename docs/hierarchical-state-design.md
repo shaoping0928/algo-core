@@ -512,6 +512,50 @@ by position:
 - 因此剩余瓶颈更可能在 **planner 如何把 risk 转成动作选择**、value 权重、risk 对比度，而不是风险监督本身；
 - 需要继续看 value_weight 对照，确认 value 项是否能补偿风险对比度不足。
 
+### 2.12 价值校准诊断（2026-12-08）
+
+对已有轨迹直接比较 `value(s)` 与实际折扣 return：
+
+```text
+seed0 baseline (176 steps):
+  V mean 29.7, return mean 36.2
+  MAE 7.3, RMSE 10.4, corr 0.781
+
+seed6 baseline (450 steps):
+  V mean 32.0, return mean 44.4
+  MAE 13.1, RMSE 15.6, corr 0.492
+```
+
+按位置：
+
+```text
+seed0:
+  x in [-1.2, 0.0): V 36.3, return 42.5
+  x in [0.0, 1.2):  V 24.3, return 48.2
+
+seed6:
+  x in [0.0, 1.2):  V 33.2, return 48.9
+  x in [1.2, 2.4):  V 27.7, return 27.2
+```
+
+也就是说：**价值场系统性地低估了“中间/安全区域”的长期 return**，尤其是能把小车带回中心的状态。
+
+`value_weight` 对照（5 seeds × 20 worlds）：
+
+| 配置 | mean steps | median |
+|---|---:|---:|
+| baseline, value_weight=1e-4 | 270.7 | 227.1 |
+| baseline, value_weight=0.1 | 255.0 | 215.1 |
+| baseline, value_weight=0.3 | 246.6 | 190.7 |
+
+结论：
+
+- 单纯提高 value 权重不能修复控制，因为 value 本身对安全状态的判断偏弱；
+- 风险排序已经不错（AUC 高），但 **价值判断**对“哪里更值得去”不够准；
+- 当前瓶颈从“风险学习”转向 **价值函数表达/校准**；
+- 下一步应比较更强的 value head（quadratic / 更多交互特征 / 更大 ensemble）在 held-out return 上的误差，并再用 planner 闭环验证；
+- 仍然不使用任务特定状态标签或手工风险区。
+
 ---
 
 ## 3. 与目标设计的差距
