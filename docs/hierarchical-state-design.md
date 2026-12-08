@@ -847,6 +847,96 @@ seed4: current .500 / ridge_terminal .979 / ridge_nstep .987
   - 固定 replay 校准 + 闭环验证；
   - 仍然只使用终止 pain，不加任务标签。
 
+### 2.21 risk 模型、权重与规划消融：CartPole 上不是稳健瓶颈（2026-12-08）
+
+#### 修正 value 头的 RNG 混淆
+
+forest 路径的 value 树与 risk 树共用随机流，ridge 路径使用 `seed+2`，所以换 `risk_model` 会同时改变 value 头。已统一为独立的 `seed+1`：
+
+- 同一批 replay 上，forest/linear/quadratic 的 value 预测完全一致；
+- 新增回归测试 `test_forest_value_predictions_match_across_risk_models`。
+
+注意：闭环训练时 risk 仍会通过行为策略改变后续 replay。`DiverseColdStartBehavior` 在第一轮 `fit` 后切换为围绕 planner 的 epsilon-greedy，因此 round 2–4 的数据受 risk 头/权重影响。以下比较都是**系统级**比较，不是纯 planner 消融。
+
+#### 固定 replay 上的 risk 质量（5 seeds × 20 worlds）
+
+用 forest planner 收集同一批 states，再让三个训练后的 risk 头在同一批 states 上打分：
+
+| risk head | AUC h10 | h20 | h50 | 备注 |
+|---|---:|---:|---:|---|
+| forest | 0.775 | 0.714 | 0.617 | seed1/4 输出恒 0 |
+| linear | 0.495 | 0.487 | 0.562 | 基本无效 |
+| quadratic | 0.727 | 0.724 | 0.777 | 5 个 seed 均可训练 |
+| ridge probe（上界） | 0.988 | 0.982 | 0.983 | 同一 states 的离线拟合 |
+
+- forest 在 seed1/4 的所有 states 上 risk 精确为 0（mean 0、max 0），不是阈值问题；
+- quadratic 是唯一在 5 个 seed 上都稳定输出风险信号的 head；
+- 但即使 quadratic 也明显低于同一状态上的 ridge 上界 `.983`。
+
+#### 闭环：5 seeds × 20 worlds（`risk_weight=100`）
+
+| 配置 | mean steps | median | min | pain |
+|---|---:|---:|---:|---:|
+| forest | 260.3 | 288.6 | 117.3 | 0.85 |
+| linear | 76.6 | 66.8 | 25.8 | 0.94 |
+| quadratic | 336.2 | 390.4 | 149.2 | 0.49 |
+| none (`risk_weight=0`) | **371.4** | **453.2** | **171.7** | **0.50** |
+
+在默认权重 100 下，去掉 risk 项反而最好。forest 的 `pain_horizon=1` + boundary rules 在部分 seed 上失效，linear 完全不可用。
+
+#### 权重扫描与 10-seed 复核
+
+5 seeds：
+
+| risk_weight | forest | quadratic |
+|---:|---:|---:|
+| 0.1 | 211.2 | 253.5 |
+| 1 | 261.0 | 340.1 |
+| 10 | 259.9 | **467.9** |
+| 100 | 260.3 | 336.2 |
+
+`quadratic@10` 的 5-seed 结果接近 cap（per-seed `430/500/497/483/429`），但 10-seed 复核没有复现：
+
+| 配置 | mean | median | min | pain |
+|---|---:|---:|---:|---:|
+| none | 327.7 | 351.5 | 123.5 | 0.585 |
+| quadratic@5 | 285.0 | 260.6 | 55.5 | 0.625 |
+| quadratic@10 | **373.3** | **429.8** | 72.4 | **0.505** |
+| quadratic@20 | 310.0 | 298.0 | 58.1 | 0.585 |
+
+逐 seed `quadratic@10 - none`：
+
+```text
++181 +328 +44 -3 -68 +21 +39 -125 +212 -175
+mean +45.6, sd 156.0, 6W/4L
+```
+
+5-seed 的 `467.9` 主要是 seed 0–4 偏乐观；10 seeds 上方向为正但不显著。
+
+#### 训练/评估消融：规划收益 vs 数据 co-adaptation
+
+每个 seed 用 `quadratic@10` 训练，然后在同一系统上切换评估时的 `risk_weight`：
+
+| 评估 risk_weight | mean | median | min | pain |
+|---:|---:|---:|---:|---:|
+| 0 | 359.7 | 343.1 | 150.6 | 0.595 |
+| 5 | 371.6 | 402.9 | 73.1 | 0.520 |
+| 10 | 373.3 | 429.8 | 72.4 | 0.505 |
+| 100 | 352.2 | 442.3 | 72.9 | 0.490 |
+
+- `eval@10 - eval@0 = +13.5`，sd `107.6`，7W/3L；
+- `eval@0 - none = +32.0`，sd `152.0`，7W/3L；
+
+即：quadratic@10 的大部分优势来自**风险引导的数据收集/共适应**，而不是评估时的 planner risk 项；两者都在噪声范围内。
+
+#### 结论
+
+- CartPole 的 dopamine 是稠密的每步存活奖励，return/value 已经直接编码“活得久”；risk 不是这个任务的稳健瓶颈；
+- forest risk 在部分 seed 上完全失效，quadratic 是更好的 head，但不足以稳定改善控制；
+- `risk_weight=100` 明显压过 value；`@10` 在 5 seeds 上很好，但 10 seeds 不复现；
+- **默认保持 `risk_model="forest"` / `risk_weight=100` 不变**；`linear`/`quadratic` 与 `risk_weight` 继续作为 opt-in 诊断面；
+- 下一步应转向 value/长程规划瓶颈（在 `risk_weight=0` 下重做 value 容量、数据量、planner horizon），或换一个 terminal pain 稀疏、return 不稠密的任务来验证 risk 机制。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
