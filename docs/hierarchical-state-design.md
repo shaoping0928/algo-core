@@ -539,6 +539,19 @@ seed6:
   x in [1.2, 2.4):  V 27.7, return 27.2
 ```
 
+校准 probe（baseline seed0 / 20 worlds）也得到同样结论：
+
+```text
+mean value prediction = 28.1
+mean actual return     = 39.1
+MAE = 11.6, RMSE = 12.9, corr = 0.864
+
+by position:
+  x in [-2.4,-1.2): V 19.4, return 25.9
+  x in [-1.2, 0.0): V 34.2, return 46.5
+  x in [0.0, 1.2):  V 27.0, return 49.3
+```
+
 也就是说：**价值场系统性地低估了“中间/安全区域”的长期 return**，尤其是能把小车带回中心的状态。
 
 `value_weight` 对照（5 seeds × 20 worlds）：
