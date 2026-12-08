@@ -1318,6 +1318,70 @@ class SearchStackTests(unittest.TestCase):
         fire()  # step 2 accepted again
         self.assertEqual(bridge.settlements, 2)
 
+    def test_td_risk_truncated_episode_ignores_zero_bootstrap(self):
+        from core.arch import LocalForestValue, Signal, State, StateTransition
+
+        # Episode 0: zero-state [0, 0] is painful.
+        # Episode 1: safe region [5, 5] truncated at step 1 (done=False).
+        rows = [
+            StateTransition(
+                state=State([0.0, 0.0]), action=0, next_state=State([0.0, 0.0]),
+                signal=Signal(dopamine=0.0, pain=1.0, done=True), episode=0, step=0,
+            ),
+            StateTransition(
+                state=State([5.0, 5.0]), action=0, next_state=State([5.1, 5.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=0,
+            ),
+            StateTransition(
+                state=State([5.1, 5.0]), action=0, next_state=State([5.2, 5.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=1,
+            ),
+        ]
+        val = LocalForestValue(
+            n_trees=8, max_depth=3, min_leaf=1, risk_target="td",
+            td_iters=4, pain_gamma=0.9, drop_drift=False, seed=0,
+        )
+        val.fit(rows)
+        pains, _ = val.predict_batch(np.asarray([[5.2, 5.0]]))
+        self.assertLess(float(pains[0]), 0.1)
+
+    def test_planner_early_break_respects_risk_action_weight(self):
+        from core.arch import ScalarObjective, SequenceSearchPlanner, State
+
+        class FlatWorld:
+            history_dim = 0
+            def predict(self, st, action, history):
+                dx = 1.0 if int(action) == 0 else 0.0
+                return State(st.as_array() + np.asarray([dx]))
+
+        class FlatValue:
+            action_space = (0, 1)
+            def intensities(self, st):
+                return 0.0, float(st.as_array()[0])
+            def predict_risk_actions(self, states):
+                return np.asarray([[1.0, 0.0]])
+
+        planner = SequenceSearchPlanner(
+            horizon=1, max_horizon=4, step_stride=1, chunk_size=1,
+            beam_width=8, max_history=0, value_weight=1.0,
+            adaptive_margin=0.5, risk_action_weight=10.0,
+        )
+        plan = planner.plan(
+            State(np.asarray([0.0])), FlatWorld(), FlatValue(),
+            ScalarObjective(0.98), (0, 1), np.zeros(0),
+        )
+        self.assertEqual(plan.first_action, 1)
+
+    def test_reset_run_state_resets_cold_start_episode_count(self):
+        sys_obj = build_search_system(
+            lambda seed: LineWalk(length=5, seed=seed),
+            SystemConfig(rounds=1, steps_per_round=20, max_episode_steps=5, horizon=3, seed=0),
+            cold_start_mode="alternate",
+        )
+        sys_obj.behavior._episode_count = 3
+        sys_obj.reset_run_state()
+        self.assertEqual(sys_obj.behavior._episode_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -293,6 +293,35 @@ class SequenceSearchPlanner:
         action_vec = np.asarray(actions, dtype=int)
         cost = np.zeros(1, dtype=float)
         local_cost = np.zeros(1, dtype=float)
+        q_map: dict[int, float] | None = None
+        if self.risk_action_weight != 0.0 and hasattr(
+            value, "predict_risk_actions"
+        ):
+            q_risk = np.asarray(
+                value.predict_risk_actions(state.as_array()[None]),
+                dtype=float,
+            ).reshape(-1)
+            if q_risk.size != len(actions):
+                raise ValueError(
+                    "risk_action head returned %d columns for %d actions"
+                    % (q_risk.size, len(actions))
+                )
+            value_actions = tuple(
+                int(item) for item in getattr(value, "action_space", ())
+            )
+            if value_actions:
+                if set(value_actions) != set(int(a) for a in actions):
+                    raise ValueError(
+                        "risk_action head action space %r does not match %r"
+                        % (value_actions, tuple(actions))
+                    )
+                q_risk = q_risk[
+                    [value_actions.index(int(action)) for action in actions]
+                ]
+            q_map = {
+                int(action): float(q_risk[index])
+                for index, action in enumerate(actions)
+            }
         # Fine single-step branching in the near-term delay/control window, then
         # step_stride macro-steps to reach max_horizon without beam collapse.
         if self.step_stride == 1:
@@ -407,6 +436,11 @@ class SequenceSearchPlanner:
                 local_cost
                 if (self.stage_tie_break or self.stage_veto) else cost
             )
+            if q_map is not None:
+                rank = rank + self.risk_action_weight * np.asarray(
+                    [q_map[int(action)] for action in first_action],
+                    dtype=float,
+                )
             if frame >= self.horizon and frame < self.max_horizon and step_idx % self.chunk_size == 0:
                 best_idx = int(np.argmin(rank))
                 risk_safe = (
@@ -426,34 +460,7 @@ class SequenceSearchPlanner:
             local_cost
             if (self.stage_tie_break or self.stage_veto) else cost
         )
-        if self.risk_action_weight != 0.0 and hasattr(
-            value, "predict_risk_actions"
-        ):
-            q_risk = np.asarray(
-                value.predict_risk_actions(state.as_array()[None]),
-                dtype=float,
-            ).reshape(-1)
-            if q_risk.size != len(actions):
-                raise ValueError(
-                    "risk_action head returned %d columns for %d actions"
-                    % (q_risk.size, len(actions))
-                )
-            value_actions = tuple(
-                int(item) for item in getattr(value, "action_space", ())
-            )
-            if value_actions:
-                if set(value_actions) != set(int(a) for a in actions):
-                    raise ValueError(
-                        "risk_action head action space %r does not match %r"
-                        % (value_actions, tuple(actions))
-                    )
-                q_risk = q_risk[
-                    [value_actions.index(int(action)) for action in actions]
-                ]
-            q_map = {
-                int(action): float(q_risk[index])
-                for index, action in enumerate(actions)
-            }
+        if q_map is not None:
             risk_term = np.asarray(
                 [q_map[int(action)] for action in first_action],
                 dtype=float,

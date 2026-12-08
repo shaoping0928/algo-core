@@ -355,6 +355,13 @@ class StateTaxonomyTests(unittest.TestCase):
             np.allclose(predicted[:, 9], states[:5, 9])
         )
 
+    def test_taxonomy_fails_loudly_when_unfitted(self):
+        tax = StateTaxonomy()
+        with self.assertRaises(ValueError):
+            tax.predict(np.zeros(3), 0)
+        with self.assertRaises(ValueError):
+            tax.predict_batch(np.zeros((1, 3)), np.asarray([0]))
+
     def test_taxonomy_world_fails_loudly_when_unfitted(self):
         world = TaxonomyWorldModel(3, (0, 1))
         state = State(np.zeros(3))

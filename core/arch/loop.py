@@ -887,6 +887,8 @@ class System:
             self.behavior.fitted = False
         if hasattr(self.behavior, "_episode_probs"):
             self.behavior._episode_probs = None
+        if hasattr(self.behavior, "_episode_count"):
+            self.behavior._episode_count = 0
         value = self.value
         if hasattr(value, "_snapshots"):
             value._snapshots = []

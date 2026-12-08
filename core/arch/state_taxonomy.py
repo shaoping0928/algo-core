@@ -239,6 +239,7 @@ class StateTaxonomy:
         self.nodes: dict[int, StateNode] = {}
         self.root_id: int = 0
         self.action_space: tuple[int, ...] = (0, 1)
+        self.observed_actions: tuple[int, ...] = ()
         self.state_dim: int = 0
         self._last_report: PrecisionReport | None = None
         self._parent_reports: tuple[ParentAbstractionReport, ...] = ()
@@ -853,6 +854,8 @@ class StateTaxonomy:
     def predict(self, state: np.ndarray, action: int) -> tuple[np.ndarray, int, float]:
         """Predict next node features from the assigned source node and action."""
         arr = np.asarray(state, dtype=float).reshape(1, -1)
+        if not self.nodes:
+            raise ValueError("StateTaxonomy must be fitted before predict")
         if int(action) not in self.observed_actions:
             raise ValueError(
                 "action %d was not observed during fit" % int(action)
@@ -913,6 +916,8 @@ class StateTaxonomy:
         act = np.asarray(actions, dtype=int).reshape(-1)
         if len(act) == 1 and len(arr) > 1:
             act = np.full(len(arr), int(act[0]), dtype=int)
+        if not self.nodes:
+            raise ValueError("StateTaxonomy must be fitted before predict_batch")
         unknown = set(int(item) for item in act) - set(self.observed_actions)
         if unknown:
             raise ValueError(

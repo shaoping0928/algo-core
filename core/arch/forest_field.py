@@ -416,6 +416,7 @@ class LocalForestValue:
         precursor_out: list[float] = []
         discounted_out: list[float] = []
         done_out: list[bool] = []
+        has_next_out: list[bool] = []
         vals_out: list[float] = []
         for ep in sorted(by_episode):
             items = sorted(by_episode[ep], key=lambda r: int(r.step))
@@ -466,8 +467,10 @@ class LocalForestValue:
                 current_xs.append(row.state.as_array())
                 if idx + 1 < n:
                     next_xs.append(items[idx + 1].next_state.as_array())
+                    has_next_out.append(True)
                 else:
-                    next_xs.append(np.zeros_like(xs[-1]))
+                    next_xs.append(xs[-1])
+                    has_next_out.append(False)
                 actions_out.append(int(row.action))
                 discounted_out.append(float(discounted[idx]))
                 done_out.append(bool(done_ep[idx]))
@@ -536,6 +539,7 @@ class LocalForestValue:
             targets = np.asarray(discounted_out, dtype=float)
             immediate = np.asarray(pains_out, dtype=float)
             done = np.asarray(done_out, dtype=bool).astype(float)
+            has_next = np.asarray(has_next_out, dtype=bool)
             actions = np.asarray(actions_out, dtype=int)
             onehot = np.zeros(
                 (len(rows), len(self.action_space)), dtype=float,
@@ -561,7 +565,11 @@ class LocalForestValue:
                         ))
                     next_risk = np.clip(np.min(np.vstack(next_values), axis=0), 0.0, 1.0)
                 else:
-                    next_risk = np.clip(_predict_forest(packed, X_next), 0.0, 1.0)
+                    next_risk = np.where(
+                        has_next,
+                        np.clip(_predict_forest(packed, X_next), 0.0, 1.0),
+                        0.0,
+                    )
                 new_targets = np.clip(
                     immediate
                     + self.pain_gamma * (1.0 - done) * next_risk,
