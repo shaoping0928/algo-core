@@ -614,7 +614,26 @@ seed 4:  8.12 -> 6.78
   - 再用同一个校准 probe 比较 MAE/RMSE/corr 和闭环；
   - 如果 value 更准但控制不变，才是 planner 使用问题；如果 value 排序/corr 不变，则是 forest/target 表达问题。
 
----
+### 2.14 固定 risk head 的 value 容量对比（2026-12-08）
+
+固定 risk head 为 `24/6/3`，只改变 value head：
+
+| 指标 | value24 | value48 |
+|---|---:|---:|
+| MAE | 7.60 | **7.03** |
+| RMSE | 10.67 | **9.46** |
+| corr | **0.698** | 0.629 |
+| risk AUC h=20 | 0.788 | 0.655 |
+| mean episode（5 seeds） | 270.7 | 333.9 |
+
+结论：
+
+- 固定 risk 容量后，value48 的 MAE/RMSE 仍然更低；
+- 但 corr 仍然更低，value 的**排序/相对差异**没有更好；
+- risk AUC 仍会随 policy 改变，因为校准是在当前 policy 的轨迹上测的，不是固定数据；
+- 因此这仍然不是纯 value 表达实验：value48 改变了训练/评估数据分布；
+- 下一步必须做 **固定 replay 的 value head 对比**：同一批 transitions 上拟合 value24/value48，在 held-out episodes 上比较 MAE/RMSE/corr，再在相同 world/planner 下闭环；
+- 只有固定数据下 value 更准且 corr 更高，才能进一步判断 planner 是否没有用好 value。
 
 ## 3. 与目标设计的差距
 
