@@ -348,6 +348,54 @@ closed-loop steps: ridge == taxonomy
 
 后续任何 A/B 必须先对齐超参数，并确认 `tax_nodes > 1` 或至少 world model 确实不同；验证重点是“需要时能否生长”，而不是“是否一定生长”。
 
+### 2.9 TD 风险目标初测（2026-12-08，seed 0）
+
+`LocalForestValue(risk_target="td")` 使用终止 pain + 后继风险 bootstrapping：
+
+```text
+risk_target(s_t) = pain_t + gamma * risk(s_{t+1})
+```
+
+seed 0 / 20 eval worlds 的探索性结果：
+
+| 配置 | mean steps | pain | timeout |
+|---|---:|---:|---:|
+| baseline（horizon risk） | 177.4 | 1.00 | 0.00 |
+| discounted risk, gamma=.98 | 239.4 | 1.00 | 0.00 |
+| TD risk, gamma=.99, td_iters=8 | 415.9 | 0.25 | 0.75 |
+| TD risk, gamma=.99, td_iters=8, horizon=12 | **500.0** | 0.00 | 1.00 |
+| TD risk, td_iters=16 | 102.6 | 1.00 | 0.00 |
+
+5 个训练 seed × 20 eval worlds 复核：
+
+| 指标 | baseline | TD risk |
+|---|---:|---:|
+| mean steps | 270.7 | 236.7 |
+| median steps | 227.1 | 216.3 |
+| min steps | 148.3 | 114.6 |
+| pain rate | 0.850 | 0.740 |
+| timeout rate | 0.150 | 0.260 |
+| 每 seed | — | 1 胜 / 4 负 |
+
+逐 seed：
+
+```text
+seed 0: 227.1 -> 500.0
+seed 1: 221.3 -> 118.5
+seed 2: 148.2 -> 114.6
+seed 3: 296.4 -> 216.3
+seed 4: 460.6 -> 234.2
+```
+
+结论：
+
+- 后继价值显式进入风险 target 的方向是有效的，seed 0 可以达到 cap；
+- 但 **state-only TD risk 多 seed 不稳定**，seed 0 的 500 不能代表整体；
+- TD 降低了 pain rate（0.85 -> 0.74），但 mean steps 更低、timeout 更少，说明策略更保守但不会把小车带回中心；
+- `td_iters=16` 出现明显退化，fitted value iteration 需要稳定化；
+- 下一步应做 **action-conditioned `Q_risk(s,a)` / risk advantage**，让 planner 知道哪个动作能降低风险，而不是只看到“这个状态危险”；
+- 仍然不使用 `pain_horizon`、`precursor_weight`、boundary/doom rules 或任务边界特征。
+
 ---
 
 ## 3. 与目标设计的差距
