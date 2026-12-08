@@ -567,7 +567,12 @@ by position:
 - 单纯提高 value 权重不能修复控制，因为 value 本身对安全状态的判断偏弱；
 - 风险排序已经不错（AUC 高），但 **价值判断**对“哪里更值得去”不够准；
 - 当前瓶颈从“风险学习”转向 **价值函数表达/校准**；
-- 下一步应比较更强的 value head（quadratic / 更多交互特征 / 更大 ensemble）在 held-out return 上的误差，并再用 planner 闭环验证；
+- value head 容量对照（5 seeds × 20 worlds）：
+  - `24 trees/depth 6/ensemble 3`：mean `270.7`, median `227.1`, pain `.85`；
+  - `48 trees/depth 7/ensemble 3`：mean `333.9`, median `391.9`, pain `.63`, per seed `[262.9,391.9,121.9,500.0,392.9]`，3 胜 / 2 负；
+  - `64 trees/depth 8/ensemble 5`：mean `267.8`, median `244.9`, pain `.82`；
+- 说明价值容量确实是一个杠杆，但不是“越大越好”；48/7 明显改善，64/8/5 反而退化；
+- 下一步应做 10-seed 复核、value 校准和正则化，而不是继续无脑加容量；
 - 仍然不使用任务特定状态标签或手工风险区。
 
 ---
