@@ -180,6 +180,8 @@ class LocalForestValue:
         drop_drift: bool = True,
         augment_abs: bool = True,
         augment_quadratic: bool = False,
+        value_trees: int = 0,
+        value_depth: int = 0,
         seed: int = 0,
         pain_gamma: float = 0.80,
         precursor_weight: float = 0.35,
@@ -199,6 +201,12 @@ class LocalForestValue:
         self.drop_drift = bool(drop_drift)
         self.augment_abs = bool(augment_abs)
         self.augment_quadratic = bool(augment_quadratic)
+        self.value_trees = (
+            int(value_trees) if int(value_trees) > 0 else self.n_trees
+        )
+        self.value_depth = (
+            int(value_depth) if int(value_depth) > 0 else self.max_depth
+        )
         self.seed = int(seed)
         self.pain_gamma = float(pain_gamma)
         self.precursor_weight = float(precursor_weight)
@@ -420,16 +428,16 @@ class LocalForestValue:
             val_rng = np.random.RandomState(self.seed + 1)
             v_trees = []
             val_min_leaf = max(self.min_leaf, 4)
-            for _ in range(self.n_trees):
+            for _ in range(self.value_trees):
                 idx_v = val_rng.randint(0, len(X), size=len(X))
                 v_trees.append(_build_flat_tree(
                     X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
-                    self.max_depth, val_min_leaf, val_rng,
+                    self.value_depth, val_min_leaf, val_rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
             self._pain_packed = _pack_forest(p_trees, self.max_depth)
             self._pre_packed = None
-            self._val_packed = _pack_forest(v_trees, self.max_depth)
+            self._val_packed = _pack_forest(v_trees, self.value_depth)
             self._snapshots.append((
                 list(self.keep_cols), self._pain_packed,
                 self._pre_packed, self._val_packed,
@@ -473,36 +481,38 @@ class LocalForestValue:
         )
         need_p_trees = not (self._boundary_rules is not None and self._boundary_rules.rules_)
         pm_lo_cap = min(len(pm_lo_idx), max(500, 4 * max(len(pm_hi_idx), 1)))
-        for _ in range(self.n_trees):
-            if need_p_trees:
-                boot = rng.randint(0, n, size=n)
-                idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
-                p_trees.append(_build_flat_tree(
-                    X[idx_p], y_p[idx_p], w_p[idx_p],
-                    self.max_depth, self.min_leaf, rng,
-                    n_thresh=12, include_positive_quantiles=True,
-                ))
-            if use_precursor:
-                lo_sub = (
-                    rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
-                    if len(pm_lo_idx) else np.arange(n)
-                )
-                idx_pm = np.concatenate([lo_sub, pm_hi_idx]) if len(pm_hi_idx) else lo_sub
-                w_pm = 1.0 + 4.0 * y_pm[idx_pm]
-                pm_trees.append(_build_flat_tree(
-                    X[idx_pm], y_pm[idx_pm], w_pm,
-                    self.max_depth, val_min_leaf, rng,
+        for tree_index in range(max(self.n_trees, self.value_trees)):
+            if tree_index < self.n_trees:
+                if need_p_trees:
+                    boot = rng.randint(0, n, size=n)
+                    idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+                    p_trees.append(_build_flat_tree(
+                        X[idx_p], y_p[idx_p], w_p[idx_p],
+                        self.max_depth, self.min_leaf, rng,
+                        n_thresh=12, include_positive_quantiles=True,
+                    ))
+                if use_precursor:
+                    lo_sub = (
+                        rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
+                        if len(pm_lo_idx) else np.arange(n)
+                    )
+                    idx_pm = np.concatenate([lo_sub, pm_hi_idx]) if len(pm_hi_idx) else lo_sub
+                    w_pm = 1.0 + 4.0 * y_pm[idx_pm]
+                    pm_trees.append(_build_flat_tree(
+                        X[idx_pm], y_pm[idx_pm], w_pm,
+                        self.max_depth, val_min_leaf, rng,
+                        n_thresh=12, include_positive_quantiles=False,
+                    ))
+            if tree_index < self.value_trees:
+                idx_v = rng.randint(0, n, size=n)
+                v_trees.append(_build_flat_tree(
+                    X[idx_v], y_v[idx_v], np.ones(n, dtype=float),
+                    self.value_depth, val_min_leaf, rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
-            idx_v = rng.randint(0, n, size=n)
-            v_trees.append(_build_flat_tree(
-                X[idx_v], y_v[idx_v], np.ones(n, dtype=float),
-                self.max_depth, val_min_leaf, rng,
-                n_thresh=12, include_positive_quantiles=False,
-            ))
         self._pain_packed = _pack_forest(p_trees, self.max_depth) if p_trees else None
         self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
-        self._val_packed = _pack_forest(v_trees, self.max_depth)
+        self._val_packed = _pack_forest(v_trees, self.value_depth)
         self._snapshots.append((
             list(self.keep_cols), self._pain_packed, self._pre_packed, self._val_packed,
         ))

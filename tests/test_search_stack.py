@@ -181,6 +181,18 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(err_plain, 0.5)
         self.assertLess(err_robust, 1e-4)
 
+    def test_forest_value_can_use_separate_value_capacity(self):
+        field = LocalForestValue(
+            n_trees=12, max_depth=4, value_trees=20, value_depth=6,
+        )
+        self.assertEqual(field.n_trees, 12)
+        self.assertEqual(field.max_depth, 4)
+        self.assertEqual(field.value_trees, 20)
+        self.assertEqual(field.value_depth, 6)
+        default = LocalForestValue(n_trees=12, max_depth=4)
+        self.assertEqual(default.value_trees, 12)
+        self.assertEqual(default.value_depth, 4)
+
     def test_forest_value_quadratic_features_expand_design(self):
         field = LocalForestValue(
             augment_abs=False, augment_quadratic=True,
