@@ -579,6 +579,41 @@ by position:
 - 下一步应转向 value target / 校准 / 特征表达（quadratic、interaction），而不是继续调容量；
 - 仍然不使用任务特定状态标签或手工风险区。
 
+### 2.13 24/6/3 vs 48/7/3 价值校准对比（2026-12-08）
+
+5 个训练 seed，相同 20 eval worlds：
+
+| 指标 | base 24/6/3 | value48 48/7/3 |
+|---|---:|---:|
+| mean value prediction | 34.90 | 36.39 |
+| mean actual return | 39.73 | 40.89 |
+| MAE | 7.60 | **7.03** |
+| RMSE | 10.67 | **9.46** |
+| corr | **0.698** | 0.629 |
+| risk AUC h=20 | **0.788** | 0.655 |
+| mean episode length | 270.7 | 333.9 |
+
+逐 seed MAE：
+
+```text
+seed 0: 11.56 -> 9.07
+seed 1:  6.40 -> 5.51
+seed 2:  6.21 -> 4.76
+seed 3:  5.73 -> 9.01
+seed 4:  8.12 -> 6.78
+```
+
+结论：
+
+- 48/7 确实降低了 MAE/RMSE（4/5 seed 更好），价值绝对值更接近 return；
+- 但 **corr 下降**（0.698 -> 0.629），说明价值排序/相对差异没有更好，甚至更差；
+- 同时 risk AUC 从 `0.788` 降到 `0.655`，因为当前 `n_trees/depth/ensemble` 同时改变 risk 和 value 两个 forest；
+- 因此这组对比**不是纯 value 容量实验**，不能直接把控制变化归因于 value 或 planner；
+- 下一步必须先分离 `value_capacity` 与 `risk_capacity`：
+  - 固定 risk head 为 24/6/3，只把 value head 改成 48/7/3；
+  - 再用同一个校准 probe 比较 MAE/RMSE/corr 和闭环；
+  - 如果 value 更准但控制不变，才是 planner 使用问题；如果 value 排序/corr 不变，则是 forest/target 表达问题。
+
 ---
 
 ## 3. 与目标设计的差距
