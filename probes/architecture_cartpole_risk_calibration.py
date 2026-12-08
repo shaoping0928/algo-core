@@ -112,6 +112,7 @@ def main() -> None:
 
     risks = []
     values = []
+    returns = []
     future_pain = {h: [] for h in (1, 5, 10, 20)}
     step_index = []
     positions = []
@@ -127,6 +128,7 @@ def main() -> None:
         episode_risks = []
         episode_values = []
         episode_pain = []
+        episode_dopamine = []
         episode_x = []
         episode_xdot = []
         steps = 0
@@ -141,6 +143,7 @@ def main() -> None:
             episode_xdot.append(float(obs[1]))
             next_obs, signal, done = env.step(action)
             episode_pain.append(float(signal.pain))
+            episode_dopamine.append(float(signal.dopamine))
             obs = np.asarray(next_obs, dtype=float)
             system.memory.update(obs)
             history = advance_action_history(
@@ -149,9 +152,17 @@ def main() -> None:
             steps += 1
         n = len(episode_risks)
         lengths.append(n)
+        episode_returns = np.zeros(n, dtype=float)
+        running_return = 0.0
+        for t in range(n - 1, -1, -1):
+            running_return = (
+                float(episode_dopamine[t]) + config.gamma * running_return
+            )
+            episode_returns[t] = running_return
         for t in range(n):
             risks.append(episode_risks[t])
             values.append(episode_values[t])
+            returns.append(float(episode_returns[t]))
             positions.append(episode_x[t])
             velocity.append(episode_xdot[t])
             step_index.append(t)
@@ -162,8 +173,14 @@ def main() -> None:
                 )
 
     risks = np.asarray(risks, dtype=float)
+    values = np.asarray(values, dtype=float)
+    returns = np.asarray(returns, dtype=float)
     positions = np.asarray(positions, dtype=float)
     velocity = np.asarray(velocity, dtype=float)
+    value_error = values - returns
+    value_corr = 0.0
+    if float(np.std(values)) > 1e-12 and float(np.std(returns)) > 1e-12:
+        value_corr = float(np.corrcoef(values, returns)[0, 1])
     report = {
         "seed": args.seed,
         "risk_target": args.risk_target,
@@ -174,6 +191,15 @@ def main() -> None:
         "mean_episode_length": float(np.mean(lengths)),
         "mean_risk": float(risks.mean()),
         "risk_range": [float(risks.min()), float(risks.max())],
+        "value": {
+            "mean_prediction": float(values.mean()),
+            "mean_return": float(returns.mean()),
+            "mae": float(np.mean(np.abs(value_error))),
+            "rmse": float(np.sqrt(np.mean(value_error ** 2))),
+            "correlation": value_corr,
+            "prediction_range": [float(values.min()), float(values.max())],
+            "return_range": [float(returns.min()), float(returns.max())],
+        },
         "horizon": {},
         "by_position": {},
     }
@@ -192,6 +218,8 @@ def main() -> None:
                 "steps": int(mask.sum()),
                 "mean_risk": float(risks[mask].mean()),
                 "mean_velocity": float(velocity[mask].mean()),
+                "mean_value": float(values[mask].mean()),
+                "mean_return": float(returns[mask].mean()),
             }
     print(json.dumps(report, indent=2))
     path = Path(args.out) if args.out else (
