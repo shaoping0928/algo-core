@@ -216,7 +216,7 @@ class BoundaryRuleSet:
             self.rules_ = []
             return self
         target = np.asarray(labels, dtype=float) > 0.5
-        if not target.any() or (~target).sum() == 0:
+        if (~target).sum() == 0:
             self.rules_ = []
             return self
         q_hi = np.quantile(states, 0.95, axis=0)
@@ -224,6 +224,8 @@ class BoundaryRuleSet:
         self._coord_margins = np.maximum(q_hi - q_lo, 1e-3) * self.margin_fraction
 
         # 1. Counterexample verification: retain existing rules that remain pure
+        # (a rule is only dropped if falsified by a safe state or invalid dims,
+        # not merely because the improved policy stopped hitting that boundary).
         retained: List[BoundaryRule] = []
         covered = np.zeros(len(states), dtype=bool)
         for rule in self.rules_:
@@ -233,12 +235,14 @@ class BoundaryRuleSet:
             m = rule.mask(states)
             neg = int((m & ~target).sum())
             pos = int((m & target).sum())
-            if neg == 0 and pos >= self.min_support:
-                retained.append(BoundaryRule(rule.literals, int(m.sum()), pos, 0))
+            if neg == 0:
+                retained.append(
+                    BoundaryRule(rule.literals, max(int(m.sum()), rule.support), max(pos, rule.positives), 0)
+                )
                 covered |= m
 
         remaining = target & ~covered
-        if not remaining.any() or len(retained) >= self.max_rules:
+        if not target.any() or not remaining.any() or len(retained) >= self.max_rules:
             self.rules_ = retained[: self.max_rules]
             return self
 

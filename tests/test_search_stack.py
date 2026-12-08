@@ -1418,6 +1418,22 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(float(v_preds[0]), 2.0)
         self.assertGreater(float(v_preds[1]), 2.0)
 
+    def test_boundary_rule_set_retains_unfalsified_rule_when_policy_avoids_boundary(self):
+        from core.arch import BoundaryRuleSet
+
+        rng = np.random.RandomState(3)
+        safe = rng.uniform(-0.8, 0.8, size=(120, 2))
+        unsafe = np.asarray([[0.95, 0.0], [0.96, 0.1], [0.98, -0.1], [1.0, 0.2]])
+        rs = BoundaryRuleSet(margin_fraction=0.05)
+        rs.fit(np.vstack([safe, unsafe]), np.concatenate([np.zeros(len(safe)), np.ones(len(unsafe))]))
+        self.assertGreaterEqual(len(rs.rules_), 1)
+
+        # Next round: policy avoids unsafe region completely (0 positives in replay).
+        # Unfalsified rule must still be retained.
+        rs.fit(safe, np.zeros(len(safe)))
+        self.assertGreaterEqual(len(rs.rules_), 1)
+        self.assertTrue(np.all(rs.predict(unsafe) >= 0.99))
+
 
 if __name__ == "__main__":
     unittest.main()
