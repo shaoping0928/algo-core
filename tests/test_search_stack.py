@@ -1448,7 +1448,7 @@ class SearchStackTests(unittest.TestCase):
         # Near-miss safe sample at x0=0.19 falsifies |f0| > ~0.184, while replay now only has x0=-0.22 positive.
         # Derived rule should tighten |f0| > 0.19+eps (inheriting credit=1.0) and still protect +0.22!
         safe2 = np.vstack([safe, np.asarray([[0.19, 0.0]])])
-        unsafe2 = np.asarray([[-0.22, 0.0]])
+        unsafe2 = np.asarray([[-0.22, 0.0], [-0.25, 0.1]])
         rs.fit(np.vstack([safe2, unsafe2]), np.concatenate([np.zeros(len(safe2)), np.ones(len(unsafe2))]))
         self.assertGreaterEqual(len(rs.rules_), 1)
         self.assertAlmostEqual(rs.rules_[0].credit, 1.0)
@@ -1461,6 +1461,32 @@ class SearchStackTests(unittest.TestCase):
         safe3 = np.vstack([safe2, np.asarray([[0.185, 0.0], [0.186, 0.0], [0.187, 0.0]])])
         rs.fit(np.vstack([safe3, unsafe2]), np.concatenate([np.zeros(len(safe3)), np.ones(len(unsafe2))]))
         self.assertEqual(len(rs._decayed_rules), 0)
+
+    def test_residual_value_model_preserves_smooth_quadratic_gradient(self):
+        from core.arch import LocalForestValue, Signal, State, StateTransition
+
+        rng = np.random.RandomState(5)
+        rows = []
+        for ep in range(30):
+            x0 = float(rng.uniform(-1.0, 1.0))
+            for step in range(4):
+                x1 = x0 * 0.9
+                dop = max(0.0, 1.0 - x1 * x1)
+                rows.append(StateTransition(
+                    state=State([x0]), action=0, next_state=State([x1]),
+                    signal=Signal(dopamine=dop, pain=0.0, done=False),
+                    episode=ep, step=step,
+                ))
+                x0 = x1
+        val = LocalForestValue(
+            n_trees=8, max_depth=3, min_leaf=2, gamma=0.9,
+            value_target="td", value_td_iters=4, value_td_damping=0.5,
+            value_model="residual", value_ridge=0.5, drop_drift=False, seed=0,
+        )
+        val.fit(rows)
+        _, preds = val.predict_batch(np.asarray([[0.0], [0.5], [1.0]]))
+        self.assertGreater(float(preds[0]), float(preds[1]))
+        self.assertGreater(float(preds[1]), float(preds[2]))
 
 
 if __name__ == "__main__":

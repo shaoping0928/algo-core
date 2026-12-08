@@ -133,12 +133,14 @@ class BoundaryRuleSet:
                     best_lits = tuple(new_lits)
                     best_mask = m
         if best_lits is not None:
+            pos_count = int((best_mask & target).sum())
+            inherited = float(rule.credit) if pos_count >= self.min_support else min(float(rule.credit), 0.5)
             return BoundaryRule(
                 literals=best_lits,
                 support=int(best_mask.sum()),
-                positives=int((best_mask & target).sum()),
+                positives=pos_count,
                 negatives=0,
-                credit=float(rule.credit),
+                credit=inherited,
                 uses=int(rule.uses),
             )
         # Method B: conjoin one additional literal to exclude counterexamples
@@ -162,12 +164,14 @@ class BoundaryRuleSet:
                         )
                         best_mask = m
             if best_lits is not None:
+                pos_count = int((best_mask & target).sum())
+                inherited = float(rule.credit) if pos_count >= self.min_support else min(float(rule.credit), 0.5)
                 return BoundaryRule(
                     literals=best_lits,
                     support=int(best_mask.sum()),
-                    positives=int((best_mask & target).sum()),
+                    positives=pos_count,
                     negatives=0,
-                    credit=float(rule.credit),
+                    credit=inherited,
                     uses=int(rule.uses),
                 )
         return None

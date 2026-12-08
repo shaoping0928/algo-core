@@ -236,6 +236,8 @@ class LocalForestValue:
         value_target: str = "mc",
         value_td_iters: int = 4,
         value_td_damping: float = 0.5,
+        value_model: str = "forest",
+        value_ridge: float = 1.0,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -253,6 +255,15 @@ class LocalForestValue:
         self.value_target = str(value_target)
         self.value_td_iters = max(int(value_td_iters), 0)
         self.value_td_damping = float(np.clip(value_td_damping, 0.0, 1.0))
+        if value_model not in ("forest", "residual", "quadratic"):
+            raise ValueError(
+                "value_model must be 'forest', 'residual', or 'quadratic', got %r"
+                % (value_model,)
+            )
+        self.value_model = str(value_model)
+        self.value_ridge = float(value_ridge)
+        if self.value_ridge <= 0.0:
+            raise ValueError("value_ridge must be positive")
         self.pain_horizon = max(int(pain_horizon), 1)
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
@@ -383,21 +394,68 @@ class LocalForestValue:
             ))
         return trees
 
+    @staticmethod
+    def _quad_design(Z: np.ndarray) -> np.ndarray:
+        Z = np.asarray(Z, dtype=float)
+        parts = [Z]
+        for index in range(Z.shape[1]):
+            parts.append((Z[:, index] ** 2)[:, None])
+        for first in range(Z.shape[1]):
+            for second in range(first + 1, Z.shape[1]):
+                parts.append((Z[:, first] * Z[:, second])[:, None])
+        return np.concatenate(parts, axis=1)
+
+    def _fit_quad_ridge(self, Z: np.ndarray, targets: np.ndarray) -> tuple:
+        design = self._quad_design(Z)
+        mean = design.mean(axis=0)
+        std = design.std(axis=0) + 1e-8
+        standardized = (design - mean) / std
+        bias = float(targets.mean())
+        centered = targets - bias
+        gram = (
+            standardized.T @ standardized
+            + self.value_ridge * np.eye(standardized.shape[1])
+        )
+        weights = np.linalg.solve(gram, standardized.T @ centered)
+        return (mean, std, weights, bias)
+
+    @classmethod
+    def _predict_quad_ridge(cls, base: tuple, Z: np.ndarray) -> np.ndarray:
+        mean, std, weights, bias = base
+        standardized = (cls._quad_design(Z) - mean) / std
+        return standardized @ weights + bias
+
+    @classmethod
+    def _predict_value_packed(cls, val_packed, Z: np.ndarray, X: np.ndarray) -> np.ndarray:
+        if isinstance(val_packed, dict):
+            out = (
+                cls._predict_quad_ridge(val_packed["base"], Z)
+                if val_packed.get("base") is not None
+                else np.zeros(len(Z), dtype=float)
+            )
+            if val_packed.get("trees") is not None:
+                out = out + _predict_forest(val_packed["trees"], X)
+            return out
+        return _predict_forest(val_packed, X)
+
     def _fit_value_packed(
         self,
         X: np.ndarray,
+        Z_raw: np.ndarray,
         y_v: np.ndarray,
         dops_arr: np.ndarray,
         done_arr: np.ndarray,
         has_next: np.ndarray,
         X_next: np.ndarray,
+        Z_next: np.ndarray,
         val_rng: np.random.RandomState,
-    ) -> tuple:
+    ):
         val_min_leaf = max(self.min_leaf, 4)
         targets = y_v.copy()
         n = len(X)
         ones = np.ones(n, dtype=float)
-        def _build(tgt: np.ndarray) -> tuple:
+
+        def _build_trees(tgt: np.ndarray) -> tuple:
             trees = []
             for _ in range(self.value_trees):
                 idx_v = val_rng.randint(0, n, size=n)
@@ -407,20 +465,30 @@ class LocalForestValue:
                     n_thresh=12, include_positive_quantiles=False,
                 ))
             return _pack_forest(trees, self.value_depth)
-        packed = _build(targets)
+
+        def _fit_once(tgt: np.ndarray):
+            if self.value_model == "forest":
+                return _build_trees(tgt)
+            base = self._fit_quad_ridge(Z_raw, tgt)
+            if self.value_model == "quadratic":
+                return {"base": base, "trees": None}
+            res = tgt - self._predict_quad_ridge(base, Z_raw)
+            return {"base": base, "trees": _build_trees(res)}
+
+        packed = _fit_once(targets)
         if self.value_target == "td" and self.value_td_iters > 0:
             for _ in range(self.value_td_iters):
                 next_v = np.where(
                     has_next,
-                    _predict_forest(packed, X_next),
-                    _predict_forest(packed, X),
+                    self._predict_value_packed(packed, Z_next, X_next),
+                    self._predict_value_packed(packed, Z_raw, X),
                 )
                 new_targets = dops_arr + self.value_gamma * (1.0 - done_arr) * next_v
                 targets = (
                     (1.0 - self.value_td_damping) * targets
                     + self.value_td_damping * new_targets
                 )
-                packed = _build(targets)
+                packed = _fit_once(targets)
         return packed
 
     def fit(
@@ -547,7 +615,9 @@ class LocalForestValue:
         Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
         X = self._augment(X_raw)
         X_state = self._augment(np.asarray(current_xs, dtype=float))
-        X_next = self._augment(np.asarray(next_xs, dtype=float))
+        X_next_raw = np.asarray(next_xs, dtype=float)
+        Z_next = X_next_raw[:, self.keep_cols] if self.keep_cols is not None else X_next_raw
+        X_next = self._augment(X_next_raw)
         y_p = np.asarray(pains_out, dtype=float)
         y_doom = np.asarray(doom_out, dtype=float)
         doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
@@ -575,7 +645,7 @@ class LocalForestValue:
             self._pain_packed = None
             self._pre_packed = None
             self._val_packed = self._fit_value_packed(
-                X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+                X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
             )
             self._snapshots.append((
                 list(self.keep_cols), None, None, self._val_packed,
@@ -633,7 +703,7 @@ class LocalForestValue:
             self._pain_packed = _pack_forest(p_trees, self.max_depth)
             self._pre_packed = None
             self._val_packed = self._fit_value_packed(
-                X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+                X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
             )
             self._snapshots.append((
                 list(self.keep_cols), self._pain_packed,
@@ -700,7 +770,7 @@ class LocalForestValue:
         self._pain_packed = _pack_forest(p_trees, self.max_depth) if p_trees else None
         self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
         self._val_packed = self._fit_value_packed(
-            X, y_v, dops_arr, done_arr, has_next_arr, X_next, val_rng,
+            X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
         )
         self._snapshots.append((
             list(self.keep_cols), self._pain_packed, self._pre_packed, self._val_packed,
@@ -721,7 +791,7 @@ class LocalForestValue:
             val_total = np.zeros(n, dtype=float)
             for keep_cols, _pain, _pre, val_packed in self._snapshots:
                 Z = states[:, keep_cols] if keep_cols is not None else states
-                val_total += _predict_forest(val_packed, self._expand(Z))
+                val_total += self._predict_value_packed(val_packed, Z, self._expand(Z))
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
@@ -788,7 +858,7 @@ class LocalForestValue:
             else:
                 pains = p1
             pain_total += pains
-            val_total += _predict_forest(val_packed, X)
+            val_total += self._predict_value_packed(val_packed, Z, X)
         count = float(len(self._snapshots))
         return pain_total / count, val_total / count
 
