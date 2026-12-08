@@ -695,6 +695,41 @@ seed 4: 482.1 / 467.8 / 257.9
 - 这也说明 value 的问题不是简单的“容量/交互特征不足”；
 - 下一步应改 **value target**（TD/Bellman value）或 planner 的使用方式，而不是继续加特征。
 
+### 2.17 原始架构决策诊断（2026-12-08）
+
+新增 `probes/architecture_cartpole_decision_diagnosis.py`，直接在当前 search stack 上比较：
+
+- planner 实际动作；
+- 真实环境里每个动作 + 固定 PD continuation 的真实生存步数/return；
+- 同一动作的 one-step world-model 误差。
+
+5 个训练 seed × 20 eval worlds，1395 个采样状态：
+
+| 指标 | 结果 |
+|---|---:|
+| planner 动作 vs PD-continuation best | `0.464` |
+| mean regret（生存步数） | `1.23` |
+| median regret | `0.00` |
+| one-step world MSE | `0.000342` |
+
+逐 seed accuracy / regret：
+
+```text
+seed 0: 0.462 / 1.32
+seed 1: 0.496 / 1.03
+seed 2: 0.382 / 1.46
+seed 3: 0.471 / 1.01
+seed 4: 0.509 / 1.30
+```
+
+结论：
+
+- one-step world model 很准（MSE `3.4e-4`），不是世界模型问题；
+- planner 动作只有约 `46%` 与 PD-continuation best 一致，但 **median regret 为 0**、mean regret 约 `1.2` 步，说明大量动作是近似的 tie，单步决策损失不大；
+- 真正的失败不是“当前一步选错”，而是 **长程价值/信用判断**：当前 policy 在后续几十步内无法维持安全，value 校准又系统性低估安全/中间区域的 return；
+- CartPole 当前仍是 `tax_nodes=1`，所以这不是“分层风险价值”问题，而是 flat risk/value 头 + planner 的问题；
+- 下一步应优先做 **长程 value target / policy continuation 决策诊断**，而不是继续调 one-step 世界模型或风险阈值。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
