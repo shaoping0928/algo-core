@@ -66,27 +66,32 @@ def _replay_failure(system, world):
     rows = []
     for step in range(CAP):
         state = system.state(obs, history)
-        risk, value = system.value.intensities(state)
         action = int(system.policy.act(state, history=history))
         plan = getattr(system.policy, "last_plan", None)
         components = dict(plan.components) if plan is not None else {}
         next_obs, signal, done = env.step(action)
+        next_obs = np.asarray(next_obs, dtype=float)
+        next_history = advance_action_history(
+            history, action, system.config.max_history,
+        )
+        system.memory.update(next_obs)
+        system._advance_stage_demand(next_obs)
+        # The field is trained on the successor state; score that state so the
+        # recorded risk and the trajectory targets are aligned.
+        next_state = system.state(next_obs, next_history)
+        risk, value = system.value.intensities(next_state)
         rows.append({
             "step": step,
-            "x": float(obs[0]),
-            "x_dot": float(obs[1]),
-            "theta": float(obs[2]),
+            "x": float(next_obs[0]),
+            "x_dot": float(next_obs[1]),
+            "theta": float(next_obs[2]),
             "risk": float(risk),
             "value": float(value),
             "pain": float(signal.pain),
             "components": components,
         })
-        obs = np.asarray(next_obs, dtype=float)
-        system.memory.update(obs)
-        system._advance_stage_demand(obs)
-        history = advance_action_history(
-            history, action, system.config.max_history,
-        )
+        obs = next_obs
+        history = next_history
         if done or float(signal.pain) > 0.5:
             break
     return rows
@@ -121,6 +126,7 @@ def run_seed(job):
         "risk_model": value.risk_model,
         "risk_target": value.effective_risk_target,
         "configured_risk_target": value.risk_target,
+        "risk_weight": float(risk_weight),
         "pain_horizon": int(value.pain_horizon),
         "precursor_weight": float(value.precursor_weight),
         "boundary_rules": rules,
@@ -151,6 +157,15 @@ def run_seed(job):
     world, rows = chosen
     pains, discounted = _targets(rows, float(value.pain_gamma))
     total = len(rows)
+    planner = getattr(system.policy, "planner", None)
+    risk_weight_eff = float(getattr(planner, "risk_weight", risk_weight))
+    sum_pain_weight_eff = float(getattr(planner, "sum_pain_weight", 0.5))
+    value_weight_eff = float(getattr(planner, "value_weight", 0.01))
+    report["planner_weights"] = {
+        "risk_weight": risk_weight_eff,
+        "sum_pain_weight": sum_pain_weight_eff,
+        "value_weight": value_weight_eff,
+    }
     report["world"] = int(world)
     report["steps"] = int(total)
     for row in rows:
@@ -158,11 +173,11 @@ def run_seed(job):
         if step not in (10, 50, 90, 120, 150, total - 20, total - 10, total - 1):
             continue
         components = row["components"]
-        risk_term = 100.0 * (
+        risk_term = risk_weight_eff * (
             float(components.get("max_pain", 0.0))
-            + 0.5 * float(components.get("sum_pain", 0.0))
+            + sum_pain_weight_eff * float(components.get("sum_pain", 0.0))
         )
-        value_term = 0.01 * float(components.get("sum_value", 0.0))
+        value_term = value_weight_eff * float(components.get("sum_value", 0.0))
         report["trajectory"].append({
             "step": step,
             "x": row["x"],

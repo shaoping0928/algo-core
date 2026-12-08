@@ -29,7 +29,7 @@ def _auc(scores: np.ndarray, labels: np.ndarray) -> float:
     positive = int(labels.sum())
     negative = int((~labels).sum())
     if positive == 0 or negative == 0:
-        return 0.0
+        return float("nan")
     order = np.argsort(scores, kind="mergesort")
     ranks = np.empty(len(scores), dtype=float)
     ranks[order] = np.arange(1, len(scores) + 1, dtype=float)
@@ -93,21 +93,27 @@ def _play_world(payload):
     done = False
     while steps < int(cap) and not done:
         state = system.state(obs, history)
-        risk, value = system.value.intensities(state)
         action = int(system.policy.act(state, history=history))
-        risks.append(float(risk))
-        values.append(float(value))
-        positions.append(float(obs[0]))
-        velocity.append(float(obs[1]))
         next_obs, signal, done = env.step(action)
-        pain.append(float(signal.pain))
-        dopamine.append(float(signal.dopamine))
-        obs = np.asarray(next_obs, dtype=float)
-        system.memory.update(obs)
-        system._advance_stage_demand(obs)
-        history = advance_action_history(
+        next_obs = np.asarray(next_obs, dtype=float)
+        next_history = advance_action_history(
             history, action, system.config.max_history,
         )
+        system.memory.update(next_obs)
+        system._advance_stage_demand(next_obs)
+        # LocalForestValue is trained on the successor state with the pain
+        # received by the transition that entered it.  Score that same state
+        # so the diagnostic labels and values are aligned with training.
+        next_state = system.state(next_obs, next_history)
+        risk, value = system.value.intensities(next_state)
+        risks.append(float(risk))
+        values.append(float(value))
+        positions.append(float(next_obs[0]))
+        velocity.append(float(next_obs[1]))
+        pain.append(float(signal.pain))
+        dopamine.append(float(signal.dopamine))
+        obs = next_obs
+        history = next_history
         steps += 1
     returns = np.zeros(len(dopamine), dtype=float)
     running = 0.0
@@ -158,10 +164,11 @@ def main() -> None:
             action_space=(0, 1), lag=0,
         )
 
-    risk_target = args.risk_target
+    requested_target = args.risk_target
+    risk_target = requested_target
     td_iters = args.td_iters
     if args.risk_model != "forest":
-        risk_target = "horizon"
+        risk_target = "discounted_pain"
         td_iters = 0
 
     config = SystemConfig(
@@ -237,9 +244,9 @@ def main() -> None:
             velocity.append(episode_xdot[t])
             step_index.append(t)
             for h in future_pain:
-                end = min(n, t + 1 + h)
+                end = min(n, t + h)
                 future_pain[h].append(
-                    bool(np.any(np.asarray(episode_pain[t + 1:end]) > 0.5))
+                    bool(np.any(np.asarray(episode_pain[t:end]) > 0.5))
                 )
 
     risks = np.asarray(risks, dtype=float)
@@ -254,7 +261,7 @@ def main() -> None:
     report = {
         "seed": args.seed,
         "risk_target": effective_target,
-        "configured_risk_target": risk_target,
+        "configured_risk_target": requested_target,
         "risk_model": args.risk_model,
         "risk_ridge": float(args.risk_ridge),
         "td_iters": td_iters,

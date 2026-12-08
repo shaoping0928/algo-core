@@ -85,7 +85,9 @@ def _train(system, replay):
 
 def _value_metrics(system, holdout):
     encoded = system.encode_transitions(holdout)
-    states = np.asarray([row.state.as_array() for row in encoded], dtype=float)
+    # LocalForestValue is fitted on the successor state with the return of the
+    # transition that entered it; score the same state to avoid a one-step bias.
+    states = np.asarray([row.next_state.as_array() for row in encoded], dtype=float)
     _pain, values = system.value.predict_batch(states)
     by_episode = {}
     for row in holdout:

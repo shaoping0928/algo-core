@@ -862,6 +862,8 @@ forest 路径的 value 树与 risk 树共用随机流，ridge 路径使用 `seed
 
 用 forest planner 收集同一批 states，再让三个训练后的 risk 头在同一批 states 上打分：
 
+> 注意：此表采集于 ridge intercept 修复和 successor-state 标签对齐之前；AUC、绝对 risk 和 seed1/4 的“恒 0”结论都需要重跑确认，不能直接作为最终数值。
+
 | risk head | AUC h10 | h20 | h50 | 备注 |
 |---|---:|---:|---:|---|
 | forest | 0.775 | 0.714 | 0.617 | seed1/4 输出恒 0 |
@@ -1012,7 +1014,7 @@ seed1 在这个配置下 20 个 eval world 都没有失败轨迹，可能是高�
 #### 证据 5：ridge risk head 缺少 intercept（已修）
 
 `_risk_design` 标准化后均值为 0，但 solve 没有 bias；预测在均值状态恒为 0，而 discounted target 均值 >0。
-AUC 不受影响，但绝对风险被系统性压低——这解释了 quadratic head risk range 经常只有 0–0.5、需要 `risk_weight=10` 才有效。
+AUC 在 clip 前排序不变；但 bias 会把分数推入 `[0,1]` 的 clip 边界，实际 AUC 可能改变——这解释了 quadratic head risk range 经常只有 0–0.5、需要 `risk_weight=10` 才有效。
 已改为中心化 target + 加回 `_risk_bias`，并新增测试；之前的 quadratic 权重结论需要用修复后的 head 重新验证。
 
 #### 根因总结

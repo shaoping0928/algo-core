@@ -1384,7 +1384,13 @@ class DiverseColdStartBehavior:
         n_actions = len(self.action_space)
         if n_actions == 2:
             prob = float(self.rng.uniform(self.low, self.high))
-            self._episode_probs = np.asarray([1.0 - prob, prob], dtype=float)
+            probs = np.asarray([1.0 - prob, prob], dtype=float)
+            # The minority action must not always be the same index; otherwise
+            # every cold-start episode favours action 0 and the initial world /
+            # value / risk data is systematically biased toward one side.
+            if float(self.rng.rand()) < 0.5:
+                probs = probs[::-1]
+            self._episode_probs = probs
         else:
             self._episode_probs = self.rng.dirichlet(np.full(n_actions, 0.5))
 

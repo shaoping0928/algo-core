@@ -104,6 +104,11 @@ class BoundaryRuleSet:
         candidates = list(dict.fromkeys(rate_vals + spread))
         if len(candidates) > self.max_thresholds:
             keep = list(dict.fromkeys(rate_vals))
+            if len(keep) > self.max_thresholds:
+                positions = np.linspace(
+                    0, len(keep) - 1, self.max_thresholds,
+                ).astype(int)
+                keep = [keep[int(index)] for index in positions]
             for v in spread:
                 if len(keep) >= self.max_thresholds:
                     break
@@ -125,6 +130,11 @@ class BoundaryRuleSet:
             if any(abs(v - seen) <= 1e-12 for seen in out):
                 continue
             out.append(v)
+        if len(out) > self.max_thresholds:
+            positions = np.linspace(
+                0, len(out) - 1, self.max_thresholds,
+            ).astype(int)
+            out = [out[int(index)] for index in positions]
         return out
 
     def _candidate_literals(self, states: np.ndarray, labels: np.ndarray) -> List[BoundaryLiteral]:

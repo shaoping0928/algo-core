@@ -38,7 +38,10 @@ def _detect_monotone_drift(rows: Sequence[StateTransition], width: int) -> set[i
                 continue
             usable += 1
             diff = np.diff(series)
-            if float(np.std(diff)) < 1e-5 and float(np.mean(diff)) > 0.0:
+            if (
+                float(np.std(diff)) < 1e-5
+                and abs(float(np.mean(diff))) > 0.0
+            ):
                 mono_const += 1
         if usable > 0 and mono_const / usable >= 0.9:
             drift.add(col)
@@ -202,8 +205,8 @@ class LocalForestValue:
         self.value_gamma = float(
             self.gamma if value_gamma is None else value_gamma
         )
-        if not 0.0 < self.value_gamma <= 1.0:
-            raise ValueError("value_gamma must be in (0, 1]")
+        if not 0.0 <= self.value_gamma <= 1.0:
+            raise ValueError("value_gamma must be in [0, 1]")
         self.pain_horizon = max(int(pain_horizon), 1)
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
@@ -238,8 +241,8 @@ class LocalForestValue:
             )
         self.risk_model = str(risk_model)
         self.risk_ridge = float(risk_ridge)
-        if self.risk_ridge < 0.0:
-            raise ValueError("risk_ridge must be non-negative")
+        if self.risk_ridge <= 0.0:
+            raise ValueError("risk_ridge must be positive")
         if self.risk_model != "forest" and (
             self.risk_action or self.risk_target == "td"
         ):
@@ -568,18 +571,16 @@ class LocalForestValue:
         use_precursor = (
             self.precursor_weight > 0.0 and not discounted_pain
         )
-        need_p_trees = not (self._boundary_rules is not None and self._boundary_rules.rules_)
         pm_lo_cap = min(len(pm_lo_idx), max(500, 4 * max(len(pm_hi_idx), 1)))
         for tree_index in range(max(self.n_trees, self.value_trees)):
             if tree_index < self.n_trees:
-                if need_p_trees:
-                    boot = rng.randint(0, n, size=n)
-                    idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
-                    p_trees.append(_build_flat_tree(
-                        X[idx_p], y_p[idx_p], w_p[idx_p],
-                        self.max_depth, self.min_leaf, rng,
-                        n_thresh=12, include_positive_quantiles=True,
-                    ))
+                boot = rng.randint(0, n, size=n)
+                idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+                p_trees.append(_build_flat_tree(
+                    X[idx_p], y_p[idx_p], w_p[idx_p],
+                    self.max_depth, self.min_leaf, rng,
+                    n_thresh=12, include_positive_quantiles=True,
+                ))
                 if use_precursor:
                     lo_sub = (
                         rng.choice(pm_lo_idx, size=pm_lo_cap, replace=True)
@@ -625,17 +626,33 @@ class LocalForestValue:
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
-        has_rules = bool(self._boundary_rules is not None and self._boundary_rules.rules_)
+        has_pain_rules = bool(
+            self._boundary_rules is not None and self._boundary_rules.rules_
+        )
+        has_doom_rules = bool(
+            self._doom_rules is not None and self._doom_rules.rules_
+        )
         rule_p1 = None
-        if has_rules:
+        if has_pain_rules or has_doom_rules:
             Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
-            rule_p1 = self._boundary_rules.predict(Z_rule)
-            if self._doom_rules is not None and self._doom_rules.rules_:
+            rule_p1 = np.zeros(n, dtype=float)
+            if has_pain_rules:
+                rule_p1 = np.maximum(rule_p1, self._boundary_rules.predict(Z_rule))
+            if has_doom_rules:
                 rule_p1 = np.maximum(rule_p1, self._doom_rules.predict(Z_rule))
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = self._expand(Z)
-            if rule_p1 is not None:
+            if rule_p1 is not None and not self.risk_action:
+                # Rules are a high-precision veto; the learned forest must
+                # still cover states the rules miss.  Never let the rule set
+                # silently replace the learned risk model.
+                forest_p1 = (
+                    np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+                    if pain_packed is not None else np.zeros(n, dtype=float)
+                )
+                p1 = np.maximum(rule_p1, forest_p1)
+            elif rule_p1 is not None:
                 p1 = rule_p1
             elif pain_packed is not None and self.risk_action:
                 values = []

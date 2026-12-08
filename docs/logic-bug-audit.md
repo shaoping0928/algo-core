@@ -54,7 +54,7 @@ prediction = standardized @ weights
 
 **影响**
 
-AUC 不受影响（排序不变），但**绝对风险被系统性压低**。  
+AUC 在 clip 前排序不变；但 bias 会把分数推入 `[0,1]` 的 clip 边界，实际 AUC 可能改变。旧 fixed-replay AUC 表是修复前数据，必须重跑。
 所有在此修复前得到的 `quadratic@10`、risk range、planner 权重结论都需要重跑。
 
 **修复**
@@ -67,7 +67,7 @@ AUC 不受影响（排序不变），但**绝对风险被系统性压低**。
 
 ---
 
-### P0-2 boundary rules 静默替换 pain forest，risk 可为精确 0（未修）
+### P0-2 boundary rules 静默替换 pain forest，risk 可为精确 0（fallback 已修）
 
 **位置**：`core/arch/forest_field.py`，`fit` 的 `need_p_trees`、`predict_batch` 的 `has_rules` 分支
 
@@ -117,7 +117,18 @@ seed1 的失败是向右漂到 `x=2.38`、杆角很小；规则里没有右侧 x
    - 或 fallback：`p1 = where(rule_p1 > 0, rule_p1, forest_p1)`；
 3. 增加测试：构造“规则只覆盖特征 A、失败由特征 B 触发”的数据，断言 risk 在 B 区域不为 0。
 
-**状态**：未修，列为 P0 第一优先。
+> **2026-12-08 修复后复测（seed1，冷启动对称化 + 始终训练 pain forest + rule/forest max）**：
+>
+> ```text
+> rules: ['|f2| > 0.208', 'f0 > 2.397']
+> pain_forest_present: True
+> risk_wall: x=2.2 → 0.25, x=2.3 → 0.63, x=2.4 → 1.0
+> trajectory: t=10/50/90/120 risk 仍为 0；t=139 起才升到 0.011
+> ```
+>
+> fallback 和右侧 x 覆盖已生效（冷启动对称化后规则学到了右侧边界），但 lead time 仍为 0；P0-3 的 myopic target 仍是下一层瓶颈。
+
+**状态**：fallback / 始终训练 pain forest / doom rules 已修并有测试；P0-3 的 lead time 仍未修。
 
 ---
 
@@ -209,7 +220,7 @@ planner 实际是在做边界规避，不是风险-回报权衡。
 
 ---
 
-### P1-1 `risk_weight=0` 时 early break 仍依赖 `max_pain`（未修）
+### P1-1 `risk_weight=0` 时 early break 仍依赖 `max_pain`（已修）
 
 **位置**：`core/arch/sequence_planner.py`，early break：
 
@@ -238,7 +249,7 @@ if n_actions > 1 and (
 
 或引入独立的 `risk_veto` 开关。
 
-**状态**：未修，P1 优先。
+**状态**：已修（`risk_weight <= 0` 时直接允许 early break）；需要在修复后重跑 `none` / `eval@0`。
 
 ---
 
@@ -330,7 +341,7 @@ trajectory: t=10 risk=0.775, t=50 0.429, t=150 0.576
 
 要求 `risk_ridge > 0`，或在 solve 前加 `max(risk_ridge, 1e-12)`。
 
-**状态**：未修，P1 末位。
+**状态**：已修（`risk_ridge` 必须 >0；`gamma=0` 的 `value_gamma` 校验也已放宽为 `[0,1]`）。
 
 ---
 
@@ -371,6 +382,85 @@ trajectory: t=10 risk=0.775, t=50 0.429, t=150 0.576
 
 ---
 
+### P1-8 冷启动固定偏向 action 0（已修）
+
+**位置**：`core/arch/reference.py`，`DiverseColdStartBehavior.begin_episode`
+
+**问题**
+
+```python
+prob = rng.uniform(0.02, 0.35)
+probs = [1 - prob, prob]   # action 0 永远至少 65%
+```
+
+所有 world/value/risk 初始数据都带系统性一侧偏置；修复后 seed1 的规则从“只有 theta”变成同时学到右侧 `f0 > 2.397`。
+
+**状态**：已修（每 episode 随机 favored index；新增 2000-episode 对称性测试）。
+
+---
+
+### P1-9 planner 的 value 项是 state-value 求和，不是 return（确认，未修）
+
+**位置**：`core/arch/sequence_planner.py`，`cand_sum_val += disc * v`
+
+**问题**
+
+`Σ_t γ^t V(s_t)` 等价于 `Σ_k (k+1) γ^k r_k`，会偏向延迟奖励；`objective` 参数在 `plan()` 中完全未使用。
+这不是标准 return，也不是 terminal bootstrap。
+
+**影响**
+
+风险权重下降后，value 项会成为主导；当前 value-guided 结果可能被这个目标偏差污染。
+
+**修复方向**
+
+- 只用 terminal bootstrap `disc·V(s_H)`；
+- 或 potential-based shaping `γV(s_{t+1}) - V(s_t)`；
+- 先加 `value_aggregation` opt-in，做 A/B，不直接改默认。
+
+**状态**：确认数学问题，未修。
+
+---
+
+### P1-10 诊断标签与状态错位、degenerate AUC（诊断层已修，需重跑）
+
+**位置**：`probes/architecture_cartpole_risk_calibration.py`、`fixed_replay.py`、`root_cause.py`、`value_head_diff.py`
+
+**问题**
+
+- 模型在 `next_state` 上训练，probe 查询 `s_t`，标签用 `[t+1, t+h)`；终态风险成为 false negative；
+- value 指标同样查询 `row.state`，与训练输入错位；
+- `_auc` 在无正/负样本时返回 0，summary 直接平均，seed4 quadratic 的 AUC=0 拉低均值。
+
+**修复**
+
+- calibration/root-cause/fixed-replay 改为查询 successor state，标签包含当前 transition 的 pain；
+- value_head_diff 改为 `row.next_state`；
+- `_auc` 返回 NaN，summary 用 `nanmean`。
+
+**状态**：代码已修；所有受影响的 AUC/校准表必须重跑，旧表不能再用。
+
+---
+
+### P1-11 TD risk 自环 / action-conditioned 错位（Agent A，未修）
+
+- TD 非 action 分支：`X` 已是 `s_{t+1}`，但 bootstrap 仍用同一行预测，形成 `V(s)=r+γV(s)` 自环；迭代越多越差。
+- action-conditioned 分支：训练用 `next_state + incoming action`，serve 用 `current_state + candidate action`，归因晚一帧。
+- `xs/pains/actions` 分组排序不一致时，one-hot 可能错位。
+
+**状态**：opt-in（`risk_target='td'` / `risk_action=True`），当前 CartPole 实验未启用；未修。
+
+---
+
+### P1-12 forest 其他已修小 bug
+
+- doom rules 只在 pain rules 存在时被应用 → 已修（独立 max）；
+- 规则存在时 snapshot 无 pain forest，规则消失后风险被稀释 → 已修（始终训练 pain forest）；
+- `_detect_monotone_drift` 只检测递增通道 → 已修（`abs(mean(diff))`）；
+- `BoundaryRuleSet` 的 `max_thresholds` 在 `rate_vals` 过多时失效 → 已修（最终截断 + 测试）。
+
+---
+
 ### P2 诊断/文档问题
 
 - 5-seed `quadratic@10=467.9` 是基于**缺少 intercept** 的 ridge head；修复后必须重跑，不能继续引用。
@@ -389,32 +479,115 @@ trajectory: t=10 risk=0.775, t=50 0.429, t=150 0.576
 
 ---
 
-## 4. 审查 agent 状态
+## 4. 审查 agent 结果
 
-| Agent | 范围 | 状态 | 主要发现 |
-|---|---|---|---|
-| A | `forest_field.py` / `boundary_rules.py` | 运行中 | 待补 |
-| B | `sequence_planner.py` / `loop.py` / `factory.py` | 运行中 | 待补 |
-| C | CartPole risk/value probes + tests | 运行中 | 待补 |
-| D | 最近 4 个 commit 的 diff | 运行中 | 待补 |
-| E | taxonomy / history / predictive state / outcome head | 运行中 | 待补 |
+5 个只读 agent 中 A 仍在运行；B/C/D/E 已返回。以下按 agent 归类，状态以当前工作树为准。
 
-agent 结果返回后，逐条验证并追加到本文档；不直接采纳未复现的结论。
+### 4.1 Agent B：planner / loop / factory
+
+| ID | 问题 | 状态 |
+|---|---|---|
+| B-1 | `risk_action` head 在错误状态查询：训练用 successor-state + incoming action，预测用 current-state + candidate action；beam 的 `max_pain/sum_pain` 用 `min_a`，忽略实际模拟的 macro action | 未修（opt-in，当前 `risk_action=False`） |
+| B-2 | `evaluate()` 会通过 `stage_bridge.record_decision` / `observe_step` 更新 belief、counters，eval 不是只读；`grow_slots` 的 base/candidate 顺序会受影响 | 未修（stage 默认关，当前 CartPole 不受影响） |
+| B-3 | planner 的 value 项是 `Σ γ^t V(s_t)`，等于 `Σ_k (k+1) γ^k r_k`，不是 return；`objective` 参数在 `plan()` 中完全没被使用 | 确认数学问题，未修（影响 value 路径） |
+| B-4 | `stage_tie_break/stage_veto` 会无条件覆盖 `risk_action` 调整后的 best；`Plan.cost` 与实际选择分数不一致 | 未修（stage 默认关） |
+| B-5 | `fine_steps` 被 `min(..., horizon)` 截断；延迟大于 horizon 时分支在后果出现前就被合并 | 未修（当前 lag=0） |
+| B-6 | `run()` 不可重入：第二次 run 不会重置 `behavior.fitted`、`value._snapshots`、stage belief、counters、replay | 未修 |
+| B-7 | `replay_size<=0` 被替换为 `rounds*steps_per_round`，默认搜索栈的 trimming 永远不执行；`replay_size` 无法真正关闭；若干参数未暴露 | 未修（probes 显式传 2000，当前实验不受影响） |
+| B-8 | `grow_slots` 的 prediction-gate 分支 return 前没有 `_request_feature_refit()`，新 slot 对 RBF/feature map 不可见 | 未修（node growth 默认关） |
+| B-9 | `q_risk` 列按 `enumerate(actions)` 映射，但训练列按 `value.action_space` 排序；action 缺失时整个 term 被静默丢弃 | 未修（`risk_action=False`） |
+| B-10 | 冷启动 `prob~U(0.02,0.35)` 固定赋给 action 1，导致 action 0 每局至少 65%；训练数据系统性偏向一侧 | **已修**（`reference.py`，随机化 favored index；新增 2000-episode 对称性测试） |
+| B-11 | `NullMemory` 下 `predicted is None`，`node_error` 为空，region learning 永远不更新 | 未修（当前未用 region growth） |
+| B-12 | `config.seed+episode` 与 eval `10000+world` 在大 seed 下可能碰撞；`regime_*` 把 stage bonus 放大 10×；`max_episode_steps==0` 会死循环 | 未修（低概率） |
+
+B 独立确认了 P1-1（`risk_weight=0` 的 early break 仍依赖 `max_pain`），并已修复。
+
+### 4.2 Agent C：CartPole risk/value probes
+
+| ID | 问题 | 状态 |
+|---|---|---|
+| C-1 | risk 标签与查询状态错位一帧：模型训练在 `next_state` + “进入该状态的 pain”，probes 查询 `s_t` 却用 `[t+1, t+h]` 的未来 pain；最危险的终态成了 false negative，前一状态成了 false positive | **P0 诊断 bug，未修**；需要改为查询 `next_state` 或把标签窗口改为 `[t, t+h)` |
+| C-2 | value 指标同样错位：模型训练在 `next_state`，`_value_metrics` 查询 `row.state`，导致 MAE/corr/range 系统性偏移一帧 | **P0 诊断 bug，未修** |
+| C-3 | `_auc` 在正/负样本为 0 时返回 `0.0`，summary 直接平均；seed4 quadratic 没有正样本，AUC=0 把均值拉低到 `.476` | **P0 诊断 bug，未修**；应返回 NaN 并在 summary 跳过/标注 |
+| C-4 | `none` / `eval@0` 的 early break 仍依赖 `max_pain` | **已修** |
+| C-5 | fixed replay docstring 声称“identical behavior data”，实际只有评估状态共享，训练 replay 独立 | **已修**（docstring） |
+| C-6 | root-cause probe 的 `risk_term` 硬编码 100，`value_term` 硬编码 0.01 | risk_weight **已修**；value_weight 仍待改成读取 planner 属性 |
+| C-7 | `test_forest_value_gamma_extends_target_horizon` 在默认 `gamma=0.98` 下也能通过，未真正区分 `value_gamma`；TD test 也未验证 successor bootstrap | 未修；需要更强测试 |
+
+C-1 需要特别强调：planner 本身在 rollout 中查询的是 **successor state**，所以 planner 的用法与训练目标一致；错位的是诊断 probe，不是 planner。根因探针里“seed1 risk 恒 0”的表格需要用 successor-state risk 重跑确认；但“规则文本只有 theta、没有右侧 x”这一独立证据不受影响。
+
+### 4.3 Agent D：最近 commit 的 diff
+
+- ridge intercept 修复数学正确：标准化列均值 0，中心化 target 后 bias 不被惩罚，预测在 design mean 上等于 target mean（clip 前）；
+- value RNG 统一正确，forest/linear/quadratic/td 在同一 replay 上值预测一致，无 risk→value RNG 泄漏；
+- 指出 calibration probe 把被覆盖的目标误报为 configured（已修：保留 `requested_target`）；
+- 指出 root-cause probe 硬编码权重（risk_weight 已修，value_weight 待修）；
+- 指出“AUC 不受影响”不严格：bias 在 clip 前不改变排序，但 clip 边界会改变；fixed replay 表是修复前数据，需要重跑；
+- 指出 `risk_ridge=0` 可奇异、`gamma=0` 被误伤（均已修：`risk_ridge>0`，`value_gamma∈[0,1]`）；
+- 指出 fixed replay docstring 不准确（已修）。
+
+### 4.4 Agent E：taxonomy / history / outcome head
+
+这些组件均为 opt-in，当前 CartPole risk 实验不经过它们；但记录了同类问题：
+
+| ID | 问题 | 状态 |
+|---|---|---|
+| E-1 | `outcome_head.terminal_within` 的 risk 标签晚一帧，真正 terminal 的 transition 被标成 safe | 未修（opt-in） |
+| E-2 | `StateTaxonomy.root_spec` 只覆盖 `min(state_dim, max_features)`；超出维度的预测被冻结，但 adapter 仍宣称全维预测 | 未修（taxonomy opt-in） |
+| E-3 | taxonomy 的 precision 在 oracle destination edges 上统计，实际 serve 用 source/parent model；served precision 可能远低 | 未修 |
+| E-4 | `TaxonomyWorldModel` 声明的 action space 未传入 taxonomy；未见过的 action 变成 intercept-only 预测 | 未修 |
+| E-5 | `OutcomeHead` 无正样本时 risk 恒 0、全正时恒 1，`diagnostics()` 不含 degenerate flag | 未修（与 P0-2 同类静默失效） |
+| E-6 | taxonomy 的 selection/reporting 复用同一 validation episodes；parent deep ablation 在 selection 数据上报告 | 未修 |
+| E-7 | parent abstraction 无条件丢一列，且 deep 选择目标与最终 serve spec 不一致 | 未修 |
+| E-8 | `HistoryContext.transform` 在未 fit 时自动 fit；单条/短窗口会 zero-pad，serve 时丢 history | 未修（当前 `max_history=0`） |
+| E-9 | `PredictiveState._prepare` 在 split 前用全部 episodes 计算 normalization，验证集泄漏进训练 | 未修 |
+| E-10 | `TaxonomyWorldModel` 未 fit 时返回当前 state、`predict_signal` 恒零，静默 fallback | 未修 |
+
+### 4.5 Agent A：forest_field / boundary_rules
+
+| ID | 问题 | 状态 |
+|---|---|---|
+| A-1 | TD risk 自环：`X` 已是 `s_{t+1}`，bootstrap 仍用同一行预测，变成 `V(s)=r+γV(s)`；迭代越多越差 | 未修（`risk_target='td'`，当前未启用） |
+| A-2 | action-conditioned risk 训练用 `next_state + incoming action`，serve 用 `current_state + candidate action`，晚一帧 | 未修（`risk_action=True`，当前未启用） |
+| A-3 | doom rules 只在 pain rules 存在时才被应用；只有 doom rule 时静默忽略 | **已修**（独立 max） |
+| A-4 | TD action one-hot 从原始 `rows` 顺序取，可能与分组排序后的 `xs/targets` 错位 | 未修（TD 路径） |
+| A-5 | 规则存在时的 snapshot 没有 pain forest；规则后来消失则旧 snapshot 稀释风险 | **已修**（始终训练 pain forest） |
+| A-6 | `BoundaryRuleSet.max_thresholds` 在 `rate_vals` 过多时失效，候选/掩码可爆炸 | **已修**（最终截断 + 测试） |
+| A-7 | `risk_ridge=0` 可奇异 | **已修**（必须 >0） |
+| A-8 | drift 检测只识别递增通道，且用 `state` 而特征矩阵用 `next_state` | **已修**（`abs(mean(diff))`；保持 `state` 序列以避开 terminal 重复端点） |
+| A-9 | `value_gamma` 与 planner 的 `gamma` 不一致，train/serve 折扣语义不统一 | 未修（需要决定是否把 value_gamma 传给 planner） |
+| A-10 | doom 反向扫描在第一个非 doomed 状态 break，与注释“tolerate epsilon action”不一致 | 未修（低影响） |
+
+A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 snapshot、drift 单侧等我们已修的同类问题。
+
+---
+
+## 4.6 交叉确认的结论
+
+1. **P0-2 fallback 已修**（始终训练 pain forest + 规则/forest max + doom rules 独立），seed1 复测已学到右侧 x 规则；**P0-3 target lead time、P0-4 planner 聚合仍是主因**。
+2. **P1-1 early break、P1-8 冷启动偏置、P1-5 `risk_ridge`、P1-10 诊断错位均已修**；但 `none` / `eval@0`、AUC 校准表必须在修复后重跑。
+3. **planner value 项不是 return**（B-3/P1-9），在 `risk_weight=0` 的 value 路径上会直接影响动作排序；需要单独验证 terminal bootstrap vs sum。
+4. **TD risk 自环和 action-conditioned 错位**（A-1/A-2）是 opt-in 路径的真实 bug，当前 CartPole 实验未启用，但不能默认它们正确。
+5. **taxonomy/outcome head 的同类静默失效**（E-1/E-5/E-10）与 risk 的 P0-2 是同一类问题：组件可以返回 0/常数而不报警。
 
 ---
 
 ## 5. 修复顺序
 
-1. **P0-2 + P1-1**：forest fallback + early break 解耦（小改动，可立即测试）；
-2. **P0-4**：planner 聚合（sum vs max、权重尺度），先加 opt-in `risk_stat`，不直接改默认；
-3. **P0-3**：默认 target / `pain_gamma`，需要 10-seed 验证；
-4. **P1-2**：相对风险/基线校准，理论层，单独实验；
-5. **P1-5/6/7**：清理与一致性；
-6. **重跑**：
-   - 64+ 单测；
-   - fixed replay AUC/校准（修复 intercept 后）；
-   - 10-seed `quadratic@10` vs `none`（修复 early break 后）；
+1. ~~P0-2 + P1-1：forest fallback + early break 解耦~~ **已完成，68 单测通过**；
+2. ~~P1-8 冷启动对称化~~ **已完成**；
+3. ~~P1-10 诊断标签/状态对齐、degenerate AUC~~ **代码已完成，待重跑**；
+4. **P0-4**：planner 聚合（sum vs max、权重尺度），先加 opt-in `risk_stat`，不直接改默认；
+5. **P0-3**：默认 target / `pain_gamma`，需要 10-seed 验证；
+6. **P1-9**：planner value 项（terminal bootstrap vs sum），opt-in A/B；
+7. **P1-2**：相对风险/基线校准，理论层，单独实验；
+8. **P1-6/P1-7/P1-11**：清理与一致性；
+9. **重跑**：
+   - 68+ 单测；
+   - fixed replay AUC/校准（修复 intercept + 对齐后）；
+   - 10-seed `quadratic@10` vs `none`（修复 early break + 冷启动后）；
    - 根因探针 seed0/1，确认 risk 不再恒 0 且不再处处高；
+
 7. **最后**才更新默认值和设计文档结论。
 
 ---

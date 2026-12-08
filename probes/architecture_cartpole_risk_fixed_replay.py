@@ -2,11 +2,12 @@
 
 Closed-loop calibration is confounded by the policy: a better policy produces
 far fewer positive future-pain labels, so AUC becomes noisy.  This probe fixes
-the state distribution instead:
+the *evaluation state distribution* instead (the training replays are still
+independent, because the planner/risk head changes behavior after the first
+fit):
 
-* train ``forest``, ``linear`` and ``quadratic`` risk heads on identical
-  behavior data;
-* follow the forest system's planner to collect one shared replay;
+* train ``forest``, ``linear`` and ``quadratic`` risk heads independently;
+* follow the forest system's planner to collect one shared evaluation replay;
 * score every trained risk head on exactly those states.
 
 It also fits a diagnostic ridge probe on the shared replay (episode split) to
@@ -27,7 +28,6 @@ from core.arch.types import advance_action_history
 from core.legacy.env.cartpole_env import DelayedCartPole
 from probes.architecture_cartpole_risk_calibration import _auc, _train
 from probes.architecture_history_risk_diagnosis import (
-    _future_pain,
     _ridge_fit,
     _standardize,
 )
@@ -84,15 +84,20 @@ def _collect(system, worlds, cap):
             state = system.state(obs, history)
             action = int(system.policy.act(state, history=history))
             next_obs, signal, done = env.step(action)
-            states.append(state.as_array())
-            pains.append(float(signal.pain))
-            episodes.append(world)
-            obs = np.asarray(next_obs, dtype=float)
-            system.memory.update(obs)
-            system._advance_stage_demand(obs)
-            history = advance_action_history(
+            next_obs = np.asarray(next_obs, dtype=float)
+            next_history = advance_action_history(
                 history, action, system.config.max_history,
             )
+            system.memory.update(next_obs)
+            system._advance_stage_demand(next_obs)
+            # Score the successor state: LocalForestValue is trained on
+            # next_state with the pain of the transition that entered it.
+            next_state = system.state(next_obs, next_history)
+            states.append(next_state.as_array())
+            pains.append(float(signal.pain))
+            episodes.append(world)
+            obs = next_obs
+            history = next_history
             if done or float(signal.pain) > 0.5:
                 break
     return (
@@ -100,6 +105,19 @@ def _collect(system, worlds, cap):
         np.asarray(pains, dtype=float),
         np.asarray(episodes, dtype=int),
     )
+
+
+def _future_pain_inclusive(pain, episodes, horizon):
+    labels = np.zeros(len(pain), dtype=bool)
+    for episode in np.unique(episodes):
+        indices = np.flatnonzero(episodes == episode)
+        values = pain[indices]
+        for position in range(len(indices)):
+            end = min(len(indices), position + int(horizon))
+            labels[indices[position]] = bool(
+                np.any(values[position:end] > 0.5)
+            )
+    return labels
 
 
 def _quantile_calibration(scores, labels, bins=5):
@@ -126,7 +144,7 @@ def run_seed(job):
 
     states, pains, episodes = _collect(systems["forest"], worlds, cap)
     labels = {
-        horizon: _future_pain(pains, episodes, horizon)
+        horizon: _future_pain_inclusive(pains, episodes, horizon)
         for horizon in (10, 20, 50)
     }
     report = {
@@ -224,7 +242,7 @@ def main():
                 report["heads"][model]["mean_risk"] for report in reports
             ])),
             "auc": {
-                str(horizon): float(np.mean([
+                str(horizon): float(np.nanmean([
                     report["heads"][model]["auc"][str(horizon)]
                     for report in reports
                 ]))
@@ -235,7 +253,7 @@ def main():
             ],
         }
     summary["ridge_probe"] = {
-        str(horizon): float(np.mean([
+        str(horizon): float(np.nanmean([
             report["ridge_probe"][str(horizon)] for report in reports
         ]))
         for horizon in (10, 20, 50)

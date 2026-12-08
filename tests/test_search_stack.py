@@ -3,6 +3,10 @@ import unittest
 import numpy as np
 
 from core.arch import (
+    BoundaryLiteral,
+    BoundaryRule,
+    BoundaryRuleSet,
+    DiverseColdStartBehavior,
     FittedQ,
     LineWalk,
     LocalForestValue,
@@ -22,6 +26,16 @@ from core.arch.types import advance_action_history
 
 
 class SearchStackTests(unittest.TestCase):
+    def test_diverse_cold_start_does_not_always_favour_action_zero(self):
+        behavior = DiverseColdStartBehavior(None, (0, 1), 0.25, seed=0)
+        favored = [0, 0]
+        for _ in range(2000):
+            behavior.begin_episode()
+            probs = behavior._episode_probs
+            favored[int(np.argmax(probs))] += 1
+        self.assertGreater(favored[0], 800)
+        self.assertGreater(favored[1], 800)
+
     def test_ridge_world_history_gating_and_batch_parity(self):
         rng = np.random.RandomState(0)
         lag0_rows = []
@@ -246,25 +260,31 @@ class SearchStackTests(unittest.TestCase):
     def test_forest_value_gamma_extends_target_horizon(self):
         rows = []
         for episode in range(4):
-            for step in range(8):
+            for step in range(20):
                 rows.append(StateTransition(
                     State(np.asarray([float(step)])),
                     0,
                     State(np.asarray([float(step + 1)])),
-                    Signal(dopamine=1.0, pain=0.0, done=step == 7),
+                    Signal(dopamine=1.0, pain=0.0, done=step == 19),
                     episode=episode,
                     step=step,
                 ))
-        field = LocalForestValue(
-            n_trees=16, max_depth=4, min_leaf=1, drop_drift=False,
+        states = np.asarray([[1.0]])
+        long_field = LocalForestValue(
+            n_trees=24, max_depth=5, min_leaf=1, drop_drift=False,
             use_boundary_rules=False, value_gamma=1.0, seed=0,
         )
-        field.fit(rows)
-        _pains, values = field.predict_batch(
-            np.asarray([[1.0], [8.0]])
+        long_field.fit(rows)
+        short_field = LocalForestValue(
+            n_trees=24, max_depth=5, min_leaf=1, drop_drift=False,
+            use_boundary_rules=False, value_gamma=0.5, seed=0,
         )
-        self.assertEqual(field.value_gamma, 1.0)
-        self.assertGreater(float(values[0] - values[1]), 5.0)
+        short_field.fit(rows)
+        long_value = float(long_field.predict_batch(states)[1][0])
+        short_value = float(short_field.predict_batch(states)[1][0])
+        self.assertEqual(long_field.value_gamma, 1.0)
+        self.assertEqual(short_field.value_gamma, 0.5)
+        self.assertGreater(long_value - short_value, 10.0)
 
     def test_forest_value_ridge_risk_has_target_bias(self):
         rows = []
@@ -277,15 +297,16 @@ class SearchStackTests(unittest.TestCase):
                 episode=episode,
                 step=0,
             ))
-        field = LocalForestValue(
-            n_trees=8, max_depth=4, drop_drift=False,
-            use_boundary_rules=False, risk_model="quadratic",
-            risk_ridge=1e-6, seed=0,
-        )
-        field.fit(rows)
-        self.assertAlmostEqual(field._risk_bias, 0.5, places=6)
-        pains, _ = field.predict_batch(np.asarray([[2.5]]))
-        self.assertAlmostEqual(float(pains[0]), 0.5, places=2)
+        for model in ("linear", "quadratic"):
+            field = LocalForestValue(
+                n_trees=8, max_depth=4, drop_drift=False,
+                use_boundary_rules=False, risk_model=model,
+                risk_ridge=1e-6, seed=0,
+            )
+            field.fit(rows)
+            self.assertAlmostEqual(field._risk_bias, 0.5, places=6)
+            pains, _ = field.predict_batch(np.asarray([[2.5]]))
+            self.assertAlmostEqual(float(pains[0]), 0.5, places=2)
 
     def test_ridge_risk_reports_effective_target(self):
         ridge = LocalForestValue(
@@ -298,6 +319,73 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(forest.effective_risk_target, "horizon")
         with self.assertRaises(ValueError):
             LocalForestValue(risk_model="linear", risk_ridge=-1.0)
+        with self.assertRaises(ValueError):
+            LocalForestValue(risk_model="linear", risk_ridge=0.0)
+        zero_gamma = LocalForestValue(gamma=0.0)
+        self.assertEqual(zero_gamma.value_gamma, 0.0)
+
+    def test_forest_risk_keeps_pain_forest_when_rules_exist(self):
+        rows = []
+        for episode in range(8):
+            for step in range(8):
+                is_terminal = step == 7
+                rows.append(StateTransition(
+                    State(np.asarray([float(step)])),
+                    0,
+                    State(np.asarray([float(step + 1)])),
+                    Signal(
+                        dopamine=0.0 if is_terminal else 1.0,
+                        pain=1.0 if is_terminal else 0.0,
+                        done=is_terminal,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=8, max_depth=4, drop_drift=False,
+            use_boundary_rules=True, risk_target="horizon",
+            pain_horizon=1, seed=0,
+        )
+        field.fit(rows)
+        self.assertIsNotNone(field._pain_packed)
+        # Force a rule that cannot fire, so the prediction must come from the
+        # learned forest rather than from a silent rules-only zero.
+        field._boundary_rules.rules_ = [BoundaryRule(
+            (BoundaryLiteral(0, False, ">", 100.0),), 0, 0, 0,
+        )]
+        pains, _ = field.predict_batch(np.asarray([[7.0]]))
+        self.assertGreater(float(pains[0]), 0.01)
+
+    def test_boundary_rule_thresholds_are_capped(self):
+        rule_set = BoundaryRuleSet(max_thresholds=8)
+        values = np.linspace(0.0, 1.0, 500)
+        labels = (np.arange(500) % 2).astype(float)
+        thresholds = rule_set._thresholds(values, labels)
+        self.assertLessEqual(len(thresholds), 8)
+
+    def test_drift_detection_drops_decreasing_channels(self):
+        rows = []
+        for episode in range(4):
+            for step in range(8):
+                rows.append(StateTransition(
+                    State(np.asarray([float(step % 2), float(20 - step)])),
+                    0,
+                    State(np.asarray([
+                        float((step + 1) % 2), float(19 - step),
+                    ])),
+                    Signal(
+                        dopamine=1.0,
+                        pain=1.0 if step == 7 else 0.0,
+                        done=step == 7,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=8, max_depth=4, drop_drift=True, seed=0,
+        )
+        field.fit(rows)
+        self.assertNotIn(1, field.keep_cols)
 
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(

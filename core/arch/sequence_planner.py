@@ -359,7 +359,11 @@ class SequenceSearchPlanner:
             )
             if frame >= self.horizon and frame < self.max_horizon and step_idx % self.chunk_size == 0:
                 best_idx = int(np.argmin(rank))
-                if n_actions > 1 and float(max_pain[best_idx]) < 0.2:
+                risk_safe = (
+                    self.risk_weight <= 0.0
+                    or float(max_pain[best_idx]) < 0.2
+                )
+                if n_actions > 1 and risk_safe:
                     act_bests = sorted(
                         float(np.min(rank[first_action == a]))
                         for a in actions

@@ -39,7 +39,7 @@ def _auc(scores, labels):
     positives = int(labels.sum())
     negatives = int((~labels).sum())
     if positives == 0 or negatives == 0:
-        return 0.0
+        return float("nan")
     order = np.argsort(scores, kind="mergesort")
     ranks = np.empty(len(scores), dtype=float)
     ranks[order] = np.arange(1, len(scores) + 1, dtype=float)
