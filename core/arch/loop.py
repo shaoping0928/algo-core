@@ -798,6 +798,11 @@ class System:
         errors = []
         world_returns = []
         world_pains = []
+        stage_bridge = self.stage_bridge
+        stage_read_only = None
+        if stage_bridge is not None:
+            stage_read_only = bool(getattr(stage_bridge, "read_only", False))
+            stage_bridge.read_only = True
         for world in range(int(worlds)):
             env = self.env_factory(seed_base + world)
             obs = np.asarray(env.reset(), dtype=float)
@@ -856,6 +861,8 @@ class System:
             returns.append(episode_return)
             world_returns.append(float(episode_return))
             world_pains.append(1.0 if world_pain else 0.0)
+        if stage_bridge is not None:
+            stage_bridge.read_only = bool(stage_read_only)
         total = max(int(worlds), 1)
         result = dict(
             success_rate=success / total,
@@ -873,7 +880,30 @@ class System:
         return result
 
     # ---- the loop ----------------------------------------------------------
+    def reset_run_state(self) -> None:
+        """Reset per-run learner state so ``run()`` can be called again."""
+        fitted = getattr(self.behavior, "fitted", None)
+        if fitted is not None:
+            self.behavior.fitted = False
+        if hasattr(self.behavior, "_episode_probs"):
+            self.behavior._episode_probs = None
+        value = self.value
+        if hasattr(value, "_snapshots"):
+            value._snapshots = []
+        for attribute in (
+            "_pain_packed", "_pre_packed", "_val_packed",
+            "_risk_weights", "_risk_mean", "_risk_std",
+        ):
+            if hasattr(value, attribute):
+                setattr(value, attribute, None)
+        if hasattr(value, "_risk_bias"):
+            value._risk_bias = 0.0
+        self._episode_counter = 0
+        self._candidate_keys.clear()
+        self.last_growth = {}
+
     def run(self) -> List[Dict[str, float]]:
+        self.reset_run_state()
         history: List[Dict[str, float]] = []
         replay: List[Transition] = []
         for round_index in range(int(self.config.rounds)):

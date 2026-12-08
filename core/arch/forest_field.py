@@ -187,7 +187,7 @@ class LocalForestValue:
         value_depth: int = 0,
         seed: int = 0,
         pain_gamma: float = 0.80,
-        precursor_weight: float = 0.35,
+        precursor_weight: float = 0.0,
         ensemble_rounds: int = 1,
         use_boundary_rules: bool = True,
         risk_target: str = "horizon",

@@ -585,9 +585,9 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 | E-1 outcome risk 标签 | `terminal_within` 包含当前 transition；测试期望更新 | 已修 |
 | E-5 degenerate risk | `diagnostics()` 增加 `risk_degenerate` | 已修（仅可见性） |
 | P1-6 augment_quadratic | 仍未拆分 risk/value 特征 | 未修 |
-| P1-7 precursor 默认 | 构造器 0.35 vs factory 0.0 仍未统一 | 未修 |
-| B-2 eval 修改 stage belief | 仍未实现 read-only eval | 未修 |
-| B-6 run 重入 | 仍未重置 behavior/snapshots/banks | 未修 |
+| P1-7 precursor 默认 | 构造器与 factory 统一为 0.0 | 已修 |
+| B-2 eval 修改 stage belief | `StageBridge.read_only`；`evaluate` 期间关闭 record/settle | 已修 |
+| B-6 run 重入 | 新增 `reset_run_state()`；重置 behavior/snapshots/planner 计数（node/edge bank 仍未完全重置） | 部分修 |
 | B-7 replay 语义 | `replay_size<=0` 仍被替换为 total | 未修 |
 | B-11 region learning | `predicted is None` 时仍不更新 | 未修 |
 | E-2/E-3/E-4/E-6..E-10 | taxonomy 维度/action space/precision/selection 等 | 未修（opt-in） |

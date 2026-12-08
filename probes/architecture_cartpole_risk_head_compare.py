@@ -26,7 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_one(job):
-    label, model, seed, frames, rounds, worlds, cap, horizon, ridge, risk_weight = job
+    (
+        label, model, seed, frames, rounds, worlds, cap, horizon, ridge,
+        risk_weight, risk_target, risk_stat, value_aggregation, value_gamma,
+    ) = job
     build_model = "forest" if model == "none" else model
     build_risk_weight = 0.0 if model == "none" else risk_weight
 
@@ -56,8 +59,10 @@ def run_one(job):
         pain_horizon=1, pain_gamma=0.99, precursor_weight=0.0,
         value_weight=0.01, risk_weight=build_risk_weight, sum_pain_weight=0.5,
         n_trees=24, max_depth=6, ensemble_rounds=3, max_pos_weight=150.0,
-        risk_target="horizon", td_iters=0, td_damping=1.0,
+        risk_target=risk_target, td_iters=0, td_damping=1.0,
         risk_model=build_model, risk_ridge=ridge,
+        risk_stat=risk_stat, value_aggregation=value_aggregation,
+        value_gamma=value_gamma,
     )
     _train(system, frames, rounds)
     metrics = system.evaluate(worlds=worlds, seed_base=10_000)
@@ -65,6 +70,9 @@ def run_one(job):
         "label": label,
         "model": model,
         "risk_weight": float(build_risk_weight),
+        "risk_stat": risk_stat,
+        "value_aggregation": value_aggregation,
+        "value_gamma": value_gamma,
         "effective_risk_target": getattr(
             system.value, "effective_risk_target", "horizon",
         ),
@@ -90,6 +98,11 @@ def main():
     parser.add_argument("--horizon", type=int, default=12)
     parser.add_argument("--risk-ridge", type=float, default=1e-2)
     parser.add_argument("--risk-weight", type=float, default=100.0)
+    parser.add_argument("--risk-target", default="horizon")
+    parser.add_argument("--risk-stat", default="max_plus_sum")
+    parser.add_argument("--value-aggregation", default="sum")
+    parser.add_argument("--value-gamma", type=float, default=None)
+    parser.add_argument("--config-label", default="")
     parser.add_argument(
         "--risk-weights", default="",
         help="Comma-separated sweep; overrides --risk-weight when set.",
@@ -104,20 +117,23 @@ def main():
         if args.risk_weights else [float(args.risk_weight)]
     )
     configs = []
+    suffix = ("|" + args.config_label) if args.config_label else ""
     for model in models:
         if model == "none":
-            configs.append(("none", model, 0.0))
+            configs.append(("none" + suffix, model, 0.0))
             continue
         for weight in weights:
             label = (
                 model if len(weights) == 1
                 else "%s@%g" % (model, weight)
             )
-            configs.append((label, model, weight))
+            configs.append((label + suffix, model, weight))
     jobs = [
         (
             label, model, seed, args.frames, args.rounds, args.worlds,
             args.cap, args.horizon, args.risk_ridge, weight,
+            args.risk_target, args.risk_stat, args.value_aggregation,
+            args.value_gamma,
         )
         for seed in seeds for label, model, weight in configs
     ]

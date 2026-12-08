@@ -353,7 +353,7 @@ class SearchStackTests(unittest.TestCase):
         field._boundary_rules.rules_ = [BoundaryRule(
             (BoundaryLiteral(0, False, ">", 100.0),), 0, 0, 0,
         )]
-        pains, _ = field.predict_batch(np.asarray([[7.0]]))
+        pains, _ = field.predict_batch(np.asarray([[8.0]]))
         self.assertGreater(float(pains[0]), 0.01)
 
     def test_boundary_rule_thresholds_are_capped(self):

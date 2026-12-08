@@ -111,6 +111,7 @@ class StageBridge:
         self.stage_beam_width = max(int(stage_beam_width), 1)
         self.stage_chunk_size = max(int(stage_chunk_size), 1)
         self.stage_gamma = float(stage_gamma)
+        self.read_only = False
         self.lead_steps = float(lead_steps)
         self.cuts: tuple[SignalCut, ...] = ()
         self.admitted: dict[str, float] = {}
@@ -964,6 +965,8 @@ class StageBridge:
         next_states_by_action: dict[int, np.ndarray],
     ) -> None:
         """Record a ``DemandTrace`` for the current decision using ``wire_factor_demand``."""
+        if self.read_only:
+            return
         if self.demand is None:
             self._last_trace = None
             return
@@ -994,6 +997,8 @@ class StageBridge:
         done: bool,
     ) -> None:
         """Settle ``GoalTrace`` at stage boundaries or episode end; re-open on cut."""
+        if self.read_only:
+            return
         step_index = self._step_index
         self._step_index += 1
         if self.demand is None or self._last_trace is None:
