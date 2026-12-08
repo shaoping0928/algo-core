@@ -74,6 +74,9 @@ def main() -> None:
     parser.add_argument("--td-iters", type=int, default=8)
     parser.add_argument("--td-damping", type=float, default=1.0)
     parser.add_argument("--value-weight", type=float, default=0.01)
+    parser.add_argument("--trees", type=int, default=24)
+    parser.add_argument("--depth", type=int, default=6)
+    parser.add_argument("--ensemble", type=int, default=3)
     parser.add_argument("--eval-seed-base", type=int, default=10_000)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
@@ -103,8 +106,8 @@ def main() -> None:
         drop_terminal=True, robust_mad=8.0,
         pain_horizon=1, pain_gamma=0.99, precursor_weight=0.0,
         value_weight=args.value_weight, risk_weight=100.0,
-        sum_pain_weight=0.5, n_trees=24, max_depth=6,
-        ensemble_rounds=3, max_pos_weight=150.0,
+        sum_pain_weight=0.5, n_trees=args.trees, max_depth=args.depth,
+        ensemble_rounds=args.ensemble, max_pos_weight=150.0,
         risk_target=args.risk_target, td_iters=args.td_iters,
         td_damping=args.td_damping,
     )
@@ -186,6 +189,11 @@ def main() -> None:
         "risk_target": args.risk_target,
         "td_iters": args.td_iters,
         "td_damping": args.td_damping,
+        "value_head": {
+            "trees": int(args.trees),
+            "depth": int(args.depth),
+            "ensemble": int(args.ensemble),
+        },
         "worlds": int(args.worlds),
         "steps": int(len(risks)),
         "mean_episode_length": float(np.mean(lengths)),
