@@ -78,6 +78,28 @@ parent: φ_parent(x) = g(多个 child 的稳定特征) + 可能的更深层特�
 - 所有新机制 opt-in；默认 `stage_search=False`；
 - planner 接线必须经过离线多 split、跨任务和闭环 A/B 门槛。
 
+### 1.5 层级是可生长的选项，不是任务要求
+
+层级不是必须出现的结构，而是假设空间的一部分：
+
+- 系统从 flat 根节点开始；
+- 只有当 held-out 自监督证据显示拆分有稳定增益时才生长；
+- 如果 flat 已经足够精确，保持 flat 是**正确的训练结果**，不是缺陷；
+- 生长门控应使用：
+  - held-out one-step / rollout error 改善；
+  - value/risk 或动作选择的可验证改善；
+  - 子节点 support 足够；
+  - 拆分在不同 split/seed 上稳定；
+- 拆分后如果 support 不足或 held-out 增益消失，应允许合并/剪枝；
+- 评价体系不能以节点数、深度或“是否分层”为目标，而要看预测精度、控制收益和 support。
+
+因此本文后续的“必要性审计”同时包含：
+
+```text
+negative control: flat 已足够 -> 应该保持 flat
+positive control: flat 不足 -> 应该自监督生长
+```
+
 ---
 
 ## 2. 当前进度
@@ -164,7 +186,7 @@ scripted:          74.6 frames
 
 ### 2.6 测试与状态
 
-- StateTaxonomy 10/10 测试通过；连同 predictive state、history、event、outcome、search stack 共 53/53 通过；
+- StateTaxonomy 11/11 测试通过；连同 predictive state、history、event、outcome、search stack 共 54/54 通过；
 - 默认栈不变；
 - 本地与 origin 已同步；直连 SSH 不稳定时可用本地 7897 的 SOCKS5 + `connect.exe -S` 完成 fetch。
 
@@ -225,9 +247,9 @@ Pendulum:      nodes=1, precision=1.0000
 
 仍需注意：真实任务仍然全部停在根节点，`parent_model` 还没有接入默认 planner；CartPole 的闭环差异需要更多 seed 复核，不能只凭单次 20-world 结果选机制。
 
-### 2.8 多 seed 闭环复核（2026-12-08）
+### 2.8 多 seed 闭环复核：混杂因素定位（2026-12-08）
 
-CartPole，10 个训练 seed × 20 个 eval world，5 workers 并行：
+第一轮 CartPole，10 个训练 seed × 20 个 eval world，5 workers 并行：
 
 | 指标 | baseline | taxonomy |
 |---|---:|---:|
@@ -237,17 +259,43 @@ CartPole，10 个训练 seed × 20 个 eval world，5 workers 并行：
 | timeout rate | 0.170 | 0.210 |
 | 每 seed 胜负 | — | 5 胜 / 5 负 / 0 平 |
 
-配对差值：
+配对差值：`mean +35.9`、`median -2.5`、`std 121.7`。表面上“均值有提升”，但 5/5 胜负说明并不稳定。
+
+进一步检查发现混杂因素：
+
+- baseline `ridge=1e-6`；
+- `StateTaxonomy` 默认 `ridge=1e-4`；
+- 其他设置基本一致。
+
+把 taxonomy ridge 对齐到 `1e-6` 后，同样的 10 seeds × 20 worlds 结果：
+
+| 指标 | baseline | taxonomy |
+|---|---:|---:|
+| mean steps | 250.58 | 250.37 |
+| median steps | 195.5 | 195.5 |
+| pain rate | 0.830 | 0.830 |
+| timeout rate | 0.170 | 0.170 |
+| 每 seed 胜负 | — | 0 胜 / 1 负 / 9 平 |
+
+seed 4 的 `497.6 -> 495.4` 是唯一非平局，量级很小；其余 9 个 seed 完全一致。
+
+共享数据诊断（`probes/architecture_taxonomy_model_diff.py`）在 seed 0 和 seed 9 上确认：
 
 ```text
-mean delta = +35.9 steps
-median delta = -2.5 steps
-std(delta) = 121.7
+ridge weights shape = (8, 5)
+taxonomy weights shape = (8, 5)
+max_abs_weight_diff = 0.0
+max_abs_prediction_diff = 0.0
+closed-loop steps: ridge == taxonomy
 ```
 
-结论：**3-seed 的正向结果没有稳定复现**。均值被少数大胜 seed 拉高，但 5/5 胜负和负的中位数说明目前还不能把 taxonomy world 作为稳定改进。所有 seed 仍然是 `tax_nodes=1`。
+结论：
 
-另外发现一个需要先排除的混杂因素：该轮 baseline 使用 `ridge=1e-6`，而 `StateTaxonomy` 默认是 `ridge=1e-4`。两者都会拟合 flat 线性模型，正则化差异可能放大 planner 的敏感度。已将 probe 的 taxonomy ridge 对齐到 `1e-6`，正在复跑同样的 10 seeds × 20 worlds；在结果出来前不把上一轮差异归因于层级机制。
+> **第一轮的“大胜/大败”不是层级机制，也不是数据量不足或层级不稳定；是 flat taxonomy 的 ridge 与 baseline 不一致，导致学到了不同的线性 world model，planner 又放大了这个差异。对齐后，flat StateTaxonomy 与 RidgeWorldModel 数学上等价。**
+
+由于所有 seed 仍是 `tax_nodes=1`，这两轮实验都没有真正测试 parent/child 层级。但需要明确：**CartPole 保持 flat 且 one-step precision 接近 1.0，本身是合理的训练结果，不是失败**。它说明该任务可能不需要层级，而不是层级机制应该被强行触发。
+
+后续任何 A/B 必须先对齐超参数，并确认 `tax_nodes > 1` 或至少 world model 确实不同；验证重点是“需要时能否生长”，而不是“是否一定生长”。
 
 ---
 
@@ -255,10 +303,11 @@ std(delta) = 121.7
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
 
-1. **真实任务还没有形成层级**
+1. **真实任务目前保持 flat；这是有效结果，但自适应生长还未被验证**
    - 合成 switching system 能拆到 `nodes=3`；
-   - Flappy / CartPole / DelayedCartPole / Pendulum 都停在 `nodes=1`；
-   - 还没有在多模态闭环任务上验证 `tax_nodes > 1` 的收益。
+   - Flappy / CartPole / DelayedCartPole / Pendulum 停在 `nodes=1`，且根节点精度已经很高；
+   - 这说明这些任务可能确实不需要层级，保持 flat 是合理的；
+   - 尚未验证的是：当任务需要层级时，系统能否从数据中自监督生长，而不是靠手工设计。
 
 2. **逐节点静态特征仍不完整**
    - 父节点已有 stable + deep 特征；
@@ -417,7 +466,8 @@ parent：
 ## 6. 当前未决与风险
 
 - stage transition 链长仍不足，h>=4 统计支撑弱；
-- 真实多模态闭环任务尚未触发 `tax_nodes > 1`；
+- 当前真实任务保持 flat；需要 positive control 验证“需要时能生长”，同时 negative control 验证“不需要时不强行生长”；
+- 生长门控在 flat 高精度任务上不能误触发；
 - child 特征仍继承全局根特征，局部表层/少数深层提取未实现；
 - 约束只作用于原始状态列，还不能直接作用于父节点稳定特征；
 - parent deep 特征容易过拟合，需要更大 support/ablation；
@@ -441,7 +491,7 @@ parent：
 
 下一阶段的主线：
 
-> **让层级在真实多模态闭环任务上真正出现：每个 child 转移小而精；parent 从多个 child 的稳定特征中再抽象、继续深挖；父层转移进入预测路径，但只有在多 seed、跨任务、闭环 A/B 通过后才接 planner。**
+> **让层级在需要它的任务上自监督生长，在不需要它的任务上保持 flat：每个 child 转移小而精；parent 从多个 child 的稳定特征中再抽象、继续深挖；生长/合并由 held-out 预测、控制收益和 support 决定，而不是由节点数目标决定。**
 
 这与默认栈保持隔离；任何 planner 接线都必须等 taxonomy、value/risk 和闭环 A/B 同时通过。
 
@@ -469,8 +519,11 @@ probes/architecture_state_taxonomy.py
 probes/architecture_state_taxonomy_closed_loop.py
   baseline RidgeWorldModel vs TaxonomyWorldModel 闭环 A/B
 
+probes/architecture_taxonomy_model_diff.py
+  共享数据上的 world model 等价比对（权重/预测/闭环）
+
 tests/test_state_taxonomy.py
-  约束边界、per-edge precision、source/parent 模型、闭环适配、无任务 token
+  约束边界、per-edge precision、source/parent 模型、闭环适配、flat equivalence、无任务 token
 ```
 
 ### 8.2 最小 API
@@ -654,7 +707,10 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 5. 闭环适配：
    - `TaxonomyWorldModel` 只替换 world，不改变 planner/value/config；
    - 未拟合时必须是 identity prediction。
-6. 源码守卫：
+6. flat equivalence：
+   - 共享数据、共享 `ridge` 时，`StateTaxonomy` 的 source 权重必须与 `RidgeWorldModel` 一致；
+   - 这是区分“层级机制”和“正则化差异”的回归护栏。
+7. 源码守卫：
    - core taxonomy 不包含任务名/任务特征。
 
 ### 10.2 真实任务 smoke
@@ -692,21 +748,22 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 
 下一步按顺序：
 
-1. **先诊断 10-seed 混合结果**
-   - 当前 10 seeds × 20 worlds 为 5 胜 / 5 负，mean delta `+35.9`，median delta `-2.5`；
-   - 扩大到 10 seeds × 100 worlds，降低 eval 噪声；
-   - 同时记录每个 seed 的 one-step/rollout prediction error、action distribution、pain/timeout；
-   - 判断是 world model 差异、planner 敏感性，还是单纯 seed 方差。
+1. **锁定 flat equivalence 回归**
+   - 10-seed 复核已定位为 ridge 混杂；对齐后 9/10 seed 完全一致；
+   - 保留 `test_flat_taxonomy_matches_ridge_on_shared_data`，任何 A/B 前先确认 flat taxonomy 与 RidgeWorldModel 在共享数据上权重/预测一致；
+   - 以后所有 contrast 必须对齐 `ridge / robust_mad / drop_terminal / history / feature dims / action space / eval seeds`。
 
-2. **真实多模态任务触发 `tax_nodes > 1`**
-   - 合成 switching system 已能拆；
-   - 需要找/构造一个闭环多 regime 任务，验证拆分带来的 per-edge precision 和闭环收益；
-   - 不能在根节点精度已 1.0 的任务上强行拆分。
+2. **层级必要性审计（双向验证）**
+   - **negative control**：平滑系统 / CartPole 等 flat 已高精度的任务，验证不会强行拆分、也不会退化；
+   - **positive control**：构造一个连续多 regime 控制任务，使 flat 的 one-step 或 rollout 精度不足，验证系统能自监督拆出 `tax_nodes > 1` 并获得 held-out 收益；
+   - 指标同时看 one-step、rollout、per-edge precision/support、value/risk 分散度和闭环表现；
+   - 不把“节点数增加”本身当作成功。
 
-3. **层级必要性审计 + multi-step/control-aware 拆分**
-   - 先量化 one-step / rollout / control 三种增益；
-   - 再决定是否扩展 `split_objective`；
-   - 这一步在 10-seed 混合结果解释清楚前不启动。
+3. **multi-step / control-aware 生长**
+   - 只有在必要性审计显示 flat 确实不足时，才扩展 `split_objective`；
+   - 生长门控使用 held-out rollout/control gain + support + 稳定性；
+   - 数据量扫描只在已经出现拆分后进行，避免把 flat model 的正则化差异误判成数据量问题；
+   - 拆分后如果收益消失，应允许合并/剪枝。
 
 4. **P3：节点/edge 级 value/risk + 多步 lookahead**
    - 先离线比较节点条件化的 quadratic value/risk；
@@ -728,5 +785,7 @@ gain = precision(parent) - Σ (support_child/support_parent) * precision(child)
 - 不要用任务特定 token 生成约束；
 - 不要把 parent 深层特征只当成 ablation 数字，却不进入任何预测路径；
 - 不要把 `val_fraction=0` 的 in-sample precision 当成 held-out 精度；
+- 不要把节点数、深度或“是否分层”当作优化目标；
+- 不要为了让任务出现层级而强行拆分；flat 高精度是合法结果；
 - 不要在 taxonomy 未稳定前接 planner；
 - 不要用一次 split 或单 seed 闭环结果选机制。

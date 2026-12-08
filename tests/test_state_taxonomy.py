@@ -7,6 +7,7 @@ from core.arch import (
     EdgeModel,
     FeatureSpec,
     PrecisionReport,
+    RidgeWorldModel,
     Signal,
     State,
     StateNode,
@@ -281,6 +282,46 @@ class StateTaxonomyTests(unittest.TestCase):
         )
         world.fit(transitions)
         self.assertLess(world.last_fit_rows, len(transitions))
+
+    def test_flat_taxonomy_matches_ridge_on_shared_data(self):
+        rng = np.random.RandomState(14)
+        n = 180
+        states = rng.randn(n, 3)
+        actions = rng.randint(0, 2, size=n)
+        episodes = np.arange(n) // 20
+        next_states = 0.9 * states + np.column_stack([
+            actions * 0.2,
+            -actions * 0.1,
+            np.zeros(n),
+        ])
+        transitions = [
+            StateTransition(
+                state=State(states[index]),
+                action=int(actions[index]),
+                next_state=State(next_states[index]),
+                signal=Signal(),
+                episode=int(episodes[index]),
+                step=index,
+            )
+            for index in range(n)
+        ]
+        tax = StateTaxonomy(
+            auto_split=False,
+            abstract_parents=False,
+            val_fraction=0.0,
+            ridge=1e-6,
+            refit_full=True,
+        )
+        tax.fit(states, actions, episodes, next_states=next_states)
+        ridge = RidgeWorldModel(
+            3, (0, 1), ridge=1e-6, history_dim=0,
+            drop_terminal=False, robust_mad=0.0,
+        )
+        ridge.fit(transitions)
+        tax_weights = tax.nodes[0].source_model.weights
+        ridge_weights = ridge.weights
+        self.assertEqual(tax_weights.shape, ridge_weights.shape)
+        self.assertLess(float(np.max(np.abs(tax_weights - ridge_weights))), 1e-9)
 
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()

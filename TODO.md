@@ -741,7 +741,7 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
     - 合成两态 switching system：`nodes=3`，`weighted_precision` 从 `0.1924` 升至 `0.9992`（4/4 retained），父节点 `deep_ops=(('sq', 0, 0),)` 带来 `+0.1189` ablation 增益（`kept_deep=True`）；
     - `Flappy(lag=3)`：`nodes=1`，`sup=3902`，`prec=0.9846`（`corr=0.9988`）；
     - `CartPole(lag=0)`：`nodes=1`，`sup=2862`，`prec=1.0000`；`DelayedCartPole(lag=2)`：`sup=2850`，`prec=0.9988`；`Pendulum(lag=0)`：`sup=2946`，`prec=1.0000`；
-    - `tests/test_state_taxonomy.py` 10/10 全部通过（含跨任务 smoke、source/parent 模型、闭环适配与无任务 token 源码守卫）。
+    - `tests/test_state_taxonomy.py` 11/11 全部通过（含跨任务 smoke、source/parent 模型、闭环适配、flat equivalence 与无任务 token 源码守卫）。
 - **结论**：单步局部状态转移在各连续/延迟任务根节点已达 `0.985–1.000` 精度，在切换系统上能自动拆分并提炼有效深层父特征；下一步（P3 前置）可补充多步 horizon / 节点级 `OutcomeHead` 评估，默认栈仍保持 `stage_search=False` 不接线。
 - **Opt-in 闭环 A/B 接线与 `CartPole` 诊断（2026-12-08，默认栈不变）**：
   - 通过临时外部适配器将 `StateTaxonomy` 接入 `build_search_system`（`PlannerPolicy.world` 同步替换）与 `RidgeWorldModel` 同种子闭环对比（现已由 `core/arch/taxonomy_world.py::TaxonomyWorldModel` 固化）：
@@ -755,13 +755,15 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 新增 `core/arch/taxonomy_world.py::TaxonomyWorldModel`，把 taxonomy 适配为 search stack 的 world 接口；
   - 新增 `probes/architecture_state_taxonomy_closed_loop.py`，同配置 baseline/taxonomy A/B，支持 `--workers` 并行多 seed；smoke：Flappy `72/72`、Pendulum `500/500` 持平；CartPole 3 seeds × 10 worlds 探索性 `310.2` vs `171.9` mean steps，pain `0.633` vs `1.000`，timeout `0.367` vs `0`（3 seeds 不足以作为验收结论）；
   - 合成 switching system：`nodes=3`，`weighted_precision 0.1924→0.9992`，source models `1.0000/0.9978`，parent model `0.3435`；Flappy/CartPole/DelayedCartPole/Pendulum 仍为 `nodes=1`；
-  - `held_out` / `eval_count` 写入 edge summary，新增 `require_held_out` 与 `min_eval_count`；`tests/test_state_taxonomy.py` 10/10，相关测试 53/53 通过。
+  - `held_out` / `eval_count` 写入 edge summary，新增 `require_held_out` 与 `min_eval_count`；`tests/test_state_taxonomy.py` 11/11，相关测试 54/54 通过。
 - **StateTaxonomy 10-seed 并行闭环复核（2026-12-08，混合结果）**：
   - CartPole，10 训练 seed × 20 eval world，5 workers：baseline `mean=250.6, median=195.5, pain=0.830, timeout=0.170`；taxonomy `mean=286.5, median=227.4, pain=0.790, timeout=0.210`；
   - 配对差值 `mean=+35.9`、`median=-2.5`、`std=121.7`，每 seed `5 胜 / 5 负`；
   - 3-seed 的 `310.2 vs 171.9` 没有稳定复现，均值被少数大胜 seed 拉高；所有 seed 仍是 `tax_nodes=1`；
-  - 发现混杂因素：baseline `ridge=1e-6`，taxonomy 默认 `ridge=1e-4`；已对齐到 `1e-6` 并启动同规模复跑，结果出来前不归因于层级机制；
-  - 下一步先做 10 seeds × 100 eval worlds + 每 seed 的 one-step/rollout prediction error、action distribution、pain/timeout 诊断，再决定是否进入层级必要性审计。
+  - 诊断定位到混杂因素：baseline `ridge=1e-6`，taxonomy 默认 `ridge=1e-4`；对齐 ridge 后，同样的 10 seeds × 20 worlds 为 baseline `250.58` vs taxonomy `250.37`，`9 平 / 1 负`，pain/timeout 完全一致；
+  - 新诊断 probe `probes/architecture_taxonomy_model_diff.py` 在 seed 0/9/4 上确认：共享数据、共享 ridge 时 taxonomy 与 RidgeWorldModel 的 `max_abs_weight_diff=0.0`、`max_abs_prediction_diff=0.0`、闭环步数完全一致；
+  - 结论：第一轮“大胜/大败”来自 flat 线性模型的正则化差异被 planner 放大，不是层级机制、数据量或层级不稳定；所有 flat 任务仍是 `tax_nodes=1`，尚未真正测试层级；
+  - 设计原则更新：flat 高精度是合法训练结果，不把节点数/深度当目标；下一步做 negative control（flat 足够时保持 flat）与 positive control（flat 不足时自监督生长），再决定 multi-step/control-aware 拆分。
 - **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。
 - **界限质量与最基础精度复核**（`architecture_highlevel_boundary_quality.py` / `architecture_highlevel_basic_accuracy.py` / `architecture_highlevel_boundary_cleanup.py`）：835 cuts / 1322 segments / 288 transitions，但只有 151/508 局有 transition，20/288 条跨过被丢弃的短段；segment 长度中位数 4，31.5% ≤2、57.6% ≤5，10.7% 的 cut 在 2 步内被反向撤销。cut 的 1 步变化是 non-cut 的 2.25×，但 3–5 步窗只有 1.15–1.18×；相邻段差异 3.35，只比段内前后半段 2.64 大 27%；view2/4 段内线性 R²≈1。raw 6D 最基础精度：state `0.3071`、+action `0.2806`、+source stage `0.2454`；universal basis 逐 split 重选：+action `0.1820±0.0667`、+source stage `0.1714±0.0641`、oracle dst `0.1481±0.0509`。单次 split 的 `0.1316` 偏乐观约 `0.75σ`；view1 仍为 `0.63`。结论：界限层是真实瓶颈，段均值同时编码状态与段长/相位；后续机制差异 <0.01 时不能只用单 split 判断。
 - **stage 基线修正**：正确 destination 矩阵为 `start→regime_enter 132`（另有 19 条 skipped `start→regime_exit`）、`regime_enter→regime_exit 113`、`regime_exit→regime_enter 23`；per-source majority 已是 `0.931`，分类器 `0.9317±0.0246`，非 skipped 样本 destination 完全由 source 决定（1.000）。之前 `0.951 vs 0.557` 用的是全局 majority，不能当作学到的 stage transition；oracle destination 的增益集中在 20 条 skipped 样本，非 skipped 上等于 source stage 条件。
