@@ -181,6 +181,34 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(err_plain, 0.5)
         self.assertLess(err_robust, 1e-4)
 
+    def test_forest_value_discounted_terminal_pain_risk(self):
+        rows = []
+        for ep in range(8):
+            for step in range(8):
+                is_terminal = step == 7
+                state = State(np.asarray([float(step), 0.0]))
+                nxt = State(np.asarray([float(step + 1), 0.0]))
+                signal = Signal(
+                    dopamine=0.0 if is_terminal else 1.0,
+                    pain=1.0 if is_terminal else 0.0,
+                    done=is_terminal,
+                )
+                rows.append(StateTransition(
+                    state, 0, nxt, signal, episode=ep, step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=16, max_depth=4, min_leaf=2, drop_drift=False,
+            pain_gamma=0.9, precursor_weight=0.0,
+            risk_target="discounted_pain", seed=0,
+        )
+        field.fit(rows)
+        self.assertIsNone(field._boundary_rules)
+        pains, _ = field.predict_batch(
+            np.asarray([[1.0, 0.0], [6.0, 0.0], [7.0, 0.0]])
+        )
+        self.assertGreater(float(pains[1]), float(pains[0]) + 0.1)
+        self.assertGreater(float(pains[2]), float(pains[1]))
+
     def test_forest_value_precursor_pain_creates_smooth_margin(self):
         rows = []
         for ep in range(6):

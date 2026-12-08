@@ -184,6 +184,7 @@ class LocalForestValue:
         precursor_weight: float = 0.35,
         ensemble_rounds: int = 1,
         use_boundary_rules: bool = True,
+        risk_target: str = "horizon",
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -198,6 +199,12 @@ class LocalForestValue:
         self.precursor_weight = float(precursor_weight)
         self.ensemble_rounds = max(int(ensemble_rounds), 1)
         self.use_boundary_rules = bool(use_boundary_rules)
+        if risk_target not in ("horizon", "discounted_pain"):
+            raise ValueError(
+                "risk_target must be 'horizon' or 'discounted_pain', got %r"
+                % (risk_target,)
+            )
+        self.risk_target = str(risk_target)
         self.keep_cols: list[int] | None = None
         self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
@@ -221,6 +228,15 @@ class LocalForestValue:
         rows = list(transitions) + list(imagined)
         if not rows:
             return
+        discounted_pain = self.risk_target == "discounted_pain"
+        if discounted_pain:
+            # A discounted terminal-pain target must not inherit hand-authored
+            # boundary rules or a fixed pain horizon.
+            self._boundary_rules = None
+            self._doom_rules = None
+        elif self._boundary_rules is None:
+            self._boundary_rules = BoundaryRuleSet()
+            self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
         width = int(rows[0].next_state.dim)
         if self.drop_drift:
             drift = _detect_monotone_drift(rows, width)
@@ -273,13 +289,26 @@ class LocalForestValue:
             for idx in range(n - 1, -1, -1):
                 running_pain = max(pains[idx], self.pain_gamma * running_pain)
                 precursor[idx] = running_pain
+            discounted = np.zeros(n, dtype=float)
+            running_discounted = 0.0
+            for idx in range(n - 1, -1, -1):
+                running_discounted = (
+                    pains[idx] + self.pain_gamma * running_discounted
+                )
+                discounted[idx] = running_discounted
             for idx, row in enumerate(items):
                 xs.append(row.next_state.as_array())
-                end = min(n, idx + self.pain_horizon)
-                pains_out.append(max(pains[idx:end]))
-                doom_out.append(float(ep_doom[idx]))
-                doom_ignore_out.append(bool(ep_ignore[idx]))
-                precursor_out.append(float(precursor[idx]))
+                if discounted_pain:
+                    pains_out.append(float(discounted[idx]))
+                    doom_out.append(0.0)
+                    doom_ignore_out.append(False)
+                    precursor_out.append(0.0)
+                else:
+                    end = min(n, idx + self.pain_horizon)
+                    pains_out.append(max(pains[idx:end]))
+                    doom_out.append(float(ep_doom[idx]))
+                    doom_ignore_out.append(bool(ep_ignore[idx]))
+                    precursor_out.append(float(precursor[idx]))
                 vals_out.append(float(returns[idx]))
         X_raw = np.asarray(xs, dtype=float)
         Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
@@ -320,7 +349,9 @@ class LocalForestValue:
         pm_trees = []
         v_trees = []
         val_min_leaf = max(self.min_leaf, 4)
-        use_precursor = self.precursor_weight > 0.0
+        use_precursor = (
+            self.precursor_weight > 0.0 and not discounted_pain
+        )
         need_p_trees = not (self._boundary_rules is not None and self._boundary_rules.rules_)
         pm_lo_cap = min(len(pm_lo_idx), max(500, 4 * max(len(pm_hi_idx), 1)))
         for _ in range(self.n_trees):

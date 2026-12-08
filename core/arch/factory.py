@@ -291,6 +291,7 @@ def build_search_system(
     precursor_weight: float = 0.0,
     ensemble_rounds: int = 3,
     max_pos_weight: float = 150.0,
+    risk_target: str = "horizon",
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
@@ -343,6 +344,7 @@ def build_search_system(
         pain_gamma=pain_gamma,
         precursor_weight=precursor_weight,
         ensemble_rounds=ensemble_rounds,
+        risk_target=risk_target,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
