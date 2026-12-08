@@ -75,7 +75,8 @@ class SequenceSearchPlanner:
         sum_pain_weight: float = 0.5,
         value_weight: float = 1e-4,
         risk_stat: str = "max_plus_sum",
-        value_aggregation: str = "terminal",
+        value_aggregation: str = "blend",
+        value_blend: float = 0.25,
         value_gamma: float | None = None,
         gamma: float = 0.98,
         stage_bridge=None,
@@ -100,12 +101,13 @@ class SequenceSearchPlanner:
             raise ValueError(
                 "risk_stat must be 'max', 'sum', or 'max_plus_sum'"
             )
-        if value_aggregation not in ("sum", "terminal"):
+        if value_aggregation not in ("sum", "terminal", "blend"):
             raise ValueError(
-                "value_aggregation must be 'sum' or 'terminal'"
+                "value_aggregation must be 'sum', 'terminal', or 'blend'"
             )
         self.risk_stat = str(risk_stat)
         self.value_aggregation = str(value_aggregation)
+        self.value_blend = float(np.clip(value_blend, 0.0, 1.0))
         self.value_gamma = float(
             gamma if value_gamma is None else value_gamma
         )
@@ -282,6 +284,7 @@ class SequenceSearchPlanner:
         max_pain = np.zeros(1, dtype=float)
         sum_pain = np.zeros(1, dtype=float)
         sum_val = np.zeros(1, dtype=float)
+        sum_disc = np.zeros(1, dtype=float)
         last_val = np.zeros(1, dtype=float)
         stage_bonus = np.zeros(1, dtype=float)
         disc = 1.0
@@ -297,9 +300,7 @@ class SequenceSearchPlanner:
         elif self.fine_steps is not None:
             fine_steps = min(self.fine_steps, self.max_horizon)
         else:
-            fine_steps = min(
-                self.max_horizon, max(self.horizon, hist_dim, 1),
-            )
+            fine_steps = min(self.max_horizon, max(hist_dim, 1))
         frame = 0
         step_idx = 0
         while frame < self.max_horizon:
@@ -318,6 +319,7 @@ class SequenceSearchPlanner:
             cand_max_pain = np.repeat(max_pain, n_actions)
             cand_sum_pain = np.repeat(sum_pain, n_actions)
             cand_sum_val = np.repeat(sum_val, n_actions)
+            cand_sum_disc = np.repeat(sum_disc, n_actions)
             cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
 
@@ -340,6 +342,7 @@ class SequenceSearchPlanner:
                 cand_sum_pain += disc * p
                 cand_sum_val += disc_value * v
                 cand_last_val = disc_value * v
+                cand_sum_disc += disc_value
                 if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
@@ -364,11 +367,18 @@ class SequenceSearchPlanner:
                 cand_risk = (
                     cand_max_pain + self.sum_pain_weight * cand_sum_pain
                 )
-            cand_value = (
-                cand_last_val
-                if self.value_aggregation == "terminal"
-                else cand_sum_val
-            )
+            if self.value_aggregation == "terminal":
+                cand_value = cand_last_val
+            elif self.value_aggregation == "sum":
+                cand_value = cand_sum_val
+            else:
+                mean_value = cand_sum_val / np.maximum(
+                    cand_sum_disc, 1e-12,
+                )
+                cand_value = (
+                    (1.0 - self.value_blend) * cand_last_val
+                    + self.value_blend * mean_value
+                )
             cand_local = (
                 self.risk_weight * cand_risk
                 - self.value_weight * cand_value
@@ -386,6 +396,7 @@ class SequenceSearchPlanner:
             max_pain = cand_max_pain[keep]
             sum_pain = cand_sum_pain[keep]
             sum_val = cand_sum_val[keep]
+            sum_disc = cand_sum_disc[keep]
             last_val = cand_last_val[keep]
             stage_bonus = cand_stage[keep]
             cost = cand_cost[keep]

@@ -1353,10 +1353,16 @@ class DiverseColdStartBehavior:
         seed: int = 0,
         low: float = 0.02,
         high: float = 0.35,
+        mode: str = "random",
     ):
         self.inner = EpsilonGreedy(policy, action_space, epsilon, seed=seed)
         self.action_space = self.inner.action_space
         self.rng = np.random.RandomState(int(seed))
+        self.favored_index: int | None = None
+        if mode not in ("random", "first", "alternate"):
+            raise ValueError("mode must be 'random', 'first', or 'alternate'")
+        self.mode = str(mode)
+        self._episode_count = 0
         self.low = float(low)
         self.high = float(high)
         self.fitted = False
@@ -1388,7 +1394,20 @@ class DiverseColdStartBehavior:
             # The minority action must not always be the same index; otherwise
             # every cold-start episode favours action 0 and the initial world /
             # value / risk data is systematically biased toward one side.
-            if float(self.rng.rand()) < 0.5:
+            if self.favored_index is None:
+                if self.mode == "first":
+                    favored = 0
+                elif self.mode == "alternate":
+                    favored = self._episode_count % 2
+                    self._episode_count += 1
+                else:
+                    favored = None
+            else:
+                favored = int(self.favored_index)
+            if favored is None:
+                if float(self.rng.rand()) < 0.5:
+                    probs = probs[::-1]
+            elif int(favored) == 1:
                 probs = probs[::-1]
             self._episode_probs = probs
         else:

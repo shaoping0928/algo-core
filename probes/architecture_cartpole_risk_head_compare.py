@@ -28,7 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def run_one(job):
     (
         label, model, seed, frames, rounds, worlds, cap, horizon, ridge,
-        risk_weight, risk_target, risk_stat, value_aggregation, value_gamma,
+        risk_weight, risk_target, risk_stat, value_aggregation, value_blend,
+        value_gamma, risk_combine, risk_forest_threshold,
+        cold_start_mode, cold_start_low, cold_start_high,
     ) = job
     build_model = "forest" if model == "none" else model
     build_risk_weight = 0.0 if model == "none" else risk_weight
@@ -62,7 +64,13 @@ def run_one(job):
         risk_target=risk_target, td_iters=0, td_damping=1.0,
         risk_model=build_model, risk_ridge=ridge,
         risk_stat=risk_stat, value_aggregation=value_aggregation,
+        value_blend=value_blend,
         value_gamma=value_gamma,
+        risk_combine=risk_combine,
+        risk_forest_threshold=risk_forest_threshold,
+        cold_start_mode=cold_start_mode,
+        cold_start_low=cold_start_low,
+        cold_start_high=cold_start_high,
     )
     _train(system, frames, rounds)
     metrics = system.evaluate(worlds=worlds, seed_base=10_000)
@@ -72,6 +80,7 @@ def run_one(job):
         "risk_weight": float(build_risk_weight),
         "risk_stat": risk_stat,
         "value_aggregation": value_aggregation,
+        "value_blend": float(value_blend),
         "value_gamma": value_gamma,
         "effective_risk_target": getattr(
             system.value, "effective_risk_target", "horizon",
@@ -100,7 +109,13 @@ def main():
     parser.add_argument("--risk-weight", type=float, default=100.0)
     parser.add_argument("--risk-target", default="horizon")
     parser.add_argument("--risk-stat", default="max_plus_sum")
-    parser.add_argument("--value-aggregation", default="sum")
+    parser.add_argument("--value-aggregation", default="blend")
+    parser.add_argument("--value-blend", type=float, default=0.25)
+    parser.add_argument("--risk-combine", default="gated")
+    parser.add_argument("--risk-forest-threshold", type=float, default=0.8)
+    parser.add_argument("--cold-start-mode", default="alternate")
+    parser.add_argument("--cold-start-low", type=float, default=0.02)
+    parser.add_argument("--cold-start-high", type=float, default=0.35)
     parser.add_argument("--value-gamma", type=float, default=None)
     parser.add_argument("--config-label", default="")
     parser.add_argument(
@@ -133,7 +148,10 @@ def main():
             label, model, seed, args.frames, args.rounds, args.worlds,
             args.cap, args.horizon, args.risk_ridge, weight,
             args.risk_target, args.risk_stat, args.value_aggregation,
-            args.value_gamma,
+            args.value_blend, args.value_gamma,
+            args.risk_combine, args.risk_forest_threshold,
+            args.cold_start_mode, args.cold_start_low,
+            args.cold_start_high,
         )
         for seed in seeds for label, model, weight in configs
     ]

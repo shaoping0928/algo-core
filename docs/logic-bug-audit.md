@@ -596,7 +596,16 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 
 **当前测试**：89/89 通过。
 
-**注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10；10-seed terminal+risk：**444.8 / pain .23**）。P0-4 的 `risk_stat`/risk 默认值没有改。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**；**risk 是必需组件**，不是可选项。
+**注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10；10-seed terminal+risk：**444.8 / pain .23**）。`risk_stat="sum"` 的 5-seed 对照为 `459.6`（weight 1）/ `448.2`（weight 10），没有超过默认 `max_plus_sum`/100，因此 risk_stat 默认不变。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**；**risk 是必需组件**，不是可选项。
+
+**跨任务回归（2026-12-08）**：Flappy 对 `terminal`、随机冷启动、`max(rule, forest)` 敏感；改为 `blend .25 + alternate cold start + gated .8` 后：
+
+- CartPole 5-seed **456.3 / pain .14**（terminal 为 485.7，仅低 ~30）；
+- Flappy seed100 **1301–1429**（旧任务特定配置 1421；terminal 会掉到 177）；
+- Pendulum lag0 **400/400**（3 seeds）；
+- DelayedCartPole lag2 **404.8**（3 seeds，2/3 cap）。
+
+Flappy 归档 2000 仍高于 generic 的 ~1300–1430；旧基线是单 seed100 + 旧 value RNG/规则栈。generic 默认已避免 collapse；需要旧行为可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`。
 
 ---
 

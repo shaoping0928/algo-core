@@ -284,9 +284,14 @@ def build_search_system(
     sum_pain_weight: float = 0.5,
     value_weight: float = 1e-4,
     risk_stat: str = "max_plus_sum",
-    value_aggregation: str = "terminal",
+    value_aggregation: str = "blend",
+    value_blend: float = 0.25,
     drop_terminal: bool = True,
+    drop_decreasing_drift: bool = False,
     diverse_cold_start: bool = True,
+    cold_start_mode: str = "alternate",
+    cold_start_low: float = 0.02,
+    cold_start_high: float = 0.35,
     ridge: float = 1e-6,
     robust_mad: float = 8.0,
     pain_gamma: float = 0.80,
@@ -303,6 +308,8 @@ def build_search_system(
     risk_action: bool = False,
     risk_model: str = "forest",
     risk_ridge: float = 1e-2,
+    risk_combine: str = "gated",
+    risk_forest_threshold: float = 0.8,
     risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
     stage_bonus_weight: float = 0.05,
@@ -356,6 +363,7 @@ def build_search_system(
         value_trees=value_trees,
         value_depth=value_depth,
         value_gamma=value_gamma,
+        drop_decreasing_drift=drop_decreasing_drift,
         seed=int(config.seed),
         pain_gamma=pain_gamma,
         precursor_weight=precursor_weight,
@@ -366,6 +374,8 @@ def build_search_system(
         risk_action=risk_action,
         risk_model=risk_model,
         risk_ridge=risk_ridge,
+        risk_combine=risk_combine,
+        risk_forest_threshold=risk_forest_threshold,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
@@ -382,6 +392,7 @@ def build_search_system(
         value_weight=value_weight,
         risk_stat=risk_stat,
         value_aggregation=value_aggregation,
+        value_blend=value_blend,
         value_gamma=value_gamma,
         gamma=float(config.gamma),
         stage_bridge=bridge,
@@ -395,6 +406,8 @@ def build_search_system(
     behavior = (
         DiverseColdStartBehavior(
             None, env.action_space, config.epsilon, seed=config.seed,
+            low=cold_start_low, high=cold_start_high,
+            mode=cold_start_mode,
         )
         if diverse_cold_start
         else None

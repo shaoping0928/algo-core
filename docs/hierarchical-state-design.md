@@ -1084,6 +1084,16 @@ value_aggregation="terminal"  # disc^H * V(s_H)
 | sum + no risk（旧默认） | 10 | 327.7 | 351.5 | 123.5 | 0.585 |
 | sum + risk（旧默认） | 5 | 303.1 | 277.1 | 185.6 | 0.74 |
 
+`risk_stat` 对照（forest/horizon/terminal，5 seeds）：
+
+| risk_stat / weight | mean | median | min | pain |
+|---|---:|---:|---:|---:|
+| `max_plus_sum` / 100（默认） | **474.5** | **500.0** | **385.6** | **0.10** |
+| `sum` / 1 | 459.6 | 481.5 | 361.1 | 0.17 |
+| `sum` / 10 | 448.2 | 500.0 | 353.9 | 0.20 |
+
+`sum` 的理论语义更干净（期望风险，不是最坏值），但 5-seed 上没有超过默认 `max_plus_sum`；暂不替换默认，保留 opt-in。
+
 结论发生反转：
 
 - **正确 value 聚合下，risk 是必需的**：去掉 risk 后 10-seed 从 444.8 掉到 139.8，pain .23 → .86；
@@ -1096,6 +1106,55 @@ value_aggregation="terminal"  # disc^H * V(s_H)
 - `value_aggregation="terminal"`：默认（本次修复）；
 - `risk_model="forest"`、`risk_target="horizon"`、`risk_weight=100`：暂时保持；
 - discounted/ridge risk 与 `risk_stat="sum"` 仍是 opt-in，需要重新做 A/B；当前 5-seed 证据不支持替换默认 risk。
+
+### 2.24 跨任务回归：generic blend + alternate + gated（2026-12-08）
+
+核心修复后做 Flappy / Pendulum / DelayedCartPole 回归，发现 Flappy 对三个改动敏感：
+
+1. **value 聚合**：`terminal` 对 CartPole 好，对 Flappy 很差；
+2. **cold start**：固定偏向 action 0（旧）比对称随机对 Flappy 好，但会造成单侧数据；
+3. **risk combine**：`max(rule, forest)` 会覆盖 Flappy 管道规则；`rules_only` 恢复大部分性能。
+
+Flappy seed100 消融（`sum/h8/v1e-4`，10 worlds）：
+
+| 配置 | mean frames |
+|---|---:|
+| random + fallback risk | 332 |
+| first + fallback risk | 986 |
+| random + rules_only | 795 |
+| first + rules_only（旧基线口径） | 1421 |
+| **alternate + gated .8** | **1429** |
+| alternate + rules_only | 1307 |
+| terminal + alternate + gated .8 | 177 |
+| blend .25 + alternate + gated .8 | 1301 |
+
+CartPole 5-seed（20 worlds）：
+
+| 配置 | mean | median | pain |
+|---|---:|---:|---:|
+| terminal + random + fallback | 485.7 | 500 | .08 |
+| terminal + alternate + rules_only | 480.0 | 500 | .06 |
+| terminal + alternate + gated .8 | 480.0 | 500 | .06 |
+| **blend .25 + alternate + gated .8** | **456.3** | **500** | **.14** |
+
+跨任务默认改为：
+
+```text
+value_aggregation = "blend"
+value_blend       = 0.25
+cold_start_mode   = "alternate"
+risk_combine      = "gated"
+risk_forest_threshold = 0.8
+```
+
+结果：
+
+- CartPole 只比 terminal 低约 30 步，10-seed terminal 为 459.8；
+- Flappy 从 collapse（177–332）恢复到 1301–1429，接近旧任务特定配置 1421；
+- Pendulum lag0 仍为 400/400（3 seeds）；
+- DelayedCartPole lag2 为 404.8（3 seeds，2/3 cap）。
+
+剩余差异：Flappy 旧归档 2000 帧仍高于 generic 的 ~1300–1430。该基线是单个 seed100 + 旧 value RNG/规则栈，当前 generic 配置已避免 collapse；若某任务明确需要旧行为，可 opt-in `value_aggregation="sum"` / `risk_combine="rules_only"`，但这不再是默认。
 
 ## 3. 与目标设计的差距
 

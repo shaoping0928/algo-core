@@ -382,7 +382,8 @@ class SearchStackTests(unittest.TestCase):
                     step=step,
                 ))
         field = LocalForestValue(
-            n_trees=8, max_depth=4, drop_drift=True, seed=0,
+            n_trees=8, max_depth=4, drop_drift=True,
+            drop_decreasing_drift=True, seed=0,
         )
         field.fit(rows)
         self.assertNotIn(1, field.keep_cols)
@@ -415,6 +416,33 @@ class SearchStackTests(unittest.TestCase):
         pains, _ = field.predict_batch(np.asarray([[1.0], [2.0]]))
         self.assertGreater(float(pains[0]), 0.5)
         self.assertGreater(float(pains[1]), 0.5)
+
+    def test_drift_detection_keeps_episode_varying_decreasing_channel(self):
+        rows = []
+        for episode in range(4):
+            for step in range(8):
+                offset = float(episode) * 0.5
+                rows.append(StateTransition(
+                    State(np.asarray([
+                        float(step % 2), offset - 0.01 * step,
+                    ])),
+                    0,
+                    State(np.asarray([
+                        float((step + 1) % 2), offset - 0.01 * (step + 1),
+                    ])),
+                    Signal(
+                        dopamine=1.0,
+                        pain=1.0 if step == 7 else 0.0,
+                        done=step == 7,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=8, max_depth=4, drop_drift=True, seed=0,
+        )
+        field.fit(rows)
+        self.assertIn(1, field.keep_cols)
 
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(

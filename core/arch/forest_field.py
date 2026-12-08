@@ -17,7 +17,32 @@ from .boundary_rules import BoundaryRuleSet
 from .types import State, StateTransition
 
 
-def _detect_monotone_drift(rows: Sequence[StateTransition], width: int) -> set[int]:
+def _is_pure_clock(
+    by_episode: dict[int, list[StateTransition]], col: int,
+) -> bool:
+    """True when a channel is a deterministic function of time.
+
+    A pure clock has the same value at step ``t`` in every episode.  This
+    distinguishes the alive counter (or a countdown) from informative
+    decreasing features such as a pipe-distance channel, which varies by
+    episode even though it is monotone within one episode.
+    """
+    by_step: dict[int, list[float]] = {}
+    for items in by_episode.values():
+        for row in items:
+            by_step.setdefault(int(row.step), []).append(
+                float(row.state.as_array()[col])
+            )
+    shared = [values for values in by_step.values() if len(values) >= 2]
+    if len(shared) < 2:
+        return False
+    return all(float(np.std(values)) <= 1e-6 for values in shared)
+
+
+def _detect_monotone_drift(
+    rows: Sequence[StateTransition], width: int,
+    drop_decreasing: bool = False,
+) -> set[int]:
     """Identify channels that advance at a near-constant positive rate."""
     by_episode: dict[int, list[StateTransition]] = {}
     for row in rows:
@@ -38,12 +63,20 @@ def _detect_monotone_drift(rows: Sequence[StateTransition], width: int) -> set[i
                 continue
             usable += 1
             diff = np.diff(series)
+            mean_diff = float(np.mean(diff))
+            if drop_decreasing:
+                mean_diff = abs(mean_diff)
             if (
                 float(np.std(diff)) < 1e-5
-                and abs(float(np.mean(diff))) > 0.0
+                and mean_diff > 0.0
+                and _is_pure_clock(by_episode, col)
             ):
                 mono_const += 1
-        if usable > 0 and mono_const / usable >= 0.9:
+        if (
+            usable > 0
+            and mono_const / usable >= 0.9
+            and _is_pure_clock(by_episode, col)
+        ):
             drift.add(col)
     return drift
 
@@ -181,6 +214,7 @@ class LocalForestValue:
         pain_horizon: int = 1,
         max_pos_weight: float = 150.0,
         drop_drift: bool = True,
+        drop_decreasing_drift: bool = False,
         augment_abs: bool = True,
         augment_quadratic: bool = False,
         value_trees: int = 0,
@@ -196,6 +230,8 @@ class LocalForestValue:
         risk_action: bool = False,
         risk_model: str = "forest",
         risk_ridge: float = 1e-2,
+        risk_combine: str = "gated",
+        risk_forest_threshold: float = 0.8,
         value_gamma: float | None = None,
     ):
         self.n_trees = max(int(n_trees), 1)
@@ -210,6 +246,7 @@ class LocalForestValue:
         self.pain_horizon = max(int(pain_horizon), 1)
         self.max_pos_weight = float(max_pos_weight)
         self.drop_drift = bool(drop_drift)
+        self.drop_decreasing_drift = bool(drop_decreasing_drift)
         self.augment_abs = bool(augment_abs)
         self.augment_quadratic = bool(augment_quadratic)
         self.value_trees = (
@@ -243,6 +280,13 @@ class LocalForestValue:
         self.risk_ridge = float(risk_ridge)
         if self.risk_ridge <= 0.0:
             raise ValueError("risk_ridge must be positive")
+        if risk_combine not in ("fallback", "max", "rules_only", "gated"):
+            raise ValueError(
+                "risk_combine must be 'fallback', 'max', "
+                "'rules_only', or 'gated'"
+            )
+        self.risk_combine = str(risk_combine)
+        self.risk_forest_threshold = float(risk_forest_threshold)
         if self.risk_model != "forest" and (
             self.risk_action or self.risk_target == "td"
         ):
@@ -352,7 +396,9 @@ class LocalForestValue:
             self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
         width = int(rows[0].next_state.dim)
         if self.drop_drift:
-            drift = _detect_monotone_drift(rows, width)
+            drift = _detect_monotone_drift(
+                rows, width, self.drop_decreasing_drift,
+            )
             keep = [col for col in range(width) if col not in drift]
             self.keep_cols = keep if keep else list(range(width))
         else:
@@ -655,14 +701,28 @@ class LocalForestValue:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = self._expand(Z)
             if rule_p1 is not None and not self.risk_action:
-                # Rules are a high-precision veto; the learned forest must
-                # still cover states the rules miss.  Never let the rule set
-                # silently replace the learned risk model.
-                forest_p1 = (
-                    np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
-                    if pain_packed is not None else np.zeros(n, dtype=float)
-                )
-                p1 = np.maximum(rule_p1, forest_p1)
+                if self.risk_combine == "rules_only":
+                    p1 = rule_p1
+                else:
+                    forest_p1 = (
+                        np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+                        if pain_packed is not None
+                        else np.zeros(n, dtype=float)
+                    )
+                    if self.risk_combine == "max":
+                        p1 = np.maximum(rule_p1, forest_p1)
+                    elif self.risk_combine == "gated":
+                        p1 = np.where(
+                            rule_p1 > 0.0,
+                            rule_p1,
+                            np.where(
+                                forest_p1 >= self.risk_forest_threshold,
+                                forest_p1,
+                                0.0,
+                            ),
+                        )
+                    else:
+                        p1 = np.where(rule_p1 > 0.0, rule_p1, forest_p1)
             elif rule_p1 is not None:
                 p1 = rule_p1
             elif pain_packed is not None and self.risk_action:
