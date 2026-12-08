@@ -411,7 +411,8 @@ seed 4: 460.6 -> 234.2
 - 但 **state-only TD risk 多 seed 不稳定**，seed 0 的 500 不能代表整体；
 - TD 降低了 pain rate（0.85 -> 0.74），但 mean steps 更低、timeout 更少，说明策略更保守但不会把小车带回中心；
 - `td_iters=16` 出现明显退化，fitted value iteration 需要稳定化；
-- 下一步应做 **action-conditioned `Q_risk(s,a)` / risk advantage**，让 planner 知道哪个动作能降低风险，而不是只看到“这个状态危险”；
+- 增加 `td_damping=0.5` 后，`td_iters=16` 的 5-seed 结果为 `mean=212.6, median=177.6, min=30.0, pain=.74, timeout=.26`，仍未恢复，说明单纯 damping 不能解决；
+- 下一步应优先做状态风险校准/函数表达和数据覆盖，而不是继续加迭代或动作条件化；
 - 仍然不使用 `pain_horizon`、`precursor_weight`、boundary/doom rules 或任务边界特征。
 
 ### 2.10 action-conditioned Q_risk 初测（2026-12-08）
