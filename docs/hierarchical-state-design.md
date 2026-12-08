@@ -456,6 +456,62 @@ seed 4: 460.6 -> 197.4
 - 主机制仍应是 `V_risk(s)` + 世界模型评估后继状态；`Q_risk` 只作为可选的条件分解和计算捷径；
 - 下一阶段若仍不稳定，应做 `V_risk(s)` 的 held-out 校准、后继状态覆盖和 TD 稳定化，而不是继续加大动作权重。
 
+### 2.11 状态风险校准诊断（2026-12-08）
+
+新增 `probes/architecture_cartpole_risk_calibration.py`：训练后在新 world 上跟随策略，记录 `risk(s)`，并计算未来终止 pain 的 AUC。
+
+baseline（horizon risk）seed 0 / 20 worlds：
+
+```text
+episode length = 227.1
+risk range = [0.0, 1.0]
+mean risk   = 0.064
+
+future pain h=1:  AUC 0.991
+future pain h=5:  AUC 0.989
+future pain h=10: AUC 0.985
+future pain h=20: AUC 0.973
+
+mean risk positive / negative:
+  h=1:  0.926 / 0.060
+  h=10: 0.732 / 0.033
+  h=20: 0.542 / 0.018
+```
+
+按位置：
+
+```text
+x in [-2.4,-1.2): risk 0.173
+x in [-1.2, 0.0): risk 0.000
+x in [0.0, 1.2):  risk 0.000
+```
+
+TD risk（失败 policy）seed 1 / 20 worlds：
+
+```text
+episode length = 118.6
+risk range = [0.366, 0.785]
+mean risk  = 0.388
+
+future pain h=1:  AUC 0.904
+future pain h=5:  AUC 0.872
+future pain h=10: AUC 0.841
+future pain h=20: AUC 0.746
+
+by position:
+  x in [-1.2,0.0): risk 0.421
+  x in [0.0,1.2):  risk 0.379
+  x in [1.2,2.4):  risk 0.599
+```
+
+结论：
+
+- baseline horizon risk 对未来 pain 的排序很强（h=20 AUC `0.973`），且风险只在左侧边界附近升高；
+- TD risk 仍然有排序能力，但 **绝对风险几乎处处在 `0.37–0.42`，对比度很低**；
+- 这不是“风险没学到”，而是 **风险校准/对比度不足**：planner 看到的 `max_pain/sum_pain` 在动作之间差异很小；
+- 因此剩余瓶颈更可能在 **planner 如何把 risk 转成动作选择**、value 权重、risk 对比度，而不是风险监督本身；
+- 需要继续看 value_weight 对照，确认 value 项是否能补偿风险对比度不足。
+
 ---
 
 ## 3. 与目标设计的差距
