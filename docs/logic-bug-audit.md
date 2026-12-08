@@ -596,7 +596,7 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 
 **当前测试**：89/89 通过。
 
-**注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10）。P0-4 的 `risk_stat`/risk 默认值没有改。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**，terminal + risk（5 seeds）是 **474.5 / pain .10**；**risk 是必需组件**，不是可选项。
+**注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10；10-seed terminal+risk：**444.8 / pain .23**）。P0-4 的 `risk_stat`/risk 默认值没有改。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**；**risk 是必需组件**，不是可选项。
 
 ---
 

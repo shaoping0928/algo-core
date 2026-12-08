@@ -1079,15 +1079,16 @@ value_aggregation="terminal"  # disc^H * V(s_H)
 | 配置 | seeds | mean | median | min | pain |
 |---|---:|---:|---:|---:|---:|
 | terminal + risk（forest/horizon/100） | 5 | **474.5** | **500.0** | **385.6** | **0.10** |
+| terminal + risk（forest/horizon/100） | 10 | **444.8** | **463.5** | **333.6** | **0.23** |
 | terminal + no risk | 10 | 139.8 | 101.8 | 22.9 | 0.86 |
 | sum + no risk（旧默认） | 10 | 327.7 | 351.5 | 123.5 | 0.585 |
 | sum + risk（旧默认） | 5 | 303.1 | 277.1 | 185.6 | 0.74 |
 
 结论发生反转：
 
-- **正确 value 聚合下，risk 是必需的**：去掉 risk 后 474.5 → 139.8，pain .10 → .86；
+- **正确 value 聚合下，risk 是必需的**：去掉 risk 后 10-seed 从 444.8 掉到 139.8，pain .23 → .86；
 - 之前的 `none`（sum value、risk=0）有 327.7，是因为错误的 value-sum 本身提供了一种粗糙的“累积价值”信号，掩盖了 risk 的作用；
-- 当前默认 `forest + horizon + risk_weight=100 + terminal value` 是第一个在 CartPole 上接近 cap 的组合；
+- 当前默认 `forest + horizon + risk_weight=100 + terminal value` 在 10 seeds 上 mean 444.8 / median 463.5 / min 333.6 / pain .23，是 CartPole 上第一个稳定接近 cap 的组合；
 - 之前“CartPole 上 risk 不是稳健瓶颈”的结论（2.21）应修正为：**在错误的 value 聚合下，risk 的效果无法被正确归因；修正 value 后 risk 是关键组件。**
 
 #### 修正后的默认
