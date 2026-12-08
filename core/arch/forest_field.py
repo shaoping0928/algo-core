@@ -185,6 +185,7 @@ class LocalForestValue:
         ensemble_rounds: int = 1,
         use_boundary_rules: bool = True,
         risk_target: str = "horizon",
+        td_iters: int = 4,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -199,12 +200,13 @@ class LocalForestValue:
         self.precursor_weight = float(precursor_weight)
         self.ensemble_rounds = max(int(ensemble_rounds), 1)
         self.use_boundary_rules = bool(use_boundary_rules)
-        if risk_target not in ("horizon", "discounted_pain"):
+        if risk_target not in ("horizon", "discounted_pain", "td"):
             raise ValueError(
-                "risk_target must be 'horizon' or 'discounted_pain', got %r"
+                "risk_target must be 'horizon', 'discounted_pain', or 'td', got %r"
                 % (risk_target,)
             )
         self.risk_target = str(risk_target)
+        self.td_iters = max(int(td_iters), 0)
         self.keep_cols: list[int] | None = None
         self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
@@ -220,6 +222,26 @@ class LocalForestValue:
             return np.concatenate([Z, np.abs(Z)], axis=1)
         return Z
 
+    def _build_pain_trees(
+        self, X: np.ndarray, targets: np.ndarray, rng: np.random.RandomState,
+    ) -> list:
+        pos_idx = np.flatnonzero(targets > 0.5)
+        n = len(X)
+        pos_n = max(int(len(pos_idx)), 1)
+        neg_n = max(int(n - len(pos_idx)), 1)
+        pos_w = min(float(neg_n / pos_n), self.max_pos_weight)
+        weights = np.where(targets > 0.5, pos_w, 1.0)
+        trees = []
+        for _ in range(self.n_trees):
+            boot = rng.randint(0, n, size=n)
+            idx_p = np.concatenate([boot, pos_idx]) if len(pos_idx) else boot
+            trees.append(_build_flat_tree(
+                X[idx_p], targets[idx_p], weights[idx_p],
+                self.max_depth, self.min_leaf, rng,
+                n_thresh=12, include_positive_quantiles=True,
+            ))
+        return trees
+
     def fit(
         self,
         transitions: Sequence[StateTransition],
@@ -229,9 +251,10 @@ class LocalForestValue:
         if not rows:
             return
         discounted_pain = self.risk_target == "discounted_pain"
-        if discounted_pain:
-            # A discounted terminal-pain target must not inherit hand-authored
-            # boundary rules or a fixed pain horizon.
+        td_risk = self.risk_target == "td"
+        if discounted_pain or td_risk:
+            # A self-supervised terminal-pain target must not inherit
+            # hand-authored boundary rules or a fixed pain horizon.
             self._boundary_rules = None
             self._doom_rules = None
         elif self._boundary_rules is None:
@@ -252,12 +275,15 @@ class LocalForestValue:
         doom_out: list[float] = []
         doom_ignore_out: list[bool] = []
         precursor_out: list[float] = []
+        discounted_out: list[float] = []
+        done_out: list[bool] = []
         vals_out: list[float] = []
         for ep in sorted(by_episode):
             items = sorted(by_episode[ep], key=lambda r: int(r.step))
             n = len(items)
             pains = [float(r.signal.pain) for r in items]
             dops = [float(r.signal.dopamine) for r in items]
+            done_ep = [bool(r.signal.done) for r in items]
             ep_died_pain = bool(n > 0 and pains[-1] > 0.5)
             ep_doom = np.zeros(n, dtype=float)
             ep_ignore = np.zeros(n, dtype=bool)
@@ -298,7 +324,14 @@ class LocalForestValue:
                 discounted[idx] = running_discounted
             for idx, row in enumerate(items):
                 xs.append(row.next_state.as_array())
-                if discounted_pain:
+                discounted_out.append(float(discounted[idx]))
+                done_out.append(bool(done_ep[idx]))
+                if td_risk:
+                    pains_out.append(float(pains[idx]))
+                    doom_out.append(0.0)
+                    doom_ignore_out.append(False)
+                    precursor_out.append(0.0)
+                elif discounted_pain:
                     pains_out.append(float(discounted[idx]))
                     doom_out.append(0.0)
                     doom_ignore_out.append(False)
@@ -318,6 +351,43 @@ class LocalForestValue:
         doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
         y_pm = np.asarray(precursor_out, dtype=float)
         y_v = np.asarray(vals_out, dtype=float)
+        if td_risk:
+            targets = np.asarray(discounted_out, dtype=float)
+            immediate = np.asarray(pains_out, dtype=float)
+            done = np.asarray(done_out, dtype=bool).astype(float)
+            rng = np.random.RandomState(self.seed)
+            p_trees = []
+            for _ in range(max(self.td_iters, 1)):
+                p_trees = self._build_pain_trees(X, targets, rng)
+                packed = _pack_forest(p_trees, self.max_depth)
+                next_risk = np.clip(_predict_forest(packed, X), 0.0, 1.0)
+                targets = np.clip(
+                    immediate
+                    + self.pain_gamma * (1.0 - done) * next_risk,
+                    0.0,
+                    1.0,
+                )
+            p_trees = self._build_pain_trees(X, targets, rng)
+            val_rng = np.random.RandomState(self.seed + 1)
+            v_trees = []
+            val_min_leaf = max(self.min_leaf, 4)
+            for _ in range(self.n_trees):
+                idx_v = val_rng.randint(0, len(X), size=len(X))
+                v_trees.append(_build_flat_tree(
+                    X[idx_v], y_v[idx_v], np.ones(len(X), dtype=float),
+                    self.max_depth, val_min_leaf, val_rng,
+                    n_thresh=12, include_positive_quantiles=False,
+                ))
+            self._pain_packed = _pack_forest(p_trees, self.max_depth)
+            self._pre_packed = None
+            self._val_packed = _pack_forest(v_trees, self.max_depth)
+            self._snapshots.append((
+                list(self.keep_cols), self._pain_packed,
+                self._pre_packed, self._val_packed,
+            ))
+            if len(self._snapshots) > self.ensemble_rounds:
+                self._snapshots = self._snapshots[-self.ensemble_rounds:]
+            return
         if self._boundary_rules is not None:
             cur_cols = tuple(self.keep_cols) if self.keep_cols is not None else None
             if self._rules_keep_cols is not None and cur_cols != self._rules_keep_cols:
