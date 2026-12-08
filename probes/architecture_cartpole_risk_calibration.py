@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -62,12 +64,74 @@ def _train(system, frames: int, rounds: int) -> None:
         system.fit(replay)
 
 
+def _cartpole_factory(seed: int, cap: int):
+    return connect_world(
+        DelayedCartPole(seed=int(seed), lag=0, cap=int(cap)),
+        action_space=(0, 1), lag=0,
+    )
+
+
+def _play_world(payload):
+    """Evaluate one world from a pickled system copy."""
+    system_bytes, world_seed, cap, gamma = payload
+    system = pickle.loads(system_bytes)
+    system.env_factory = lambda seed: _cartpole_factory(seed, cap)
+    env = system.env_factory(int(world_seed))
+    obs = env.reset()
+    system.encoder.reset()
+    system.memory.reset()
+    system.memory.update(obs)
+    system._begin_stage_demand()
+    history = np.zeros(0, dtype=float)
+    risks = []
+    values = []
+    positions = []
+    velocity = []
+    pain = []
+    dopamine = []
+    steps = 0
+    done = False
+    while steps < int(cap) and not done:
+        state = system.state(obs, history)
+        risk, value = system.value.intensities(state)
+        action = int(system.policy.act(state, history=history))
+        risks.append(float(risk))
+        values.append(float(value))
+        positions.append(float(obs[0]))
+        velocity.append(float(obs[1]))
+        next_obs, signal, done = env.step(action)
+        pain.append(float(signal.pain))
+        dopamine.append(float(signal.dopamine))
+        obs = np.asarray(next_obs, dtype=float)
+        system.memory.update(obs)
+        system._advance_stage_demand(obs)
+        history = advance_action_history(
+            history, action, system.config.max_history,
+        )
+        steps += 1
+    returns = np.zeros(len(dopamine), dtype=float)
+    running = 0.0
+    for index in range(len(dopamine) - 1, -1, -1):
+        running = float(dopamine[index]) + float(gamma) * running
+        returns[index] = running
+    return {
+        "risks": risks,
+        "values": values,
+        "returns": returns.tolist(),
+        "positions": positions,
+        "velocity": velocity,
+        "pain": pain,
+        "steps": steps,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--frames", type=int, default=2000)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--worlds", type=int, default=20)
+    parser.add_argument("--eval-workers", type=int, default=1)
     parser.add_argument("--cap", type=int, default=500)
     parser.add_argument("--horizon", type=int, default=12)
     parser.add_argument("--risk-target", default="td")
@@ -124,47 +188,32 @@ def main() -> None:
     positions = []
     velocity = []
     lengths = []
-    for world in range(int(args.worlds)):
-        env = factory(args.eval_seed_base + world)
-        obs = env.reset()
-        system.encoder.reset()
-        system.memory.reset()
-        system.memory.update(obs)
-        history = np.zeros(0, dtype=float)
-        episode_risks = []
-        episode_values = []
-        episode_pain = []
-        episode_dopamine = []
-        episode_x = []
-        episode_xdot = []
-        steps = 0
-        done = False
-        while steps < args.cap and not done:
-            state = system.state(obs, history)
-            risk, value = system.value.intensities(state)
-            action = int(system.policy.act(state, history=history))
-            episode_risks.append(float(risk))
-            episode_values.append(float(value))
-            episode_x.append(float(obs[0]))
-            episode_xdot.append(float(obs[1]))
-            next_obs, signal, done = env.step(action)
-            episode_pain.append(float(signal.pain))
-            episode_dopamine.append(float(signal.dopamine))
-            obs = np.asarray(next_obs, dtype=float)
-            system.memory.update(obs)
-            history = advance_action_history(
-                history, action, system.config.max_history,
-            )
-            steps += 1
-        n = len(episode_risks)
+    system.env_factory = None
+    system_bytes = pickle.dumps(system)
+    payloads = [
+        (
+            system_bytes,
+            args.eval_seed_base + world,
+            int(args.cap),
+            float(config.gamma),
+        )
+        for world in range(int(args.worlds))
+    ]
+    workers = max(1, min(int(args.eval_workers), len(payloads)))
+    if workers == 1:
+        world_results = [_play_world(payload) for payload in payloads]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            world_results = list(pool.map(_play_world, payloads))
+    for result in world_results:
+        episode_risks = result["risks"]
+        episode_values = result["values"]
+        episode_returns = result["returns"]
+        episode_pain = result["pain"]
+        episode_x = result["positions"]
+        episode_xdot = result["velocity"]
+        n = int(result["steps"])
         lengths.append(n)
-        episode_returns = np.zeros(n, dtype=float)
-        running_return = 0.0
-        for t in range(n - 1, -1, -1):
-            running_return = (
-                float(episode_dopamine[t]) + config.gamma * running_return
-            )
-            episode_returns[t] = running_return
         for t in range(n):
             risks.append(episode_risks[t])
             values.append(episode_values[t])
