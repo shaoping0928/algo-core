@@ -775,6 +775,39 @@ round0: 12.9 -> round3: 35.8
 - 说明失败反馈没有从终止 pain 回传到整个危险阶段，也没有 stage 特征作为载体；
 - 另一个 caveat：PD continuation 不是可靠的恢复 oracle（从一些近中心状态也会失败），所以精确“不可恢复点”需要 policy-continuation/更强 oracle；但“阶段单向漂移”和“risk 缺失”是明确的。
 
+### 2.19 原始 history 是否能补足风险预测？（2026-12-08）
+
+新增 `probes/architecture_history_risk_diagnosis.py`：不改变 learner，用原始 lagged states/actions 训练临时 probe，比较未来 terminal pain AUC。
+
+5 seeds × 20 worlds：
+
+| 指标 | h=10 | h=20 | h=50 |
+|---|---:|---:|---:|
+| current learned risk | 0.825 | 0.767 | 0.632 |
+| state-only probe | **0.983** | **0.971** | **0.976** |
+| history probe | 0.983 | 0.972 | 0.977 |
+
+逐 seed 的 current risk AUC h=50：
+
+```text
+seed0 .792 / seed1 .682 / seed2 .635 / seed3 .549 / seed4 .500
+```
+
+而 state-only probe h=50：
+
+```text
+seed0 .979 / seed1 .975 / seed2 .988 / seed3 .951 / seed4 .987
+```
+
+结论很重要：
+
+- **原始 history 几乎不增加信息**（history probe 与 state probe 差距 <0.001）；
+- 当前 state 已经足以预测未来 pain（简单 ridge 在 h=50 AUC 仍约 `0.976`）；
+- 真正的差距是 **learned risk head**：它只到 `0.632`，远低于同一状态上的简单 probe；
+- 所以在当前 CartPole 轨迹上，问题不是“阶段特征完全没被提取”，而是 **risk 头没有学到/泛化出状态里已经存在的风险信息**；
+- 可能原因：risk target（terminal/discounted、pain_horizon=1、boundary rules）、训练分布、单侧覆盖、模型表达/优化，而不是缺少 stage/history 输入；
+- 下一步应做 risk target 对照：同一 state 上比较 terminal/discounted、n-step future pain、learned ridge/forest 的 AUC/校准，找出 risk 头为什么输给简单 probe。
+
 ## 3. 与目标设计的差距
 
 P0–P2 已经补上了数据模型、precision 拆分、source/parent 局部模型和父层 deep ablation，但距离完整目标仍有四个差距：
