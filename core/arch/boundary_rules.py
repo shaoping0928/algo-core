@@ -437,7 +437,10 @@ class BoundaryRuleSet:
         self.rules_ = retained
         return self
 
-    def _score_rule(self, rule: BoundaryRule, states: np.ndarray, margins: Optional[np.ndarray]) -> np.ndarray:
+    def _score_rule(
+        self, rule: BoundaryRule, states: np.ndarray,
+        margins: Optional[np.ndarray], track_uses: bool,
+    ) -> np.ndarray:
         if margins is None or len(margins) != states.shape[1] or self.margin_fraction <= 0.0:
             raw = rule.mask(states).astype(float)
         else:
@@ -448,12 +451,12 @@ class BoundaryRuleSet:
                 mg = float(margins[lit.dim])
                 lit_score = np.clip(1.0 - dist / mg, 0.0, 1.0) if mg > 0.0 else (dist <= 0.0).astype(float)
                 raw = np.minimum(raw, lit_score)
-        if np.any(raw > 0.5):
+        if track_uses and np.any(raw > 0.5):
             sig = self._rule_sig(rule.literals)
             self._rule_uses[sig] = self._rule_uses.get(sig, 0) + 1
         return float(np.clip(rule.credit, 0.0, 1.0)) * raw
 
-    def predict(self, states: np.ndarray) -> np.ndarray:
+    def predict(self, states: np.ndarray, track_uses: bool = True) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states.reshape(1, -1)
@@ -463,5 +466,7 @@ class BoundaryRuleSet:
             return out
         margins = self._coord_margins
         for rule in all_rules:
-            out = np.maximum(out, self._score_rule(rule, states, margins))
+            out = np.maximum(
+                out, self._score_rule(rule, states, margins, track_uses),
+            )
         return out

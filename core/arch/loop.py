@@ -803,6 +803,8 @@ class System:
         if stage_bridge is not None:
             stage_read_only = bool(getattr(stage_bridge, "read_only", False))
             stage_bridge.read_only = True
+        value_read_only = bool(getattr(self.value, "read_only", False))
+        self.value.read_only = True
         for world in range(int(worlds)):
             env = self.env_factory(seed_base + world)
             obs = np.asarray(env.reset(), dtype=float)
@@ -863,6 +865,7 @@ class System:
             world_pains.append(1.0 if world_pain else 0.0)
         if stage_bridge is not None:
             stage_bridge.read_only = bool(stage_read_only)
+        self.value.read_only = value_read_only
         total = max(int(worlds), 1)
         result = dict(
             success_rate=success / total,
@@ -900,6 +903,8 @@ class System:
                 setattr(value, attribute, None)
         if hasattr(value, "_risk_bias"):
             value._risk_bias = 0.0
+        if hasattr(value, "read_only"):
+            value.read_only = False
         self._episode_counter = 0
         self._candidate_keys.clear()
         self.last_growth = {}

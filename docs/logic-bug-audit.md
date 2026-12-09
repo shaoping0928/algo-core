@@ -587,6 +587,8 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 | P1-6 augment_quadratic | 仍未拆分 risk/value 特征 | 未修 |
 | P1-7 precursor 默认 | 构造器与 factory 统一为 0.0 | 已修 |
 | B-2 eval 修改 stage belief | `StageBridge.read_only`；`evaluate` 期间关闭 record/settle | 已修 |
+| boundary rule `uses` eval 泄漏 | `LocalForestValue.read_only`；`BoundaryRuleSet.predict(track_uses=False)`；evaluate 期间不计数 | 已修 |
+| TD value 截断行自举语义 | 新增 `value_td_truncated="bootstrap"|"mc"`；默认保持 bootstrap，`mc` 保留截断 MC return | 显式化 |
 | B-6 run 重入 | 新增 `reset_run_state()`；重置 behavior/snapshots/planner 计数（node/edge bank 仍未完全重置） | 部分修 |
 | B-7 replay 语义 | `replay_size<=0` 仍被替换为 total | 未修 |
 | B-11 region learning | `predicted is None` 时仍不更新 | 未修 |
@@ -594,7 +596,7 @@ A 确认 ridge intercept 修复数学正确，并指出 `risk_ridge=0`、旧 sna
 | E-3/E-6/E-7/E-8 | taxonomy precision 仍统计 oracle edges；selection/reporting 复用；parent deep 目标不一致；history serve 仍 zero-pad | 未修（opt-in） |
 | A-9 value_gamma vs planner gamma | planner 现在用独立 `value_gamma` 折扣 value 项；risk 项仍用 planner `gamma`，与 `pain_gamma` 目标仍有语义差 | 部分修 |
 
-**当前测试**：89/89 通过。
+**当前测试**：101/101 通过。
 
 **注意**：P1-9 已把 `value_aggregation="terminal"` 设为默认（5-seed：303.1 → 474.5，pain .74 → .10；10-seed terminal+risk：**444.8 / pain .23**）。`risk_stat="sum"` 的 5-seed 对照为 `459.6`（weight 1）/ `448.2`（weight 10），没有超过默认 `max_plus_sum`/100，因此 risk_stat 默认不变。修正 value 后，risk 消融反转：terminal + no risk（10 seeds）只有 **139.8 / pain .86**；**risk 是必需组件**，不是可选项。
 

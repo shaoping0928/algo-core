@@ -236,6 +236,7 @@ class LocalForestValue:
         value_target: str = "mc",
         value_td_iters: int = 4,
         value_td_damping: float = 0.5,
+        value_td_truncated: str = "bootstrap",
         value_model: str = "forest",
         value_ridge: float = 1.0,
     ):
@@ -255,6 +256,11 @@ class LocalForestValue:
         self.value_target = str(value_target)
         self.value_td_iters = max(int(value_td_iters), 0)
         self.value_td_damping = float(np.clip(value_td_damping, 0.0, 1.0))
+        if value_td_truncated not in ("bootstrap", "mc"):
+            raise ValueError(
+                "value_td_truncated must be 'bootstrap' or 'mc'"
+            )
+        self.value_td_truncated = str(value_td_truncated)
         if value_model not in ("forest", "residual", "quadratic"):
             raise ValueError(
                 "value_model must be 'forest', 'residual', or 'quadratic', got %r"
@@ -333,6 +339,7 @@ class LocalForestValue:
         self._pre_packed = None
         self._val_packed = None
         self._snapshots: list[tuple] = []
+        self.read_only = False
 
     def _expand(self, Z: np.ndarray) -> np.ndarray:
         parts = [Z]
@@ -484,6 +491,8 @@ class LocalForestValue:
                     self._predict_value_packed(packed, Z_raw, X),
                 )
                 new_targets = dops_arr + self.value_gamma * (1.0 - done_arr) * next_v
+                if self.value_td_truncated == "mc":
+                    new_targets = np.where(has_next, new_targets, y_v)
                 targets = (
                     (1.0 - self.value_td_damping) * targets
                     + self.value_td_damping * new_targets
@@ -806,9 +815,19 @@ class LocalForestValue:
             Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
             rule_p1 = np.zeros(n, dtype=float)
             if has_pain_rules:
-                rule_p1 = np.maximum(rule_p1, self._boundary_rules.predict(Z_rule))
+                rule_p1 = np.maximum(
+                    rule_p1,
+                    self._boundary_rules.predict(
+                        Z_rule, track_uses=not self.read_only,
+                    ),
+                )
             if has_doom_rules:
-                rule_p1 = np.maximum(rule_p1, self._doom_rules.predict(Z_rule))
+                rule_p1 = np.maximum(
+                    rule_p1,
+                    self._doom_rules.predict(
+                        Z_rule, track_uses=not self.read_only,
+                    ),
+                )
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = self._expand(Z)

@@ -444,6 +444,88 @@ class SearchStackTests(unittest.TestCase):
         field.fit(rows)
         self.assertIn(1, field.keep_cols)
 
+    def test_boundary_rule_predict_use_tracking_is_optional(self):
+        rule_set = BoundaryRuleSet(margin_fraction=0.0)
+        safe = np.zeros((50, 1))
+        unsafe = np.ones((5, 1))
+        rule_set.fit(
+            np.vstack([safe, unsafe]),
+            np.concatenate([np.zeros(50), np.ones(5)]),
+        )
+        self.assertGreaterEqual(len(rule_set.rules_), 1)
+        before = dict(rule_set._rule_uses)
+        rule_set.predict(unsafe, track_uses=False)
+        self.assertEqual(before, rule_set._rule_uses)
+        rule_set.predict(unsafe, track_uses=True)
+        self.assertNotEqual(before, rule_set._rule_uses)
+
+    def test_forest_value_read_only_does_not_track_rule_uses(self):
+        rows = []
+        for episode in range(8):
+            for step in range(8):
+                terminal = step == 7
+                rows.append(StateTransition(
+                    State(np.asarray([float(step)])),
+                    0,
+                    State(np.asarray([float(step + 1)])),
+                    Signal(
+                        dopamine=0.0 if terminal else 1.0,
+                        pain=1.0 if terminal else 0.0,
+                        done=terminal,
+                    ),
+                    episode=episode,
+                    step=step,
+                ))
+        field = LocalForestValue(
+            n_trees=8, max_depth=4, drop_drift=False,
+            use_boundary_rules=True, risk_target="horizon", seed=0,
+        )
+        field.fit(rows)
+        self.assertGreaterEqual(len(field._boundary_rules.rules_), 1)
+        before = dict(field._boundary_rules._rule_uses)
+        field.read_only = True
+        field.predict_batch(np.asarray([[8.0]]))
+        self.assertEqual(before, field._boundary_rules._rule_uses)
+        field.read_only = False
+        field.predict_batch(np.asarray([[8.0]]))
+        self.assertNotEqual(before, field._boundary_rules._rule_uses)
+
+    def test_td_value_truncated_mode_changes_last_row_bootstrap(self):
+        rows = [
+            StateTransition(
+                state=State([0.0]), action=0, next_state=State([1.0]),
+                signal=Signal(dopamine=1.0, pain=1.0, done=True), episode=0, step=0,
+            ),
+            StateTransition(
+                state=State([0.0]), action=0, next_state=State([1.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=0,
+            ),
+            StateTransition(
+                state=State([1.0]), action=0, next_state=State([2.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=1,
+            ),
+            StateTransition(
+                state=State([2.0]), action=0, next_state=State([3.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=2,
+            ),
+            StateTransition(
+                state=State([3.0]), action=0, next_state=State([3.0]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False), episode=1, step=3,
+            ),
+        ]
+        values = {}
+        for mode in ("bootstrap", "mc"):
+            field = LocalForestValue(
+                n_trees=8, max_depth=3, min_leaf=1, gamma=0.9,
+                value_target="td", value_td_iters=6, value_td_damping=0.5,
+                value_td_truncated=mode, drop_drift=False, seed=0,
+            )
+            field.fit(rows)
+            _, predicted = field.predict_batch(np.asarray([[3.0]]))
+            values[mode] = float(predicted[0])
+        self.assertGreater(values["bootstrap"], values["mc"] + 0.5)
+        self.assertLess(values["mc"], 2.5)
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,

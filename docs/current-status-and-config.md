@@ -12,7 +12,7 @@
 - **Flappy**：generic 默认 seeds 0–2 `1550.4` / median `1847.2` / seed0 `1975.3`；seed100 为 `1301–1429`。旧归档 2000 是单 seed。
 - **Pendulum lag0**：`400/400/400`。
 - **DelayedCartPole lag2**：`386.4`（per-seed `[376.5, 282.7, 500.0]`）。
-- **测试**：`98/98` 通过。
+- **测试**：`101/101` 通过。
 - **远端更新**：已拉取 5 个 commit（boundary rule credit/派生精化、TD value_target、residual value_model、td_risk 截断 bootstrap、planner early-break Q_risk、taxonomy 未 fit 检查、cold-start reset）。
 - **结论**：没有任务级失效；Flappy 剩余差距主要是 seed 方差、单 seed 基线不可比，以及 generic 折中 vs 每任务峰值。
 
@@ -82,6 +82,7 @@ value_gamma = None                  # None -> config.gamma
 value_target = "mc"                 # mc | td
 value_td_iters = 4
 value_td_damping = 0.5
+value_td_truncated = "bootstrap"    # bootstrap | mc
 value_model = "forest"              # forest | residual | quadratic
 value_ridge = 1.0
 value_trees = 0                     # 0 -> n_trees
@@ -215,6 +216,8 @@ gated:      规则命中则规则；否则 forest >= threshold 才用 forest（�
 
 默认 `gated`：保留规则的高精度，同时避免“规则静默 → risk 精确 0”；只有高置信 forest 才补位。
 
+规则 `uses` 只在非只读预测时累加；`System.evaluate` 会设置 `value.read_only=True`，评估不再影响规则遗忘。
+
 ### 4.2 Ridge/quadratic risk：discounted terminal pain
 
 `risk_model="linear"|"quadratic"` 时：
@@ -266,6 +269,9 @@ target = (1 - damping) * old + damping * target
 ```
 
 - `value_td_iters=4`、`value_td_damping=0.5`；
+- `value_td_truncated` 控制 replay 截断行（`has_next=False` 且 `done=False`）：
+  - `"bootstrap"`（默认）：用当前 `V(s')` 自举，等价于假设 episode 在末尾继续；
+  - `"mc"`：截断行保留 MC return，不做 TD 自举；
 - 解决静态 MC 回报混入早期策略数据、远端 value 对齐梯度变平的问题；
 - 结果（TODO 2026-12-08）：CartPole `td=489.2` vs `mc=485.8`（2 seeds×10 worlds）；Pendulum `400/400`；Flappy `td` r4 起步慢（730.9 vs mc 1384.0），r8 收敛到 `1710.0`（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4。
 
@@ -404,6 +410,8 @@ DelayedCartPole lag2:  394.3 / cap 500
 | taxonomy 未 fit 检查 | 未 fit 直接报错，不静默返回当前状态 |
 | value target 只有 MC | 新增 opt-in `value_target="td"`（Bellman 自举） |
 | value model 只有 forest | 新增 opt-in `value_model="residual"`（二次 ridge + TD 树残差） |
+| eval 会累加 boundary rule `uses` | `LocalForestValue.read_only`；`evaluate` 期间不计数 |
+| TD 截断行自举语义不显式 | 新增 `value_td_truncated="bootstrap"|"mc"`，默认保持 bootstrap |
 
 提交（已 push）：
 
@@ -439,6 +447,7 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - `value_target="td"` 在 Flappy 上 r4 起步慢（730.9 vs mc 1384.0），但 r8 收敛到 **1710.0**（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4；
 - 说明固定 `rounds=4` 截断会低估 TD；下一步应做基于 Bellman 残差/世界误差的自收敛停止判据；
 - `value_model="residual"` 在 Flappy r12 3-seed 从 forest 1079.1 提升到 **1597.3**，但 DelayedCartPole(lag=2) 因 44 维二次特征在 12 步 beam 边缘外推发散，退化到 `394.4 / 500.0 / 284.4`；默认仍 `forest`；
+- `value_td_truncated="bootstrap"` 是截断 episode 的“续接”近似，可能高估有限 replay 的尾部 value；`"mc"` 保留 MC return，作为 opt-in 对照；
 - `stage_search=True` + `stage_tie_break=True` 可消除 DelayedCartPole r6 误干预（`444.6/500/343.4 → 500/500/500`），但默认 stage 仍关闭。
 
 ### 7.2 仍未修/研究级
