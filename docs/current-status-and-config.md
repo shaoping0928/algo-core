@@ -574,7 +574,9 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 
 **存活结论**：`sum` 在 lag2 收敛到坏局部最优（118–171，稳定低震荡）——真专才，非误杀；`mc` 在 Flappy 30 轮不收敛——快但不稳。
 
-**浮现的通用候选**：`td + blend + 收敛协议`。已收敛验证 3/4：CartPole 500、Flappy 2000、Pendulum 400；lag2 验证中。若 lag2 到 500，则全面超过旧默认（456.3/1550.4/400/394.6）。
+**浮现的通用候选**：`td + blend + 收敛协议`。**四任务全部收敛验证**：CartPole 500、Flappy 2000、Pendulum 400、lag2 **500（r10–11）**——对比旧默认（mc+blend r4）456.3/1550.4/400/394.6。一致性验证（统一 3 seeds × 4 任务）运行中。
+
+**核心接线（2026-12-09，opt-in）**：`SystemConfig.convergence_validation_worlds`（>0 启用；每轮用 `convergence_seed_base` 固定验证集评估）、`convergence_band`（验证极差 ≤ band×cap）、复用 `value_residual_patience`；收敛判据 = 残差 < 阈值 **且** 验证带稳定；启用后残差平台不再单独触发停止（避免在震荡中提前退出）。测试 `tests/test_convergence_stopping.py` 5 条（稳定收敛、震荡不早停、残差高继续跑、默认关闭保持旧行为、字段 opt-in）。
 
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 

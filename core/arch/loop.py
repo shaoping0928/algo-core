@@ -156,6 +156,14 @@ class SystemConfig:
     value_residual_patience: int = 2
     curiosity_weight: float = 0.0
     decision_noise: float = 0.0
+    # Convergence-aware adaptive stopping (opt-in).  When
+    # ``convergence_validation_worlds > 0`` the run evaluates a small fixed
+    # validation set each round and only stops when BOTH the Bellman residual
+    # is below threshold AND the validation band over the last ``patience``
+    # rounds is at most ``convergence_band`` of the episode cap.
+    convergence_validation_worlds: int = 0
+    convergence_band: float = 0.05
+    convergence_seed_base: int = 9_000_000
 
 
 class System:
@@ -1049,6 +1057,13 @@ class System:
         round_index = 0
         previous_residual: float | None = None
         stalled_rounds = 0
+        convergence_worlds = max(
+            int(getattr(self.config, "convergence_validation_worlds", 0)), 0,
+        )
+        convergence_band = max(
+            float(getattr(self.config, "convergence_band", 0.05)), 0.0,
+        )
+        validation_means: list[float] = []
         while round_index < total_rounds:
             self.begin_training_round()
             if round_index > 0:
@@ -1094,7 +1109,13 @@ class System:
             if round_index >= self.config.slot_growth_start_round:
                 node = self.grow_slots(training)
             self.fit(training)
-            metrics = self.evaluate()
+            if convergence_worlds > 0:
+                metrics = self.evaluate(
+                    worlds=convergence_worlds,
+                    seed_base=int(self.config.convergence_seed_base),
+                )
+            else:
+                metrics = self.evaluate()
             if (
                 self.config.slot_post_validate
                 and node is not None
@@ -1127,7 +1148,26 @@ class System:
             if self.config.adaptive_rounds and round_index >= min_rounds:
                 residual = self._value_residual(training)
                 metrics["value_residual"] = residual
-                if residual < float(self.config.value_residual_threshold):
+                if convergence_worlds > 0:
+                    validation_means.append(float(metrics["mean_steps"]))
+                    patience = max(
+                        int(self.config.value_residual_patience), 1,
+                    )
+                    window = validation_means[-patience:]
+                    band = convergence_band * float(
+                        self.config.max_episode_steps,
+                    )
+                    stable = bool(
+                        len(window) >= patience
+                        and (max(window) - min(window)) <= band
+                    )
+                    metrics["validation_stable"] = 1.0 if stable else 0.0
+                    if (
+                        residual < float(self.config.value_residual_threshold)
+                        and stable
+                    ):
+                        stop = True
+                elif residual < float(self.config.value_residual_threshold):
                     stop = True
                 else:
                     if (
