@@ -463,6 +463,29 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 结论：自适应停止同时拿到两个任务的峰值，不再需要按任务手选轮次；
 - 默认值暂未切换（`value_target="mc"`、`adaptive_rounds=False`）：切换前应补 Pendulum / DelayedCartPole 的 adaptive 验证。
 
+### 7.1e 训练期探索机制：curiosity + decision noise（2026-12-09，实现待验证）
+
+针对"值场盲区 = 行为策略盲区"问题（Pendulum 平场 / lag2 舒适偏置 / Flappy 待定位），从旧版 `substrate_nodes.py` 移植并改造两个 **opt-in、仅训练期生效** 的机制：
+
+| 机制 | 旋钮 | 语义 | 护栏 |
+|---|---|---|---|
+| curiosity（未知区部分价值） | `curiosity_weight`（默认 0.0，factory/kwargs/config 双入口） | PBRS 势差：`cost += w × (Φ(s₀) − Φ(s_H))`，`Φ = 1/√(1+count)`（`core/arch/novelty.py` 计数密度，量化精度 1 位小数）；端点证据越少代价越低 → 采集时主动走向证据稀薄区 | 势差形不改最优策略（防 reward hacking）；Φ ∈ (0,1] 有界，压不过 risk 项（安全否决不被侵蚀） |
+| decision noise（低分决策概率性采纳） | `decision_noise`（默认 0.0） | 最终 argmin 的 rank 加 `N(0, σ)`，σ = noise × IQR(rank)（相对尺度，任务无关）→ 低分候选概率性胜出 | 只作用于最终动作选择，不污染 stage 记账 / beam 剪枝 / 评估 |
+
+**反馈完整性（"不能误伤"）**：
+- 两个旋钮只存在于 planner 决策代价；value/risk 头的拟合目标仍是真实 dopamine/pain（`Transition.signal`），结构上不可能被探索项污染；
+- 执行动作的真实转移按原样归因（`Transition.action` = 执行的动作）；
+- `System.evaluate` 强制归零两旋钮并恢复（沿用 `read_only` 的 save/restore 模式，`_curiosity_off` 等价物）；密度只在 `collect_round` 观测（评估冻结）；
+- `exploring` 标志只在 collect_round 为 True（try/finally 保证复位）。
+
+**接线**：`SystemConfig.curiosity_weight / decision_noise` + `build_search_system(kwargs, 默认 None→读 config)`；planner 新增 `novelty_model / curiosity_weight / decision_noise / exploring`；测试 `tests/test_exploration_mechanisms.py` 13 条（默认路径回归、PBRS 偏好、噪声概率采纳、评估归零、密度观测）。
+
+**验收标准（四任务验证后再谈默认）**：lag2 谷区证据不再纯死亡、各任务无回归、若 Flappy 崩溃确认为训练时病理则 blend×curiosity 应恢复。
+
+### 7.1f 诊断探针的 history bug（2026-12-09，已修）
+
+`probes/architecture_pendulum_td_diagnosis.py`（forensics 部分）与两版聚合信号审计的手动评估循环**每步把 history 清零**且 `memory.update` 漏传 signal——对 lag>0 任务直接摧毁状态表示（planner 在训练分布外的状态上决策 → 秒死）。审计 outcomes（17–75 步）作废。修复：镜像 `System.evaluate`（`advance_action_history` + `memory.update(next_obs, signal)`）。**教训：手动评估循环必须逐行镜像官方 evaluate；config 判定表用 `system.evaluate` 的结论不受影响。**
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：

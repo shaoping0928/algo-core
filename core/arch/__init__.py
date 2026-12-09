@@ -84,6 +84,7 @@ from .factory import (
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .forest_field import LocalForestValue
+from .novelty import InputNovelty
 from .interfaces import (
     BehaviorPolicy,
     Encoder,
@@ -221,6 +222,7 @@ __all__ = [
     "LayerSpec",
     "LineWalk",
     "LocalForestValue",
+    "InputNovelty",
     "MultiCueWalk",
     "Memory",
     "MonteCarloValue",

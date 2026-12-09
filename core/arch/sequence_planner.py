@@ -89,6 +89,10 @@ class SequenceSearchPlanner:
         max_horizon: int | None = None,
         adaptive_margin: float = 0.5,
         fine_steps: int | None = None,
+        novelty_model=None,
+        curiosity_weight: float = 0.0,
+        decision_noise: float = 0.0,
+        noise_seed: int | None = None,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -134,6 +138,56 @@ class SequenceSearchPlanner:
         )
         self.adaptive_margin = max(float(adaptive_margin), 0.0)
         self.fine_steps = None if fine_steps is None else max(int(fine_steps), 1)
+        self.audit_sink = None
+        self.novelty_model = novelty_model
+        if curiosity_weight < 0.0:
+            raise ValueError("curiosity_weight must be non-negative")
+        if decision_noise < 0.0:
+            raise ValueError("decision_noise must be non-negative")
+        self.curiosity_weight = float(curiosity_weight)
+        self.decision_noise = float(decision_noise)
+        self.exploring = False
+        self._noise_rng = np.random.default_rng(noise_seed)
+
+    def _audit_frame(
+        self,
+        last_val: np.ndarray,
+        sum_val: np.ndarray,
+        sum_disc: np.ndarray,
+        risk: np.ndarray,
+        first_action: np.ndarray,
+        max_pain: np.ndarray,
+    ) -> None:
+        """Append per-frame beam statistics for offline signal audits."""
+        mean_val = sum_val / np.maximum(sum_disc, 1e-12)
+        rec = {
+            "n": int(len(last_val)),
+            "risk_spread": float(np.ptp(risk)),
+            "risk_min": float(np.min(risk)),
+            "term_spread": float(np.ptp(last_val)),
+            "mean_spread": float(np.ptp(mean_val)),
+            "term_mean": float(np.mean(last_val)),
+            "mean_mean": float(np.mean(mean_val)),
+        }
+        term_rank = np.argsort(np.argsort(last_val))
+        mean_rank = np.argsort(np.argsort(mean_val))
+        if float(np.std(term_rank)) > 0.0 and float(np.std(mean_rank)) > 0.0:
+            rec["corr_tm"] = float(
+                np.corrcoef(term_rank, mean_rank)[0, 1],
+            )
+        else:
+            rec["corr_tm"] = 0.0
+        blend = 0.75 * last_val + 0.25 * mean_val
+        rec["top1_term"] = int(first_action[int(np.argmax(last_val))])
+        rec["top1_mean"] = int(first_action[int(np.argmax(mean_val))])
+        rec["top1_blend"] = int(first_action[int(np.argmax(blend))])
+        safe = max_pain < 0.2
+        rec["safe_n"] = int(np.count_nonzero(safe))
+        if rec["safe_n"] >= 2:
+            rec["safe_term_spread"] = float(np.ptp(last_val[safe]))
+            rec["safe_mean_spread"] = float(np.ptp(mean_val[safe]))
+            rec["safe_risk_spread"] = float(np.ptp(risk[safe]))
+        self.audit_sink.append(rec)
 
     def _prune_indices(
         self,
@@ -291,6 +345,12 @@ class SequenceSearchPlanner:
         disc_value = 1.0
         n_actions = len(actions)
         action_vec = np.asarray(actions, dtype=int)
+        use_curiosity = bool(
+            self.exploring
+            and self.curiosity_weight > 0.0
+            and self.novelty_model is not None
+        )
+        curio = np.zeros(1, dtype=float)
         cost = np.zeros(1, dtype=float)
         local_cost = np.zeros(1, dtype=float)
         q_map: dict[int, float] | None = None
@@ -351,8 +411,11 @@ class SequenceSearchPlanner:
             cand_sum_disc = np.repeat(sum_disc, n_actions)
             cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
+            cand_curio = np.repeat(curio, n_actions)
 
             for s_idx in range(stride):
+                if use_curiosity:
+                    prev_snapshot = cand_states.copy()
                 cand_states = _predict_batch_states(
                     world,
                     cand_states,
@@ -372,6 +435,10 @@ class SequenceSearchPlanner:
                 cand_sum_val += disc_value * v
                 cand_last_val = disc_value * v
                 cand_sum_disc += disc_value
+                if use_curiosity:
+                    phi_prev = self.novelty_model.score_batch(prev_snapshot)
+                    phi_next = self.novelty_model.score_batch(cand_states)
+                    cand_curio += phi_prev - phi_next
                 if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
@@ -408,10 +475,17 @@ class SequenceSearchPlanner:
                     (1.0 - self.value_blend) * cand_last_val
                     + self.value_blend * mean_value
                 )
+            if self.audit_sink is not None:
+                self._audit_frame(
+                    cand_last_val, cand_sum_val, cand_sum_disc,
+                    cand_risk, cand_first_action, cand_max_pain,
+                )
             cand_local = (
                 self.risk_weight * cand_risk
                 - self.value_weight * cand_value
             )
+            if use_curiosity:
+                cand_local = cand_local + self.curiosity_weight * cand_curio
             cand_cost = cand_local - stage_term
             rank_cost = (
                 cand_local
@@ -427,6 +501,7 @@ class SequenceSearchPlanner:
             sum_val = cand_sum_val[keep]
             sum_disc = cand_sum_disc[keep]
             last_val = cand_last_val[keep]
+            curio = cand_curio[keep]
             stage_bonus = cand_stage[keep]
             cost = cand_cost[keep]
             local_cost = cand_local[keep]
@@ -468,6 +543,15 @@ class SequenceSearchPlanner:
             rank = rank + self.risk_action_weight * risk_term
         local_best = int(np.argmin(local_cost))
         best = int(np.argmin(rank))
+        if self.exploring and self.decision_noise > 0.0 and len(rank) > 1:
+            spread = float(
+                np.percentile(rank, 75) - np.percentile(rank, 25),
+            )
+            sigma = self.decision_noise * max(spread, 1e-12)
+            noisy = np.asarray(rank, dtype=float) + self._noise_rng.normal(
+                0.0, sigma, size=len(rank),
+            )
+            best = int(np.argmin(noisy))
         if self.stage_tie_break:
             tied = self._tie_break_choice(
                 local_cost, stage_bonus, first_action, actions,

@@ -152,11 +152,19 @@
   - `blend .25`（0.75×terminal + 0.25×mean）修 Pendulum 但毒害 Flappy / DelayedCartPole：mean 分量在 td+bootstrap 下引入误导梯度；
   - **最终结论：聚合没有通用最优——terminal 赢 3/4 任务（CartPole/Flappy/DelayedCartPole），blend 赢 Pendulum；adaptive 默认切换搁置，按任务 opt-in 不变**；
   - 机制诊断进行中：`td+boot+sum`（纯 mean）与 `mc+terminal` 对照，隔离 Flappy 回归是 mean 分量还是 td×blend 交互；机制级候选修复为 dispersion-gated aggregation（terminal 值场扁平→自动回退 mean）；
+- **训练期探索机制实现（2026-12-09，待四任务验证）**：
+  - 移植旧版 curiosity（PBRS 势差 `cost += w×(Φ(s₀)−Φ(s_H))`，`Φ=1/√(1+count)`，`core/arch/novelty.py`）+ 新增 decision noise（rank 加 `N(0, noise×IQR)`）；
+  - 均为 opt-in（默认 0.0），仅训练期生效：`System.evaluate` 强制归零并恢复，密度只在 `collect_round` 观测；
+  - 反馈完整性：探索项只进决策代价，value/risk 拟合目标仍是真实 signal，执行转移按原动作归因；
+  - 测试 `tests/test_exploration_mechanisms.py` 13 条全绿（默认回归、PBRS 偏好、噪声采纳、评估归零、密度观测）；
+- **诊断探针 history bug（已修）**：手动评估循环每步清零 history 且漏传 signal——lag 任务审计 outcomes 作废（17–75 步）；修复为镜像 `System.evaluate`；config 判定表（用官方 evaluate）不受影响；
+- **覆盖审计（lag2，判定 H-B）**：谷区数据充足（250–400 条/桶）、V 最准（corr 0.74–0.86）、穿谷幸存者 8–14 条/系统、行为确实摆荡（|θ|>0.15 占 5–16%）——**H-B 否定，lag2 是"窗口内舒适偏置"（地平线几何）**；探索机制对 lag2 不是对症药，对 Flappy（若训练时病理）才是。
 - **聚合机制矩阵收口（2026-12-09，三对照跑完）**：
   - Flappy：`td+boot+sum` **`1919.5`**（1758/2000/2000，最佳）、`td+boot+terminal` 1898.8、`blend` 900.3、`mc+terminal+adaptive` 1715.2；
   - DelayedCartPole：`sum` 242.1（pain=0.93），与 blend 341.7 / terminal 476.7 构成单调序列；
   - **Flappy 是破坏性干涉（两端点好、混合崩），lag2 是 mean 单调有毒，Pendulum 是 terminal 无信息量——三种失败模式不同构**；
   - **固定 `value_aggregation` 不可能四任务全优（第 4 次确认）**；下一步 dispersion-gated auto（per-frame 按离散度在 terminal/mean 间二选一，永不混合）。
+- **信号审计（第一次，作废）**：r8 无 outcomes 版 + r12 镜像版的 outcomes（17–75 步）均因 history bug 作废；干涉假设（corr 低 + 双排除高）的第一次读数同样作废，待修复版重跑后重新判定。
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；

@@ -12,6 +12,7 @@ from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
 from .loop import System, SystemConfig
+from .novelty import InputNovelty
 from .reference import (
     DiverseColdStartBehavior,
     EdgeAwareQPlanner,
@@ -315,6 +316,8 @@ def build_search_system(
     risk_model: str = "forest",
     risk_ridge: float = 1e-2,
     risk_combine: str = "gated",
+    curiosity_weight: float | None = None,
+    decision_noise: float | None = None,
     risk_forest_threshold: float = 0.8,
     risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
@@ -413,6 +416,16 @@ def build_search_system(
         stage_tie_margin=stage_tie_margin,
         stage_veto=stage_veto,
         risk_action_weight=risk_action_weight,
+        novelty_model=InputNovelty(),
+        curiosity_weight=(
+            float(config.curiosity_weight)
+            if curiosity_weight is None else float(curiosity_weight)
+        ),
+        decision_noise=(
+            float(config.decision_noise)
+            if decision_noise is None else float(decision_noise)
+        ),
+        noise_seed=int(config.seed),
     )
     objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
     behavior = (
@@ -437,4 +450,5 @@ def build_search_system(
         node_bank=node_bank,
         edge_bank=edge_bank,
         stage_bridge=bridge,
+        novelty=planner.novelty_model,
     )

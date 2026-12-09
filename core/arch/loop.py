@@ -154,6 +154,8 @@ class SystemConfig:
     max_rounds: int = 8
     value_residual_threshold: float = 0.02
     value_residual_patience: int = 2
+    curiosity_weight: float = 0.0
+    decision_noise: float = 0.0
 
 
 class System:
@@ -174,6 +176,7 @@ class System:
         termination=None,
         behavior=None,
         stage_bridge=None,
+        novelty=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -187,6 +190,7 @@ class System:
         self.edge_bank = edge_bank
         self.termination = termination
         self.stage_bridge = stage_bridge
+        self.novelty = novelty
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
             if int(node_bank.dim) < expected:
@@ -315,81 +319,93 @@ class System:
     def collect_round(self, steps: int | None = None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
         transitions: List[Transition] = []
-        while len(transitions) < budget:
-            episode = self._episode_counter
-            # Keep training worlds distinct across rounds.  Episode IDs are
-            # already globally increasing and also provide reproducible seeds.
-            env = self.env_factory(self.config.seed + episode)
-            self._episode_counter += 1
-            obs = np.asarray(env.reset(), dtype=float)
-            self.encoder.reset()
-            self.memory.reset()
-            self.memory.update(obs)
-            if self.local_learner is not None:
-                self.local_learner.reset()
-            begin_ep = getattr(self.behavior, "begin_episode", None)
-            if callable(begin_ep):
-                begin_ep()
-            self._begin_stage_demand()
-            history = np.zeros(0, dtype=float)
-            for step in range(self.config.max_episode_steps):
-                state = self.state(obs, history)
-                if hasattr(self.policy, "last_plan"):
-                    self.policy.last_plan = None
-                action = int(self.behavior.act(state, history=history))
-                last_plan = getattr(self.policy, "last_plan", None)
-                predicted_doomed = bool(
-                    last_plan is not None
-                    and float(last_plan.components.get("all_doomed", 0.0)) > 0.5
-                )
-                predicted = (
-                    self.world.predict(state, action, history)
-                    if self.predictive_memory else None
-                )
-                local_prediction = (
-                    self.local_learner.predict(state, action, real=True)
-                    if self.local_learner is not None else None
-                )
-                next_obs, signal, done = env.step(action)
-                signal, done = _with_terminal_signal(signal, done)
-                next_obs = np.asarray(next_obs, dtype=float)
-                next_history = advance_action_history(history, action, self.config.max_history)
-                observed_next = self._observed(next_obs, next_history)
-                self._advance_stage_demand(next_obs)
-                if self.stage_bridge is not None:
-                    self.stage_bridge.observe_step(obs, next_obs, signal, done)
-                prediction_error = 0.0
-                if self.predictive_memory:
-                    self.memory.correct(
-                        self._memory_state(predicted), observed_next,
+        planner = getattr(self.policy, "planner", None)
+        if planner is not None and hasattr(planner, "exploring"):
+            planner.exploring = True
+        novelty = self.novelty
+        try:
+            while len(transitions) < budget:
+                episode = self._episode_counter
+                # Keep training worlds distinct across rounds.  Episode IDs are
+                # already globally increasing and also provide reproducible seeds.
+                env = self.env_factory(self.config.seed + episode)
+                self._episode_counter += 1
+                obs = np.asarray(env.reset(), dtype=float)
+                self.encoder.reset()
+                self.memory.reset()
+                self.memory.update(obs)
+                if novelty is not None:
+                    novelty.observe(obs)
+                if self.local_learner is not None:
+                    self.local_learner.reset()
+                begin_ep = getattr(self.behavior, "begin_episode", None)
+                if callable(begin_ep):
+                    begin_ep()
+                self._begin_stage_demand()
+                history = np.zeros(0, dtype=float)
+                for step in range(self.config.max_episode_steps):
+                    state = self.state(obs, history)
+                    if hasattr(self.policy, "last_plan"):
+                        self.policy.last_plan = None
+                    action = int(self.behavior.act(state, history=history))
+                    last_plan = getattr(self.policy, "last_plan", None)
+                    predicted_doomed = bool(
+                        last_plan is not None
+                        and float(last_plan.components.get("all_doomed", 0.0)) > 0.5
                     )
-                    predicted_observed = self._predicted_observed(predicted)
-                    prediction_error = float(np.linalg.norm(
-                        observed_next - predicted_observed
-                    ))
-                else:
-                    self.memory.update(next_obs, signal)
-                if local_prediction is not None:
-                    self.local_learner.observe(
-                        local_prediction, self._compose(observed_next),
+                    predicted = (
+                        self.world.predict(state, action, history)
+                        if self.predictive_memory else None
                     )
-                transition = Transition(
-                    obs=obs.copy(),
-                    action=action,
-                    next_obs=next_obs.copy(),
-                    signal=signal,
-                    episode=episode,
-                    step=step,
-                    history=history.copy(),
-                    prediction_error=prediction_error,
-                    info={"predicted_doomed": predicted_doomed},
-                )
-                transitions.append(transition)
-                self.encoder.observe(transition)
-                history = next_history
-                obs = next_obs
-                if done or len(transitions) >= budget:
-                    break
+                    local_prediction = (
+                        self.local_learner.predict(state, action, real=True)
+                        if self.local_learner is not None else None
+                    )
+                    next_obs, signal, done = env.step(action)
+                    signal, done = _with_terminal_signal(signal, done)
+                    next_obs = np.asarray(next_obs, dtype=float)
+                    next_history = advance_action_history(history, action, self.config.max_history)
+                    observed_next = self._observed(next_obs, next_history)
+                    self._advance_stage_demand(next_obs)
+                    if self.stage_bridge is not None:
+                        self.stage_bridge.observe_step(obs, next_obs, signal, done)
+                    prediction_error = 0.0
+                    if self.predictive_memory:
+                        self.memory.correct(
+                            self._memory_state(predicted), observed_next,
+                        )
+                        predicted_observed = self._predicted_observed(predicted)
+                        prediction_error = float(np.linalg.norm(
+                            observed_next - predicted_observed
+                        ))
+                    else:
+                        self.memory.update(next_obs, signal)
+                    if novelty is not None:
+                        novelty.observe(next_obs)
+                    if local_prediction is not None:
+                        self.local_learner.observe(
+                            local_prediction, self._compose(observed_next),
+                        )
+                    transition = Transition(
+                        obs=obs.copy(),
+                        action=action,
+                        next_obs=next_obs.copy(),
+                        signal=signal,
+                        episode=episode,
+                        step=step,
+                        history=history.copy(),
+                        prediction_error=prediction_error,
+                        info={"predicted_doomed": predicted_doomed},
+                    )
+                    transitions.append(transition)
+                    self.encoder.observe(transition)
+                    history = next_history
+                    obs = next_obs
+                    if done or len(transitions) >= budget:
+                        break
+        finally:
+            if planner is not None and hasattr(planner, "exploring"):
+                planner.exploring = False
         return transitions
 
     # ---- abstraction of collected rows ------------------------------------
@@ -879,82 +895,96 @@ class System:
             stage_bridge.read_only = True
         value_read_only = bool(getattr(self.value, "read_only", False))
         self.value.read_only = True
-        for world in range(int(worlds)):
-            env = self.env_factory(seed_base + world)
-            obs = np.asarray(env.reset(), dtype=float)
-            self.encoder.reset()
-            self.memory.reset()
-            self.memory.update(obs)
-            self._begin_stage_demand()
-            history = np.zeros(0, dtype=float)
-            steps = 0
-            episode_return = 0.0
-            world_pain = False
-            for _ in range(self.config.max_episode_steps):
-                state = self.state(obs, history)
-                action = int(self.policy.act(state, history=history))
-                predicted = (
-                    self.world.predict(state, action, history)
-                    if self.predictive_memory else None
-                )
-                next_obs, signal, done = env.step(action)
-                signal, done = _with_terminal_signal(signal, done)
-                next_obs = np.asarray(next_obs, dtype=float)
-                self._advance_stage_demand(next_obs)
-                if self.stage_bridge is not None:
-                    self.stage_bridge.observe_step(obs, next_obs, signal, done)
-                steps += 1
-                episode_return += float(signal.dopamine)
-                if signal.pain > 0.5:
-                    pain += 1
-                    world_pain = True
-                    break
-                if done and signal.dopamine > 0.5:
-                    success += 1
-                    break
-                next_history = advance_action_history(history, action, self.config.max_history)
-                observed_next = self._observed(next_obs, next_history)
-                if self.predictive_memory:
-                    self.memory.correct(
-                        self._memory_state(predicted), observed_next,
+        planner = getattr(self.policy, "planner", None)
+        saved_curiosity = float(getattr(planner, "curiosity_weight", 0.0))
+        saved_noise = float(getattr(planner, "decision_noise", 0.0))
+        saved_exploring = bool(getattr(planner, "exploring", False))
+        if planner is not None:
+            planner.curiosity_weight = 0.0
+            planner.decision_noise = 0.0
+            planner.exploring = False
+        try:
+            for world in range(int(worlds)):
+                env = self.env_factory(seed_base + world)
+                obs = np.asarray(env.reset(), dtype=float)
+                self.encoder.reset()
+                self.memory.reset()
+                self.memory.update(obs)
+                self._begin_stage_demand()
+                history = np.zeros(0, dtype=float)
+                steps = 0
+                episode_return = 0.0
+                world_pain = False
+                for _ in range(self.config.max_episode_steps):
+                    state = self.state(obs, history)
+                    action = int(self.policy.act(state, history=history))
+                    predicted = (
+                        self.world.predict(state, action, history)
+                        if self.predictive_memory else None
                     )
-                    errors.append(float(np.linalg.norm(
-                        observed_next - self._predicted_observed(predicted)
-                    )))
+                    next_obs, signal, done = env.step(action)
+                    signal, done = _with_terminal_signal(signal, done)
+                    next_obs = np.asarray(next_obs, dtype=float)
+                    self._advance_stage_demand(next_obs)
+                    if self.stage_bridge is not None:
+                        self.stage_bridge.observe_step(obs, next_obs, signal, done)
+                    steps += 1
+                    episode_return += float(signal.dopamine)
+                    if signal.pain > 0.5:
+                        pain += 1
+                        world_pain = True
+                        break
+                    if done and signal.dopamine > 0.5:
+                        success += 1
+                        break
+                    next_history = advance_action_history(history, action, self.config.max_history)
+                    observed_next = self._observed(next_obs, next_history)
+                    if self.predictive_memory:
+                        self.memory.correct(
+                            self._memory_state(predicted), observed_next,
+                        )
+                        errors.append(float(np.linalg.norm(
+                            observed_next - self._predicted_observed(predicted)
+                        )))
+                    else:
+                        self.memory.update(next_obs, signal)
+                    history = next_history
+                    obs = next_obs
+                    if done:
+                        # The environment contract exposes only `done`, not a
+                        # termination reason.  A neutral terminal is therefore
+                        # counted as an unsuccessful terminal/timeout.
+                        timeout += 1
+                        break
                 else:
-                    self.memory.update(next_obs, signal)
-                history = next_history
-                obs = next_obs
-                if done:
-                    # The environment contract exposes only `done`, not a
-                    # termination reason.  A neutral terminal is therefore
-                    # counted as an unsuccessful terminal/timeout.
                     timeout += 1
-                    break
-            else:
-                timeout += 1
-            lengths.append(steps)
-            returns.append(episode_return)
-            world_returns.append(float(episode_return))
-            world_pains.append(1.0 if world_pain else 0.0)
-        if stage_bridge is not None:
-            stage_bridge.read_only = bool(stage_read_only)
-        self.value.read_only = value_read_only
-        total = max(int(worlds), 1)
-        result = dict(
-            success_rate=success / total,
-            pain_rate=pain / total,
-            timeout_rate=timeout / total,
-            mean_steps=float(np.mean(lengths)),
-            mean_return=float(np.mean(returns)),
-            mean_prediction_error=(
-                float(np.mean(errors)) if errors else 0.0
-            ),
-        )
-        if details:
-            result["world_returns"] = world_returns
-            result["world_pains"] = world_pains
-        return result
+                lengths.append(steps)
+                returns.append(episode_return)
+                world_returns.append(float(episode_return))
+                world_pains.append(1.0 if world_pain else 0.0)
+            total = max(int(worlds), 1)
+            result = dict(
+                success_rate=success / total,
+                pain_rate=pain / total,
+                timeout_rate=timeout / total,
+                mean_steps=float(np.mean(lengths)),
+                mean_return=float(np.mean(returns)),
+                mean_prediction_error=(
+                    float(np.mean(errors)) if errors else 0.0
+                ),
+            )
+            if details:
+                result["world_returns"] = world_returns
+                result["world_pains"] = world_pains
+            return result
+        finally:
+            if stage_bridge is not None:
+                stage_bridge.read_only = bool(stage_read_only)
+            self.value.read_only = value_read_only
+            if planner is not None:
+                planner.curiosity_weight = saved_curiosity
+                planner.decision_noise = saved_noise
+                planner.exploring = saved_exploring
 
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:

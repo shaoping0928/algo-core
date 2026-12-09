@@ -23,34 +23,34 @@
 
 ## 进行中
 
-1. [x] **Pendulum td 回归根因诊断**（`probes/architecture_pendulum_td_diagnosis.py`，已完成）
-   - 根因：**`terminal` 聚合在 stabilization 任务上丢失动作区分度**；
-   - Pendulum V 场近常值（v_std 3–6 / max 50），`terminal` 只看 `γ^H·V(s_H)`，动作间差异被抹平，planner 被 risk_weight=100 单独驱动 → 杆角失稳；
-   - `td + bootstrap + blend .25` 在 Pendulum 上 **400/400/400、零死亡**——td 和 bootstrap 都没问题；
-   - `td + mc + terminal` 也 400/400/400——bootstrap 也没问题；
-   - 只有 `td + bootstrap + terminal` 的组合死亡 4/5——是 terminal 与近常值 V 场的交互；
-   - **结论：当前默认 `blend .25` 已是正确的通用聚合；`terminal` 是部分任务的增益选项，不是通用默认。**
+1. [ ] **训练期探索机制四任务验证**（`curiosity_weight` / `decision_noise`，已实现待验证）
+   - 实现：`core/arch/novelty.py`（计数密度）+ planner 势差/噪声 + System 训练/评估切换；13 条新单测全绿；
+   - 步骤：全量测试 → `curiosity_weight=0.5, decision_noise=0.3` × 四任务（td+boot+blend adaptive 协议）对照默认；
+   - 验收：Pendulum 不回归、其余任务无回退；lag2 谷区行为变化（行为振幅 / 谷区 V 证据）；若 Flappy 为训练时病理则应有恢复；
+   - 前置：聚合信号审计（history-bug 修复版）重跑中，先拿到可靠的决策时/训练时判定。
+
+2. [ ] **聚合信号审计 r12（修复版）**：3 任务 × 3 seeds，端到端协议镜像 + 修复的 history 推进；判定 blend 崩溃是决策时还是训练时。
 
 ---
 
 ## 待认领
 
-2. [ ] **held-out 配置选择器**（长期方向）
+3. [ ] **held-out 配置选择器**（长期方向）
    - 每任务用少量验证 rollout 在 `value_target(mc/td) × value_td_truncated(bootstrap/mc) × value_aggregation(sum/terminal/blend) × cold_start(first/random/alternate) × adaptive(on/off)` 中自动选择；
    - 不读任务名、不加手工特征；这是"固定默认 vs 任务适应"矛盾的最终解法；
    - 验收：四任务在自动选择的配置下均不低于各自已知峰值。
 
-3. [ ] **adaptive 默认切换决策**（**两次验证均失败，保持按任务 opt-in**）
+4. [ ] **adaptive 默认切换决策**（**两次验证均失败，保持按任务 opt-in**）
    - Pendulum 根因已定位：`terminal` 在扁平值场上丢失动作区分度；`blend` 修 Pendulum；
    - 但 blend 三任务验证失败：CartPole 478.1（<496）、Flappy **900.3**（<1550）、DelayedCartPole **341.7**（<394.6）；
    - 聚合机制矩阵（诊断收口）：Flappy 两端点都好、混合崩（破坏性干涉）；lag2 单调（mean 有毒）；Pendulum terminal 无信息量——**三任务失败模式不同构，固定聚合不可能全优**；
    - 下一步：实现 dispersion-gated `value_aggregation="auto"`（per-frame 按候选离散度在 terminal/mean 间二选一，永不混合，无阈值变体优先），四任务验证后决定是否设为默认。
 
-4. [ ] **`value_td_truncated` 默认值复核**（依赖 #1）
+5. [ ] **`value_td_truncated` 默认值复核**（依赖 #1）
    - 若诊断表明自环 bootstrap 是 Pendulum 回归根因，考虑把默认改为 `mc` 并重验四任务；
    - 注意：`bootstrap` 是 Flappy r8 全 cap 的必要条件（mc 只有 1481）；切换需谨慎。
 
-5. [ ] **residual value model 的支持度门控**
+6. [ ] **residual value model 的支持度门控**
    - `value_model="residual"` 在 Flappy r12 提升到 1597.3，但在 DelayedCartPole 因 44 维二次特征外推发散（394/500/284）；
    - 需要按特征维度/support 自动门控或降维。
 
