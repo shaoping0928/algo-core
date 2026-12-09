@@ -31,6 +31,7 @@ def run_one(job):
         risk_weight, risk_target, risk_stat, value_aggregation, value_blend,
         value_gamma, risk_combine, risk_forest_threshold,
         cold_start_mode, cold_start_low, cold_start_high,
+        value_target, value_td_iters, value_td_damping, value_td_truncated,
     ) = job
     build_model = "forest" if model == "none" else model
     build_risk_weight = 0.0 if model == "none" else risk_weight
@@ -71,6 +72,10 @@ def run_one(job):
         cold_start_mode=cold_start_mode,
         cold_start_low=cold_start_low,
         cold_start_high=cold_start_high,
+        value_target=value_target,
+        value_td_iters=value_td_iters,
+        value_td_damping=value_td_damping,
+        value_td_truncated=value_td_truncated,
     )
     _train(system, frames, rounds)
     metrics = system.evaluate(worlds=worlds, seed_base=10_000)
@@ -111,6 +116,10 @@ def main():
     parser.add_argument("--risk-stat", default="max_plus_sum")
     parser.add_argument("--value-aggregation", default="blend")
     parser.add_argument("--value-blend", type=float, default=0.25)
+    parser.add_argument("--value-target", default="mc")
+    parser.add_argument("--value-td-iters", type=int, default=4)
+    parser.add_argument("--value-td-damping", type=float, default=0.5)
+    parser.add_argument("--value-td-truncated", default="bootstrap")
     parser.add_argument("--risk-combine", default="gated")
     parser.add_argument("--risk-forest-threshold", type=float, default=0.8)
     parser.add_argument("--cold-start-mode", default="alternate")
@@ -152,6 +161,8 @@ def main():
             args.risk_combine, args.risk_forest_threshold,
             args.cold_start_mode, args.cold_start_low,
             args.cold_start_high,
+            args.value_target, args.value_td_iters,
+            args.value_td_damping, args.value_td_truncated,
         )
         for seed in seeds for label, model, weight in configs
     ]
