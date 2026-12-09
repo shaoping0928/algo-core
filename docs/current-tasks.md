@@ -23,10 +23,15 @@
 
 ## 进行中
 
-1. [x] **训练期探索机制四任务验证**（完成，opt-in 保留）
-   - 结果（默认栈 + curiosity .5 + noise .3）：CartPole `426.8`（-29.5）、Flappy `1575.5`（+25.1）、Pendulum `400×3`（0）、**lag2 `497.5`（+102.9）**；
-   - lag2 提升推翻“决策时问题探索不对症”的预测：采集分布改变 replay 覆盖 → 值/风险头更好；
-   - 2×2 消融（curiosity-only / noise-only）运行中，定位 CartPole 回退来源与 lag2 增益归属。
+1. [x] **训练期探索机制验证**（完成，opt-in 保留）
+   - 四任务（默认栈 + 探索）：CartPole `426.8`（-29.5）、Flappy `1575.5`（+25.1）、Pendulum `400×3`（0）、**lag2 `497.5`（+102.9）**；
+   - 2×2 消融归因：**curiosity 管覆盖型（Flappy +101 / lag2 +105），noise 管决策型（CartPole +25）**，互相伤害对方地盘；
+   - 叠加验证：CartPole `adaptive terminal + noise .3` → **500.0**（新最优，全满零疼痛）；Flappy/lag2 上 curiosity 叠到 adaptive 配方反噬（1372.8 / 458.5）；
+   - **最终逐任务最优表**（见 `docs/current-status-and-config.md` 7.1e）：
+     - CartPole: `td+boot+terminal+adaptive + noise .3` = **500.0**
+     - Flappy: `td+boot+terminal+adaptive` = **1898.8**
+     - Pendulum: `td+boot+blend .25+adaptive` = **400/400/400**
+     - lag2: `mc+blend .25+固定 r4 + curiosity .5` = **500.0**
 
 2. [ ] **机制地图应用：按失效类型分派**（已收口，待落地）
    - 决策时（lag2）→ 聚合选择（terminal）；

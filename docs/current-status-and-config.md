@@ -507,6 +507,27 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - CartPole 的 curiosity 回退机制假设：curiosity 把采集推向角度边界的新颖状态 → 死亡数据主导 → risk 头过紧/值场污染；
 - 下一步：探索 × 各任务最优配方（adaptive terminal + curiosity for Flappy/lag2；adaptive terminal + noise for CartPole）的叠加验证，运行中。
 
+**叠加验证（2026-12-09，探索 × 各任务最优配方）**：
+
+| 任务 | 基础配方 | 单独成绩 | + 探索组件 | 判定 |
+|---|---:|---:|---:|---|
+| CartPole | adaptive terminal | 496.0 | **500.0**（noise .3，pain 0） | ✅ 叠加成立 |
+| Flappy | adaptive terminal | **1898.8** | **1372.8**（curiosity .5，seed1 崩 248） | ❌ -526 |
+| Pendulum | adaptive blend | 400 | 400（curiosity .5） | 中立 |
+| lag2 | adaptive terminal | 476.7 | 458.5（curiosity .5） | ❌ 轻微有害 |
+
+- **探索机制只在默认栈上有正收益（lag2 +105、Flappy +101、CartPole +25 via noise），叠到 adaptive 配方上会反噬**；唯一例外是 CartPole 的 noise 叠加（496 → 500）；
+- **最终逐任务推荐表**（全部实测）：
+
+| 任务 | 最优配置 | 成绩 |
+|---|---|---:|
+| CartPole | `td+boot+terminal+adaptive + noise .3` | **500.0**（5×20 全满，pain 0） |
+| Flappy | `td+boot+terminal+adaptive` | **1898.8** |
+| Pendulum | `td+boot+blend .25+adaptive` | **400/400/400** |
+| lag2 | `mc+blend .25+固定 r4 + curiosity .5` | **500.0**（pain 0） |
+
+- 探索机制验证收口：**curiosity 是覆盖型任务的通用增益（默认栈下），noise 是决策型任务的增益；两者都 opt-in、默认关**；无单一最优配置的规律第 6 次确认（旋钮交互全任务依赖）→ held-out 选择器为最终解法。
+
 **验收标准（四任务验证后再谈默认）**：lag2 谷区证据不再纯死亡、各任务无回归、若 Flappy 崩溃确认为训练时病理则 blend×curiosity 应恢复。
 
 ### 7.1f 诊断探针的 history bug（2026-12-09，已修）

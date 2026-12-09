@@ -163,6 +163,9 @@
   - **2×2 消融结果**：curiosity-only → CartPole 414.3 ❌ / Flappy **1651.1** ✅ / Pendulum 400 / lag2 **500.0** ✅；noise-only → CartPole **481.4** ✅ / Flappy 1448.8 ❌ / Pendulum **339.3** ❌ / lag2 492.5 ✅；both → 426.8 / 1575.5 / 400 / 497.5；
   - **归因：curiosity 管覆盖型（Flappy/lag2），noise 管决策型（CartPole），互相伤害对方地盘；四任务无单一最优探索配置（第 5 次确认）**；
   - 下一步：探索 × 各任务最优配方叠加验证（adaptive terminal + curiosity for Flappy/lag2；adaptive terminal + noise for CartPole），运行中。
+  - **叠加验证结果**：CartPole `adaptive terminal + noise .3` → **500.0**（496→500，全满零疼痛，新最优）；Flappy `adaptive terminal + curiosity .5` → 1372.8（1898.8→1372.8，反噬）；lag2 `adaptive terminal + curiosity .5` → 458.5（476.7→458.5，轻微反噬）；Pendulum `adaptive blend + curiosity .5` → 400（中立）；
+  - **最终逐任务最优表**：CartPole 500.0（adaptive terminal+noise）/ Flappy 1898.8（adaptive terminal）/ Pendulum 400（adaptive blend）/ lag2 500.0（默认栈+curiosity）；
+  - **探索机制只在默认栈上有正收益，叠到 adaptive 配方上会反噬（CartPole 除外）**；无单一最优配置第 6 次确认 → held-out 选择器为最终解法。
 - **诊断探针 history bug（已修）**：手动评估循环每步清零 history 且漏传 signal——lag 任务审计 outcomes 作废（17–75 步）；修复为镜像 `System.evaluate`；config 判定表（用官方 evaluate）不受影响；
 - **覆盖审计（lag2，判定 H-B）**：谷区数据充足（250–400 条/桶）、V 最准（corr 0.74–0.86）、穿谷幸存者 8–14 条/系统、行为确实摆荡（|θ|>0.15 占 5–16%）——**H-B 否定，lag2 是"窗口内舒适偏置"（地平线几何）**；探索机制对 lag2 不是对症药，对 Flappy（若训练时病理）才是。
 - **机制地图收口（2026-12-09，修复版审计）**：
