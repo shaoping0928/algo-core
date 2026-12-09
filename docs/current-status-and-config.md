@@ -449,6 +449,20 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 当前判断：不是任务级失效，是 seed 方差 + 单 seed 基线不可比 + generic 折中。
 - 若要每任务峰值：需要 held-out 自动选择 `terminal/sum/blend`、`rules/gated`、`alternate/first`。
 
+### 7.1c 自适应轮次（2026-12-09，已实现并验证）
+
+- `SystemConfig` 新增（默认关闭）：`adaptive_rounds / min_rounds=4 / max_rounds=8 / value_residual_threshold=.02 / value_residual_patience=2`；
+- 停止判据：每轮后在 replay 上计算**相对 Bellman 残差**（用 value 头自己的 `value_gamma` 与截断语义；计算期间抑制 rule-uses 计数），`round>=min_rounds` 且 残差 < 阈值 → 停；连续 `patience` 轮无改进 → 停；`max_rounds` 封顶；
+- 验证（`td + bootstrap + terminal + adaptive 4–12, threshold .02`）：
+
+| 任务 | adaptive | 参考（固定轮次） |
+|---|---:|---|
+| CartPole 5 seeds × 20 worlds | **496.0**（4/5 cap，pain .01） | mc+blend r4 456.3；td+mc r8 485.4；td+bootstrap r8 458.7 |
+| Flappy 4 seeds × 5 worlds | **1898.8**（per-seed 1918/1678/2000/1998） | blend r4 1550.4；td+bootstrap r8 2000×4 |
+
+- 结论：自适应停止同时拿到两个任务的峰值，不再需要按任务手选轮次；
+- 默认值暂未切换（`value_target="mc"`、`adaptive_rounds=False`）：切换前应补 Pendulum / DelayedCartPole 的 adaptive 验证。
+
 ### 7.1b TD value 与 residual value model
 
 - `value_target="td"` 在 Flappy 上 r4 起步慢（730.9 vs mc 1384.0），但 r8 收敛到 **1710.0**（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4；

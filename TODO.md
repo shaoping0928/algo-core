@@ -873,6 +873,11 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - 结论：截断行语义在两个任务上最优解相反（Flappy 需要续接估计，CartPole 需要有限 MC）；默认暂保持 `bootstrap`，`mc` 为 opt-in；10-seed 确认进行中；
   - **10-seed CartPole 确认**：`td+terminal+mc` **`485.4`**（8/10 cap，pain `.06`）；`td+terminal+bootstrap` `458.7`（pain `.14`）；
   - **轮次依赖**：Flappy `td` r4 起步慢（730.9 vs mc 1384.0），r8 反超（bootstrap 修复后 2000×4）；固定 `rounds=4` 低估 TD，默认 `value_target="mc"` 暂不变，待自适应停止判据。
+- **自适应轮次实现与验证（2026-12-09）**：
+  - `SystemConfig` 新增 `adaptive_rounds / min_rounds=4 / max_rounds=8 / value_residual_threshold=.02 / value_residual_patience=2`（默认关闭）；停止判据 = 相对 Bellman 残差（按 `mean|V|` 归一，用 value 头自己的 gamma/截断语义，计算期间抑制 rule-uses）+ patience 平台 + max_rounds 封顶；
+  - `System.run` / calibration `_train` / compare probe 均支持；probe 新增 `--adaptive-rounds` 等参数；
+  - 验证（`td + bootstrap + terminal + adaptive 4–12`）：CartPole 5-seed **`496.0`**（4/5 cap，pain `.01`）；Flappy 4-seed **`1898.8`**（per-seed `1918/1678/2000/1998`）——同时达到两个任务的历史峰值区间；
+  - 默认值未切换；切换前需补 Pendulum / DelayedCartPole 的 adaptive 验证；相关单测 **`103/103 OK`**。
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；
