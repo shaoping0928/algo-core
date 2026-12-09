@@ -33,12 +33,14 @@
      - Pendulum: `td+boot+blend .25+adaptive` = **400/400/400**
      - lag2: `mc+blend .25+固定 r4 + curiosity .5` = **500.0**
 
-2. [ ] **公平收敛协议验证**（进行中，`probes/architecture_convergence_audit.py`）
+2. [x] **公平收敛协议验证**（完成）
    - 基线（4 任务 × 3 seeds，30 轮上限）：**全部收敛**（r10–16）——CartPole 500×3 / Flappy 2000/1806/2000 / Pendulum 400×3 / lag2 500×3；
    - 机制变体：**mc 在 Flappy seed0 30 轮不收敛**（osc .37，1561）；**sum 在 lag2 收敛到坏解 118–171**；td 全任务稳定收敛；
    - **重审**：Flappy 的 blend 崩溃（900）与 Pendulum 的 terminal 回归（299）均为**截断/崩溃检查点伪影**（r12 恰在崩溃中段）；
-   - **通用候选 `td + blend + 收敛协议`**：CartPole 500 / Flappy 2000 / Pendulum 400 已验证，lag2 验证中；
-   - 待办：lag2 落地后决定默认切换；双判据收敛协议接进 `System.run`（opt-in）。
+   - **通用候选 `td + blend + 收敛协议`**：CartPole 500 / Flappy 2000 / Pendulum 400 / lag2 500——四任务全部收敛验证通过；旧默认（mc+blend r4）456.3/1550.4/400/394.6；
+   - **50 轮单 seed 震荡审计**：Pendulum 平台 98%、CartPole 83%、lag2 76%（短暂跌落均恢复）、**Flappy 61%（震荡度 0.29，长段跌落）**；
+   - **新失效模式**：收敛到塌陷平台（Flappy seed2 81/82/82 被误判收敛）→ `convergence_min_ratio=0.9` 质量护栏 + 建议取验证最好轮次检查点；
+   - 剩余：核心默认栈切换决策（待 50 轮数据复核后）。
 
 3. [ ] **机制地图应用：按失效类型分派**（已收口，待落地）
    - 决策时（lag2）→ 聚合选择（terminal）；

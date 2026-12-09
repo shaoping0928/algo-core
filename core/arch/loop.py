@@ -164,6 +164,10 @@ class SystemConfig:
     convergence_validation_worlds: int = 0
     convergence_band: float = 0.05
     convergence_seed_base: int = 9_000_000
+    # Quality guard against stopping on a stable but collapsed plateau:
+    # the validation window mean must be at least this fraction of the best
+    # validation mean seen so far.
+    convergence_min_ratio: float = 0.9
 
 
 class System:
@@ -1063,6 +1067,10 @@ class System:
         convergence_band = max(
             float(getattr(self.config, "convergence_band", 0.05)), 0.0,
         )
+        convergence_min_ratio = min(
+            max(float(getattr(self.config, "convergence_min_ratio", 0.9)), 0.0),
+            1.0,
+        )
         validation_means: list[float] = []
         while round_index < total_rounds:
             self.begin_training_round()
@@ -1161,10 +1169,18 @@ class System:
                         len(window) >= patience
                         and (max(window) - min(window)) <= band
                     )
+                    best_seen = max(validation_means)
+                    window_mean = float(sum(window)) / float(len(window))
+                    quality = bool(
+                        best_seen <= 0.0
+                        or window_mean >= convergence_min_ratio * best_seen
+                    )
                     metrics["validation_stable"] = 1.0 if stable else 0.0
+                    metrics["validation_quality"] = 1.0 if quality else 0.0
                     if (
                         residual < float(self.config.value_residual_threshold)
                         and stable
+                        and quality
                     ):
                         stop = True
                 elif residual < float(self.config.value_residual_threshold):

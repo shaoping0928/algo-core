@@ -175,6 +175,8 @@
   - **重审**：Flappy 的 blend 崩溃（900）与 Pendulum 的 terminal 回归（299）均为**截断/崩溃检查点伪影**；
   - **通用候选 `td + blend + 收敛协议`**：CartPole 500 / Flappy 2000 / Pendulum 400 / **lag2 500×3（r10–11）**——四任务全部收敛验证通过；旧默认（mc+blend r4）456.3/1550.4/400/394.6；
   - **核心接线**：`SystemConfig.convergence_validation_worlds/convergence_band/convergence_seed_base`（opt-in，双判据停止、残差平台不再单独早停）；测试 `tests/test_convergence_stopping.py` 5 条全绿；统一 3 seeds × 4 任务一致性验证运行中。
+  - **50 轮单 seed 震荡审计**（`probes/architecture_oscillation_50r.py`，r10 起逐轮独立进程评测）：Pendulum 平台占比 98%（唯一一次 r49 240→r50 400 恢复）；CartPole 83%（r45 345→恢复）；lag2 76%（r12 321→恢复）；**Flappy 61%、震荡度 0.29（r27 2000→213，r38–40 长段 568/344/970）——Flappy 是真正的震荡任务**；
+  - **新失效模式：收敛到塌陷平台**（Flappy seed2 r9 崩到 82 后稳定 81/82/82，双判据误判收敛）→ 增加 `convergence_min_ratio`（0.9）质量护栏 + 推荐取验证最好轮次检查点；测试增至 6 条。
 - **机制地图收口（2026-12-09，修复版审计）**：
   - **决策时 vs 训练时分类**：lag2 = 决策时（同一系统 terminal 6/6 cap vs sum 1/6 cap）；Pendulum = 训练时（blend 训练系统用 terminal 评估也 400）；Flappy = 训练时（sum 训练 3/3 满 cap、terminal 2/3、blend 1/3）；
   - **lag2 覆盖复验（正确接线）**：谷区 28–156 条、V 误差 7–8（谷区 corr 0.67–0.93）、穿谷后中位存活 23–24 步、行为摆荡 12–38% → H-B 再次否定；

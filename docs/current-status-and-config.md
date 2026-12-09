@@ -578,6 +578,20 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 
 **核心接线（2026-12-09，opt-in）**：`SystemConfig.convergence_validation_worlds`（>0 启用；每轮用 `convergence_seed_base` 固定验证集评估）、`convergence_band`（验证极差 ≤ band×cap）、复用 `value_residual_patience`；收敛判据 = 残差 < 阈值 **且** 验证带稳定；启用后残差平台不再单独触发停止（避免在震荡中提前退出）。测试 `tests/test_convergence_stopping.py` 5 条（稳定收敛、震荡不早停、残差高继续跑、默认关闭保持旧行为、字段 opt-in）。
 
+**50 轮单 seed 震荡审计（2026-12-09，`probes/architecture_oscillation_50r.py`，第 10 轮起每轮独立进程评测 5 固定 worlds）**：
+
+| 任务 | 41 轮均值 | 平台占比 | 最大单轮跌幅 | 震荡度 |
+|---|---:|---:|---:|---:|
+| Pendulum | 396 | **98%** | 400→240（r49，单轮恢复） | 0.09 |
+| CartPole | 488 | 83% | 500→345（r45，下轮恢复） | 0.09 |
+| lag2 | 478 | 76% | 500→321（r12，下轮恢复） | 0.12 |
+| **Flappy** | 1669 | 61% | **2000→213**（r27）；r38–40 长段 568/344/970 | **0.29** |
+
+- Pendulum 几乎无震荡；CartPole/lag2 短暂跌落总能恢复；**Flappy 是真正的震荡任务**——50 轮内仍在 cap 与部分崩溃间来回；
+- **新失效模式：收敛到塌陷平台**——一致性验证中 Flappy seed2 在 r9 崩到 82 后连续 3 轮稳定在 81/82（极差 1），双判据误判为收敛（最终 5-world 仅 300）。稳定 ≠ 好；
+- **修复**：`convergence_min_ratio`（默认 0.9）质量护栏——验证窗口均值必须 ≥ 历史最好值的 90% 才允许停止；测试增至 6 条（含"稳定塌陷不停止"）；
+- **推荐**：即使有护栏，最终产物也应取**验证最好的轮次检查点**而非最后一轮（50 轮探针已逐轮保存检查点，可直接选择）。
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：

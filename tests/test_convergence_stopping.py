@@ -81,6 +81,17 @@ class ConvergenceStoppingTests(unittest.TestCase):
         history = system.run()
         self.assertEqual(len(history), 5)
 
+    def test_stable_collapse_does_not_stop(self):
+        # 20 -> 20 -> 5 -> 5 ...: the window is stable at 5 but far below
+        # the best seen (20), so the quality guard must keep the run going.
+        system = _system(convergence_worlds=2, max_rounds=6)
+        system._value_residual = lambda training: 0.01
+        system.evaluate = _FakeEval([20.0, 20.0, 5.0, 5.0, 5.0, 5.0])
+        history = system.run()
+        self.assertEqual(len(history), 6)
+        self.assertEqual(history[-1]["validation_stable"], 1.0)
+        self.assertEqual(history[-1]["validation_quality"], 0.0)
+
     def test_default_off_keeps_residual_only_stopping(self):
         system = _system(convergence_worlds=0, max_rounds=6)
         system._value_residual = lambda training: 0.01
