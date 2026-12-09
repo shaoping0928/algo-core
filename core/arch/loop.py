@@ -38,6 +38,75 @@ def _with_terminal_signal(signal, done: bool):
     return replace(signal, done=terminal), terminal
 
 
+def _td_residual(
+    rows: Sequence[StateTransition],
+    value,
+    gamma: float,
+    truncated: str = "bootstrap",
+) -> float:
+    """Relative mean-abs Bellman residual of the current value head.
+
+    ``rows`` must be encoded transitions (``next_state`` available).  The
+    target follows the value head's own training convention: bootstrap from
+    ``V(s_next_next)`` when a successor row exists, keep the finite MC tail for
+    terminal rows, and -- when the head trains truncated rows with a
+    continuation bootstrap -- bootstrap from ``V(s_next)`` for rows the
+    collector cut mid-episode.  The residual is normalized by ``mean |V|`` so a
+    single threshold works across tasks with different return scales.
+    """
+    if not rows:
+        return 0.0
+    by_episode: Dict[int, List[StateTransition]] = {}
+    for row in rows:
+        by_episode.setdefault(int(row.episode), []).append(row)
+    states: List[np.ndarray] = []
+    next_states: List[np.ndarray | None] = []
+    rewards: List[float] = []
+    dones: List[bool] = []
+    for items in by_episode.values():
+        items = sorted(items, key=lambda r: int(r.step))
+        for index, row in enumerate(items):
+            states.append(row.next_state.as_array())
+            rewards.append(float(row.signal.dopamine))
+            dones.append(bool(row.signal.done))
+            if index + 1 < len(items):
+                next_states.append(items[index + 1].next_state.as_array())
+            else:
+                next_states.append(None)
+    if not states:
+        return 0.0
+    values = np.asarray(value.predict_batch(np.asarray(states))[1], dtype=float)
+    targets = np.empty(len(states), dtype=float)
+    successor = [
+        index for index, nxt in enumerate(next_states) if nxt is not None
+    ]
+    if successor:
+        successor_states = np.asarray(
+            [next_states[index] for index in successor], dtype=float,
+        )
+        successor_values = np.asarray(
+            value.predict_batch(successor_states)[1], dtype=float,
+        )
+    else:
+        successor_values = np.zeros(0, dtype=float)
+    successor_index = 0
+    for index, nxt in enumerate(next_states):
+        reward = rewards[index]
+        if nxt is not None:
+            targets[index] = (
+                reward
+                + gamma * (0.0 if dones[index] else successor_values[successor_index])
+            )
+            successor_index += 1
+        elif dones[index] or truncated == "mc":
+            targets[index] = reward
+        else:
+            targets[index] = reward + gamma * values[index]
+    error = float(np.mean(np.abs(targets - values)))
+    denominator = max(float(np.mean(np.abs(values))), 1.0)
+    return error / denominator
+
+
 @dataclass
 class SystemConfig:
     rounds: int = 3
@@ -80,6 +149,11 @@ class SystemConfig:
     stage_wiring: bool = False
     stage_search: bool = False
     stage_min_cut_gap: int = 1
+    adaptive_rounds: bool = False
+    min_rounds: int = 4
+    max_rounds: int = 8
+    value_residual_threshold: float = 0.02
+    value_residual_patience: int = 2
 
 
 class System:
@@ -909,11 +983,43 @@ class System:
         self._candidate_keys.clear()
         self.last_growth = {}
 
+    def _value_residual(self, training: Sequence[Transition]) -> float:
+        """Relative Bellman residual of the current value head on ``training``."""
+        encoded = self.encode_transitions(
+            training,
+            observe_regions=False,
+            observe_edges=False,
+            track_candidates=False,
+        )
+        gamma = float(
+            getattr(self.value, "value_gamma", None) or self.config.gamma
+        )
+        truncated = str(getattr(self.value, "value_td_truncated", "mc"))
+        read_only = getattr(self.value, "read_only", None)
+        if read_only is not None:
+            self.value.read_only = True
+        try:
+            return _td_residual(encoded, self.value, gamma, truncated)
+        finally:
+            if read_only is not None:
+                self.value.read_only = read_only
+
     def run(self) -> List[Dict[str, float]]:
         self.reset_run_state()
         history: List[Dict[str, float]] = []
         replay: List[Transition] = []
-        for round_index in range(int(self.config.rounds)):
+        if self.config.adaptive_rounds:
+            total_rounds = max(
+                int(self.config.max_rounds), int(self.config.min_rounds),
+            )
+            min_rounds = max(int(self.config.min_rounds), 1)
+        else:
+            total_rounds = int(self.config.rounds)
+            min_rounds = total_rounds
+        round_index = 0
+        previous_residual: float | None = None
+        stalled_rounds = 0
+        while round_index < total_rounds:
             self.begin_training_round()
             if round_index > 0:
                 self.behavior.epsilon = max(
@@ -986,5 +1092,27 @@ class System:
             metrics["training_rows"] = len(training)
             if self.node_bank is not None:
                 metrics["active_nodes"] = len(self.node_bank.nodes)
+            round_index += 1
+            stop = False
+            if self.config.adaptive_rounds and round_index >= min_rounds:
+                residual = self._value_residual(training)
+                metrics["value_residual"] = residual
+                if residual < float(self.config.value_residual_threshold):
+                    stop = True
+                else:
+                    if (
+                        previous_residual is not None
+                        and residual >= previous_residual
+                    ):
+                        stalled_rounds += 1
+                    else:
+                        stalled_rounds = 0
+                    previous_residual = residual
+                    if stalled_rounds >= max(
+                        int(self.config.value_residual_patience), 0,
+                    ):
+                        stop = True
             history.append(metrics)
+            if stop:
+                break
         return history

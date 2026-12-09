@@ -49,8 +49,29 @@ def _auc(scores: np.ndarray, labels: np.ndarray) -> float:
 
 def _train(system, frames: int, rounds: int) -> None:
     per_round = max(1, int(frames) // max(int(rounds), 1))
-    replay = []
-    for round_index in range(int(rounds)):
+    adaptive = bool(getattr(system.config, "adaptive_rounds", False))
+    if adaptive:
+        min_rounds = max(
+            int(getattr(system.config, "min_rounds", rounds)), 1,
+        )
+        total_rounds = max(
+            int(getattr(system.config, "max_rounds", rounds)), min_rounds,
+        )
+        threshold = float(
+            getattr(system.config, "value_residual_threshold", 0.02)
+        )
+        patience = max(
+            int(getattr(system.config, "value_residual_patience", 2)), 0,
+        )
+    else:
+        min_rounds = total_rounds = max(int(rounds), 1)
+        threshold = 0.0
+        patience = 0
+    replay: list = []
+    round_index = 0
+    previous_residual: float | None = None
+    stalled = 0
+    while round_index < total_rounds:
         if round_index > 0:
             system.behavior.epsilon = max(
                 system.config.min_epsilon,
@@ -62,6 +83,18 @@ def _train(system, frames: int, rounds: int) -> None:
         if len(replay) > int(frames):
             replay = replay[-int(frames):]
         system.fit(replay)
+        round_index += 1
+        if adaptive and round_index >= min_rounds:
+            residual = system._value_residual(replay)
+            if residual < threshold:
+                break
+            if previous_residual is not None and residual >= previous_residual:
+                stalled += 1
+            else:
+                stalled = 0
+            previous_residual = residual
+            if stalled >= patience:
+                break
 
 
 def _cartpole_factory(seed: int, cap: int):

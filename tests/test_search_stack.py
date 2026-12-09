@@ -526,6 +526,82 @@ class SearchStackTests(unittest.TestCase):
         self.assertGreater(values["bootstrap"], values["mc"] + 0.5)
         self.assertLess(values["mc"], 2.5)
 
+    def test_td_residual_normalizes_bellman_error(self):
+        from core.arch.loop import _td_residual
+
+        class FakeValue:
+            def predict_batch(self, states):
+                return (
+                    np.zeros(len(states)),
+                    np.full(len(states), 10.0),
+                )
+
+        rows = [
+            StateTransition(
+                State(np.asarray([0.0])),
+                0,
+                State(np.asarray([1.0])),
+                Signal(dopamine=1.0, pain=0.0, done=False),
+                episode=0, step=0,
+            ),
+            StateTransition(
+                State(np.asarray([1.0])),
+                0,
+                State(np.asarray([2.0])),
+                Signal(dopamine=1.0, pain=0.0, done=False),
+                episode=0, step=1,
+            ),
+            StateTransition(
+                State(np.asarray([2.0])),
+                0,
+                State(np.asarray([3.0])),
+                Signal(dopamine=1.0, pain=0.0, done=True),
+                episode=0, step=2,
+            ),
+        ]
+        residual = _td_residual(rows, FakeValue(), gamma=0.9)
+        # targets: 1 + .9*10 = 10, 1 + .9*10 = 10, terminal 1
+        # error = mean(|10-10|, |10-10|, |1-10|) = 3; denom = 10
+        self.assertAlmostEqual(residual, 0.3, places=6)
+
+    def test_adaptive_rounds_stop_conditions(self):
+        base_config = dict(
+            rounds=1, steps_per_round=20, max_episode_steps=5,
+            horizon=3, seed=0, adaptive_rounds=True,
+            min_rounds=2, max_rounds=6, value_residual_threshold=0.5,
+        )
+
+        def make_system():
+            return build_search_system(
+                lambda seed: LineWalk(length=5, seed=seed),
+                SystemConfig(**base_config),
+                beam_width=16,
+            )
+
+        system = make_system()
+        system._value_residual = lambda training: 0.0
+        history = system.run()
+        self.assertEqual(len(history), 2)
+        self.assertIn("value_residual", history[-1])
+
+        # Plateau: constant residual stops after min_rounds + patience.
+        system = make_system()
+        system._value_residual = lambda training: 1e9
+        history = system.run()
+        self.assertEqual(len(history), 4)
+
+        # Improving residual runs to max_rounds.
+        system = make_system()
+        counter = {"calls": 0}
+
+        def shrinking_residual(_training):
+            counter["calls"] += 1
+            return 1e9 / counter["calls"]
+
+        system._value_residual = shrinking_residual
+        history = system.run()
+        self.assertEqual(len(history), 6)
+
     def test_forest_value_can_use_separate_value_capacity(self):
         field = LocalForestValue(
             n_trees=12, max_depth=4, value_trees=20, value_depth=6,

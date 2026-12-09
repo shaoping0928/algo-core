@@ -32,6 +32,8 @@ def run_one(job):
         value_gamma, risk_combine, risk_forest_threshold,
         cold_start_mode, cold_start_low, cold_start_high,
         value_target, value_td_iters, value_td_damping, value_td_truncated,
+        adaptive_rounds, min_rounds, max_rounds,
+        value_residual_threshold, value_residual_patience,
     ) = job
     build_model = "forest" if model == "none" else model
     build_risk_weight = 0.0 if model == "none" else risk_weight
@@ -54,6 +56,11 @@ def run_one(job):
         max_history=0,
         replay_size=frames,
         seed=seed,
+        adaptive_rounds=adaptive_rounds,
+        min_rounds=min_rounds,
+        max_rounds=max_rounds,
+        value_residual_threshold=value_residual_threshold,
+        value_residual_patience=value_residual_patience,
     )
     system = build_search_system(
         factory, config,
@@ -120,6 +127,11 @@ def main():
     parser.add_argument("--value-td-iters", type=int, default=4)
     parser.add_argument("--value-td-damping", type=float, default=0.5)
     parser.add_argument("--value-td-truncated", default="bootstrap")
+    parser.add_argument("--adaptive-rounds", action="store_true")
+    parser.add_argument("--min-rounds", type=int, default=4)
+    parser.add_argument("--max-rounds", type=int, default=12)
+    parser.add_argument("--value-residual-threshold", type=float, default=0.02)
+    parser.add_argument("--value-residual-patience", type=int, default=2)
     parser.add_argument("--risk-combine", default="gated")
     parser.add_argument("--risk-forest-threshold", type=float, default=0.8)
     parser.add_argument("--cold-start-mode", default="alternate")
@@ -163,6 +175,8 @@ def main():
             args.cold_start_high,
             args.value_target, args.value_td_iters,
             args.value_td_damping, args.value_td_truncated,
+            args.adaptive_rounds, args.min_rounds, args.max_rounds,
+            args.value_residual_threshold, args.value_residual_patience,
         )
         for seed in seeds for label, model, weight in configs
     ]
