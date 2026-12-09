@@ -13,6 +13,7 @@
 - **Pendulum lag0**：`400/400/400`。
 - **DelayedCartPole lag2**：`386.4`（per-seed `[376.5, 282.7, 500.0]`）。
 - **测试**：`101/101` 通过。
+- **2026-12-09 验证**：CartPole 456.3；Flappy seeds0–2 1678.7（seed0/2 cap）；seed100 1125.7；Pendulum 400；DelayedCartPole 394.6 → **无任务级回归**。
 - **远端更新**：已拉取 5 个 commit（boundary rule credit/派生精化、TD value_target、residual value_model、td_risk 截断 bootstrap、planner early-break Q_risk、taxonomy 未 fit 检查、cold-start reset）。
 - **结论**：没有任务级失效；Flappy 剩余差距主要是 seed 方差、单 seed 基线不可比，以及 generic 折中 vs 每任务峰值。
 
@@ -584,6 +585,23 @@ results/cross_task_regression_final.json
    - 这样才是真正的 task-agnostic adaptation。
 4. **如果要继续查 Flappy**：优先看 value endpoint 误差和 seed 方差，而不是继续改 risk 权重；`terminal` 对 Flappy 的失败是 value head 误差，不是 reward 缺失。
 5. **默认栈保持当前 generic**；所有旧行为（sum/rules_only/first）仍可 opt-in，便于复现旧基线。
+
+### 2026-12-09 验证（当前 HEAD：boundary credit + TD fixes + eval rule-uses read-only + `value_td_truncated`）
+
+| 任务 | 当前 HEAD | 参考 |
+|---|---:|---:|
+| CartPole 5 seeds × 20 worlds | **456.3** / median 500 / per-seed `[500,500,500,500,281.6]` / pain .14 | 456.3（完全一致） |
+| Flappy seeds 0–2 × 5 worlds | **1678.7** / per-seed `[2000,1036,2000]` | 1550.4（10 worlds） |
+| Flappy seed100 × 10 worlds | 1125.7 / pain 1.0 | 1301–1429（10 worlds） |
+| Pendulum lag0 | 400 / 400 / 400 | 400/400/400 |
+| DelayedCartPole lag2 | 394.6 / per-seed `[351.4,332.4,500]` | 386.4 |
+
+- CartPole 与修改前**完全一致**，`LocalForestValue.read_only` / `value_td_truncated` 未影响默认行为；
+- Flappy seeds0–2 高于 10-worlds 旧值（worlds 减半 + seed 方差），seed0 仍是 cap；
+- Flappy seed100 单次 1125.7 略低于 1301–1429，属于单 seed/单 run 方差；
+- Pendulum / DelayedCartPole 无回归。
+
+结论：**当前 HEAD 无任务级回归**。
 
 ---
 

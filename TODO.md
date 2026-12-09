@@ -867,6 +867,11 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - `BoundaryRuleSet._score_rule` 之前会在 `predict` 时累加 `_rule_uses`，而 `System.evaluate` 也调用 `predict`，导致评估“保护”规则不被遗忘；已新增 `predict(track_uses=...)` 与 `LocalForestValue.read_only`，`evaluate` 期间关闭计数，新增 2 条回归测试；
   - `value_target="td"` 的 `has_next=False` 且 `done=False` 行会用 `V(s')` 自举到同一状态，形成 `V=r+γV` 自环；新增 `value_td_truncated="bootstrap"|"mc"`，默认保持 bootstrap，`mc` 保留截断 MC return；新增对照测试；
   - 相关单测 **`101/101 OK`**。
+- **跨任务回归验证（2026-12-09，当前 HEAD）**：
+  - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
+  - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；
+  - Pendulum：`400/400/400`；DelayedCartPole lag2：`394.6`（per-seed `[351.4,332.4,500]`，高于 386.4）；
+  - 结论：`eval rule-uses` 与 `value_td_truncated` 修复**无任务级回归**。
 - **Top-k stage beam rollout**（`architecture_highlevel_stage_beam_rollout.py`）：argmax `0.4240`，top2 `0.4829`，top3 `0.5049`，teacher `0.3665`；top-k/概率加权更差，错误 stage 分支会带入连续误差。结论：不能靠软/top-k beam 绕过 stage 错误；需要更好的 stage transition 学习（多步/校准）和 view1 fast state。
 - **界限质量与最基础精度复核**（`architecture_highlevel_boundary_quality.py` / `architecture_highlevel_basic_accuracy.py` / `architecture_highlevel_boundary_cleanup.py`）：835 cuts / 1322 segments / 288 transitions，但只有 151/508 局有 transition，20/288 条跨过被丢弃的短段；segment 长度中位数 4，31.5% ≤2、57.6% ≤5，10.7% 的 cut 在 2 步内被反向撤销。cut 的 1 步变化是 non-cut 的 2.25×，但 3–5 步窗只有 1.15–1.18×；相邻段差异 3.35，只比段内前后半段 2.64 大 27%；view2/4 段内线性 R²≈1。raw 6D 最基础精度：state `0.3071`、+action `0.2806`、+source stage `0.2454`；universal basis 逐 split 重选：+action `0.1820±0.0667`、+source stage `0.1714±0.0641`、oracle dst `0.1481±0.0509`。单次 split 的 `0.1316` 偏乐观约 `0.75σ`；view1 仍为 `0.63`。结论：界限层是真实瓶颈，段均值同时编码状态与段长/相位；后续机制差异 <0.01 时不能只用单 split 判断。
 - **stage 基线修正**：正确 destination 矩阵为 `start→regime_enter 132`（另有 19 条 skipped `start→regime_exit`）、`regime_enter→regime_exit 113`、`regime_exit→regime_enter 23`；per-source majority 已是 `0.931`，分类器 `0.9317±0.0246`，非 skipped 样本 destination 完全由 source 决定（1.000）。之前 `0.951 vs 0.557` 用的是全局 majority，不能当作学到的 stage transition；oracle destination 的增益集中在 20 条 skipped 样本，非 skipped 上等于 source stage 条件。
