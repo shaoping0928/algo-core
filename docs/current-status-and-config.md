@@ -12,7 +12,8 @@
 - **Flappy**：generic 默认 seeds 0–2 `1550.4` / median `1847.2` / seed0 `1975.3`；seed100 为 `1301–1429`。旧归档 2000 是单 seed。
 - **Pendulum lag0**：`400/400/400`。
 - **DelayedCartPole lag2**：`386.4`（per-seed `[376.5, 282.7, 500.0]`）。
-- **测试**：`90/90` 通过。
+- **测试**：`98/98` 通过。
+- **远端更新**：已拉取 5 个 commit（boundary rule credit/派生精化、TD value_target、residual value_model、td_risk 截断 bootstrap、planner early-break Q_risk、taxonomy 未 fit 检查、cold-start reset）。
 - **结论**：没有任务级失效；Flappy 剩余差距主要是 seed 方差、单 seed 基线不可比，以及 generic 折中 vs 每任务峰值。
 
 ---
@@ -78,6 +79,11 @@ value_weight = 1e-4
 value_aggregation = "blend"         # sum | terminal | blend
 value_blend = 0.25
 value_gamma = None                  # None -> config.gamma
+value_target = "mc"                 # mc | td
+value_td_iters = 4
+value_td_damping = 0.5
+value_model = "forest"              # forest | residual | quadratic
+value_ridge = 1.0
 value_trees = 0                     # 0 -> n_trees
 value_depth = 0                     # 0 -> max_depth
 augment_quadratic = False
@@ -249,6 +255,29 @@ cost = risk_weight * risk_cost - value_weight * value_cost
 - `blend`：`(1-b)*V(s_H) + b*mean_t V(s_t)`，其中 `mean = sum_val / sum_disc`；
 - 默认 `blend .25`：CartPole 保留大部分 terminal 收益，Flappy 保留 sum 的方差缩减。
 
+### 4.4b Value target：`mc` vs `td`
+
+- `value_target="mc"`（默认）：直接拟合 return-to-go `y_v`；
+- `value_target="td"`（opt-in）：用 Bellman 递归自举：
+
+```python
+target = dopamine + value_gamma * (1 - done) * V(s_next)
+target = (1 - damping) * old + damping * target
+```
+
+- `value_td_iters=4`、`value_td_damping=0.5`；
+- 解决静态 MC 回报混入早期策略数据、远端 value 对齐梯度变平的问题；
+- 结果（TODO 2026-12-08）：CartPole `td=489.2` vs `mc=485.8`（2 seeds×10 worlds）；Pendulum `400/400`；Flappy `td` r4 起步慢（730.9 vs mc 1384.0），r8 收敛到 `1710.0`（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4。
+
+默认仍 `mc`：TD 需要更多轮次才收敛，r4 截断下不如 MC。
+
+### 4.4c Value model：`forest` / `residual` / `quadratic`
+
+- `forest`（默认）：24 棵树；
+- `quadratic`：二次 ridge 基线；
+- `residual`：二次 ridge 基线 + TD 树残差（`value_ridge=1.0`），opt-in；
+- 结果：Flappy（td+terminal+stage_tie_break）r12 3-seed 从 forest 的 1079.1 提升到 **1597.3**；但 DelayedCartPole(lag=2) 因 44 维二次特征在 12 步 beam 边缘外推发散，退化到 `394.4 / 500.0 / 284.4`，因此默认仍是 `forest`。
+
 ### 4.5 Cold start
 
 `DiverseColdStartBehavior`：
@@ -333,6 +362,14 @@ seed100 单独为 1301–1429（generic）；旧归档 2000 是 seed100 的历�
 | Pendulum lag0 | 400 / 400 / 400（cap 400） |
 | DelayedCartPole lag2 | 386.4（per-seed 376.5 / 282.7 / 500） |
 
+拉取远端 5 个 commit 后的 smoke（`--seeds 0 --worlds 3`）：
+
+```text
+Flappy seed0:          2000.0 / cap 2000
+Pendulum:              400.0 / cap 400
+DelayedCartPole lag2:  394.3 / cap 500
+```
+
 ---
 
 ## 6. 已修的关键 bug（本轮）
@@ -360,10 +397,23 @@ seed100 单独为 1301–1429（generic）；旧归档 2000 是 seed100 的历�
 | outcome risk 标签晚一帧 | 包含当前 transition |
 | 诊断 risk/value 标签错位 | 查 successor state；标签包含当前 transition |
 | degenerate AUC 当 0 平均 | 返回 NaN，summary `nanmean` |
+| boundary rules 单次反证删除双向管沿 | credit decay + 派生精化 + 低支持度限权；Flappy r10 坍塌 101.3 → 1570.7 |
+| TD risk 截断 bootstrap | 末尾 transition 不再用自身状态自举 |
+| planner early-break Q_risk | early break 与 Q_risk 分支对齐 |
+| cold-start reset | 第二次 run 不再继承 fitted 状态 |
+| taxonomy 未 fit 检查 | 未 fit 直接报错，不静默返回当前状态 |
+| value target 只有 MC | 新增 opt-in `value_target="td"`（Bellman 自举） |
+| value model 只有 forest | 新增 opt-in `value_model="residual"`（二次 ridge + TD 树残差） |
 
 提交（已 push）：
 
 ```text
+de130bb feat(arch): cap low-support derived rule credit, add opt-in residual value_model
+ddda8dc feat(boundary_rules): credit decay, soft forgetting, derived rule refinement
+1cb789a fix(boundary_rules): retain unfalsified rules when policy avoids boundary
+8a49272 feat(forest_field): add opt-in damped TD value_target
+681b10d fix(arch): td_risk truncation, planner early-break Q_risk, taxonomy/cold-start
+ffc815c Add consolidated status, config, and mechanism note
 c2cf9a8 Record final cross-task regression with generic defaults
 0d78162 Add cross-task defaults: blend value, alternate cold start, gated risk
 081abaf Align planner value discount and record risk ablation
@@ -384,6 +434,13 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 当前判断：不是任务级失效，是 seed 方差 + 单 seed 基线不可比 + generic 折中。
 - 若要每任务峰值：需要 held-out 自动选择 `terminal/sum/blend`、`rules/gated`、`alternate/first`。
 
+### 7.1b TD value 与 residual value model
+
+- `value_target="td"` 在 Flappy 上 r4 起步慢（730.9 vs mc 1384.0），但 r8 收敛到 **1710.0**（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4；
+- 说明固定 `rounds=4` 截断会低估 TD；下一步应做基于 Bellman 残差/世界误差的自收敛停止判据；
+- `value_model="residual"` 在 Flappy r12 3-seed 从 forest 1079.1 提升到 **1597.3**，但 DelayedCartPole(lag=2) 因 44 维二次特征在 12 步 beam 边缘外推发散，退化到 `394.4 / 500.0 / 284.4`；默认仍 `forest`；
+- `stage_search=True` + `stage_tie_break=True` 可消除 DelayedCartPole r6 误干预（`444.6/500/343.4 → 500/500/500`），但默认 stage 仍关闭。
+
 ### 7.2 仍未修/研究级
 
 | 项 | 位置 | 状态 |
@@ -399,6 +456,9 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 | risk 项仍用 planner `gamma`，不是 `pain_gamma` | `sequence_planner` | 部分修（value_gamma 已独立；risk_gamma 未接） |
 | `pain_gamma` 默认 .80、`pain_horizon=1` | `factory` / `forest_field` | 默认仍是 myopic；gated rules 补偿 |
 | `risk_weight=100` 仍压过 value | planner | 默认未改；terminal/blend 下 CartPole 可工作 |
+| TD value 需要更多轮次 | `forest_field` / `loop` | 固定 `rounds=4` 会低估；r8 才收敛 |
+| residual value model 在 DelayedCartPole 外推发散 | `forest_field._quad_design` | 默认 forest；residual 仅 Flappy 等低维任务 opt-in |
+| stage gating 仍是 opt-in | `stage_bridge` / `loop` | `stage_search=False`；开 stage 可改善 DelayedCartPole r6 |
 
 ### 7.3 默认值值得怀疑的点
 
