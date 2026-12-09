@@ -486,6 +486,21 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 
 `probes/architecture_pendulum_td_diagnosis.py`（forensics 部分）与两版聚合信号审计的手动评估循环**每步把 history 清零**且 `memory.update` 漏传 signal——对 lag>0 任务直接摧毁状态表示（planner 在训练分布外的状态上决策 → 秒死）。审计 outcomes（17–75 步）作废。修复：镜像 `System.evaluate`（`advance_action_history` + `memory.update(next_obs, signal)`）。**教训：手动评估循环必须逐行镜像官方 evaluate；config 判定表用 `system.evaluate` 的结论不受影响。**
 
+### 7.1g 聚合机制地图：决策时 vs 训练时（2026-12-09 收口）
+
+修复版审计（端到端协议镜像、正确接线、同一训练系统分别以三种聚合评估）给出的最终分类：
+
+| 任务 | 失效类型 | 关键证据 | 对症手段 |
+|---|---|---|---|
+| **DelayedCartPole lag2** | **决策时** | 同一 blend 训练系统：terminal 6/6 worlds cap（500），sum 仅 1/6 cap（131–197）；`term_spread` 是 `mean_spread` 的 ~3×，T/M 一致率 0.73–0.84 | 聚合选择（`terminal`，476.7 已验证） |
+| **Pendulum** | **训练时** | blend 训练的系统用 terminal 评估也是 400/400；299 只出现在 terminal **训练**的端到端（采集/自适应轨迹漂移进平场陷阱） | 采集分布（探索引导） |
+| **Flappy** | **训练时** | 同一系统三聚合评估都能活（1352–2000）；但 sum 训练 3/3 seeds 满 cap、terminal 2/3、blend 1/3（采集分布决定系统稳健性） | 采集分布（探索引导），sum 亦可 |
+
+**含义**：
+- 聚合旋钮只对 lag2 这类"决策时"任务有直接意义；Pendulum/Flappy 的问题在采集分布，探索机制（curiosity + decision noise）正是该类的对症手段；
+- 之前"blend 在 Flappy 崩到 900"要降级为"sum 最稳、blend 偶发脆弱，幅度有大量 world 采样噪声"（同一系统不同 world 2000 vs 392）；
+- lag2 覆盖审计（正确接线）再次否定 H-B：谷区 28–156 条、V 误差 7–8（谷区 corr 0.67–0.93）、穿谷后中位存活 23–24 步、行为摆荡 12–38%——值场可信、覆盖健康，毒性纯属窗口内舒适偏置。
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：

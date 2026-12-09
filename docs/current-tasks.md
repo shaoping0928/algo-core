@@ -23,13 +23,16 @@
 
 ## 进行中
 
-1. [ ] **训练期探索机制四任务验证**（`curiosity_weight` / `decision_noise`，已实现待验证）
-   - 实现：`core/arch/novelty.py`（计数密度）+ planner 势差/噪声 + System 训练/评估切换；13 条新单测全绿；
-   - 步骤：全量测试 → `curiosity_weight=0.5, decision_noise=0.3` × 四任务（td+boot+blend adaptive 协议）对照默认；
-   - 验收：Pendulum 不回归、其余任务无回退；lag2 谷区行为变化（行为振幅 / 谷区 V 证据）；若 Flappy 为训练时病理则应有恢复；
-   - 前置：聚合信号审计（history-bug 修复版）重跑中，先拿到可靠的决策时/训练时判定。
+1. [ ] **训练期探索机制四任务验证**（运行中）
+   - 协议：默认栈（mc+blend, 固定 r4）+ `curiosity_weight=0.5, decision_noise=0.3`；3 seeds × 5 worlds（CartPole 5 seeds × 20 worlds）；
+   - 对照：CartPole 456.3 / Flappy 1550.4 / Pendulum 400 / lag2 394.6；
+   - 预期解读：lag2 无提升 = 验证诊断（决策时问题，探索不对症）；Flappy 脆弱 seed 变稳 = 机制命中；Pendulum/CartPole 无回归 = 机制安全；
+   - 结果文件：`results/exploration_four_task_cross.json`、`results/exploration_cartpole.json`。
 
-2. [ ] **聚合信号审计 r12（修复版）**：3 任务 × 3 seeds，端到端协议镜像 + 修复的 history 推进；判定 blend 崩溃是决策时还是训练时。
+2. [ ] **机制地图应用：按失效类型分派**（已收口，待落地）
+   - 决策时（lag2）→ 聚合选择（terminal）；
+   - 训练时（Pendulum/Flappy）→ 探索引导（curiosity + noise）；
+   - 长期由 held-out 选择器统一。
 
 ---
 

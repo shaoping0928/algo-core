@@ -27,7 +27,7 @@ VALLEY = 0.15  # rad; "deep" region between comfort zone and death
 def _factory(seed):
     return connect_world(
         DelayedCartPole(seed=int(seed), lag=2, cap=CAP),
-        action_space=(0, 1, 2), lag=2,
+        action_space=(0, 1), lag=0,
     )
 
 

@@ -26,7 +26,9 @@ MAX_HISTORY = 4
 
 TASKS = {
     "flappy": {"cap": 2000, "lag": 3, "actions": (0, 1)},
-    "cartpole_lag2": {"cap": 500, "lag": 2, "actions": (0, 1, 2)},
+    # DelayedCartPole carries the delay internally (env lag=2); the adapter
+    # must not add another lag layer and the force action space is binary.
+    "cartpole_lag2": {"cap": 500, "lag": 0, "actions": (0, 1)},
     "pendulum": {"cap": 400, "lag": 0, "actions": (0, 1, 2)},
 }
 
@@ -37,7 +39,7 @@ def _make_env(task, seed):
         return make_flappy_env(max_t=spec["cap"], lag=spec["lag"])(int(seed))
     if task == "cartpole_lag2":
         return connect_world(
-            DelayedCartPole(seed=int(seed), lag=spec["lag"], cap=spec["cap"]),
+            DelayedCartPole(seed=int(seed), lag=2, cap=spec["cap"]),
             action_space=spec["actions"], lag=spec["lag"],
         )
     return connect_world(

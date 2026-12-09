@@ -46,7 +46,7 @@ def run_one(job):
         task, seed, worlds, value_target, value_td_truncated,
         value_aggregation, value_blend, adaptive_rounds,
         min_rounds, max_rounds, value_residual_threshold,
-        value_residual_patience,
+        value_residual_patience, curiosity_weight, decision_noise,
     ) = job
     cap = CAPS[task]
     config = SystemConfig(
@@ -66,6 +66,8 @@ def run_one(job):
         max_rounds=max_rounds,
         value_residual_threshold=value_residual_threshold,
         value_residual_patience=value_residual_patience,
+        curiosity_weight=curiosity_weight,
+        decision_noise=decision_noise,
     )
     system = build_search_system(
         _factory(task, cap), config,
@@ -133,6 +135,8 @@ def main():
     parser.add_argument("--value-aggregation", default="blend")
     parser.add_argument("--value-blend", type=float, default=0.25)
     parser.add_argument("--adaptive-rounds", action="store_true")
+    parser.add_argument("--curiosity-weight", type=float, default=0.0)
+    parser.add_argument("--decision-noise", type=float, default=0.0)
     parser.add_argument("--min-rounds", type=int, default=4)
     parser.add_argument("--max-rounds", type=int, default=12)
     parser.add_argument("--value-residual-threshold", type=float, default=0.02)
@@ -147,7 +151,8 @@ def main():
             args.value_td_truncated, args.value_aggregation,
             args.value_blend, args.adaptive_rounds, args.min_rounds,
             args.max_rounds, args.value_residual_threshold,
-            args.value_residual_patience,
+            args.value_residual_patience, args.curiosity_weight,
+            args.decision_noise,
         )
         for task in tasks for seed in seeds
     ]

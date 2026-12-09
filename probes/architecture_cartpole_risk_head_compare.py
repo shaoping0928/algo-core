@@ -34,6 +34,7 @@ def run_one(job):
         value_target, value_td_iters, value_td_damping, value_td_truncated,
         adaptive_rounds, min_rounds, max_rounds,
         value_residual_threshold, value_residual_patience,
+        curiosity_weight, decision_noise,
     ) = job
     build_model = "forest" if model == "none" else model
     build_risk_weight = 0.0 if model == "none" else risk_weight
@@ -61,6 +62,8 @@ def run_one(job):
         max_rounds=max_rounds,
         value_residual_threshold=value_residual_threshold,
         value_residual_patience=value_residual_patience,
+        curiosity_weight=curiosity_weight,
+        decision_noise=decision_noise,
     )
     system = build_search_system(
         factory, config,
@@ -128,6 +131,8 @@ def main():
     parser.add_argument("--value-td-damping", type=float, default=0.5)
     parser.add_argument("--value-td-truncated", default="bootstrap")
     parser.add_argument("--adaptive-rounds", action="store_true")
+    parser.add_argument("--curiosity-weight", type=float, default=0.0)
+    parser.add_argument("--decision-noise", type=float, default=0.0)
     parser.add_argument("--min-rounds", type=int, default=4)
     parser.add_argument("--max-rounds", type=int, default=12)
     parser.add_argument("--value-residual-threshold", type=float, default=0.02)
@@ -177,6 +182,7 @@ def main():
             args.value_td_damping, args.value_td_truncated,
             args.adaptive_rounds, args.min_rounds, args.max_rounds,
             args.value_residual_threshold, args.value_residual_patience,
+            args.curiosity_weight, args.decision_noise,
         )
         for seed in seeds for label, model, weight in configs
     ]

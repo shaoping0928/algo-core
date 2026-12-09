@@ -159,6 +159,11 @@
   - 测试 `tests/test_exploration_mechanisms.py` 13 条全绿（默认回归、PBRS 偏好、噪声采纳、评估归零、密度观测）；
 - **诊断探针 history bug（已修）**：手动评估循环每步清零 history 且漏传 signal——lag 任务审计 outcomes 作废（17–75 步）；修复为镜像 `System.evaluate`；config 判定表（用官方 evaluate）不受影响；
 - **覆盖审计（lag2，判定 H-B）**：谷区数据充足（250–400 条/桶）、V 最准（corr 0.74–0.86）、穿谷幸存者 8–14 条/系统、行为确实摆荡（|θ|>0.15 占 5–16%）——**H-B 否定，lag2 是"窗口内舒适偏置"（地平线几何）**；探索机制对 lag2 不是对症药，对 Flappy（若训练时病理）才是。
+- **机制地图收口（2026-12-09，修复版审计）**：
+  - **决策时 vs 训练时分类**：lag2 = 决策时（同一系统 terminal 6/6 cap vs sum 1/6 cap）；Pendulum = 训练时（blend 训练系统用 terminal 评估也 400）；Flappy = 训练时（sum 训练 3/3 满 cap、terminal 2/3、blend 1/3）；
+  - **lag2 覆盖复验（正确接线）**：谷区 28–156 条、V 误差 7–8（谷区 corr 0.67–0.93）、穿谷后中位存活 23–24 步、行为摆荡 12–38% → H-B 再次否定；
+  - **探针接线教训**：`DelayedCartPole(lag=2)` 需 `action_space=(0,1), lag=0` 适配（env 自带延迟），双重包装会把任务变成 lag≈4 的变体；
+  - 探索机制四任务验证启动（默认栈 + `curiosity_weight=0.5, decision_noise=0.3`）。
 - **聚合机制矩阵收口（2026-12-09，三对照跑完）**：
   - Flappy：`td+boot+sum` **`1919.5`**（1758/2000/2000，最佳）、`td+boot+terminal` 1898.8、`blend` 900.3、`mc+terminal+adaptive` 1715.2；
   - DelayedCartPole：`sum` 242.1（pain=0.93），与 blend 341.7 / terminal 476.7 构成单调序列；
