@@ -42,10 +42,15 @@ def _factory(task, cap):
 
 
 def run_one(job):
-    task, seed, worlds = job
+    (
+        task, seed, worlds, value_target, value_td_truncated,
+        value_aggregation, value_blend, adaptive_rounds,
+        min_rounds, max_rounds, value_residual_threshold,
+        value_residual_patience,
+    ) = job
     cap = CAPS[task]
     config = SystemConfig(
-        rounds=4,
+        rounds=max(int(max_rounds), 1) if adaptive_rounds else 4,
         steps_per_round=500,
         max_episode_steps=cap,
         horizon=12,
@@ -56,6 +61,11 @@ def run_one(job):
         max_history=4,
         replay_size=2000,
         seed=int(seed),
+        adaptive_rounds=adaptive_rounds,
+        min_rounds=min_rounds,
+        max_rounds=max_rounds,
+        value_residual_threshold=value_residual_threshold,
+        value_residual_patience=value_residual_patience,
     )
     system = build_search_system(
         _factory(task, cap), config,
@@ -66,9 +76,19 @@ def run_one(job):
         n_trees=24, max_depth=6, ensemble_rounds=3, max_pos_weight=150.0,
         risk_target="horizon", td_iters=0, td_damping=1.0,
         risk_model="forest",
+        value_target=value_target, value_td_truncated=value_td_truncated,
+        value_aggregation=value_aggregation, value_blend=value_blend,
     )
     rows = []
-    for round_index in range(config.rounds):
+    adaptive = bool(config.adaptive_rounds)
+    min_r = max(int(config.min_rounds), 1)
+    total_r = max(int(config.max_rounds), min_r)
+    patience = max(int(config.value_residual_patience), 0)
+    round_index = 0
+    previous_residual = None
+    stalled = 0
+    stop = False
+    while round_index < total_r:
         if round_index > 0:
             system.behavior.epsilon = max(
                 config.min_epsilon,
@@ -77,10 +97,24 @@ def run_one(job):
         rows.extend(system.collect_round(config.steps_per_round))
         rows = rows[-config.replay_size:]
         system.fit(rows)
+        round_index += 1
+        if adaptive and round_index >= min_r:
+            residual = system._value_residual(rows)
+            if residual < config.value_residual_threshold:
+                stop = True
+            else:
+                if previous_residual is not None and residual >= previous_residual:
+                    stalled += 1
+                else:
+                    stalled = 0
+                previous_residual = residual
+                if stalled >= patience:
+                    stop = True
     metrics = system.evaluate(worlds=worlds, seed_base=2_000_000 + seed * 1000)
     return {
         "task": task,
         "seed": int(seed),
+        "rounds": int(round_index),
         "mean_steps": float(metrics["mean_steps"]),
         "pain_rate": float(metrics["pain_rate"]),
         "timeout_rate": float(metrics["timeout_rate"]),
@@ -94,11 +128,29 @@ def main():
     parser.add_argument("--seeds", default="0,1,2")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--worlds", type=int, default=10)
+    parser.add_argument("--value-target", default="mc")
+    parser.add_argument("--value-td-truncated", default="bootstrap")
+    parser.add_argument("--value-aggregation", default="blend")
+    parser.add_argument("--value-blend", type=float, default=0.25)
+    parser.add_argument("--adaptive-rounds", action="store_true")
+    parser.add_argument("--min-rounds", type=int, default=4)
+    parser.add_argument("--max-rounds", type=int, default=12)
+    parser.add_argument("--value-residual-threshold", type=float, default=0.02)
+    parser.add_argument("--value-residual-patience", type=int, default=2)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     tasks = [item.strip() for item in args.tasks.split(",") if item.strip()]
     seeds = [int(item) for item in args.seeds.split(",") if item.strip()]
-    jobs = [(task, seed, args.worlds) for task in tasks for seed in seeds]
+    jobs = [
+        (
+            task, seed, args.worlds, args.value_target,
+            args.value_td_truncated, args.value_aggregation,
+            args.value_blend, args.adaptive_rounds, args.min_rounds,
+            args.max_rounds, args.value_residual_threshold,
+            args.value_residual_patience,
+        )
+        for task in tasks for seed in seeds
+    ]
     rows = []
     with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
         for row in pool.map(run_one, jobs):
