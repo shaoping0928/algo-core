@@ -493,6 +493,20 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - Pendulum 零回归（势差有界护栏生效）；Flappy 非负；CartPole 轻微回退（待消融归因 curiosity vs noise）；
 - **结论：探索机制在 2/4 任务有正收益、1 中立、1 轻微回退；opt-in 保留，默认栈不动**；2×2 消融进行中。
 
+**2×2 消融（2026-12-09，curiosity-only / noise-only / both，全部默认栈）**：
+
+| 配置 | CartPole | Flappy | Pendulum | lag2 |
+|---|---:|---:|---:|---:|
+| 默认 | 456.3 | 1550.4 | 400 | 394.6 |
+| **curiosity .5 only** | 414.3 ❌（seed0 125） | **1651.1** ✅ | 400 | **500.0** ✅ |
+| **noise .3 only** | **481.4** ✅ | 1448.8 ❌（seed2 346） | 339.3 ❌（seed1 218） | 492.5 ✅ |
+| both | 426.8 ❌ | 1575.5 ✅ | 400 | 497.5 ✅ |
+
+- **归因：curiosity 管“覆盖型”任务（Flappy +101 / lag2 +105），noise 管“决策型”任务（CartPole +25）**，但两者互相伤害对方的地盘（noise 伤 Pendulum、curiosity 伤 CartPole）；
+- **四任务仍无单一最优探索配置**——与值/聚合旋钮同构的规律（第 5 次确认）；
+- CartPole 的 curiosity 回退机制假设：curiosity 把采集推向角度边界的新颖状态 → 死亡数据主导 → risk 头过紧/值场污染；
+- 下一步：探索 × 各任务最优配方（adaptive terminal + curiosity for Flappy/lag2；adaptive terminal + noise for CartPole）的叠加验证，运行中。
+
 **验收标准（四任务验证后再谈默认）**：lag2 谷区证据不再纯死亡、各任务无回归、若 Flappy 崩溃确认为训练时病理则 blend×curiosity 应恢复。
 
 ### 7.1f 诊断探针的 history bug（2026-12-09，已修）
