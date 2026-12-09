@@ -157,6 +157,9 @@
   - 均为 opt-in（默认 0.0），仅训练期生效：`System.evaluate` 强制归零并恢复，密度只在 `collect_round` 观测；
   - 反馈完整性：探索项只进决策代价，value/risk 拟合目标仍是真实 signal，执行转移按原动作归因；
   - 测试 `tests/test_exploration_mechanisms.py` 13 条全绿（默认回归、PBRS 偏好、噪声采纳、评估归零、密度观测）；
+  - **四任务验证（默认栈 + curiosity .5 + noise .3）**：CartPole `426.8`（默认 456.3，**-29.5**）；Flappy `1575.5`（+25.1）；Pendulum `400/400/400`（0）；**lag2 `497.5`（默认 394.6，+102.9，pain .07）**；
+  - lag2 大幅提升推翻“探索对 lag2 不对症”——采集分布改变 replay 覆盖 → value/risk 头更好 → blend 的 mean 分量不再偏向省力路径；
+  - **结论：2 正 1 中 1 轻微回退，opt-in 保留、默认栈不动**；2×2 消融（curiosity-only / noise-only）进行中。
 - **诊断探针 history bug（已修）**：手动评估循环每步清零 history 且漏传 signal——lag 任务审计 outcomes 作废（17–75 步）；修复为镜像 `System.evaluate`；config 判定表（用官方 evaluate）不受影响；
 - **覆盖审计（lag2，判定 H-B）**：谷区数据充足（250–400 条/桶）、V 最准（corr 0.74–0.86）、穿谷幸存者 8–14 条/系统、行为确实摆荡（|θ|>0.15 占 5–16%）——**H-B 否定，lag2 是"窗口内舒适偏置"（地平线几何）**；探索机制对 lag2 不是对症药，对 Flappy（若训练时病理）才是。
 - **机制地图收口（2026-12-09，修复版审计）**：

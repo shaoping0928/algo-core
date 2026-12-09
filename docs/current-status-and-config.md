@@ -480,6 +480,19 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 
 **接线**：`SystemConfig.curiosity_weight / decision_noise` + `build_search_system(kwargs, 默认 None→读 config)`；planner 新增 `novelty_model / curiosity_weight / decision_noise / exploring`；测试 `tests/test_exploration_mechanisms.py` 13 条（默认路径回归、PBRS 偏好、噪声概率采纳、评估归零、密度观测）。
 
+**四任务验证（2026-12-09，默认栈 + `curiosity .5 + noise .3`）**：
+
+| 任务 | 探索 ON | 默认栈 | Δ |
+|---|---:|---:|---:|
+| CartPole | 426.8（154.4/500/500/500/479.6，pain .23） | 456.3（pain .14） | **-29.5** |
+| Flappy | 1575.5（1628.8/2000/1097.6） | 1550.4 | +25.1 |
+| Pendulum | **400/400/400** | 400 | 0 |
+| **lag2** | **497.5（500/492.6/500，pain .07）** | 394.6 | **+102.9** |
+
+- **lag2 大幅提升**——推翻“探索对 lag2 不对症”的预测：采集分布改变 → replay 覆盖更多恢复轨迹 → value/risk 头更好 → blend 的 mean 分量不再偏向省力路径；
+- Pendulum 零回归（势差有界护栏生效）；Flappy 非负；CartPole 轻微回退（待消融归因 curiosity vs noise）；
+- **结论：探索机制在 2/4 任务有正收益、1 中立、1 轻微回退；opt-in 保留，默认栈不动**；2×2 消融进行中。
+
 **验收标准（四任务验证后再谈默认）**：lag2 谷区证据不再纯死亡、各任务无回归、若 Flappy 崩溃确认为训练时病理则 blend×curiosity 应恢复。
 
 ### 7.1f 诊断探针的 history bug（2026-12-09，已修）

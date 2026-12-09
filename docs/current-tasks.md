@@ -23,11 +23,10 @@
 
 ## 进行中
 
-1. [ ] **训练期探索机制四任务验证**（运行中）
-   - 协议：默认栈（mc+blend, 固定 r4）+ `curiosity_weight=0.5, decision_noise=0.3`；3 seeds × 5 worlds（CartPole 5 seeds × 20 worlds）；
-   - 对照：CartPole 456.3 / Flappy 1550.4 / Pendulum 400 / lag2 394.6；
-   - 预期解读：lag2 无提升 = 验证诊断（决策时问题，探索不对症）；Flappy 脆弱 seed 变稳 = 机制命中；Pendulum/CartPole 无回归 = 机制安全；
-   - 结果文件：`results/exploration_four_task_cross.json`、`results/exploration_cartpole.json`。
+1. [x] **训练期探索机制四任务验证**（完成，opt-in 保留）
+   - 结果（默认栈 + curiosity .5 + noise .3）：CartPole `426.8`（-29.5）、Flappy `1575.5`（+25.1）、Pendulum `400×3`（0）、**lag2 `497.5`（+102.9）**；
+   - lag2 提升推翻“决策时问题探索不对症”的预测：采集分布改变 replay 覆盖 → 值/风险头更好；
+   - 2×2 消融（curiosity-only / noise-only）运行中，定位 CartPole 回退来源与 lag2 增益归属。
 
 2. [ ] **机制地图应用：按失效类型分派**（已收口，待落地）
    - 决策时（lag2）→ 聚合选择（terminal）；
