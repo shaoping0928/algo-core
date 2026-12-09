@@ -15,6 +15,7 @@ import numpy as np
 
 from .boundary_rules import BoundaryRuleSet
 from .types import State, StateTransition
+from .value_rules import EnsembleValueRuleSet
 
 
 def _is_pure_clock(
@@ -261,9 +262,9 @@ class LocalForestValue:
                 "value_td_truncated must be 'bootstrap' or 'mc'"
             )
         self.value_td_truncated = str(value_td_truncated)
-        if value_model not in ("forest", "residual", "quadratic"):
+        if value_model not in ("forest", "residual", "quadratic", "rules"):
             raise ValueError(
-                "value_model must be 'forest', 'residual', or 'quadratic', got %r"
+                "value_model must be 'forest', 'residual', 'quadratic', or 'rules', got %r"
                 % (value_model,)
             )
         self.value_model = str(value_model)
@@ -338,6 +339,10 @@ class LocalForestValue:
         self._pain_packed = None
         self._pre_packed = None
         self._val_packed = None
+        self._value_rules = (
+            EnsembleValueRuleSet(seed=self.seed)
+            if self.value_model == "rules" else None
+        )
         self._snapshots: list[tuple] = []
         self.read_only = False
 
@@ -434,6 +439,8 @@ class LocalForestValue:
 
     @classmethod
     def _predict_value_packed(cls, val_packed, Z: np.ndarray, X: np.ndarray) -> np.ndarray:
+        if val_packed is None:
+            return np.zeros(len(Z), dtype=float)
         if isinstance(val_packed, dict):
             out = (
                 cls._predict_quad_ridge(val_packed["base"], Z)
@@ -474,6 +481,11 @@ class LocalForestValue:
             return _pack_forest(trees, self.value_depth)
 
         def _fit_once(tgt: np.ndarray):
+            if self.value_model == "rules":
+                if self._value_rules is None:
+                    self._value_rules = EnsembleValueRuleSet(seed=self.seed)
+                self._value_rules.fit(Z_raw, tgt)
+                return None
             if self.value_model == "forest":
                 return _build_trees(tgt)
             base = self._fit_quad_ridge(Z_raw, tgt)
@@ -797,6 +809,9 @@ class LocalForestValue:
             return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
         if self.risk_model != "forest":
             pain = self._predict_ridge_risk(states)
+            if self.value_model == "rules" and self._value_rules is not None:
+                Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
+                return pain, self._value_rules.predict(Z_val)
             val_total = np.zeros(n, dtype=float)
             for keep_cols, _pain, _pre, val_packed in self._snapshots:
                 Z = states[:, keep_cols] if keep_cols is not None else states
@@ -877,8 +892,12 @@ class LocalForestValue:
             else:
                 pains = p1
             pain_total += pains
-            val_total += self._predict_value_packed(val_packed, Z, X)
+            if self.value_model != "rules":
+                val_total += self._predict_value_packed(val_packed, Z, X)
         count = float(len(self._snapshots))
+        if self.value_model == "rules" and self._value_rules is not None:
+            Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
+            return pain_total / count, self._value_rules.predict(Z_val)
         return pain_total / count, val_total / count
 
     def predict_risk_actions(self, states: np.ndarray) -> np.ndarray:

@@ -1,6 +1,6 @@
 # 当前任务看板
 
-> 更新：2026-12-09。
+> 更新：2026-12-10。
 > 技术细节与默认配置：[docs/current-status-and-config.md](current-status-and-config.md)。
 > bug 审计：[docs/logic-bug-audit.md](logic-bug-audit.md)。
 > 设计原则：[docs/hierarchical-state-design.md](hierarchical-state-design.md)。
@@ -42,10 +42,14 @@
    - **新失效模式**：收敛到塌陷平台（Flappy seed2 81/82/82 被误判收敛）→ `convergence_min_ratio=0.9` 质量护栏 + 建议取验证最好轮次检查点；
    - 剩余：核心默认栈切换决策（待 50 轮数据复核后）。
 
-3. [ ] **机制地图应用：按失效类型分派**（已收口，待落地）
-   - 决策时（lag2）→ 聚合选择（terminal）；
-   - 训练时（Pendulum/Flappy）→ 探索引导（curiosity + noise）；
-   - 长期由 held-out 选择器统一。
+3. [x] **机制地图应用与 `StateTaxonomy` 方向二落地**（已提交 `c120dd7`）
+   - `TaxonomyWorldModel` 增加 `history_dim` / `select_history` 与 `robust_mad` 动作保真，`StateTaxonomy.diagnostics()` 增加 `served_precision`；
+   - 极性切换闭环探针（`probes/architecture_state_taxonomy_switching_closed_loop.py`）：`switching` 基线均值 `78.5` → `Taxonomy` **`300.0`**，延迟任务 `cartpole_lag2` 持平并自动选出 `hist=4`。
+
+4. [x] **Flappy 震荡根因定位与独立分裂生长价值规则 `value_model="rules"`**（`seed=0` 验证通过，多 seed 进行中）
+   - 反事实组件互换定位：`r=13 (2000.0)` → `r=14 (658.7)` 100% 源自 `val_packed` 在 `|dy|>=0.15` 塌平并高估（`world` 与 `BoundaryRuleSet` 完全一致）；
+   - 在 `core/arch/value_rules.py` 实现 `ValueRuleSet` / `EnsembleValueRuleSet`（独立条件规则 + 从高残差父规则分裂生长微调 + 慢速巩固 `cand_credit=0.20` + 候选观察窗保护），接入 `LocalForestValue(value_model="rules")`；
+   - Flappy（`seed=0`, `r=10..20`）：基线均值 `1624.5`（`r=14..16` 跌至 `658.7/658.7/552.0`）→ `value_model="rules"` **`11/11 × 2000.0`**（均值 **`2000.0`**），`173/173` 核心单测通过。
 
 ---
 
@@ -81,7 +85,8 @@
 - adaptive 轮次停止判据（Bellman 残差 + patience + max_rounds）— `9410dc7`
 - 跨任务回归验证（四任务无回归）— `e737afe`
 - 远端 5 项修复已拉取（boundary credit、TD value、residual、td_risk 截断、taxonomy/cold-start）
-- 文档整理（历史内容归档、任务看板独立）— 本次提交
+- `StateTaxonomy` 方向二（延迟历史维自动选择 + `served_precision` + 极性切换闭环探针）— `c120dd7`
+- `value_model="rules"` 独立分裂生长与慢速巩固价值规则接入与单测（Flappy `seed=0` `r10..20` 全满 `2000.0`）— 本次提交
 
 ---
 

@@ -1,0 +1,132 @@
+"""Unit tests for independent split-growing value rules."""
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from core.arch.forest_field import LocalForestValue
+from core.arch.types import Signal, State, StateTransition
+from core.arch.value_rules import EnsembleValueRuleSet, ValueRuleSet
+
+
+def _make_transition(ep: int, step: int, coords: list[float], dop: float, done: bool = False) -> StateTransition:
+    arr = np.asarray(coords, dtype=float)
+    st = State(vector=arr)
+    nxt = State(vector=arr.copy())
+    return StateTransition(
+        episode=ep,
+        step=step,
+        state=st,
+        action=0,
+        next_state=nxt,
+        signal=Signal(pain=1.0 if done else 0.0, dopamine=dop, done=done),
+    )
+
+
+class ValueRulesTests(unittest.TestCase):
+    def test_split_growth_preserves_unmodified_outer_region(self) -> None:
+        rng = np.random.RandomState(0)
+        rules = ValueRuleSet(
+            max_depth=4, min_leaf=8, lr=0.4, rules_per_round=12,
+            init_rules=24, max_rules=128, col_subsample=1.0, cand_credit=0.25, seed=0,
+        )
+        # Round 1: inner corridor |x0| <= 0.2 has value ~10, outer |x0| >= 0.5 has value ~2
+        x_in = rng.uniform(-0.2, 0.2, size=(120, 2))
+        x_out = np.vstack([
+            rng.uniform(-0.9, -0.5, size=(60, 2)),
+            rng.uniform(0.5, 0.9, size=(60, 2)),
+        ])
+        X1 = np.vstack([x_in, x_out])
+        y1 = np.concatenate([np.full(120, 10.0), np.full(120, 2.0)])
+        rules.fit(X1, y1)
+
+        outer_probe = np.array([[-0.7, 0.0], [0.7, 0.0]])
+        inner_probe = np.array([[0.0, 0.0]])
+        outer_r1 = rules.predict(outer_probe)
+        self.assertLess(float(np.mean(outer_r1)), 4.0)
+        self.assertGreater(float(rules.predict(inner_probe)[0]), 8.0)
+
+        # Round 2: corridor-dominated replay with higher targets (14.0), sparse outer
+        x_in2 = rng.uniform(-0.2, 0.2, size=(200, 2))
+        x_out2 = np.vstack([
+            rng.uniform(-0.9, -0.5, size=(10, 2)),
+            rng.uniform(0.5, 0.9, size=(10, 2)),
+        ])
+        X2 = np.vstack([x_in2, x_out2])
+        y2 = np.concatenate([np.full(200, 14.0), np.full(20, 2.0)])
+        rules.fit(X2, y2)
+
+        outer_r2 = rules.predict(outer_probe)
+        # Outer rules must not be overwritten upward by corridor-only shift
+        self.assertAlmostEqual(float(np.mean(outer_r2)), float(np.mean(outer_r1)), delta=1.5)
+
+    def test_slow_consolidation_promotes_consistent_and_decays_contradicted(self) -> None:
+        rng = np.random.RandomState(1)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
+            init_rules=10, max_rules=64, col_subsample=1.0, cand_credit=0.20, seed=1,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(160, 2))
+        y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
+        rules.fit(X, y)
+
+        # Round 2 adds new candidate rules at cand_credit = 0.20
+        y2 = np.where(X[:, 0] > 0.0, 14.0, -2.0)
+        rules.fit(X, y2)
+        young = [r for r in rules.rules if r.age == 0]
+        self.assertTrue(young)
+        self.assertTrue(all(r.credit <= 0.20 + 1e-9 for r in young))
+
+        # Consistent follow-up round promotes young rules slowly (+0.05)
+        rules.fit(X, y2)
+        promoted = [r for r in young if r.credit > 0.20]
+        self.assertTrue(promoted)
+        self.assertTrue(all(r.credit <= 0.26 for r in promoted))
+
+    def test_grace_window_protects_new_candidates_at_capacity(self) -> None:
+        rng = np.random.RandomState(2)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=6, lr=0.35, rules_per_round=8,
+            init_rules=16, max_rules=20, col_subsample=1.0, cand_credit=0.20, grace_age=3, seed=2,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(120, 2))
+        y = 5.0 * X[:, 0] + 3.0 * np.abs(X[:, 1])
+        rules.fit(X, y)
+        # Boost initial rules above 0.20, then hit capacity on round 2
+        for r in rules.rules:
+            r.credit = 0.90
+        y2 = y + np.where(X[:, 1] > 0.2, 4.0, -2.0)
+        rules.fit(X, y2)
+        self.assertLessEqual(len(rules.rules), 20)
+        young = [r for r in rules.rules if r.age == 0]
+        self.assertTrue(young)
+
+    def test_local_forest_value_supports_rules_mode(self) -> None:
+        rng = np.random.RandomState(3)
+        rows = []
+        for ep in range(6):
+            for step in range(25):
+                x0 = float(rng.uniform(-0.8, 0.8))
+                x1 = float(rng.uniform(-0.8, 0.8))
+                done = step == 24 and abs(x0) > 0.5
+                rows.append(_make_transition(ep, step, [x0, x1], dop=1.0 if not done else 0.0, done=done))
+        field = LocalForestValue(
+            value_model="rules",
+            risk_model="forest",
+            use_boundary_rules=True,
+            drop_drift=False,
+            seed=3,
+        )
+        field.fit(rows)
+        field.fit(rows)
+        probe = np.array([[0.0, 0.0], [0.7, 0.2], [-0.7, -0.2]])
+        pain, val = field.predict_batch(probe)
+        self.assertEqual(pain.shape, (3,))
+        self.assertEqual(val.shape, (3,))
+        self.assertIsInstance(field._value_rules, EnsembleValueRuleSet)
+        self.assertTrue(np.all(np.isfinite(val)))
+
+
+if __name__ == "__main__":
+    unittest.main()
