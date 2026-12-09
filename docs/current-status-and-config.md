@@ -273,6 +273,12 @@ target = (1 - damping) * old + damping * target
 - `value_td_truncated` 控制 replay 截断行（`has_next=False` 且 `done=False`）：
   - `"bootstrap"`（默认）：用当前 `V(s')` 自举，等价于假设 episode 在末尾继续；
   - `"mc"`：截断行保留 MC return，不做 TD 自举；
+  - **A/B 结果（2026-12-09）**：两个任务的最优语义相反——
+    - Flappy r8（4 seeds×5 worlds，td+terminal）：`bootstrap` **2000/2000/2000/2000** vs `mc` 1481.1（seed2 633）；
+    - CartPole（5 seeds×20 worlds，td+terminal）：`mc` **500 全 cap / pain 0** vs `bootstrap` 448.2 / pain .18；
+    - CartPole 10-seed：`mc` **485.4** / 8/10 cap / pain .06；`bootstrap` 458.7 / pain .14；
+    - 因此截断语义仍需 held-out 选择或自适应规则，不能固定；
+  - **轮次依赖**：`td` 在 Flappy r4 起步慢（730.9 vs mc 1384.0），r8 才反超（1710.0→修复后 2000×4）；固定 `rounds=4` 会低估 TD，默认 `value_target="mc"` 暂不改变，等自适应停止判据；
 - 解决静态 MC 回报混入早期策略数据、远端 value 对齐梯度变平的问题；
 - 结果（TODO 2026-12-08）：CartPole `td=489.2` vs `mc=485.8`（2 seeds×10 worlds）；Pendulum `400/400`；Flappy `td` r4 起步慢（730.9 vs mc 1384.0），r8 收敛到 `1710.0`（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4。
 

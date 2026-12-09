@@ -867,6 +867,12 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - `BoundaryRuleSet._score_rule` 之前会在 `predict` 时累加 `_rule_uses`，而 `System.evaluate` 也调用 `predict`，导致评估“保护”规则不被遗忘；已新增 `predict(track_uses=...)` 与 `LocalForestValue.read_only`，`evaluate` 期间关闭计数，新增 2 条回归测试；
   - `value_target="td"` 的 `has_next=False` 且 `done=False` 行会用 `V(s')` 自举到同一状态，形成 `V=r+γV` 自环；新增 `value_td_truncated="bootstrap"|"mc"`，默认保持 bootstrap，`mc` 保留截断 MC return；新增对照测试；
   - 相关单测 **`101/101 OK`**。
+- **`value_td_truncated` A/B（2026-12-09）**：
+  - Flappy r8（4 seeds×5 worlds，`td+terminal`）：`bootstrap` **2000/2000/2000/2000**；`mc` 1481.1（per-seed `[1678.4,1612.8,633.2,2000.0]`）；
+  - CartPole（5 seeds×20 worlds，`td+terminal`）：`mc` **500 全 cap / pain 0**；`bootstrap` 448.2 / pain `.18`；
+  - 结论：截断行语义在两个任务上最优解相反（Flappy 需要续接估计，CartPole 需要有限 MC）；默认暂保持 `bootstrap`，`mc` 为 opt-in；10-seed 确认进行中；
+  - **10-seed CartPole 确认**：`td+terminal+mc` **`485.4`**（8/10 cap，pain `.06`）；`td+terminal+bootstrap` `458.7`（pain `.14`）；
+  - **轮次依赖**：Flappy `td` r4 起步慢（730.9 vs mc 1384.0），r8 反超（bootstrap 修复后 2000×4）；固定 `rounds=4` 低估 TD，默认 `value_target="mc"` 暂不变，待自适应停止判据。
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；
