@@ -17,7 +17,7 @@
 | Pendulum | **400/400/400** | 400（td+bootstrap 回归 299） | ⚠️ adaptive 配方回归 |
 | DelayedCartPole lag2 | 394.6 | **476.7**（td+bootstrap+adaptive） | ✅ 稳定 |
 
-**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；`103/103` 测试通过。
+**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1153/1153 OK`**（远端合并后套件从 103 条扩到 1153 条）。
 
 ---
 

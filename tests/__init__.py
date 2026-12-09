@@ -8,6 +8,7 @@ for _sub in (
     "core/legacy/compute",
     "core/legacy/env",
     "core/legacy/memory",
+    "core/legacy/modules",
     "core/legacy/stage",
     "core/legacy/planning",
     "core/legacy/runner",
