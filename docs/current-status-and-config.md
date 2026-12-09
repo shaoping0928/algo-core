@@ -492,6 +492,21 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - `blend .25` 修复 Pendulum，但 Flappy / DelayedCartPole **大幅回归**（Flappy 甚至低于默认栈）；
 - 结论：**聚合没有通用最优**——terminal 赢 3/4 任务，blend 赢 Pendulum；adaptive 默认切换再次搁置，按任务 opt-in 不变；
 
+**聚合机制矩阵（2026-12-09 诊断收口，全部 td+bootstrap+adaptive，3 seeds × 5 worlds）**：
+
+| 聚合 | Flappy | DelayedCartPole lag2 | 机制 |
+|---|---:|---:|---|
+| `terminal` | 1898.8 | **476.7** | 端点值，长程后果 |
+| `sum`（纯 mean） | **1919.5** | 242.1 | 沿途密集梯度 |
+| `blend .25`（75/25） | **900.3** | 341.7 | 固定混合 |
+| `mc+terminal+adaptive` | 1715.2 | — | td 在 terminal 上再 +183 |
+
+- **Flappy：两端点都好（sum 1919.5 ≈ terminal 1898.8），固定混合崩到 900**——破坏性干涉：sum 与 terminal 对动作排序不一致，75/25 落在坏交集；非单调，不是 mean 剂量问题；
+- **DelayedCartPole：单调**（terminal 476.7 > blend 341.7 > sum 242.1）——mean 分量本身有毒；
+- **Pendulum：terminal 信息量为零**（扁平场），mean/blend 都好（400）；
+- **三任务三种失败模式不同构 ⇒ 任何固定 `value_aggregation` 都不可能四任务全优**（第 4 次独立确认）；
+- 机制级修复方向：**dispersion-gated auto**（per-frame 在 terminal 与 mean 之间按候选离散度二选一，永不混合）——Flappy 走 terminal/sum 路径、lag2 走 terminal、Pendulum 走 mean；实现为 opt-in。
+
 ### 7.1b TD value 与 residual value model
 
 - `value_target="td"` 在 Flappy 上 r4 起步慢（730.9 vs mc 1384.0），但 r8 收敛到 **1710.0**（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4；
