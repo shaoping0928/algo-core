@@ -463,6 +463,22 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 结论：自适应停止同时拿到两个任务的峰值，不再需要按任务手选轮次；
 - 默认值暂未切换（`value_target="mc"`、`adaptive_rounds=False`）：切换前应补 Pendulum / DelayedCartPole 的 adaptive 验证。
 
+### 7.1d adaptive 配方的全任务验证（2026-12-09）
+
+`td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：
+
+| 任务 | adaptive 配方 | mc+blend 固定 r4 | 结论 |
+|---|---:|---:|---|
+| CartPole | **496.0** | 456.3 | 提升 |
+| Flappy | **1898.8** | 1550.4 | 提升 |
+| DelayedCartPole lag2 | **476.7**（430/500/500） | 394.6 | 提升 |
+| Pendulum | **299.0**（129.8/367.2/400） | 400/400/400 | **回归**（3 seeds 全跑满 12 轮，残差未收敛） |
+
+- Pendulum 回归根因：`td + bootstrap` 的截断自环在 dense-reward、cap=400 的力矩任务上持续高估 V，误导 planner；
+- **结论：没有固定组合在四任务上同时最优**；默认值保持 `value_target="mc" + blend .25 + 固定 r4` 不变；
+- `td + bootstrap + adaptive` 作为 opt-in 推荐配置（CartPole / Flappy / DelayedCartPole 已验证）；
+- Pendulum 等力矩/连续控制任务保持 `mc + blend`，或后续用 held-out 选择器自动挑。
+
 ### 7.1b TD value 与 residual value model
 
 - `value_target="td"` 在 Flappy 上 r4 起步慢（730.9 vs mc 1384.0），但 r8 收敛到 **1710.0**（seeds0–2 均值 1693.9，seed0 2000），反超 mc 1665.1 与 blend 1550.4；

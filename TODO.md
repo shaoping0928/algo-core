@@ -878,6 +878,10 @@ Route B 独立确认（世界 `400–459`，每策略每种子 60 局）：按 `
   - `System.run` / calibration `_train` / compare probe 均支持；probe 新增 `--adaptive-rounds` 等参数；
   - 验证（`td + bootstrap + terminal + adaptive 4–12`）：CartPole 5-seed **`496.0`**（4/5 cap，pain `.01`）；Flappy 4-seed **`1898.8`**（per-seed `1918/1678/2000/1998`）——同时达到两个任务的历史峰值区间；
   - 默认值未切换；切换前需补 Pendulum / DelayedCartPole 的 adaptive 验证；相关单测 **`103/103 OK`**。
+- **adaptive 配方全任务验证（2026-12-09）**：
+  - `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：CartPole **`496.0`**、Flappy **`1898.8`**、DelayedCartPole **`476.7`**（均优于 mc+blend r4）；
+  - 但 Pendulum **`299.0`**（129.8/367.2/400，3 seeds 全跑满 12 轮）**回归**——截断自环在 dense-reward 力矩任务上高估 V；
+  - **结论：没有固定组合在四任务上同时最优；默认保持 `mc + blend + 固定 r4`**；`td + bootstrap + adaptive` 为 opt-in 推荐配置（CartPole/Flappy/DelayedCartPole），Pendulum 等任务保持 `mc + blend`，长期方向是 held-out 选择器。
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；
