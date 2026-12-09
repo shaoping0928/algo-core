@@ -23,10 +23,13 @@
 
 ## 进行中
 
-1. [ ] **Pendulum td 回归根因诊断**（`probes/architecture_pendulum_td_diagnosis.py`）
-   - 隔离 `td` / `bootstrap` / `terminal` 哪个组件导致 seed0 崩溃（129.8 vs 基线 400）；
-   - 逐轮记录 Bellman 残差、value 场统计（V-回报相关性、V range）、死亡 forensics（theta/theta_dot 越界、动作直方图）；
-   - 验收：定位根因，给出 Pendulum 可用的配置或修复；若根因是 value 通胀，检查 `terminal` 聚合在 stabilization 任务上是否让 value 项失去区分度。
+1. [x] **Pendulum td 回归根因诊断**（`probes/architecture_pendulum_td_diagnosis.py`，已完成）
+   - 根因：**`terminal` 聚合在 stabilization 任务上丢失动作区分度**；
+   - Pendulum V 场近常值（v_std 3–6 / max 50），`terminal` 只看 `γ^H·V(s_H)`，动作间差异被抹平，planner 被 risk_weight=100 单独驱动 → 杆角失稳；
+   - `td + bootstrap + blend .25` 在 Pendulum 上 **400/400/400、零死亡**——td 和 bootstrap 都没问题；
+   - `td + mc + terminal` 也 400/400/400——bootstrap 也没问题；
+   - 只有 `td + bootstrap + terminal` 的组合死亡 4/5——是 terminal 与近常值 V 场的交互；
+   - **结论：当前默认 `blend .25` 已是正确的通用聚合；`terminal` 是部分任务的增益选项，不是通用默认。**
 
 ---
 
@@ -37,10 +40,10 @@
    - 不读任务名、不加手工特征；这是"固定默认 vs 任务适应"矛盾的最终解法；
    - 验收：四任务在自动选择的配置下均不低于各自已知峰值。
 
-3. [ ] **adaptive 默认切换决策**（依赖 #1）
-   - Pendulum 诊断完成后，决定是否把 `td + bootstrap + terminal + adaptive_rounds=True` 设为全局默认；
-   - 当前证据：CartPole 496 / Flappy 1899 / DelayedCartPole 477 均提升，Pendulum 299 回归；
-   - 若 Pendulum 根因可修（如 value 通胀门控），可全局切换；否则按任务 opt-in。
+3. [ ] **adaptive 默认切换决策**（依赖 #1，已解决）
+   - Pendulum 根因已定位：`terminal` 聚合在 stabilization 任务上丢失动作区分度，不是 td/bootstrap 的问题；
+   - `td + bootstrap + blend .25 + adaptive` 在 Pendulum 上 400/400/400，应可全局使用；
+   - 待验证：CartPole / Flappy / DelayedCartPole 用 `blend .25`（而非 `terminal`）跑 adaptive 是否保持提升。
 
 4. [ ] **`value_td_truncated` 默认值复核**（依赖 #1）
    - 若诊断表明自环 bootstrap 是 Pendulum 回归根因，考虑把默认改为 `mc` 并重验四任务；
