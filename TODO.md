@@ -10,10 +10,19 @@
 - **`StateTaxonomy` 方向二落地与极性切换闭环探针（2026-12-09，已提交 `c120dd7`）**：
   - `core/arch/taxonomy_world.py::TaxonomyWorldModel` 增加 `history_dim`、`select_history`（自动选择延迟历史维并拦截未见动作）与 `robust_mad` 动作保真护栏；`StateTaxonomy.diagnostics()` 增加 `served_precision`。
   - 新增 `probes/architecture_state_taxonomy_switching_closed_loop.py`：`switching`（x=0.4 极性切换）`Baseline` 均值 `78.5`（25.6/53.7/156.1）→ `Taxonomy` **`300.0/300.0/300.0`**（`nodes=5/7/3, srv_prec=0.977~0.986`）；`cartpole_lag2` 持平（432.8/500/500）并自动选出 `hist=4`。
-- **Flappy 震荡根因定位与 `value_model="rules"`（2026-12-09 ~ 2026-12-10，已提交 `8460241`，opt-in）**：
-  - 反事实组件互换定位：`r=13 (2000.0)` → `r=14 (658.7)` 100% 源自 `val_packed`（`world` 最大权重差 `1.52e-7`，`BoundaryRuleSet` 完全一致）；第 14 轮后 `|dy|=0.25` 估值由 `41.96/42.14` 塌平并虚高至 `44.73/44.40`。
-  - 在 `core/arch/value_rules.py` 实现独立分裂生长与慢速巩固规则集（`ValueRuleSet` / `EnsembleValueRuleSet`，6 子组集成 + `cand_credit=0.20` + `age<=3` 候选保护），并接入 `LocalForestValue(value_model="rules")`。
-  - **实测结果**：Flappy `seed=0`（`r=10..20`）由基线 `1624.5`（`r=14..16` 跌至 `658.7/658.7/552.0`）提升至 **`2000.0 (11/11)`**，核心单测 `173/173 OK`；但多 seed（`seed=1, 2`，20 轮 `r=10..20`）仅 **`65.2 / 229.0`**，暴露第 1 轮冷启动固化 + 无条件慢巩固会在早期低分局面锁死（尝试 `quality` 压制 + `base_value` 在线漂移导致 `seed=0` 回归至 `85.0`，已回退，默认栈仍保持 `forest`）。
+- **Flappy 震荡根因定位与 `value_model="rules"` 完整演进/回归记录（2026-12-09 ~ 2026-12-10，已提交 `8460241`，opt-in）**：
+  - **待解原始问题（`seed=0` 高轮次震荡）**：
+    - 50 轮配方下基线 `value_model="forest"`（`seed=0`, `td+bootstrap+blend .25, replay=4000, epsilon->0`）在 `r=10..13` 稳在 `2000.0`，但 `r=14..16` 连续崩到 `658.7 -> 658.7 -> 552.0`（`r=17` 恢复 `2000.0`）；
+    - 反事实组件互换定位：`r=13 (2000.0)` → `r=14 (658.7)` **100% 源自 `val_packed`**（`world` 最大权重差 `1.52e-7`，`BoundaryRuleSet` 完全一致，仅换 `val_packed` 即在 `2000.0` 与 `658.7` 间切换）；
+    - 实例机理：`r=14` 高回报过关轨迹在 replay 中占优（`|dy|<=0.10` `2855/4000`，`|dy|>0.15` `541/4000`），`val_packed` 全局推倒重训并 FIFO 挤出 `self._snapshots[-3:]` 旧快照后，外侧 `|dy|=0.25` 估值从 `41.96/42.14` 塌平并虚高至 `44.73/44.40`（`World 1` 712 步与 `World 2` 1032 步接近管口时 `V14_end` 比 `V13_end` 高估 `+2.5~+4.1`，削弱提前修正激励）。
+  - **今晚演进历程**：
+    1. **外部验证门控（`val_gate` / `indep_gate`，验证世界 `1_500_000..1_500_001`）**：只回滚 `_snapshots[-1]` 仍会在 `r=14..15` 掉到 `658.7`（`r=14` `fit()` 已把 `r=11` 挤出长度 3 的队列）；改为完整保留受保护的旧 `val_packed` 队列后，`r=14..18` 全部稳住 `2000.0`（仅 `r=19` 因验证 `cap=1000` 漏过掉到 `1114.7`，`r=20` 恢复 `2000.0`），验证“新设想绝不能挤掉或干扰已验证旧规则”；
+    2. **内化为独立分裂生长规则 `ValueRuleSet`（无外部闭环门控）**：每条 `ValueRule` 独立保存合取条件、相对父规则的残差微调 `delta` 与 `credit`，从高残差父规则分裂生长。`v1`（单组 `max=256, lr=0.35`）11 轮均值 `1921.9`（vs 基线 `1624.5`，`r=14..15` `1570.7`、`r=16..20` `2000.0`）；`v2`（`max=512, lr=0.25`）`1841.2`；`v3`（残差缩放步长 `eff_lr`）`1797.1`；6 子组集成 `EnsembleValueRuleSet`（bootstrap + `col_subsample`）将 `r=16..20` 全部拉平至 `2000.0`（均值 `1886.1`，中段 `r=13..15` 仍 `1723.0/1213.3/1810.7`）；
+    3. **慢速巩固 + 温和信用微调 + 候选保护（已合入 `8460241`）**：第 2 轮起新增规则 `cand_credit=0.20`，跨轮降 MSE 才以 `+0.05` 晋升、恶化则 `*0.95` 温和衰减，并给 `age<=3` 候选保护窗免于在 `max_rules=256` 处被当场截断；Flappy `seed=0`（`r=10..20`）达成 **`11/11 × 2000.0`**（训练 `238s` vs 基线 `370s`），核心单测 `173/173 OK`。
+  - **后面显现的回归与踩坑（待解决）**：
+    - **多 seed 回归**：`8460241` 版在 `seed=1, 2`（20 轮，`r=10..20`）均值仅 **`65.2`（`58.0..72.0`）** 与 **`229.0`（`72.3..418.7`）**；主因是第 1 轮仅 500 步随机探索短命样本，`base_value` 与初始 32 条规则（`credit=0.75`）过早固化，第 2 轮起无条件 `cand_credit=0.20` 慢巩固压制了低分探索期的正常攀升；
+    - **踩坑记录（已回退）**：尝试用 `quality = clip(1 - mse/var, 0, 1)` 动态放大 `init_credit` 并同时在线漂移 `base_value += 0.35*(1-global_quality)*mean(pre_res)`，结果 `seed=0, 1, 2` 全部崩到 **`85.0 / 68.8 / 99.6`**（把 `seed=0` 从 `2000.0` 打崩）——`base_value` 移动破坏了已存 200 条重叠规则的残差基准，且 TD 目标高方差导致 `1 - mse/var` 长期偏低放行过多高信用新规则；
+    - **明天排查起点**：1) 先跑 `baseline (forest)` 在 `seed=1, 2` 20 轮基线对照；2) 保持 `base_value` 稳定，把“早期未起步阶段”与“已站稳后的慢巩固保护”干净分离（默认栈暂保持 `forest` 不变）。
 
 - **Opt-in 闭环 A/B 接线与 `CartPole` 诊断（2026-12-08，默认栈不变）**：
   - 通过临时外部适配器将 `StateTaxonomy` 接入 `build_search_system`（`PlannerPolicy.world` 同步替换）与 `RidgeWorldModel` 同种子闭环对比（现已由 `core/arch/taxonomy_world.py::TaxonomyWorldModel` 固化）：
