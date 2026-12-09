@@ -168,6 +168,12 @@
   - **探索机制只在默认栈上有正收益，叠到 adaptive 配方上会反噬（CartPole 除外）**；无单一最优配置第 6 次确认 → held-out 选择器为最终解法。
 - **诊断探针 history bug（已修）**：手动评估循环每步清零 history 且漏传 signal——lag 任务审计 outcomes 作废（17–75 步）；修复为镜像 `System.evaluate`；config 判定表（用官方 evaluate）不受影响；
 - **覆盖审计（lag2，判定 H-B）**：谷区数据充足（250–400 条/桶）、V 最准（corr 0.74–0.86）、穿谷幸存者 8–14 条/系统、行为确实摆荡（|θ|>0.15 占 5–16%）——**H-B 否定，lag2 是"窗口内舒适偏置"（地平线几何）**；探索机制对 lag2 不是对症药，对 Flappy（若训练时病理）才是。
+- **公平收敛协议（2026-12-09，进行中）**：
+  - 收敛审计 `probes/architecture_convergence_audit.py`：30 轮上限、双判据（残差 < 0.02 且最近 3 轮验证极差 ≤ 5% cap）、阻尼（ε→0、replay 4000）、逐轮曲线；
+  - **基线四任务全部收敛（r10–16）**：CartPole 500×3 / Flappy 2000/1806/2000 / Pendulum 400×3 / lag2 500×3；
+  - 机制变体：**mc 在 Flappy seed0 30 轮不收敛**（osc .37）；**sum 在 lag2 收敛到坏解 118–171**；td 全任务稳定收敛；
+  - **重审**：Flappy 的 blend 崩溃（900）与 Pendulum 的 terminal 回归（299）均为**截断/崩溃检查点伪影**；
+  - **通用候选 `td + blend + 收敛协议`**：CartPole 500 / Flappy 2000 / Pendulum 400 已验证，lag2 验证中；旧默认（mc+blend r4）456.3/1550.4/400/394.6。
 - **机制地图收口（2026-12-09，修复版审计）**：
   - **决策时 vs 训练时分类**：lag2 = 决策时（同一系统 terminal 6/6 cap vs sum 1/6 cap）；Pendulum = 训练时（blend 训练系统用 terminal 评估也 400）；Flappy = 训练时（sum 训练 3/3 满 cap、terminal 2/3、blend 1/3）；
   - **lag2 覆盖复验（正确接线）**：谷区 28–156 条、V 误差 7–8（谷区 corr 0.67–0.93）、穿谷后中位存活 23–24 步、行为摆荡 12–38% → H-B 再次否定；
