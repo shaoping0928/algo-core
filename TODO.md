@@ -5,7 +5,15 @@
 
 ---
 
-## 架构进展记录（2026-12-08 ~ 2026-12-09）
+## 架构进展记录（2026-12-08 ~ 2026-12-10）
+
+- **`StateTaxonomy` 方向二落地与极性切换闭环探针（2026-12-09，已提交 `c120dd7`）**：
+  - `core/arch/taxonomy_world.py::TaxonomyWorldModel` 增加 `history_dim`、`select_history`（自动选择延迟历史维并拦截未见动作）与 `robust_mad` 动作保真护栏；`StateTaxonomy.diagnostics()` 增加 `served_precision`。
+  - 新增 `probes/architecture_state_taxonomy_switching_closed_loop.py`：`switching`（x=0.4 极性切换）`Baseline` 均值 `78.5`（25.6/53.7/156.1）→ `Taxonomy` **`300.0/300.0/300.0`**（`nodes=5/7/3, srv_prec=0.977~0.986`）；`cartpole_lag2` 持平（432.8/500/500）并自动选出 `hist=4`。
+- **Flappy 震荡根因定位与 `value_model="rules"`（2026-12-09 ~ 2026-12-10，已提交 `8460241`，opt-in）**：
+  - 反事实组件互换定位：`r=13 (2000.0)` → `r=14 (658.7)` 100% 源自 `val_packed`（`world` 最大权重差 `1.52e-7`，`BoundaryRuleSet` 完全一致）；第 14 轮后 `|dy|=0.25` 估值由 `41.96/42.14` 塌平并虚高至 `44.73/44.40`。
+  - 在 `core/arch/value_rules.py` 实现独立分裂生长与慢速巩固规则集（`ValueRuleSet` / `EnsembleValueRuleSet`，6 子组集成 + `cand_credit=0.20` + `age<=3` 候选保护），并接入 `LocalForestValue(value_model="rules")`。
+  - **实测结果**：Flappy `seed=0`（`r=10..20`）由基线 `1624.5`（`r=14..16` 跌至 `658.7/658.7/552.0`）提升至 **`2000.0 (11/11)`**，核心单测 `173/173 OK`；但多 seed（`seed=1, 2`，20 轮 `r=10..20`）仅 **`65.2 / 229.0`**，暴露第 1 轮冷启动固化 + 无条件慢巩固会在早期低分局面锁死（尝试 `quality` 压制 + `base_value` 在线漂移导致 `seed=0` 回归至 `85.0`，已回退，默认栈仍保持 `forest`）。
 
 - **Opt-in 闭环 A/B 接线与 `CartPole` 诊断（2026-12-08，默认栈不变）**：
   - 通过临时外部适配器将 `StateTaxonomy` 接入 `build_search_system`（`PlannerPolicy.world` 同步替换）与 `RidgeWorldModel` 同种子闭环对比（现已由 `core/arch/taxonomy_world.py::TaxonomyWorldModel` 固化）：
