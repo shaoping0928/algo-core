@@ -145,7 +145,8 @@
 - **adaptive 配方全任务验证（2026-12-09）**：
   - `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：CartPole **`496.0`**、Flappy **`1898.8`**、DelayedCartPole **`476.7`**（均优于 mc+blend r4）；
   - 但 Pendulum **`299.0`**（129.8/367.2/400，3 seeds 全跑满 12 轮）**回归**——截断自环在 dense-reward 力矩任务上高估 V；
-  - **结论：没有固定组合在四任务上同时最优；默认保持 `mc + blend + 固定 r4`**；`td + bootstrap + adaptive` 为 opt-in 推荐配置（CartPole/Flappy/DelayedCartPole），Pendulum 等任务保持 `mc + blend`，长期方向是 held-out 选择器。
+  - **根因诊断（2026-12-09）**：回归不是 td 或 bootstrap，是 **`terminal` 聚合在 stabilization 任务上丢失动作区分度**（Pendulum V 场近常值，`terminal` 只看 endpoint，动作间差异被抹平）；`td + bootstrap + blend .25` 在 Pendulum **400/400/400、零死亡**；
+  - **结论：`blend .25` 是正确的通用聚合；`terminal` 是部分任务的增益选项**；默认保持 `mc + blend + 固定 r4`；adaptive 推荐配方修正为 `td + bootstrap + blend .25 + adaptive`；
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；

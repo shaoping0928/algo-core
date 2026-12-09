@@ -474,10 +474,13 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 | DelayedCartPole lag2 | **476.7**（430/500/500） | 394.6 | 提升 |
 | Pendulum | **299.0**（129.8/367.2/400） | 400/400/400 | **回归**（3 seeds 全跑满 12 轮，残差未收敛） |
 
-- Pendulum 回归根因：`td + bootstrap` 的截断自环在 dense-reward、cap=400 的力矩任务上持续高估 V，误导 planner；
-- **结论：没有固定组合在四任务上同时最优**；默认值保持 `value_target="mc" + blend .25 + 固定 r4` 不变；
-- `td + bootstrap + adaptive` 作为 opt-in 推荐配置（CartPole / Flappy / DelayedCartPole 已验证）；
-- Pendulum 等力矩/连续控制任务保持 `mc + blend`，或后续用 held-out 选择器自动挑。
+**根因（2026-12-09 诊断，`probes/architecture_pendulum_td_diagnosis.py`）**：回归不是 td 或 bootstrap，是 **`terminal` 聚合在 stabilization 任务上丢失动作区分度**：
+
+- Pendulum V 场近常值（v_std 3–6 / max 50），`terminal` 只看 `γ^H·V(s_H)`，动作间差异被抹平，planner 被 risk_weight=100 单独驱动 → 杆角失稳；
+- 隔离实验：`td + bootstrap + blend .25` 在 Pendulum **400/400/400、零死亡**；`td + mc + terminal` 也 **400/400/400**；只有 `td + bootstrap + terminal` 死亡 4/5；
+- **结论：`blend .25` 是正确的通用聚合；`terminal` 是 CartPole/Flappy/DelayedCartPole 的增益选项。**
+
+**修正后的 adaptive 推荐配方**：`td + bootstrap + blend .25 + adaptive`（Pendulum 已验证 400/400/400；CartPole/Flappy/DelayedCartPole 待用 blend 重验）。
 
 ### 7.1b TD value 与 residual value model
 
