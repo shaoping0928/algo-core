@@ -480,7 +480,17 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 隔离实验：`td + bootstrap + blend .25` 在 Pendulum **400/400/400、零死亡**；`td + mc + terminal` 也 **400/400/400**；只有 `td + bootstrap + terminal` 死亡 4/5；
 - **结论：`blend .25` 是正确的通用聚合；`terminal` 是 CartPole/Flappy/DelayedCartPole 的增益选项。**
 
-**修正后的 adaptive 推荐配方**：`td + bootstrap + blend .25 + adaptive`（Pendulum 已验证 400/400/400；CartPole/Flappy/DelayedCartPole 待用 blend 重验）。
+**修正后的 adaptive 推荐配方**：~~`td + bootstrap + blend .25 + adaptive`~~ → **验证失败（2026-12-09）**：
+
+| 任务 | `td+boot+terminal+adaptive` | `td+boot+blend .25+adaptive` | 默认（mc+blend r4） |
+|---|---:|---:|---:|
+| CartPole | **496.0** | 478.1 | 456.3 |
+| Flappy | **1898.8** | 900.3（pain=1.0） | 1550.4 |
+| DelayedCartPole lag2 | **476.7** | 341.7 | 394.6 |
+| Pendulum | 299.0（回归） | **400/400/400** | 400 |
+
+- `blend .25` 修复 Pendulum，但 Flappy / DelayedCartPole **大幅回归**（Flappy 甚至低于默认栈）；
+- 结论：**聚合没有通用最优**——terminal 赢 3/4 任务，blend 赢 Pendulum；adaptive 默认切换再次搁置，按任务 opt-in 不变；
 
 ### 7.1b TD value 与 residual value model
 

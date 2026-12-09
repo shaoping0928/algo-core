@@ -40,10 +40,12 @@
    - 不读任务名、不加手工特征；这是"固定默认 vs 任务适应"矛盾的最终解法；
    - 验收：四任务在自动选择的配置下均不低于各自已知峰值。
 
-3. [ ] **adaptive 默认切换决策**（依赖 #1，已解决）
-   - Pendulum 根因已定位：`terminal` 聚合在 stabilization 任务上丢失动作区分度，不是 td/bootstrap 的问题；
-   - `td + bootstrap + blend .25 + adaptive` 在 Pendulum 上 400/400/400，应可全局使用；
-   - 待验证：CartPole / Flappy / DelayedCartPole 用 `blend .25`（而非 `terminal`）跑 adaptive 是否保持提升。
+3. [ ] **adaptive 默认切换决策**（依赖 #1，已解决根因；**blend 验证失败**）
+   - Pendulum 根因已定位：`terminal` 聚合在 stabilization 任务上丢失动作区分度，不是 td/bootstrap 的问题；`td + bootstrap + blend .25 + adaptive` 在 Pendulum 上 400/400/400；
+   - 但三任务 blend 验证（2026-12-09）**失败**：CartPole 478.1（<496）、Flappy **900.3**（<1550 默认，pain=1.0）、DelayedCartPole **341.7**（<394.6）；
+   - **结论：聚合没有通用最优（terminal 赢 3/4，blend 赢 Pendulum）；保持按任务 opt-in**；
+   - 待办：机制诊断（`sum`、`mc+terminal` 对照，进行中）确认 Flappy 回归是 mean 分量还是 td×blend 交互；
+   - 机制级候选修复：dispersion-gated aggregation（terminal 值场扁平→自动回退 mean），任务无关，opt-in。
 
 4. [ ] **`value_td_truncated` 默认值复核**（依赖 #1）
    - 若诊断表明自环 bootstrap 是 Pendulum 回归根因，考虑把默认改为 `mc` 并重验四任务；

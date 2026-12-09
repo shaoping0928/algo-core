@@ -147,6 +147,11 @@
   - 但 Pendulum **`299.0`**（129.8/367.2/400，3 seeds 全跑满 12 轮）**回归**——截断自环在 dense-reward 力矩任务上高估 V；
   - **根因诊断（2026-12-09）**：回归不是 td 或 bootstrap，是 **`terminal` 聚合在 stabilization 任务上丢失动作区分度**（Pendulum V 场近常值，`terminal` 只看 endpoint，动作间差异被抹平）；`td + bootstrap + blend .25` 在 Pendulum **400/400/400、零死亡**；
   - **结论：`blend .25` 是正确的通用聚合；`terminal` 是部分任务的增益选项**；默认保持 `mc + blend + 固定 r4`；adaptive 推荐配方修正为 `td + bootstrap + blend .25 + adaptive`；
+- **blend 版 adaptive 三任务验证（2026-12-09）——失败**：
+  - `td + bootstrap + blend .25 + adaptive`（3 seeds × 5 worlds）：CartPole `478.1`（< terminal 版 496.0）、Flappy **`900.3`**（pain=1.0，低于默认 1550.4）、DelayedCartPole **`341.7`**（低于默认 394.6）；
+  - `blend .25`（0.75×terminal + 0.25×mean）修 Pendulum 但毒害 Flappy / DelayedCartPole：mean 分量在 td+bootstrap 下引入误导梯度；
+  - **最终结论：聚合没有通用最优——terminal 赢 3/4 任务（CartPole/Flappy/DelayedCartPole），blend 赢 Pendulum；adaptive 默认切换搁置，按任务 opt-in 不变**；
+  - 机制诊断进行中：`td+boot+sum`（纯 mean）与 `mc+terminal` 对照，隔离 Flappy 回归是 mean 分量还是 td×blend 交互；机制级候选修复为 dispersion-gated aggregation（terminal 值场扁平→自动回退 mean）。
 - **跨任务回归验证（2026-12-09，当前 HEAD）**：
   - CartPole 5 seeds × 20 worlds：`456.3`（per-seed `[500,500,500,500,281.6]`，pain `.14`）——与修复前**完全一致**；
   - Flappy seeds 0–2 × 5 worlds：`1678.7`（per-seed `[2000,1036,2000]`，seed0/2 cap）；seed100 × 10 worlds：`1125.7`（单 run 方差）；
