@@ -968,17 +968,25 @@ class StateTaxonomy:
                 "retained_edges": 0,
                 "weighted_precision": 0.0,
                 "retained_precision": 0.0,
+                "served_precision": 0.0,
                 "edges": (),
                 "source_edges": (),
                 "parent_edges": (),
                 "parent_abstractions": parent_info,
             }
+        src_sup = sum(int(item.get("support", 0)) for item in self._source_reports)
+        served_prec = (
+            sum(float(item.get("precision", 0.0)) * int(item.get("support", 0)) for item in self._source_reports)
+            / src_sup
+            if src_sup > 0 else 0.0
+        )
         return {
             "nodes": len(self.nodes),
             "total_edges": rep.total_edges,
             "retained_edges": rep.retained_edges,
             "weighted_precision": rep.weighted_precision,
             "retained_precision": rep.retained_precision,
+            "served_precision": served_prec,
             "edges": rep.edge_summaries,
             "source_edges": self._source_reports,
             "parent_edges": self._parent_edge_reports,

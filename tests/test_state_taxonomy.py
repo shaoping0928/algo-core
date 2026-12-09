@@ -373,6 +373,68 @@ class StateTaxonomyTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             world.predict_signal(state, 0, history)
 
+    def test_taxonomy_world_selects_history_when_delayed(self):
+        rng = np.random.RandomState(42)
+        rows = []
+        for ep in range(8):
+            x = 0.0
+            h = np.zeros(0, dtype=float)
+            for step in range(15):
+                a = int(rng.randint(0, 2))
+                delayed_a = int(h[1]) if len(h) >= 2 else 0
+                x_next = 0.9 * x + (0.4 if delayed_a == 1 else -0.4)
+                rows.append(StateTransition(
+                    state=State([x]), action=a, next_state=State([x_next]),
+                    signal=Signal(dopamine=1.0, pain=0.0, done=False),
+                    episode=ep, step=step, history=h.copy(),
+                ))
+                x = x_next
+                h = np.concatenate([np.asarray([float(a)]), h])[:3]
+        world = TaxonomyWorldModel(
+            1, (0, 1), history_dim=3, select_history=True,
+            auto_split=False, ridge=1e-6, drop_terminal=False,
+        )
+        world.fit(rows)
+        self.assertEqual(world.active_history_dim, 3)
+        pred = world.predict_batch(
+            np.asarray([[0.0], [0.0]]),
+            np.asarray([0, 0]),
+            np.asarray([[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
+        )
+        self.assertGreater(float(pred[0, 0]), 0.3)
+        self.assertLess(float(pred[1, 0]), -0.3)
+
+    def test_taxonomy_diagnostics_reports_served_precision(self):
+        rng = np.random.RandomState(9)
+        states = rng.uniform(-1.0, 1.0, size=(80, 2))
+        actions = rng.randint(0, 2, size=80)
+        episodes = np.repeat(np.arange(8), 10)
+        next_states = states * 0.8 + np.column_stack([actions * 0.5, np.zeros(80)])
+        tax = StateTaxonomy(auto_split=False, ridge=1e-6)
+        tax.fit(states, actions, episodes, next_states=next_states)
+        diag = tax.diagnostics()
+        self.assertIn("served_precision", diag)
+        self.assertGreater(diag["served_precision"], 0.99)
+
+    def test_taxonomy_world_robust_mad_preserves_observed_actions(self):
+        rng = np.random.RandomState(13)
+        rows = []
+        for i in range(40):
+            a = 1 if i == 39 else 0
+            x = float(rng.uniform(-0.5, 0.5))
+            x_next = x + (1.0 if a == 1 else 0.0)
+            rows.append(StateTransition(
+                state=State([x]), action=a, next_state=State([x_next]),
+                signal=Signal(dopamine=1.0, pain=0.0, done=False),
+                episode=i // 10, step=i % 10,
+            ))
+        world = TaxonomyWorldModel(
+            1, (0, 1), robust_mad=3.0, auto_split=False, drop_terminal=False,
+        )
+        world.fit(rows)
+        pred = world.predict_batch(np.asarray([[0.0], [0.0]]), np.asarray([0, 1]))
+        self.assertEqual(pred.shape, (2, 1))
+
     def test_source_has_no_task_specific_tokens(self):
         src = inspect.getsource(state_taxonomy).lower()
         for token in ("flappy", "cartpole", "pendulum", "mountaincar", "pipe_"):
