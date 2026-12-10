@@ -9,7 +9,13 @@ for fast batched evaluation during rollout search.
 """
 from __future__ import annotations
 
+import ctypes
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 from typing import Sequence, Tuple
 
 import numpy as np
@@ -76,6 +82,49 @@ def _load_forest_numba_backend():
 
 
 _FOREST_NUMBA = _load_forest_numba_backend()
+
+
+def _load_forest_c_backend():
+    """Compile/load bit-identical C traversal kernel if ``gcc`` is available."""
+    if os.environ.get("ALGO_FOREST_C", "1").strip().lower() in ("0", "false", "off"):
+        return None
+    src = Path(__file__).with_name("_forest_kernel.c")
+    if not src.exists():
+        return None
+    ext = ".dll" if sys.platform == "win32" else ".so"
+    dll_path = Path(tempfile.gettempdir()) / f"algo_core_forest_kernel_v1{ext}"
+    try:
+        if not dll_path.exists() or src.stat().st_mtime > dll_path.stat().st_mtime:
+            cc = shutil.which("gcc") or shutil.which("clang")
+            if not cc:
+                return None
+            tmp_path = dll_path.with_name(f"{dll_path.stem}_{os.getpid()}{ext}")
+            subprocess.run(
+                [cc, "-O3", "-shared", "-fPIC" if sys.platform != "win32" else "-O3", str(src), "-o", str(tmp_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                os.replace(tmp_path, dll_path)
+            except OSError:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+        lib = ctypes.CDLL(str(dll_path))
+        fn = lib.traverse_forest_idx
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+        ]
+        fn.restype = None
+        return fn
+    except Exception:
+        return None
+
+
+_FOREST_C = _load_forest_c_backend()
 
 
 def _is_pure_clock(
@@ -273,6 +322,19 @@ def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
             offsets, fs, ts, ls, rs, vs, max_depth,
             np.ascontiguousarray(X, dtype=np.float64),
         )
+    if _FOREST_C is not None:
+        offsets, fs, ts, ls, rs, vs, max_depth = packed
+        Xq = np.ascontiguousarray(X, dtype=np.float64)
+        n, d = Xq.shape
+        n_trees = len(offsets)
+        out = np.empty((n, n_trees), dtype=np.float64)
+        _FOREST_C(
+            offsets.ctypes.data, fs.ctypes.data, ts.ctypes.data,
+            ls.ctypes.data, rs.ctypes.data, vs.ctypes.data,
+            int(max_depth), int(n_trees), Xq.ctypes.data,
+            int(n), int(d), out.ctypes.data,
+        )
+        return out.mean(axis=1)
     offsets, fs, ts, ls, rs, vs, max_depth = packed
     n = len(X)
     idx = np.broadcast_to(offsets[None, :], (n, len(offsets))).copy()

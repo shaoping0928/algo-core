@@ -138,6 +138,32 @@ class ForestBuilderParityTests(unittest.TestCase):
         new_pred = _predict_forest(_pack_forest([new], 4), probe)
         np.testing.assert_array_equal(new_pred, old_pred)
 
+    def test_c_traversal_matches_numpy_bit_identical(self):
+        import core.arch.forest_field as ff
+
+        if ff._FOREST_C is None:
+            self.skipTest("C compiler not available")
+        rng = np.random.RandomState(5)
+        X = rng.randn(400, 6)
+        y = rng.randn(400)
+        w = np.ones(400)
+        trees = [
+            _build_flat_tree(X, y, w, 5, 4, rng, n_thresh=10)
+            for _ in range(12)
+        ]
+        packed = _pack_forest(trees, 5)
+        probe = rng.randn(128, 6)
+        c_pred = _predict_forest(packed, probe)
+        saved_c, saved_numba = ff._FOREST_C, ff._FOREST_NUMBA
+        try:
+            ff._FOREST_C = None
+            ff._FOREST_NUMBA = None
+            np_pred = _predict_forest(packed, probe)
+        finally:
+            ff._FOREST_C = saved_c
+            ff._FOREST_NUMBA = saved_numba
+        np.testing.assert_array_equal(c_pred, np_pred)
+
 
 if __name__ == "__main__":
     unittest.main()
