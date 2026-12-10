@@ -27,6 +27,8 @@ class ValueRule:
     parent_idx: int = -1
     uses: int = 0
     age: int = 0
+    rank_ema: float = 0.5
+    evidence: float = 0.0
 
 
 def _match_literals(states: np.ndarray, literals) -> np.ndarray:
@@ -57,7 +59,8 @@ class ValueRuleSet:
         quality_gate: bool = True,
         probe_fraction: float = 0.2,
         min_probe: int = 64,
-        min_rel_gain: float = 0.005,
+        evidence_alpha: float = 0.2,
+        credit_step: float = 0.05,
     ) -> None:
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
@@ -71,7 +74,8 @@ class ValueRuleSet:
         self.quality_gate = bool(quality_gate)
         self.probe_fraction = float(np.clip(probe_fraction, 0.05, 0.5))
         self.min_probe = max(int(min_probe), 8)
-        self.min_rel_gain = max(float(min_rel_gain), 0.0)
+        self.evidence_alpha = float(np.clip(evidence_alpha, 0.02, 0.5))
+        self.credit_step = float(np.clip(credit_step, 0.01, 0.2))
         self.rng = np.random.RandomState(int(seed))
         self.base_value: float = 0.0
         self.initialized: bool = False
@@ -194,12 +198,14 @@ class ValueRuleSet:
             candidates.append((idx, lits, credit, mask))
         return candidates
 
-    def _demote_harmful_probe(self, states: np.ndarray, targets: np.ndarray) -> None:
-        """Demote rules whose held-out removal gain is negative.
+    def _evidence_update(self, states: np.ndarray, targets: np.ndarray) -> None:
+        """Slow multi-round credit integration from held-out evidence.
 
-        The probe is the admission safety net: rules that hurt out of
-        sample fade faster (x0.85), while in-sample credit dynamics are
-        left untouched so a strong field keeps building.
+        Each rule accumulates a normalized probe removal gain with a low
+        EMA coefficient (single-round noise moves the evidence by only
+        ``alpha``), and the credit moves toward it by a low step.  No rule
+        is judged on one or a few scenarios: a consistently useful rule
+        rises over many rounds, a harmful one fades just as slowly.
         """
         if not self.rules:
             return
@@ -209,6 +215,7 @@ class ValueRuleSet:
         if matches is None:
             return
         n = len(targets)
+        mse = max(float(np.mean(res * res)), 1e-12)
         weights = np.asarray(
             [rule.delta * rule.credit for rule in self.rules], dtype=float,
         )
@@ -216,13 +223,31 @@ class ValueRuleSet:
             2.0 * weights * (matches.T @ res)
             + weights * weights * (matches * matches).sum(axis=0)
         ) / float(max(n, 1))
-        err_mean = float(np.mean(res * res))
-        scale = max(1.0, err_mean)
+        support = matches.sum(axis=0)
+        valid = support >= self.min_leaf
+        if int(valid.sum()) < 2:
+            return
+        quality = removal / mse
+        scale = float(np.max(np.abs(quality[valid])))
+        if scale <= 1e-12:
+            return
+        quality = quality / scale
+        kept: List[ValueRule] = []
         for idx, rule in enumerate(self.rules):
-            gain = float(removal[idx])
-            if gain < -0.02 * scale:
-                rule.credit *= 0.85
-        self.rules = [rule for rule in self.rules if rule.credit >= 0.05]
+            if bool(valid[idx]):
+                rule.evidence = (
+                    (1.0 - self.evidence_alpha) * rule.evidence
+                    + self.evidence_alpha * float(quality[idx])
+                )
+                rule.credit = float(np.clip(
+                    rule.credit + self.credit_step * rule.evidence,
+                    0.05, 0.95,
+                ))
+                rule.uses += 1
+            rule.age += 1
+            if rule.credit >= 0.05:
+                kept.append(rule)
+        self.rules = kept
         self._invalidate()
 
     def fit(
@@ -274,8 +299,7 @@ class ValueRuleSet:
             n_grow = self.rules_per_round
             new_rule_credit = self.cand_credit
             if self.quality_gate and probe_states is not None and len(probe_targets) >= 8:
-                self._consolidate_credits(states, targets)
-                self._demote_harmful_probe(probe_states, probe_targets)
+                self._evidence_update(probe_states, probe_targets)
                 pred = self.predict(probe_states)
                 res = probe_targets - pred
                 var = float(np.var(probe_targets))
@@ -292,13 +316,6 @@ class ValueRuleSet:
 
         res = train_targets - self.predict(train_states)
         matches = self._match_matrix(train_states)
-        probe_res = None
-        probe_mse0 = 1.0
-        if probe_states is not None:
-            probe_res = probe_targets - self.predict(probe_states)
-            probe_mse0 = max(
-                float(np.mean(probe_res * probe_res)), 1e-12,
-            )
         all_true = np.ones(len(train_states), dtype=bool)
         qs = np.linspace(0.15, 0.85, 7)
         admitted = 0
@@ -345,30 +362,10 @@ class ValueRuleSet:
             p_idx, p_lits, p_credit, p_mask, lit, sub_local, mean_r, cnt = best_spec
             literals = p_lits + (lit,)
             delta = self.lr * mean_r
-            if new_rule_credit < 0.5:
-                init_credit = min(
-                    new_rule_credit,
-                    max(self.cand_credit, 0.85 * p_credit),
-                )
+            if new_rule_credit >= 0.5:
+                init_credit = new_rule_credit
             else:
-                init_credit = max(0.5, 0.85 * p_credit)
-            if probe_res is not None:
-                m_probe = _match_literals(probe_states, literals)
-                support = int(m_probe.sum())
-                if support < self.min_leaf:
-                    rejected += 1
-                    continue
-                change = delta * init_credit
-                r_probe = probe_res[m_probe]
-                ss_gain = 2.0 * change * float(r_probe.sum()) - (
-                    change * change * float(support)
-                )
-                rel = ss_gain / (
-                    probe_mse0 * float(len(probe_targets))
-                )
-                if rel < -self.min_rel_gain:
-                    rejected += 1
-                    continue
+                init_credit = self.cand_credit
             new_rule = ValueRule(
                 literals=literals,
                 delta=delta,
@@ -380,8 +377,6 @@ class ValueRuleSet:
             full_mask = np.zeros(len(train_states), dtype=bool)
             full_mask[p_mask] = sub_local
             res[full_mask] -= new_rule.delta * new_rule.credit
-            if probe_res is not None:
-                probe_res[m_probe] -= new_rule.delta * new_rule.credit
             self.rules.append(new_rule)
             matches = (
                 full_mask[:, None] if matches is None

@@ -615,6 +615,25 @@ $env:PYTHONPATH = "D:\workspace\code\algo-core"
 - 基准脚本：`probes/perf_forest_numba.py`（parity + serial/parallel 对比）；
 - 备注：Numba 遍历的求和顺序与 numpy pairwise sum 有 ~1e-16 差异，行为在统计上等同（near-tie 翻转概率可忽略）。
 
+### 7.1j 规则线基线复核与混合价值场（2026-12-10）
+
+**基线复核（关键结论）**：远端 `8460241` 声称的"Flappy seed0 r10–20 11/11×2000"**本地不可复现**：
+
+| 配置 | Flappy seed0 (r10–20) |
+|---|---:|
+| forest（td+blend，可复现基线） | **1669**（50 轮审计）/ 2000（收敛协议） |
+| rules 原始提交 `8460241`（严格 worktree） | **188.5**（104–229） |
+| rules 当前 legacy 路径 | 178.0 |
+| rules 门控变体 v2–v9 | 100–500 |
+
+- 结论：**规则线的"2000"目标不可复现**；规则机制重新定位为**在 forest 基线上消除震荡跌落**的稳定层；
+- v2–v9 失败形态已归档（全局 MSE/排名判据 vs 区域级现象；示例缺席 ≠ 反例）。
+
+**混合价值场 `value_model="boost"`（实现中）**：
+- forest 保持快适应与高线；持久规则只学习 **forest 的系统性残差**（每轮在训练数据上 `resid = target − forest_pred`，`ValueRuleSet.fit(Z_raw, resid)`）；
+- 预测 = snapshot 均值 + 规则残差修正；
+- 目的：成功轨迹让边缘样本消失时，已学习的边缘残差修正仍保留，抵消 r14–16 类跌落。
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：

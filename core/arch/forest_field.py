@@ -352,9 +352,9 @@ class LocalForestValue:
                 "value_td_truncated must be 'bootstrap' or 'mc'"
             )
         self.value_td_truncated = str(value_td_truncated)
-        if value_model not in ("forest", "residual", "quadratic", "rules"):
+        if value_model not in ("forest", "residual", "quadratic", "rules", "boost"):
             raise ValueError(
-                "value_model must be 'forest', 'residual', 'quadratic', or 'rules', got %r"
+                "value_model must be 'forest', 'residual', 'quadratic', 'rules', or 'boost', got %r"
                 % (value_model,)
             )
         self.value_model = str(value_model)
@@ -434,7 +434,7 @@ class LocalForestValue:
                 seed=self.seed,
                 quality_gate=bool(value_rules_quality_gate),
             )
-            if self.value_model == "rules" else None
+            if self.value_model in ("rules", "boost") else None
         )
         self._snapshots: list[tuple] = []
         self.read_only = False
@@ -579,7 +579,7 @@ class LocalForestValue:
                     self._value_rules = EnsembleValueRuleSet(seed=self.seed)
                 self._value_rules.fit(Z_raw, tgt)
                 return None
-            if self.value_model == "forest":
+            if self.value_model in ("forest", "boost"):
                 return _build_trees(tgt)
             base = self._fit_quad_ridge(Z_raw, tgt)
             if self.value_model == "quadratic":
@@ -603,6 +603,9 @@ class LocalForestValue:
                     + self.value_td_damping * new_targets
                 )
                 packed = _fit_once(targets)
+        if self.value_model == "boost" and self._value_rules is not None:
+            pred = self._predict_value_packed(packed, Z_raw, X)
+            self._value_rules.fit(Z_raw, targets - pred)
         return packed
 
     def fit(
@@ -909,6 +912,13 @@ class LocalForestValue:
             for keep_cols, _pain, _pre, val_packed in self._snapshots:
                 Z = states[:, keep_cols] if keep_cols is not None else states
                 val_total += self._predict_value_packed(val_packed, Z, self._expand(Z))
+            if self.value_model == "boost" and self._value_rules is not None:
+                Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
+                return (
+                    pain,
+                    val_total / float(len(self._snapshots))
+                    + self._value_rules.predict(Z_val),
+                )
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
@@ -991,6 +1001,12 @@ class LocalForestValue:
         if self.value_model == "rules" and self._value_rules is not None:
             Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
             return pain_total / count, self._value_rules.predict(Z_val)
+        if self.value_model == "boost" and self._value_rules is not None:
+            Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
+            return (
+                pain_total / count,
+                val_total / count + self._value_rules.predict(Z_val),
+            )
         return pain_total / count, val_total / count
 
     def predict_risk_actions(self, states: np.ndarray) -> np.ndarray:
