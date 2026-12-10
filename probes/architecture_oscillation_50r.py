@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from core.arch import SystemConfig, build_search_system, connect_world, make_flappy_env
+from core.arch.loop import FailurePreservingReplay
 from core.legacy.env.cartpole_env import DelayedCartPole
 from core.legacy.env.pendulum_env import DelayedPendulum
 
@@ -94,9 +95,22 @@ def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0,
 
 
 def train_task(job):
-    task, seed, rounds, eval_from, checkpoint_dir, value_model, quality_gate, rules_scale, rules_confidence, min_streak = job
+    (
+        task, seed, rounds, eval_from, checkpoint_dir,
+        value_model, quality_gate, rules_scale, rules_confidence,
+        min_streak, failure_replay_fraction,
+    ) = job
     system = _build(task, seed, value_model, quality_gate, rules_scale, rules_confidence, min_streak)
     replay = []
+    fail_replay = (
+        FailurePreservingReplay(
+            system.config.replay_size,
+            failure_fraction=float(failure_replay_fraction),
+            tail_steps=32,
+            seed=100 + int(seed),
+        )
+        if float(failure_replay_fraction) > 0.0 else None
+    )
     log = []
     out_dir = Path(checkpoint_dir) / task
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -109,8 +123,11 @@ def train_task(job):
                 * (system.config.epsilon_decay ** round_index),
             )
         rows = system.collect_round(500)
-        replay.extend(rows)
-        replay = replay[-system.config.replay_size:]
+        if fail_replay is not None:
+            replay = fail_replay.update(rows)
+        else:
+            replay.extend(rows)
+            replay = replay[-system.config.replay_size:]
         system.fit(replay)
         round_number = round_index + 1
         residual = (
@@ -173,6 +190,7 @@ def main():
     parser.add_argument("--rules-scale", type=float, default=1.0)
     parser.add_argument("--rules-confidence", default="off", choices=("on", "off"))
     parser.add_argument("--min-streak", type=int, default=0)
+    parser.add_argument("--failure-replay-fraction", type=float, default=0.0)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     names = [item.strip() for item in args.tasks.split(",") if item.strip()]
@@ -185,6 +203,7 @@ def main():
             str(checkpoint_dir), args.value_model,
             args.quality_gate == "on", args.rules_scale,
             args.rules_confidence == "on", args.min_streak,
+            args.failure_replay_fraction,
         )
         for task in names
     ]

@@ -240,29 +240,44 @@ class ValueRuleSet:
         n_rules = len(self.rules)
         if n_rules == 0 or len(states) == 0:
             return
+        min_streak = int(getattr(self, "min_streak", 0))
+        if min_streak > 0:
+            active_idx = [
+                idx for idx, rule in enumerate(self.rules)
+                if int(getattr(rule, "streak", 0)) >= min_streak
+            ]
+        else:
+            active_idx = list(range(n_rules))
+        if not active_idx:
+            return
         matches = self._match_matrix(states)
         if matches is None:
             return
-        deltas = np.asarray([rule.delta for rule in self.rules], dtype=float)
-        basis = matches.astype(np.float64) * deltas[None, :]
+        active_matches = matches[:, active_idx]
+        deltas = np.asarray(
+            [self.rules[idx].delta for idx in active_idx], dtype=float,
+        )
+        basis = active_matches.astype(np.float64) * deltas[None, :]
         residual = targets - self.base_value
         gram = basis.T @ basis
         rhs = basis.T @ residual
         diag = np.diag(gram).copy()
         ridge = 1e-2 * max(float(diag.mean()), 1e-12)
         current = np.asarray(
-            [rule.credit for rule in self.rules], dtype=float,
+            [self.rules[idx].credit for idx in active_idx], dtype=float,
         )
+        n_active = len(active_idx)
         for _ in range(max(int(sweeps), 1)):
-            for j in range(n_rules):
+            for j in range(n_active):
                 denom = diag[j] + ridge
                 if denom <= 1e-12:
                     continue
                 num = rhs[j] - (gram[j] @ current - gram[j, j] * current[j])
                 current[j] = float(np.clip(num / denom, 0.05, 1.0))
-        for idx, rule in enumerate(self.rules):
+        for j, rule_idx in enumerate(active_idx):
+            rule = self.rules[rule_idx]
             rule.credit = float(
-                (1.0 - damping) * rule.credit + damping * current[idx]
+                (1.0 - damping) * rule.credit + damping * current[j]
             )
         self._invalidate()
 

@@ -163,11 +163,64 @@ class SystemConfig:
     # rounds is at most ``convergence_band`` of the episode cap.
     convergence_validation_worlds: int = 0
     convergence_band: float = 0.05
+    failure_replay_fraction: float = 0.0
+    failure_replay_tail_steps: int = 32
     convergence_seed_base: int = 9_000_000
     # Quality guard against stopping on a stable but collapsed plateau:
     # the validation window mean must be at least this fraction of the best
     # validation mean seen so far.
     convergence_min_ratio: float = 0.9
+
+
+class FailurePreservingReplay:
+    """Replay buffer reserving a fraction of capacity for terminal-pain tails."""
+
+    def __init__(
+        self,
+        replay_size: int,
+        *,
+        failure_fraction: float = 0.25,
+        tail_steps: int = 32,
+        seed: int = 0,
+    ) -> None:
+        self.total_cap = max(int(replay_size), 1)
+        frac = float(np.clip(failure_fraction, 0.0, 0.9))
+        self.fail_cap = int(round(self.total_cap * frac))
+        self.tail_steps = max(int(tail_steps), 1)
+        self._rng = np.random.RandomState(int(seed))
+        self._recent: List[Transition] = []
+        self._fail_episodes: List[List[Transition]] = []
+
+    def update(self, new_rows: Sequence[Transition]) -> List[Transition]:
+        """Incorporate ``new_rows`` and return the combined replay window."""
+        if self.fail_cap > 0 and new_rows:
+            by_ep: Dict[int, List[Transition]] = {}
+            for row in new_rows:
+                by_ep.setdefault(int(row.episode), []).append(row)
+            for ep_id in sorted(by_ep):
+                items = sorted(by_ep[ep_id], key=lambda r: int(r.step))
+                if items and float(items[-1].signal.pain) > 0.5:
+                    self._fail_episodes.append(items[-self.tail_steps:])
+            while (
+                sum(len(ep) for ep in self._fail_episodes) > self.fail_cap
+                and len(self._fail_episodes) > 1
+            ):
+                drop_idx = int(self._rng.randint(0, len(self._fail_episodes)))
+                self._fail_episodes.pop(drop_idx)
+            if len(self._fail_episodes) == 1 and len(self._fail_episodes[0]) > self.fail_cap:
+                self._fail_episodes[0] = self._fail_episodes[0][-self.fail_cap:]
+
+        self._recent.extend(new_rows)
+        self._recent = self._recent[-self.total_cap:]
+
+        fail_rows = [row for ep in self._fail_episodes for row in ep]
+        fail_keys = {(int(row.episode), int(row.step)) for row in fail_rows}
+        rec_budget = max(self.total_cap - len(fail_rows), 0)
+        rec_filtered = [
+            row for row in self._recent
+            if (int(row.episode), int(row.step)) not in fail_keys
+        ][-rec_budget:]
+        return fail_rows + rec_filtered
 
 
 class System:
@@ -1050,6 +1103,17 @@ class System:
         self.reset_run_state()
         history: List[Dict[str, float]] = []
         replay: List[Transition] = []
+        fail_frac = float(getattr(self.config, "failure_replay_fraction", 0.0))
+        fail_replay = (
+            FailurePreservingReplay(
+                self.config.replay_size,
+                failure_fraction=fail_frac,
+                tail_steps=int(getattr(self.config, "failure_replay_tail_steps", 32)),
+                seed=int(self.config.seed),
+            )
+            if self.config.replay_size > 0 and fail_frac > 0.0
+            else None
+        )
         if self.config.adaptive_rounds:
             total_rounds = max(
                 int(self.config.max_rounds), int(self.config.min_rounds),
@@ -1081,7 +1145,9 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
-            if self.config.replay_size > 0:
+            if fail_replay is not None:
+                training = fail_replay.update(transitions)
+            elif self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:
                     first_episode = int(replay[0].episode)

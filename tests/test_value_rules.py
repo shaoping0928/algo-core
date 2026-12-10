@@ -331,6 +331,52 @@ class ValueRulesTests(unittest.TestCase):
         rules._evidence_update(X, y)
         self.assertTrue(np.all(np.isfinite(rules.predict(X))))
 
+    def test_refit_credits_ignores_streak_gated_inactive_rules(self) -> None:
+        from core.arch.boundary_rules import BoundaryLiteral
+        from core.arch.value_rules import ValueRule
+
+        rng = np.random.RandomState(15)
+        X = rng.uniform(-1.0, 1.0, size=(120, 2))
+        y = np.where(X[:, 0] >= 0.0, 4.0, 0.0)
+        rules = ValueRuleSet(min_leaf=8, min_streak=2, seed=15)
+        rules.initialized = True
+        rules.feature_dim = 2
+        rules.rules = [
+            ValueRule(
+                literals=(BoundaryLiteral(dim=0, magnitude=False, op=">=", threshold=0.0),),
+                delta=4.0, credit=0.5, streak=2,
+            ),
+            ValueRule(
+                literals=(BoundaryLiteral(dim=0, magnitude=False, op="<", threshold=0.0),),
+                delta=10.0, credit=0.25, streak=0,
+            ),
+        ]
+        rules.refit_credits(X, y, damping=0.5, sweeps=3)
+        self.assertGreater(rules.rules[0].credit, 0.5)
+        self.assertAlmostEqual(rules.rules[1].credit, 0.25, places=9)
+
+    def test_rules_mode_supports_nonzero_value_td_iters(self) -> None:
+        rng = np.random.RandomState(16)
+        rows = []
+        for ep in range(6):
+            for step in range(20):
+                x0 = float(rng.uniform(-0.5, 0.5))
+                x1 = float(rng.uniform(-0.5, 0.5))
+                rows.append(_make_transition(ep, step, [x0, x1], dop=1.0, done=False))
+        field = LocalForestValue(
+            value_model="rules",
+            value_target="td",
+            value_td_iters=2,
+            risk_model="forest",
+            use_boundary_rules=False,
+            drop_drift=False,
+            seed=16,
+        )
+        field.fit(rows)
+        _pain, val = field.predict_batch(np.array([[0.0, 0.0], [0.2, -0.2]]))
+        self.assertEqual(val.shape, (2,))
+        self.assertGreater(float(np.mean(val)), 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

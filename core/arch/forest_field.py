@@ -526,6 +526,23 @@ class LocalForestValue:
         standardized = (cls._quad_design(Z) - mean) / std
         return standardized @ weights + bias
 
+    def _predict_snapshot_values(
+        self,
+        snapshots: Sequence[tuple],
+        Z_raw: np.ndarray,
+        X: np.ndarray,
+        X_raw: np.ndarray | None,
+    ) -> np.ndarray:
+        total = np.zeros(len(Z_raw), dtype=float)
+        for keep_cols, _pain, _pre, val_packed in snapshots:
+            if X_raw is not None and keep_cols is not None:
+                Z_snap = X_raw[:, keep_cols]
+                X_snap = self._expand(Z_snap)
+            else:
+                Z_snap, X_snap = Z_raw, X
+            total += self._predict_value_packed(val_packed, Z_snap, X_snap)
+        return total / float(max(len(snapshots), 1))
+
     @classmethod
     def _predict_value_packed(cls, val_packed, Z: np.ndarray, X: np.ndarray) -> np.ndarray:
         if val_packed is None:
@@ -587,11 +604,18 @@ class LocalForestValue:
         packed = _fit_once(targets)
         if self.value_target == "td" and self.value_td_iters > 0:
             for _ in range(self.value_td_iters):
-                next_v = np.where(
-                    has_next,
-                    self._predict_value_packed(packed, Z_next, X_next),
-                    self._predict_value_packed(packed, Z_raw, X),
-                )
+                if self.value_model == "rules" and self._value_rules is not None:
+                    next_v = np.where(
+                        has_next,
+                        self._value_rules.predict(Z_next),
+                        self._value_rules.predict(Z_raw),
+                    )
+                else:
+                    next_v = np.where(
+                        has_next,
+                        self._predict_value_packed(packed, Z_next, X_next),
+                        self._predict_value_packed(packed, Z_raw, X),
+                    )
                 new_targets = dops_arr + self.value_gamma * (1.0 - done_arr) * next_v
                 if self.value_td_truncated == "mc":
                     new_targets = np.where(has_next, new_targets, y_v)
@@ -609,27 +633,26 @@ class LocalForestValue:
             # keep_cols.  The residual is centered: the forest already fits
             # the current target mean, so the correction must be zero-mean.
             if self._snapshots:
-                previous = np.zeros(n, dtype=float)
-                for keep_cols, _pain, _pre, val_packed in self._snapshots:
-                    if X_raw is not None and keep_cols is not None:
-                        Z_snap = X_raw[:, keep_cols]
-                        X_snap = self._expand(Z_snap)
-                    else:
-                        Z_snap, X_snap = Z_raw, X
-                    previous += self._predict_value_packed(
-                        val_packed, Z_snap, X_snap,
-                    )
-                previous /= float(len(self._snapshots))
+                previous = self._predict_snapshot_values(
+                    self._snapshots, Z_raw, X, X_raw,
+                )
                 residual = targets - previous
                 residual -= float(np.mean(residual))
                 self._value_rules.fit(Z_raw, residual)
-                remaining = targets - self._predict_value_packed(
-                    packed, Z_raw, X,
-                )
-                remaining -= float(np.mean(remaining))
-                self._value_rules.refit_credits(
-                    Z_raw, remaining, damping=0.3,
-                )
+                if (
+                    not bool(getattr(self._value_rules, "quality_gate", True))
+                    and int(getattr(self._value_rules, "min_streak", 0)) == 0
+                ):
+                    new_snaps = (
+                        self._snapshots + [(list(self.keep_cols), None, None, packed)]
+                    )[-self.ensemble_rounds:]
+                    remaining = targets - self._predict_snapshot_values(
+                        new_snaps, Z_raw, X, X_raw,
+                    )
+                    remaining -= float(np.mean(remaining))
+                    self._value_rules.refit_credits(
+                        Z_raw, remaining, damping=0.3,
+                    )
         return packed
 
     def fit(

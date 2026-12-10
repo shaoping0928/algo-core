@@ -2764,6 +2764,49 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(state.observed_mask.tolist(), [True, False])
 
 
+class FailurePreservingReplayTests(unittest.TestCase):
+    def test_retains_terminal_pain_tails_without_duplicates_under_capacity(self) -> None:
+        from core.arch.loop import FailurePreservingReplay
+        from core.arch.types import Signal, Transition
+
+        buf = FailurePreservingReplay(
+            replay_size=20, failure_fraction=0.25, tail_steps=4, seed=0,
+        )
+        # Episode 0 fails with 6 steps -> keeps last 4 steps
+        ep0 = [
+            Transition(
+                obs=np.array([float(s)]),
+                action=0,
+                next_obs=np.array([float(s + 1)]),
+                signal=Signal(pain=1.0 if s == 5 else 0.0, dopamine=1.0, done=(s == 5)),
+                episode=0,
+                step=s,
+            )
+            for s in range(6)
+        ]
+        out1 = buf.update(ep0)
+        self.assertEqual(len(out1), 6)
+
+        # Feed 30 clean steps from episodes 1..3 -> exceeds total_cap=20
+        clean = [
+            Transition(
+                obs=np.array([0.0]),
+                action=0,
+                next_obs=np.array([0.0]),
+                signal=Signal(pain=0.0, dopamine=1.0, done=False),
+                episode=1 + s // 10,
+                step=s % 10,
+            )
+            for s in range(30)
+        ]
+        out2 = buf.update(clean)
+        self.assertEqual(len(out2), 20)
+        keys = [(int(r.episode), int(r.step)) for r in out2]
+        self.assertEqual(len(keys), len(set(keys)))
+        ep0_steps = sorted(int(r.step) for r in out2 if int(r.episode) == 0)
+        self.assertEqual(ep0_steps, [2, 3, 4, 5])
+
+
 if __name__ == "__main__":
     unittest.main()
 

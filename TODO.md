@@ -7,6 +7,26 @@
 
 ## 架构进展记录（2026-12-08 ~ 2026-12-10）
 
+- **远端 `value_model="boost"` / `rules` 审查修复与 Flappy 震荡闭环根因修复（2026-12-10，本次提交）**：
+  - **代码审查修复（`value_rules.py` / `forest_field.py`）**：
+    1. `boost` 分支不再用单轮 in-sample 残差直接调用 `refit_credits` 冲掉 probe 慢巩固，改为仅在 `quality_gate=False` 且 `min_streak=0` 时基于与 `predict_batch()` 对齐的新快照队列残差更新；
+    2. `ValueRuleSet.refit_credits()` 跳过被 `min_streak` 屏蔽的未激活规则；
+    3. `value_model="rules"` 在 `value_td_iters > 0` 时改为调用 `self._value_rules.predict(...)`，不再把 `next_v` 当全 `0`。
+  - **单 seed 震荡诊断（`boost + quality_gate=on + min_streak=2`，Flappy `seed=0` 20 轮）**：
+    - `r16:2000 -> r17:1641 -> r18:344 -> r19:248 -> r20:248`；反事实隔离证实 `r18+r16 rules = 344`、`r16+r18 rules = 2000`、`r18 forest-only = 184`，根因仍是 `forest` 在中心 `dy=0` 估值（`40.17`）低于外侧 `dy=±0.25`（`41.75/42.00`）的梯度倒挂，而幸存者偏差（`replay[-4000:]` 洗掉失败反例）+ `gamma=0.98` 饱和平台让随机森林重训噪声放大了这一倒挂。
+  - **任务无关解法：`FailurePreservingReplay`（`core/arch/loop.py` `SystemConfig.failure_replay_fraction` opt-in）**：
+    - 在 `replay_size=4000` 中保留最多 25%（1000 条）终止失败局末尾 32 步连续轨迹（蓄水池采样），其余 75% 保留最新交互，打断“成功样本洗掉边界死亡记忆”的幸存者偏差。
+    - **Flappy 20 轮 3-seed（`worlds=5`，逐位一致构建器 + Numba OFF）**：
+      - `s0`: `1970.8 / min=1678.4 / cap=0.91`（vs 基线 `1632.7 / 632.0 / 0.73`）
+      - `s1`: `1910.5 / min=1790.4 / cap=0.55`（vs 基线 `1426.0 / 632.0 / 0.27`）
+      - `s2`: `1880.1 / min=1390.4 / cap=0.64`（vs 基线 `1082.7 / 136.0 / 0.00`）
+    - **Flappy 50 轮 3-seed（`r10..50`, `worlds=5`）**：
+      - `s0`: **`1976.5 / min=1678.4 / cap=0.93`**（`P1..P4 = 2000/2000/1968/1968`，vs 基线 `1668.7 / 213 / 0.59`）
+      - `s1`: **`1850.5 / min=791.2 / cap=0.44`**（`P1..P4 = 1921/1942/1809/1734, P4_min=1179`，vs 基线 `1598.1 / 472 / 0.46, P4_min=472`）
+      - `s2`: **`1952.1 / min=1390.4 / cap=0.85`**（`P1..P4 = 1929/1968/2000/1968, P4_min=1678`，vs 基线 `1334.6 / 136 / 0.24, P4_min=152`）
+      - 3-seed 50 轮均值从 `1533.8` 提升至 **`1926.4`**（`min` 均值 `273.7 -> 1286.7`、`cap` 均值 `0.43 -> 0.74`）。
+    - **四任务 20 轮回归（`seed=0`, `--failure-replay-fraction 0.25`）**：`cartpole` `496.5`（10/11 满 `500`）、`flappy` `1970.8`、`pendulum` `400.0`（11/11 满 `400`）、`cartpole_lag2` `398.3`；核心 5 套件单测 `189/189 OK`。
+
 - **`StateTaxonomy` 方向二落地与极性切换闭环探针（2026-12-09，已提交 `c120dd7`）**：
   - `core/arch/taxonomy_world.py::TaxonomyWorldModel` 增加 `history_dim`、`select_history`（自动选择延迟历史维并拦截未见动作）与 `robust_mad` 动作保真护栏；`StateTaxonomy.diagnostics()` 增加 `served_precision`。
   - 新增 `probes/architecture_state_taxonomy_switching_closed_loop.py`：`switching`（x=0.4 极性切换）`Baseline` 均值 `78.5`（25.6/53.7/156.1）→ `Taxonomy` **`300.0/300.0/300.0`**（`nodes=5/7/3, srv_prec=0.977~0.986`）；`cartpole_lag2` 持平（432.8/500/500）并自动选出 `hist=4`。
