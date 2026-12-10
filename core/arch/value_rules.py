@@ -29,6 +29,7 @@ class ValueRule:
     age: int = 0
     rank_ema: float = 0.5
     evidence: float = 0.0
+    streak: int = 0
 
 
 def _match_literals(states: np.ndarray, literals) -> np.ndarray:
@@ -61,6 +62,7 @@ class ValueRuleSet:
         min_probe: int = 64,
         evidence_alpha: float = 0.2,
         credit_step: float = 0.05,
+        min_streak: int = 0,
     ) -> None:
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
@@ -76,6 +78,7 @@ class ValueRuleSet:
         self.min_probe = max(int(min_probe), 8)
         self.evidence_alpha = float(np.clip(evidence_alpha, 0.02, 0.5))
         self.credit_step = float(np.clip(credit_step, 0.01, 0.2))
+        self.min_streak = max(int(min_streak), 0)
         self.rng = np.random.RandomState(int(seed))
         self.base_value: float = 0.0
         self.initialized: bool = False
@@ -145,6 +148,17 @@ class ValueRuleSet:
             return out
         matches = self._match_matrix(states)
         weights = self._cache[6]
+        if self.min_streak > 0:
+            active = np.fromiter(
+                (
+                    1.0 if int(getattr(rule, "streak", 0)) >= self.min_streak
+                    else 0.0
+                    for rule in self.rules
+                ),
+                dtype=float,
+                count=len(self.rules),
+            )
+            weights = weights * active
         return out + matches.astype(np.float64) @ weights
 
     def _consolidate_credits(self, states: np.ndarray, targets: np.ndarray) -> None:
@@ -283,6 +297,10 @@ class ValueRuleSet:
                     (1.0 - self.evidence_alpha) * rule.evidence
                     + self.evidence_alpha * float(signs[idx])
                 )
+                if float(signs[idx]) > 0.0:
+                    rule.streak = int(getattr(rule, "streak", 0)) + 1
+                else:
+                    rule.streak = 0
                 rule.credit = float(np.clip(
                     rule.credit + self.credit_step * rule.evidence,
                     0.05, 0.95,

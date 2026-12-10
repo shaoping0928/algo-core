@@ -312,6 +312,7 @@ def build_search_system(
     value_rules_quality_gate: bool = True,
     value_rules_scale: float = 1.0,
     value_rules_confidence: bool = False,
+    value_rules_min_streak: int = 0,
     risk_target: str = "horizon",
     td_iters: int = 4,
     td_damping: float = 1.0,
@@ -397,6 +398,7 @@ def build_search_system(
         value_rules_quality_gate=value_rules_quality_gate,
         value_rules_scale=value_rules_scale,
         value_rules_confidence=value_rules_confidence,
+        value_rules_min_streak=value_rules_min_streak,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (

@@ -332,6 +332,7 @@ class LocalForestValue:
         value_rules_quality_gate: bool = True,
         value_rules_scale: float = 1.0,
         value_rules_confidence: bool = False,
+        value_rules_min_streak: int = 0,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -437,6 +438,7 @@ class LocalForestValue:
             EnsembleValueRuleSet(
                 seed=self.seed,
                 quality_gate=bool(value_rules_quality_gate),
+                min_streak=int(value_rules_min_streak),
             )
             if self.value_model in ("rules", "boost") else None
         )
