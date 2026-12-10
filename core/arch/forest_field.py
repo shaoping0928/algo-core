@@ -560,6 +560,7 @@ class LocalForestValue:
         X_next: np.ndarray,
         Z_next: np.ndarray,
         val_rng: np.random.RandomState,
+        X_raw: np.ndarray | None = None,
     ):
         val_min_leaf = max(self.min_leaf, 4)
         targets = y_v.copy()
@@ -611,20 +612,29 @@ class LocalForestValue:
             # The persistent rules correct the *previous* field's systematic
             # error on the current round's targets (an honest out-of-sample
             # residual), not the new forest's in-sample residual (which is
-            # mostly noise).  Snapshots are still the previous round here;
-            # the caller appends the new packed forest afterwards.  The very
-            # first fit has no previous field, so the rules wait one round.
+            # mostly noise).  Each snapshot keeps its own feature set, so the
+            # previous prediction must be evaluated with that snapshot's
+            # keep_cols.  The residual is centered: the forest already fits
+            # the current target mean, so the correction must be zero-mean.
             if self._snapshots:
                 previous = np.zeros(n, dtype=float)
                 for keep_cols, _pain, _pre, val_packed in self._snapshots:
+                    if X_raw is not None and keep_cols is not None:
+                        Z_snap = X_raw[:, keep_cols]
+                        X_snap = self._expand(Z_snap)
+                    else:
+                        Z_snap, X_snap = Z_raw, X
                     previous += self._predict_value_packed(
-                        val_packed, Z_raw, X,
+                        val_packed, Z_snap, X_snap,
                     )
                 previous /= float(len(self._snapshots))
-                self._value_rules.fit(Z_raw, targets - previous)
+                residual = targets - previous
+                residual -= float(np.mean(residual))
+                self._value_rules.fit(Z_raw, residual)
                 remaining = targets - self._predict_value_packed(
                     packed, Z_raw, X,
                 )
+                remaining -= float(np.mean(remaining))
                 self._value_rules.refit_credits(
                     Z_raw, remaining, damping=0.3,
                 )
@@ -785,6 +795,7 @@ class LocalForestValue:
             self._pre_packed = None
             self._val_packed = self._fit_value_packed(
                 X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
+                X_raw,
             )
             self._snapshots.append((
                 list(self.keep_cols), None, None, self._val_packed,
@@ -843,6 +854,7 @@ class LocalForestValue:
             self._pre_packed = None
             self._val_packed = self._fit_value_packed(
                 X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
+                X_raw,
             )
             self._snapshots.append((
                 list(self.keep_cols), self._pain_packed,
@@ -910,6 +922,7 @@ class LocalForestValue:
         self._pre_packed = _pack_forest(pm_trees, self.max_depth) if use_precursor else None
         self._val_packed = self._fit_value_packed(
             X, Z_raw, y_v, dops_arr, done_arr, has_next_arr, X_next, Z_next, val_rng,
+            X_raw,
         )
         self._snapshots.append((
             list(self.keep_cols), self._pain_packed, self._pre_packed, self._val_packed,

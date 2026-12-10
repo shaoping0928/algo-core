@@ -176,6 +176,51 @@ class ValueRulesTests(unittest.TestCase):
         # A stable strong field must keep the diagnostic weakness low.
         self.assertLess(float(ensemble.weakness), 0.35)
 
+    def test_boost_residual_rules_are_zero_mean(self) -> None:
+        rng = np.random.RandomState(8)
+        rows = []
+        for ep in range(6):
+            for step in range(25):
+                x = rng.randn(4)
+                done = step == 24 and abs(x[0]) > 0.5
+                rows.append(_make_transition(
+                    ep, step, [float(v) for v in x],
+                    dop=1.0 if not done else 0.0, done=done,
+                ))
+        field = LocalForestValue(
+            value_model="boost",
+            risk_model="forest",
+            use_boundary_rules=True,
+            drop_drift=False,
+            seed=8,
+        )
+        field.fit(rows)
+        field.fit(rows)
+        ensemble = field._value_rules
+        self.assertIsNotNone(ensemble)
+        for group in ensemble.groups:
+            # The forest owns the target mean; the residual correction is
+            # centered, so the rules' intercept must stay near zero instead
+            # of re-adding the global mean.
+            self.assertLess(abs(group.base_value), 1.0)
+
+    def test_confidence_is_scale_aware_for_zero_mean_corrections(self) -> None:
+        rng = np.random.RandomState(9)
+        ensemble = EnsembleValueRuleSet(
+            n_groups=3, seed=9, max_depth=3, min_leaf=8, lr=0.4,
+            rules_per_round=6, init_rules=12, max_rules=64,
+            col_subsample=1.0, cand_credit=0.20,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(64, 2))
+        # Simulate a zero-mean correction where groups mostly agree in
+        # magnitude but differ slightly: the agreement must not collapse.
+        values = np.array([0.12, -0.08, 0.10])
+        for group, value in zip(ensemble.groups, values):
+            group.predict = lambda states, v=value: np.full(len(states), v)
+        mean, confidence = ensemble.predict_with_confidence(X)
+        self.assertLess(abs(float(mean[0])), 0.1)
+        self.assertGreater(float(confidence[0]), 0.4)
+
     def test_local_forest_value_supports_rules_mode(self) -> None:
         rng = np.random.RandomState(3)
         rows = []

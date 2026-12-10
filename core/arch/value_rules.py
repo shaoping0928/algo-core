@@ -271,16 +271,17 @@ class ValueRuleSet:
         if int(valid.sum()) < 2:
             return
         quality = removal / mse
-        scale = float(np.max(np.abs(quality[valid])))
-        if scale <= 1e-12:
-            return
-        quality = quality / scale
+        deadzone = 0.02
+        signs = np.where(
+            quality > deadzone, 1.0,
+            np.where(quality < -deadzone, -1.0, 0.0),
+        )
         kept: List[ValueRule] = []
         for idx, rule in enumerate(self.rules):
             if bool(valid[idx]):
                 rule.evidence = (
                     (1.0 - self.evidence_alpha) * rule.evidence
-                    + self.evidence_alpha * float(quality[idx])
+                    + self.evidence_alpha * float(signs[idx])
                 )
                 rule.credit = float(np.clip(
                     rule.credit + self.credit_step * rule.evidence,
@@ -531,7 +532,8 @@ class EnsembleValueRuleSet:
         )
         mean = stacked.mean(axis=0)
         std = stacked.std(axis=0)
-        agreement = 1.0 - std / (np.abs(mean) + std + 1e-9)
+        scale = np.mean(np.abs(stacked), axis=0)
+        agreement = 1.0 - std / (std + scale + 1e-9)
         return mean, np.clip(agreement, 0.0, 1.0)
 
     def refit_credits(
