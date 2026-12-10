@@ -9,6 +9,7 @@ for fast batched evaluation during rollout search.
 """
 from __future__ import annotations
 
+import os
 from typing import Sequence, Tuple
 
 import numpy as np
@@ -16,6 +17,65 @@ import numpy as np
 from .boundary_rules import BoundaryRuleSet
 from .types import State, StateTransition
 from .value_rules import EnsembleValueRuleSet
+
+
+def _load_forest_numba_backend():
+    """Optional Numba traversal backend, enabled by ``ALGO_FOREST_NUMBA``.
+
+    ``ALGO_FOREST_NUMBA=serial`` compiles a serial traversal (6.5x on the
+    microbenchmark), ``parallel`` adds ``prange`` (9.2x but competes with
+    other worker processes).  Unset or ``0`` keeps the numpy path, so the
+    main environment needs no extra dependency.
+    """
+    mode = os.environ.get("ALGO_FOREST_NUMBA", "0").strip().lower()
+    if mode not in ("1", "serial", "parallel"):
+        return None
+    try:
+        from numba import njit, prange
+    except Exception:
+        return None
+
+    if mode == "parallel":
+        @njit(cache=True, parallel=True)
+        def _traverse(offsets, fs, ts, ls, rs, vs, max_depth, X):
+            n = X.shape[0]
+            n_trees = offsets.shape[0]
+            out = np.zeros(n, dtype=np.float64)
+            for i in prange(n):
+                acc = 0.0
+                for j in range(n_trees):
+                    node = offsets[j]
+                    for _ in range(max_depth):
+                        if X[i, fs[node]] <= ts[node]:
+                            node = ls[node]
+                        else:
+                            node = rs[node]
+                    acc += vs[node]
+                out[i] = acc / n_trees
+            return out
+    else:
+        @njit(cache=True)
+        def _traverse(offsets, fs, ts, ls, rs, vs, max_depth, X):
+            n = X.shape[0]
+            n_trees = offsets.shape[0]
+            out = np.zeros(n, dtype=np.float64)
+            for i in range(n):
+                acc = 0.0
+                for j in range(n_trees):
+                    node = offsets[j]
+                    for _ in range(max_depth):
+                        if X[i, fs[node]] <= ts[node]:
+                            node = ls[node]
+                        else:
+                            node = rs[node]
+                    acc += vs[node]
+                out[i] = acc / n_trees
+            return out
+
+    return _traverse
+
+
+_FOREST_NUMBA = _load_forest_numba_backend()
 
 
 def _is_pure_clock(
@@ -217,6 +277,12 @@ def _pack_forest(trees, max_depth: int):
 
 
 def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
+    if _FOREST_NUMBA is not None:
+        offsets, fs, ts, ls, rs, vs, max_depth = packed
+        return _FOREST_NUMBA(
+            offsets, fs, ts, ls, rs, vs, max_depth,
+            np.ascontiguousarray(X, dtype=np.float64),
+        )
     offsets, fs, ts, ls, rs, vs, max_depth = packed
     n = len(X)
     idx = np.broadcast_to(offsets[None, :], (n, len(offsets))).copy()
