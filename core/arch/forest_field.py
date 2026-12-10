@@ -604,8 +604,26 @@ class LocalForestValue:
                 )
                 packed = _fit_once(targets)
         if self.value_model == "boost" and self._value_rules is not None:
-            pred = self._predict_value_packed(packed, Z_raw, X)
-            self._value_rules.fit(Z_raw, targets - pred)
+            # The persistent rules correct the *previous* field's systematic
+            # error on the current round's targets (an honest out-of-sample
+            # residual), not the new forest's in-sample residual (which is
+            # mostly noise).  Snapshots are still the previous round here;
+            # the caller appends the new packed forest afterwards.  The very
+            # first fit has no previous field, so the rules wait one round.
+            if self._snapshots:
+                previous = np.zeros(n, dtype=float)
+                for keep_cols, _pain, _pre, val_packed in self._snapshots:
+                    previous += self._predict_value_packed(
+                        val_packed, Z_raw, X,
+                    )
+                previous /= float(len(self._snapshots))
+                self._value_rules.fit(Z_raw, targets - previous)
+                remaining = targets - self._predict_value_packed(
+                    packed, Z_raw, X,
+                )
+                self._value_rules.refit_credits(
+                    Z_raw, remaining, damping=0.3,
+                )
         return packed
 
     def fit(

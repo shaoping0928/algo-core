@@ -198,6 +198,49 @@ class ValueRuleSet:
             candidates.append((idx, lits, credit, mask))
         return candidates
 
+    def refit_credits(
+        self,
+        states: np.ndarray,
+        targets: np.ndarray,
+        damping: float = 0.3,
+        sweeps: int = 2,
+    ) -> None:
+        """Re-weight persistent rule credits against the current residual.
+
+        Structures are untouched; only the weights move, and only by the
+        slow damping factor, so a correction that no longer explains the
+        current residual fades over several rounds instead of persisting
+        forever.
+        """
+        n_rules = len(self.rules)
+        if n_rules == 0 or len(states) == 0:
+            return
+        matches = self._match_matrix(states)
+        if matches is None:
+            return
+        deltas = np.asarray([rule.delta for rule in self.rules], dtype=float)
+        basis = matches.astype(np.float64) * deltas[None, :]
+        residual = targets - self.base_value
+        gram = basis.T @ basis
+        rhs = basis.T @ residual
+        diag = np.diag(gram).copy()
+        ridge = 1e-2 * max(float(diag.mean()), 1e-12)
+        current = np.asarray(
+            [rule.credit for rule in self.rules], dtype=float,
+        )
+        for _ in range(max(int(sweeps), 1)):
+            for j in range(n_rules):
+                denom = diag[j] + ridge
+                if denom <= 1e-12:
+                    continue
+                num = rhs[j] - (gram[j] @ current - gram[j, j] * current[j])
+                current[j] = float(np.clip(num / denom, 0.05, 1.0))
+        for idx, rule in enumerate(self.rules):
+            rule.credit = float(
+                (1.0 - damping) * rule.credit + damping * current[idx]
+            )
+        self._invalidate()
+
     def _evidence_update(self, states: np.ndarray, targets: np.ndarray) -> None:
         """Slow multi-round credit integration from held-out evidence.
 
@@ -472,3 +515,19 @@ class EnsembleValueRuleSet:
         for group in self.groups:
             total += group.predict(states)
         return total / float(self.n_groups)
+
+    def refit_credits(
+        self,
+        states: np.ndarray,
+        targets: np.ndarray,
+        damping: float = 0.3,
+        sweeps: int = 2,
+    ) -> None:
+        states = np.asarray(states, dtype=float)
+        targets = np.asarray(targets, dtype=float)
+        if len(states) == 0:
+            return
+        for group in self.groups:
+            group.refit_credits(
+                states, targets, damping=damping, sweeps=sweeps,
+            )
