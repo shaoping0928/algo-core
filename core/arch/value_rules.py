@@ -58,7 +58,6 @@ class ValueRuleSet:
         probe_fraction: float = 0.2,
         min_probe: int = 64,
         min_rel_gain: float = 0.005,
-        credit_max: float = 0.9,
     ) -> None:
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
@@ -73,13 +72,14 @@ class ValueRuleSet:
         self.probe_fraction = float(np.clip(probe_fraction, 0.05, 0.5))
         self.min_probe = max(int(min_probe), 8)
         self.min_rel_gain = max(float(min_rel_gain), 0.0)
-        self.credit_max = float(np.clip(credit_max, self.cand_credit, 1.0))
         self.rng = np.random.RandomState(int(seed))
         self.base_value: float = 0.0
         self.initialized: bool = False
         self.feature_dim: Optional[int] = None
         self.rules: List[ValueRule] = []
         self.weakness: Optional[float] = None
+        self.last_admitted = 0
+        self.last_rejected = 0
         self._cache: Optional[tuple] = None
 
     def _invalidate(self) -> None:
@@ -194,13 +194,12 @@ class ValueRuleSet:
             candidates.append((idx, lits, credit, mask))
         return candidates
 
-    def _consolidate_probe(self, states: np.ndarray, targets: np.ndarray) -> None:
-        """Re-estimate each rule's credit on held-out probe rows.
+    def _demote_harmful_probe(self, states: np.ndarray, targets: np.ndarray) -> None:
+        """Demote rules whose held-out removal gain is negative.
 
-        The probe rows were not used to fit the current rules, so the
-        per-rule removal gain is an out-of-sample admission signal:
-        positive gain means the rule still reduces probe error (promote),
-        negative gain means it hurts (demote).
+        The probe is the admission safety net: rules that hurt out of
+        sample fade faster (x0.85), while in-sample credit dynamics are
+        left untouched so a strong field keeps building.
         """
         if not self.rules:
             return
@@ -213,26 +212,17 @@ class ValueRuleSet:
         weights = np.asarray(
             [rule.delta * rule.credit for rule in self.rules], dtype=float,
         )
-        m_res = matches.T @ res
-        m_sq = (matches * matches).sum(axis=0)
-        removal = 2.0 * weights * m_res + weights * weights * m_sq
-        removal = removal / float(max(n, 1))
+        removal = (
+            2.0 * weights * (matches.T @ res)
+            + weights * weights * (matches * matches).sum(axis=0)
+        ) / float(max(n, 1))
         err_mean = float(np.mean(res * res))
         scale = max(1.0, err_mean)
-        kept: List[ValueRule] = []
         for idx, rule in enumerate(self.rules):
-            support = int(matches[:, idx].sum())
-            if support >= self.min_leaf:
-                gain = float(removal[idx])
-                if gain < -0.02 * scale:
-                    rule.credit *= 0.92
-                elif gain > 0.01 * scale:
-                    rule.credit = min(1.0, rule.credit + 0.06)
-                rule.uses += 1
-            rule.age += 1
-            if rule.credit >= 0.05:
-                kept.append(rule)
-        self.rules = kept
+            gain = float(removal[idx])
+            if gain < -0.02 * scale:
+                rule.credit *= 0.85
+        self.rules = [rule for rule in self.rules if rule.credit >= 0.05]
         self._invalidate()
 
     def fit(
@@ -270,16 +260,22 @@ class ValueRuleSet:
                 probe_n = int(min(
                     max(n * self.probe_fraction, self.min_probe), n // 2,
                 ))
-                split = n - probe_n
-                train_states, train_targets = states[:split], targets[:split]
-                probe_states, probe_targets = states[split:], targets[split:]
+                step = max(int(round(1.0 / self.probe_fraction)), 2)
+                probe_idx = np.arange(0, n, step)[:probe_n]
+                train_mask = np.ones(n, dtype=bool)
+                train_mask[probe_idx] = False
+                train_states = states[train_mask]
+                train_targets = targets[train_mask]
+                probe_states = states[probe_idx]
+                probe_targets = targets[probe_idx]
             else:
                 train_states, train_targets = states, targets
                 probe_states = probe_targets = None
             n_grow = self.rules_per_round
             new_rule_credit = self.cand_credit
             if self.quality_gate and probe_states is not None and len(probe_targets) >= 8:
-                self._consolidate_probe(probe_states, probe_targets)
+                self._consolidate_credits(states, targets)
+                self._demote_harmful_probe(probe_states, probe_targets)
                 pred = self.predict(probe_states)
                 res = probe_targets - pred
                 var = float(np.var(probe_targets))
@@ -305,6 +301,8 @@ class ValueRuleSet:
             )
         all_true = np.ones(len(train_states), dtype=bool)
         qs = np.linspace(0.15, 0.85, 7)
+        admitted = 0
+        rejected = 0
 
         for _ in range(n_grow):
             candidates = self._select_parent_candidates(res, matches, all_true)
@@ -347,28 +345,30 @@ class ValueRuleSet:
             p_idx, p_lits, p_credit, p_mask, lit, sub_local, mean_r, cnt = best_spec
             literals = p_lits + (lit,)
             delta = self.lr * mean_r
-            if probe_res is not None:
-                m_probe = _match_literals(probe_states, literals)
-                support = int(m_probe.sum())
-                if support < self.min_leaf:
-                    continue
-                dot = float(probe_res[m_probe].sum())
-                gain = (dot * dot) / float(support)
-                rel = gain / (probe_mse0 * float(len(probe_targets)))
-                if delta == 0.0 or rel < self.min_rel_gain:
-                    continue
-                best_credit = dot / (delta * float(support))
-                init_credit = float(np.clip(
-                    max(best_credit, self.cand_credit),
-                    self.cand_credit, self.credit_max,
-                ))
-            elif new_rule_credit < 0.5:
+            if new_rule_credit < 0.5:
                 init_credit = min(
                     new_rule_credit,
                     max(self.cand_credit, 0.85 * p_credit),
                 )
             else:
                 init_credit = max(0.5, 0.85 * p_credit)
+            if probe_res is not None:
+                m_probe = _match_literals(probe_states, literals)
+                support = int(m_probe.sum())
+                if support < self.min_leaf:
+                    rejected += 1
+                    continue
+                change = delta * init_credit
+                r_probe = probe_res[m_probe]
+                ss_gain = 2.0 * change * float(r_probe.sum()) - (
+                    change * change * float(support)
+                )
+                rel = ss_gain / (
+                    probe_mse0 * float(len(probe_targets))
+                )
+                if rel < -self.min_rel_gain:
+                    rejected += 1
+                    continue
             new_rule = ValueRule(
                 literals=literals,
                 delta=delta,
@@ -376,6 +376,7 @@ class ValueRuleSet:
                 support=cnt,
                 parent_idx=p_idx,
             )
+            admitted += 1
             full_mask = np.zeros(len(train_states), dtype=bool)
             full_mask[p_mask] = sub_local
             res[full_mask] -= new_rule.delta * new_rule.credit
@@ -386,6 +387,9 @@ class ValueRuleSet:
                 full_mask[:, None] if matches is None
                 else np.column_stack([matches, full_mask])
             )
+
+        self.last_admitted = int(admitted)
+        self.last_rejected = int(rejected)
 
         if len(self.rules) > self.max_rules:
             self.rules.sort(
@@ -439,9 +443,13 @@ class EnsembleValueRuleSet:
             probe_n = int(min(
                 max(n * self.probe_fraction, self.min_probe), n // 2,
             ))
-            split = n - probe_n
-            train_states, train_targets = states[:split], targets[:split]
-            probe = (states[split:], targets[split:])
+            step = max(int(round(1.0 / self.probe_fraction)), 2)
+            probe_idx = np.arange(0, n, step)[:probe_n]
+            train_mask = np.ones(n, dtype=bool)
+            train_mask[probe_idx] = False
+            train_states = states[train_mask]
+            train_targets = targets[train_mask]
+            probe = (states[probe_idx], targets[probe_idx])
         else:
             train_states, train_targets = states, targets
         if len(train_states) == 0:
