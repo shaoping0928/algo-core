@@ -172,7 +172,7 @@ python -m pip install -r requirements.txt
 快速检查（使用 Python 自带的 unittest）：
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
 
 然后在本目录中运行：

@@ -3,7 +3,7 @@
 ## 6.1 运行
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
 
 测试基于标准库 `unittest`（无 pytest 依赖）。测试目录 `tests/`，共 30 个文件（12 个覆盖主线，18 个覆盖 [07 新增实验线](./07-experiment-lines.md)）。
@@ -94,7 +94,7 @@ python -m unittest discover -s tests
 
 ## 6.6 提交前检查清单
 
-1. `python -m unittest discover -s tests` 全绿；
+1. `python -m unittest discover -s tests -t .` 全绿；
 2. 若改了 `collect` 行为流 → 有意更新 `test_behavior_stream_is_pinned` 的哈希并在 commit message 说明；
 3. 若改了核心模块 → 确认 `test_core_does_not_embed_task_geometry` 仍通过（未引入 Flappy 术语）；
 4. 若改了序列化 schema → 对应 round-trip 测试须覆盖新字段；

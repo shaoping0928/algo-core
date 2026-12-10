@@ -16,7 +16,7 @@ python -m pip install -r requirements.txt
 ## 5.2 快速自检（无需训练）
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
 
 ## 5.3 主线：节点中心规划（`substrate_nodes.py`）

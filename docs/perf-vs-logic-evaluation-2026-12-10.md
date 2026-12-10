@@ -1,6 +1,6 @@
 # 性能优化 vs 逻辑优化：评估结论（2026-12-10）
 
-> 状态：数据已齐。性能部分收口；逻辑部分完成三 seed 50 轮；代码审查发现 3 个高优先级逻辑问题。
+> 状态：数据已齐。性能部分收口；逻辑部分完成三 seed 50 轮；代码审查发现的 3 个高优先级问题已修复，全量 1192 条测试 OK。
 > 协议：Flappy，20/50 轮，每轮 500 steps，r10 起逐轮独立进程评测 5 个固定 world；指标均为 r10 之后的逐轮 `mean_steps`。
 > 干净路径：逐位一致构建器 + Numba OFF + main `.venv`；代码基线 `c9f85d1`。
 
@@ -211,7 +211,7 @@ forest 自身在 50 轮内也没有收敛：s1/s2 的 P4 仍有 552/472、392/15
    - `tests.test_value_rules` 10/10 通过，但没有 streak 门的测试，也没有断言 `last_rejected > 0`；
    - 绿色测试不能证明 streak 逻辑正确。
 
-### 3.6 修复状态（2026-12-10，待全量测试）
+### 3.6 修复状态（2026-12-10，全量 1192 OK）
 
 已修复：
 
@@ -225,7 +225,8 @@ forest 自身在 50 轮内也没有收敛：s1/s2 的 P4 仍有 552/472、392/15
 验证：
 
 - `tests.test_value_rules` 15/15、`tests.test_architecture` 96/96，合计 111 条通过；
-- 全量测试正在用 `python -m unittest discover -s tests -t .` 复跑，结果待补；
+- **全量测试**：`python -m unittest discover -s tests -t .` → **1192 tests OK**（2026-12-10）；
+- 注意：不带 `-t .` 时 discovery 会绕过 `tests/__init__.py`，出现 19 个 probe import loader errors；这是测试命令路径问题，不是代码失败；
 - 现有 gate-off 50R 结果不经过这些修复路径，结论不受影响。
 
 ---
@@ -275,3 +276,4 @@ forest 自身在 50 轮内也没有收敛：s1/s2 的 P4 仍有 552/472、392/15
 ## 6. 变更记录
 
 - 2026-12-10：建立文档；性能部分收口；逻辑部分三 seed 50 轮完成；代码审查发现 streak/准入/证据公式 3 个高优先级问题。
+- 2026-12-10：修复上述 3 个问题并补回归测试；全量 1192 tests OK；README/wiki 测试命令统一为 `discover -s tests -t .`。
