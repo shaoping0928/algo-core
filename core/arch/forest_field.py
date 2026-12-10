@@ -330,6 +330,7 @@ class LocalForestValue:
         value_model: str = "forest",
         value_ridge: float = 1.0,
         value_rules_quality_gate: bool = True,
+        value_rules_scale: float = 1.0,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -358,6 +359,7 @@ class LocalForestValue:
                 % (value_model,)
             )
         self.value_model = str(value_model)
+        self.value_rules_scale = float(value_rules_scale)
         self.value_ridge = float(value_ridge)
         if self.value_ridge <= 0.0:
             raise ValueError("value_ridge must be positive")
@@ -935,7 +937,7 @@ class LocalForestValue:
                 return (
                     pain,
                     val_total / float(len(self._snapshots))
-                    + self._value_rules.predict(Z_val),
+                    + self.value_rules_scale * self._value_rules.predict(Z_val),
                 )
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
@@ -1023,7 +1025,8 @@ class LocalForestValue:
             Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
             return (
                 pain_total / count,
-                val_total / count + self._value_rules.predict(Z_val),
+                val_total / count
+                + self.value_rules_scale * self._value_rules.predict(Z_val),
             )
         return pain_total / count, val_total / count
 

@@ -310,6 +310,7 @@ def build_search_system(
     value_model: str = "forest",
     value_ridge: float = 1.0,
     value_rules_quality_gate: bool = True,
+    value_rules_scale: float = 1.0,
     risk_target: str = "horizon",
     td_iters: int = 4,
     td_damping: float = 1.0,
@@ -393,6 +394,7 @@ def build_search_system(
         risk_combine=risk_combine,
         risk_forest_threshold=risk_forest_threshold,
         value_rules_quality_gate=value_rules_quality_gate,
+        value_rules_scale=value_rules_scale,
     )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
