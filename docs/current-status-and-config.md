@@ -634,6 +634,17 @@ $env:PYTHONPATH = "D:\workspace\code\algo-core"
 - 预测 = snapshot 均值 + 规则残差修正；
 - 目的：成功轨迹让边缘样本消失时，已学习的边缘残差修正仍保留，抵消 r14–16 类跌落。
 
+### 7.1k 四条保留方向（2026-12-10 确认）
+
+| 方向 | 代码位置 | 状态 | 验证 |
+|---|---|---|---|
+| **1. 规则独立化不破坏** | `core/arch/value_rules.py`：`ValueRule` 独立持有 literals/delta/credit/parent_idx；`self.rules.append(new_rule)` 只追加，生长/分裂从不修改旧规则；`_select_parent_candidates` 只读规则 | ✅ 保留（历史：val_gate 回滚失败 → 独立个体，见 TODO 17–20 行） | 8/8 规则单测；结构独立是 v1 在远端优于森林的前提 |
+| **2. 规则生长分裂** | `_select_parent_candidates`（高残差父规则、支持度 ≥ 2×min_leaf）+ 生长循环 `literals = p_lits + (lit,)`、`delta = lr × mean_r`、记录 `parent_idx` 谱系；`grace_age` 候选保护窗 | ✅ 保留 | `tests/test_value_rules.py` 分裂/保护窗用例 |
+| **3. 性能优化** | ① 树构建向量化（`661de3c`）：阈值批量 quantile + 矩阵化分割 → fit 8.1×、`system.fit` 3.5×，parity 测试；② Numba 推理后端（`1469dd5`）：`ALGO_FOREST_NUMBA=serial` + `numba312` venv → act 2.4×；基准 `probes/perf_forest_numba.py` | ✅ 保留 | 1185/1185 全量测试；端到端基准 |
+| **4. 解决震荡** | ① 收敛协议 + 质量护栏（`convergence_min_ratio=0.9`）；② 逐轮独立进程评测探针（`probes/architecture_oscillation_50r.py`）；③ 混合价值场 `value_model="boost"`（forest + 持久规则学习残差，防止成功期边缘知识丢失） | 🔄 进行中 | forest 基线可复现（1669/2000）；boost 的 Flappy seed0 20 轮验证运行中 |
+
+**备注**：规则线的"经典 2000"在本地不可复现（严格 worktree `8460241` = 188.5），因此震荡方向的验收基准改为**同协议 forest 曲线**：保持 2000 高线、消除 r14–16 类跌落。规则信用仍为全局更新（区域级证据隔离是下一步，不改变上述四个方向）。
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：
