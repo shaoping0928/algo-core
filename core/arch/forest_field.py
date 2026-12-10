@@ -347,7 +347,11 @@ def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
         )
     if _FOREST_C is not None:
         offsets, fs, ts, ls, rs, vs, max_depth = packed
-        Xq = np.ascontiguousarray(X, dtype=np.float64)
+        Xq = (
+            X if isinstance(X, np.ndarray)
+            and X.dtype == np.float64 and X.flags.c_contiguous
+            else np.ascontiguousarray(X, dtype=np.float64)
+        )
         n, d = Xq.shape
         n_trees = len(offsets)
         out = np.empty((n, n_trees), dtype=np.float64)

@@ -249,13 +249,25 @@ class RidgeWorldModel:
         block = np.zeros((count, self.history_dim), dtype=float)
         if self.history_dim == 0 or histories is None:
             return block
-        for index, history in enumerate(histories):
-            values = np.asarray(
-                np.zeros(0) if history is None else history, dtype=float,
-            ).reshape(-1)
-            take = min(int(values.size), self.history_dim)
+        if isinstance(histories, np.ndarray) and histories.ndim == 2:
+            take = min(int(histories.shape[1]), self.history_dim)
             if take:
-                block[index, :take] = values[:take]
+                block[:, :take] = histories[:, :take]
+            return block
+        hdim = self.history_dim
+        for index, history in enumerate(histories):
+            if history is None:
+                continue
+            if isinstance(history, np.ndarray):
+                size = int(history.size)
+                if size:
+                    take = min(size, hdim)
+                    block[index, :take] = history.reshape(-1)[:take]
+            else:
+                values = np.asarray(history, dtype=float).reshape(-1)
+                take = min(int(values.size), hdim)
+                if take:
+                    block[index, :take] = values[:take]
         return block
 
     def _features(
@@ -599,13 +611,25 @@ class FittedQ:
         block = np.zeros((count, self.history_dim), dtype=float)
         if self.history_dim == 0 or histories is None:
             return block
-        for index, history in enumerate(histories):
-            values = np.asarray(
-                np.zeros(0) if history is None else history, dtype=float,
-            ).reshape(-1)
-            take = min(int(values.size), self.history_dim)
+        if isinstance(histories, np.ndarray) and histories.ndim == 2:
+            take = min(int(histories.shape[1]), self.history_dim)
             if take:
-                block[index, :take] = values[:take]
+                block[:, :take] = histories[:, :take]
+            return block
+        hdim = self.history_dim
+        for index, history in enumerate(histories):
+            if history is None:
+                continue
+            if isinstance(history, np.ndarray):
+                size = int(history.size)
+                if size:
+                    take = min(size, hdim)
+                    block[index, :take] = history.reshape(-1)[:take]
+            else:
+                values = np.asarray(history, dtype=float).reshape(-1)
+                take = min(int(values.size), hdim)
+                if take:
+                    block[index, :take] = values[:take]
         return block
 
     def _prepare(self, states: np.ndarray) -> np.ndarray:

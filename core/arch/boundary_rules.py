@@ -273,18 +273,21 @@ class BoundaryRuleSet:
     ) -> Optional[Tuple[Tuple[BoundaryLiteral, ...], np.ndarray]]:
         total = len(target)
         current = np.ones(total, dtype=bool)
-        current_neg = int((current & ~target).sum())
+        not_target = ~target
+        current_neg = int(not_target.sum())
         if current_neg == 0:
             return (), current
+        candidates = np.flatnonzero(masks[:, seed])
+        if len(candidates) == 0:
+            return None
+        cand_masks = masks[candidates]
         selected: List[BoundaryLiteral] = []
         min_sup = self.min_support
         for _ in range(self.max_literals):
-            candidates = np.flatnonzero(masks[:, seed])
-            if len(candidates) == 0:
-                return None
-            new_masks = masks[candidates] & current[None, :]
-            new_pos = (new_masks & remaining[None, :]).sum(axis=1)
-            new_neg = (new_masks & ~target[None, :]).sum(axis=1)
+            pos_cols = np.flatnonzero(current & remaining)
+            neg_cols = np.flatnonzero(current & not_target)
+            new_pos = cand_masks[:, pos_cols].sum(axis=1)
+            new_neg = cand_masks[:, neg_cols].sum(axis=1)
             valid = (new_pos >= min_sup) & (new_neg < current_neg)
             if not valid.any():
                 return None
@@ -301,8 +304,8 @@ class BoundaryRuleSet:
                 best = int(valid_idx[order[0]])
             lit_idx = int(candidates[best])
             selected.append(literals[lit_idx])
-            current = new_masks[best]
-            current_neg = int((current & ~target).sum())
+            current = current & cand_masks[best]
+            current_neg = int(new_neg[best])
             if current_neg == 0:
                 return tuple(selected), current
         return None
