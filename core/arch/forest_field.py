@@ -331,6 +331,7 @@ class LocalForestValue:
         value_ridge: float = 1.0,
         value_rules_quality_gate: bool = True,
         value_rules_scale: float = 1.0,
+        value_rules_confidence: bool = False,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -360,6 +361,7 @@ class LocalForestValue:
             )
         self.value_model = str(value_model)
         self.value_rules_scale = float(value_rules_scale)
+        self.value_rules_confidence = bool(value_rules_confidence)
         self.value_ridge = float(value_ridge)
         if self.value_ridge <= 0.0:
             raise ValueError("value_ridge must be positive")
@@ -915,6 +917,14 @@ class LocalForestValue:
         if len(self._snapshots) > self.ensemble_rounds:
             self._snapshots = self._snapshots[-self.ensemble_rounds:]
 
+    def _rules_correction(self, states: np.ndarray) -> np.ndarray:
+        if self._value_rules is None:
+            return np.zeros(len(states), dtype=float)
+        if self.value_rules_confidence:
+            mean, confidence = self._value_rules.predict_with_confidence(states)
+            return self.value_rules_scale * mean * confidence
+        return self.value_rules_scale * self._value_rules.predict(states)
+
     def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(pain, value)`` arrays for a batch of states."""
         states = np.asarray(states, dtype=float)
@@ -937,7 +947,7 @@ class LocalForestValue:
                 return (
                     pain,
                     val_total / float(len(self._snapshots))
-                    + self.value_rules_scale * self._value_rules.predict(Z_val),
+                    + self._rules_correction(Z_val),
                 )
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
@@ -1025,8 +1035,7 @@ class LocalForestValue:
             Z_val = states[:, self.keep_cols] if self.keep_cols is not None else states
             return (
                 pain_total / count,
-                val_total / count
-                + self.value_rules_scale * self._value_rules.predict(Z_val),
+                val_total / count + self._rules_correction(Z_val),
             )
         return pain_total / count, val_total / count
 

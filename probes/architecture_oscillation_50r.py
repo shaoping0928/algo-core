@@ -65,7 +65,7 @@ FACTORIES = {
 }
 
 
-def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0):
+def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0, rules_confidence=False):
     cap = CAPS[task]
     config = SystemConfig(
         rounds=1, steps_per_round=500,
@@ -88,12 +88,13 @@ def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0)
         value_model=value_model,
         value_rules_quality_gate=bool(quality_gate),
         value_rules_scale=float(rules_scale),
+        value_rules_confidence=bool(rules_confidence),
     )
 
 
 def train_task(job):
-    task, seed, rounds, eval_from, checkpoint_dir, value_model, quality_gate, rules_scale = job
-    system = _build(task, seed, value_model, quality_gate, rules_scale)
+    task, seed, rounds, eval_from, checkpoint_dir, value_model, quality_gate, rules_scale, rules_confidence = job
+    system = _build(task, seed, value_model, quality_gate, rules_scale, rules_confidence)
     replay = []
     log = []
     out_dir = Path(checkpoint_dir) / task
@@ -169,6 +170,7 @@ def main():
     parser.add_argument("--value-model", default="forest")
     parser.add_argument("--quality-gate", default="on", choices=("on", "off"))
     parser.add_argument("--rules-scale", type=float, default=1.0)
+    parser.add_argument("--rules-confidence", default="off", choices=("on", "off"))
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     names = [item.strip() for item in args.tasks.split(",") if item.strip()]
@@ -180,6 +182,7 @@ def main():
             task, args.seed, args.rounds, args.eval_from,
             str(checkpoint_dir), args.value_model,
             args.quality_gate == "on", args.rules_scale,
+            args.rules_confidence == "on",
         )
         for task in names
     ]

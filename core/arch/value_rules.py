@@ -516,6 +516,24 @@ class EnsembleValueRuleSet:
             total += group.predict(states)
         return total / float(self.n_groups)
 
+    def predict_with_confidence(self, states: np.ndarray) -> tuple:
+        """Mean prediction plus cross-subgroup agreement in [0, 1].
+
+        When the six bootstrap subgroups disagree about a state, the
+        persistent correction is less trustworthy there; the agreement
+        factor suppresses such contributions without any global threshold.
+        """
+        states = np.asarray(states, dtype=float)
+        if len(states) == 0:
+            return np.zeros(0, dtype=float), np.zeros(0, dtype=float)
+        stacked = np.stack(
+            [group.predict(states) for group in self.groups], axis=0,
+        )
+        mean = stacked.mean(axis=0)
+        std = stacked.std(axis=0)
+        agreement = 1.0 - std / (np.abs(mean) + std + 1e-9)
+        return mean, np.clip(agreement, 0.0, 1.0)
+
     def refit_credits(
         self,
         states: np.ndarray,
