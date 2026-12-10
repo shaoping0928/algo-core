@@ -65,7 +65,7 @@ FACTORIES = {
 }
 
 
-def _build(task, seed):
+def _build(task, seed, value_model="forest", quality_gate=True):
     cap = CAPS[task]
     config = SystemConfig(
         rounds=1, steps_per_round=500,
@@ -85,12 +85,14 @@ def _build(task, seed):
         risk_forest_threshold=0.8,
         value_target="td", value_td_truncated="bootstrap",
         value_aggregation="blend", value_blend=0.25,
+        value_model=value_model,
+        value_rules_quality_gate=bool(quality_gate),
     )
 
 
 def train_task(job):
-    task, seed, rounds, eval_from, checkpoint_dir = job
-    system = _build(task, seed)
+    task, seed, rounds, eval_from, checkpoint_dir, value_model, quality_gate = job
+    system = _build(task, seed, value_model, quality_gate)
     replay = []
     log = []
     out_dir = Path(checkpoint_dir) / task
@@ -132,6 +134,7 @@ def train_task(job):
     return {
         "task": task,
         "seed": int(seed),
+        "value_model": value_model,
         "log": log,
         "train_seconds": time.time() - started,
     }
@@ -162,6 +165,8 @@ def main():
     parser.add_argument("--train-workers", type=int, default=4)
     parser.add_argument("--eval-workers", type=int, default=16)
     parser.add_argument("--checkpoint-dir", default="")
+    parser.add_argument("--value-model", default="forest")
+    parser.add_argument("--quality-gate", default="on", choices=("on", "off"))
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     names = [item.strip() for item in args.tasks.split(",") if item.strip()]
@@ -169,7 +174,11 @@ def main():
         ROOT / "results" / "oscillation_ckpt"
     )
     jobs = [
-        (task, args.seed, args.rounds, args.eval_from, str(checkpoint_dir))
+        (
+            task, args.seed, args.rounds, args.eval_from,
+            str(checkpoint_dir), args.value_model,
+            args.quality_gate == "on",
+        )
         for task in names
     ]
     started = time.time()

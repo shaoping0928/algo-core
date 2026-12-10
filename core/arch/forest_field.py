@@ -240,6 +240,7 @@ class LocalForestValue:
         value_td_truncated: str = "bootstrap",
         value_model: str = "forest",
         value_ridge: float = 1.0,
+        value_rules_quality_gate: bool = True,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.max_depth = max(int(max_depth), 1)
@@ -340,7 +341,10 @@ class LocalForestValue:
         self._pre_packed = None
         self._val_packed = None
         self._value_rules = (
-            EnsembleValueRuleSet(seed=self.seed)
+            EnsembleValueRuleSet(
+                seed=self.seed,
+                quality_gate=bool(value_rules_quality_gate),
+            )
             if self.value_model == "rules" else None
         )
         self._snapshots: list[tuple] = []

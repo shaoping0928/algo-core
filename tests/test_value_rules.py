@@ -65,7 +65,8 @@ class ValueRulesTests(unittest.TestCase):
         rng = np.random.RandomState(1)
         rules = ValueRuleSet(
             max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
-            init_rules=10, max_rules=64, col_subsample=1.0, cand_credit=0.20, seed=1,
+            init_rules=10, max_rules=64, col_subsample=1.0, cand_credit=0.20,
+            seed=1, quality_gate=False,
         )
         X = rng.uniform(-1.0, 1.0, size=(160, 2))
         y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
@@ -101,6 +102,80 @@ class ValueRulesTests(unittest.TestCase):
         self.assertLessEqual(len(rules.rules), 20)
         young = [r for r in rules.rules if r.age == 0]
         self.assertTrue(young)
+
+    def test_weak_field_lets_new_rules_enter_fast(self) -> None:
+        rng = np.random.RandomState(4)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=8,
+            init_rules=16, max_rules=128, col_subsample=1.0,
+            cand_credit=0.20, seed=4,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y1 = 3.0 * X[:, 0]
+        rules.fit(X, y1)
+        # Round 2 shifts the target mapping substantially: the persistent
+        # rules are stale relative to the fresh ridge reference, so new
+        # rules must enter with high priority instead of waiting many rounds.
+        y2 = 9.0 * X[:, 0] + 7.0
+        rules.fit(X, y2)
+        young = [r for r in rules.rules if r.age == 0]
+        self.assertTrue(young)
+        self.assertGreater(
+            max(r.credit for r in young), 0.45,
+        )
+
+    def test_strong_field_keeps_new_rules_as_candidates(self) -> None:
+        rng = np.random.RandomState(5)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
+            init_rules=12, max_rules=128, col_subsample=1.0,
+            cand_credit=0.20, seed=5,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
+        rules.fit(X, y)
+        for _ in range(5):
+            rules.fit(X, y)
+        young = [r for r in rules.rules if r.age == 0]
+        self.assertTrue(young)
+        # With a strong, stable field the weakness EMA decays and new rules
+        # stay near the candidate credit instead of jumping to the top.
+        self.assertLessEqual(
+            max(r.credit for r in young), 0.35,
+        )
+
+    def test_base_value_stays_fixed_across_rounds(self) -> None:
+        rng = np.random.RandomState(6)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
+            init_rules=12, max_rules=128, col_subsample=1.0, seed=6,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(200, 2))
+        y = 4.0 * X[:, 0]
+        rules.fit(X, y)
+        base = rules.base_value
+        rules.fit(X, y + 5.0)
+        rules.fit(X, y + 10.0)
+        self.assertEqual(rules.base_value, base)
+
+    def test_ensemble_shares_one_weakness_signal(self) -> None:
+        rng = np.random.RandomState(7)
+        ensemble = EnsembleValueRuleSet(
+            n_groups=3, seed=7, max_depth=3, min_leaf=8, lr=0.4,
+            rules_per_round=6, init_rules=12, max_rules=64,
+            col_subsample=1.0, cand_credit=0.20,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
+        ensemble.fit(X, y)
+        self.assertIsNotNone(ensemble.weakness)
+        for _ in range(3):
+            ensemble.fit(X, y)
+        shared = float(ensemble.weakness)
+        for group in ensemble.groups:
+            self.assertAlmostEqual(float(group.weakness), shared, places=9)
+        # A stable strong field must decay the weakness toward zero.
+        self.assertLess(shared, 0.35)
 
     def test_local_forest_value_supports_rules_mode(self) -> None:
         rng = np.random.RandomState(3)

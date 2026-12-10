@@ -29,6 +29,51 @@ class ValueRule:
     age: int = 0
 
 
+def _tail_quality(
+    predict,
+    states: np.ndarray,
+    targets: np.ndarray,
+    min_leaf: int,
+    reference_ridge: float,
+    quality_ratio: float,
+) -> Optional[float]:
+    """Relative freshness quality of ``predict`` on the newest replay rows.
+
+    The tail of a chronological replay contains rows the persistent model
+    was not refitted on yet.  A ridge fitted on the head is the fast
+    reference: ``q`` near one means the model is as good as the reference
+    (strong field), ``q`` well above one means the persistent field is
+    stale (weak field, fast entry for new rules).
+    """
+    n = len(states)
+    tail = int(min(max(n // 8, 32), 512))
+    head = n - tail
+    if head < max(4 * int(min_leaf), 16) or tail < 8:
+        return None
+    Xh = states[:head]
+    yh = targets[:head]
+    Xt = states[head:]
+    yt = targets[head:]
+    mu = Xh.mean(axis=0)
+    sd = Xh.std(axis=0)
+    sd[sd < 1e-9] = 1.0
+    Z = np.column_stack([np.ones(len(Xh)), (Xh - mu) / sd])
+    gram = Z.T @ Z + float(reference_ridge) * np.eye(Z.shape[1])
+    try:
+        coef = np.linalg.solve(gram, Z.T @ yh)
+    except np.linalg.LinAlgError:
+        return None
+    Zt = np.column_stack([np.ones(len(Xt)), (Xt - mu) / sd])
+    ref_mse = float(np.mean((yt - Zt @ coef) ** 2))
+    rules_mse = float(np.mean((yt - predict(Xt)) ** 2))
+    if ref_mse <= 1e-12:
+        return 0.0 if rules_mse <= 1e-12 else 1.0
+    q = rules_mse / ref_mse
+    return float(np.clip(
+        (q - 1.0) / (max(float(quality_ratio), 1.01) - 1.0), 0.0, 1.0,
+    ))
+
+
 class ValueRuleSet:
     """Persistent split-growing value rules with slow credit consolidation."""
 
@@ -45,6 +90,9 @@ class ValueRuleSet:
         cand_credit: float = 0.20,
         grace_age: int = 3,
         seed: int = 0,
+        quality_gate: bool = True,
+        reference_ridge: float = 1e-2,
+        quality_ratio: float = 2.0,
     ) -> None:
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
@@ -55,11 +103,15 @@ class ValueRuleSet:
         self.col_subsample = float(np.clip(col_subsample, 0.1, 1.0))
         self.cand_credit = float(np.clip(cand_credit, 0.05, 1.0))
         self.grace_age = max(int(grace_age), 0)
+        self.quality_gate = bool(quality_gate)
+        self.reference_ridge = max(float(reference_ridge), 0.0)
+        self.quality_ratio = max(float(quality_ratio), 1.01)
         self.rng = np.random.RandomState(int(seed))
         self.base_value: float = 0.0
         self.initialized: bool = False
         self.feature_dim: Optional[int] = None
         self.rules: List[ValueRule] = []
+        self.weakness: Optional[float] = None
         self._cache: Optional[tuple] = None
 
     def _invalidate(self) -> None:
@@ -126,6 +178,9 @@ class ValueRuleSet:
     def _consolidate_credits(self, states: np.ndarray, targets: np.ndarray) -> None:
         if not self.rules:
             return
+        weak = float(self.weakness or 0.0)
+        promote_step = 0.05 * (1.0 + 2.0 * weak)
+        demote_factor = max(0.0, 1.0 - (0.05 + 0.20 * weak))
         pred = self.predict(states)
         res = targets - pred
         matches = self._match_matrix(states)
@@ -139,9 +194,9 @@ class ValueRuleSet:
                 err_without = float(np.mean((r_sub + w) ** 2))
                 gain = err_without - err_with
                 if gain < -0.02 * max(1.0, err_without):
-                    rule.credit *= 0.95
+                    rule.credit *= demote_factor
                 elif gain > 0.01:
-                    rule.credit = min(1.0, rule.credit + 0.05)
+                    rule.credit = min(1.0, rule.credit + promote_step)
                 rule.uses += 1
             rule.age += 1
             if rule.credit >= 0.05:
@@ -171,7 +226,19 @@ class ValueRuleSet:
             candidates.append((idx, lits, credit, mask))
         return candidates
 
-    def fit(self, states: np.ndarray, targets: np.ndarray) -> None:
+    def _fresh_quality(self, states: np.ndarray, targets: np.ndarray) -> Optional[float]:
+        """Relative quality of the current rules on the freshest replay rows."""
+        return _tail_quality(
+            self.predict, states, targets, self.min_leaf,
+            self.reference_ridge, self.quality_ratio,
+        )
+
+    def fit(
+        self,
+        states: np.ndarray,
+        targets: np.ndarray,
+        weakness_override: Optional[float] = None,
+    ) -> None:
         """Consolidate existing rule credits and grow new split rules on residuals."""
         states = np.asarray(states, dtype=float)
         targets = np.asarray(targets, dtype=float)
@@ -189,7 +256,20 @@ class ValueRuleSet:
             self.initialized = True
             n_grow = self.init_rules
             new_rule_credit = 0.75
+            self.weakness = 1.0 if self.quality_gate else 0.0
         else:
+            if weakness_override is not None:
+                self.weakness = float(weakness_override)
+            elif self.quality_gate:
+                raw = self._fresh_quality(states, targets)
+                if raw is None:
+                    raw = 0.0
+                if self.weakness is None or raw <= self.weakness:
+                    self.weakness = raw
+                else:
+                    self.weakness = 0.5 * self.weakness + 0.5 * raw
+            else:
+                self.weakness = 0.0
             n_grow = self.rules_per_round
             new_rule_credit = self.cand_credit
             self._consolidate_credits(states, targets)
@@ -238,10 +318,19 @@ class ValueRuleSet:
             if best_spec is None:
                 break
             p_idx, p_lits, p_credit, p_mask, lit, sub_local, mean_r, cnt = best_spec
-            init_credit = (
-                min(new_rule_credit, max(self.cand_credit, 0.85 * p_credit))
-                if new_rule_credit < 0.5 else max(0.5, 0.85 * p_credit)
-            )
+            if new_rule_credit < 0.5:
+                if self.quality_gate:
+                    weak = float(self.weakness or 0.0)
+                    init_credit = self.cand_credit + (
+                        0.75 - self.cand_credit
+                    ) * weak
+                else:
+                    init_credit = min(
+                        new_rule_credit,
+                        max(self.cand_credit, 0.85 * p_credit),
+                    )
+            else:
+                init_credit = max(0.5, 0.85 * p_credit)
             new_rule = ValueRule(
                 literals=p_lits + (lit,),
                 delta=self.lr * mean_r,
@@ -278,6 +367,11 @@ class EnsembleValueRuleSet:
     def __init__(self, n_groups: int = 6, seed: int = 0, **group_kwargs) -> None:
         self.n_groups = max(int(n_groups), 1)
         self.rng = np.random.RandomState(int(seed))
+        self.quality_gate = bool(group_kwargs.get("quality_gate", True))
+        self.min_leaf = max(int(group_kwargs.get("min_leaf", 8)), 1)
+        self.reference_ridge = float(group_kwargs.get("reference_ridge", 1e-2))
+        self.quality_ratio = float(group_kwargs.get("quality_ratio", 2.0))
+        self.weakness: Optional[float] = None
         self.groups = [
             ValueRuleSet(seed=int(seed) + 17 * g, **group_kwargs)
             for g in range(self.n_groups)
@@ -288,15 +382,39 @@ class EnsembleValueRuleSet:
         return [rule for group in self.groups for rule in group.rules]
 
     def fit(self, states: np.ndarray, targets: np.ndarray) -> None:
-        """Fit each subgroup on a bootstrap resample of ``states`` and ``targets``."""
+        """Fit each subgroup on a bootstrap resample of ``states`` and ``targets``.
+
+        The field quality is measured once on the chronological (unshuffled)
+        batch before bootstrapping, so every subgroup receives the same
+        weakness signal.  The EMA drops immediately when the field recovers
+        and rises slowly when it degrades, which stops churn on a strong
+        field while still unlocking a stale one.
+        """
         states = np.asarray(states, dtype=float)
         targets = np.asarray(targets, dtype=float)
         n = len(states)
         if n == 0:
             return
+        has_rules = any(group.rules for group in self.groups)
+        if not has_rules:
+            self.weakness = 1.0 if self.quality_gate else 0.0
+        elif self.quality_gate:
+            raw = _tail_quality(
+                self.predict, states, targets, self.min_leaf,
+                self.reference_ridge, self.quality_ratio,
+            )
+            if raw is None:
+                raw = 0.0
+            if self.weakness is None or raw <= self.weakness:
+                self.weakness = raw
+            else:
+                self.weakness = 0.5 * self.weakness + 0.5 * raw
+        else:
+            self.weakness = 0.0
+        shared = float(self.weakness or 0.0)
         for group in self.groups:
             idx = self.rng.randint(0, n, size=n)
-            group.fit(states[idx], targets[idx])
+            group.fit(states[idx], targets[idx], weakness_override=shared)
 
     def predict(self, states: np.ndarray) -> np.ndarray:
         """Return the mean value prediction across all rule subgroups."""
