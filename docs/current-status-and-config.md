@@ -596,24 +596,25 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 
 | 优化 | 实测 | 用法 |
 |---|---|---|
-| **树构建向量化**（阈值批量 quantile + 矩阵化分割评估） | `LocalForestValue.fit` 21.4s → **2.64s（8.1×）**；`system.fit` 7.5s → **2.0–2.3s（3.5×）** | 默认启用（`core/arch/forest_field.py`） |
-| **Numba forest 推理** | 微基准 6.5×；**端到端 act 20.0 → 8.3 ms（2.4×）**；parity 2.2e-16 | 环境变量 `ALGO_FOREST_NUMBA=serial` + Python 3.12 venv（见下） |
-| Numba parallel | 微基准 9.2×，但多进程训练下反而慢（10.4ms） | 不推荐 |
-| float32 / take_along / 多环境批量 | 均无收益（forest 遍历内存带宽受限） | 结论已排除 |
-| Cython/MSVC | 不再需要（Numba 免编译器达到目标） | — |
+| **树构建（逐位一致）**：仅批量 quantile，阈值循环保持原精确掩码求和 | LocalForestValue.fit 21.4s → **8.47s（2.5×）**；与旧实现逐位相同（assert_array_equal） | 默认启用 |
+| 树构建（全向量化） | 8.1× | 已弃用：改变树结构 → 闭环行为漂移 |
+| **Numba forest 推理** | act 2.4×，微基准 parity 2.2e-16 | 默认关闭：闭环会放大数值差异（见下） |
+| Cython/MSVC | 不再需要 | — |
 
-**加速训练命令**（新实验默认使用）：
+**行为漂移实测（Flappy s1，20 轮，r10–20 均值）**：
+
+| 配置 | 均值 |
+|---|---:|
+| 昨天基线（y50 纯昨天代码） | 1426 |
+| 全向量化构建器 + 无 Numba | 1749（树结构改变 → 漂移） |
+| 全向量化构建器 + Numba | 915（1e-16 预测差异被 planner near-tie 放大） |
+
+结论：**训练/验证必须使用逐位一致路径**（精确构建器 + 默认 numpy 推理）。`ALGO_FOREST_NUMBA` 默认不设置；基准脚本保留在 `probes/perf_forest_numba.py`（仅用于吞吐估算，行为需重新定基线）。
 
 ```powershell
-$py = "C:\Users\HX370\AppData\Local\venvs\numba312\Scripts\python.exe"
-$env:ALGO_FOREST_NUMBA = "serial"
 $env:PYTHONPATH = "D:\workspace\code\algo-core"
-& $py -u -m probes.architecture_oscillation_50r ...   # 任意探针/训练脚本
+# 默认即逐位一致路径（不要设置 ALGO_FOREST_NUMBA）
 ```
-
-- `numba312` venv：Python 3.12.10 + numpy 2.5.5 + numba 0.68.1，仅用于性能路径；主 `.venv`（3.15）保持默认 numpy 后端，测试与依赖不变；
-- 基准脚本：`probes/perf_forest_numba.py`（parity + serial/parallel 对比）；
-- 备注：Numba 遍历的求和顺序与 numpy pairwise sum 有 ~1e-16 差异，行为在统计上等同（near-tie 翻转概率可忽略）。
 
 ### 7.1j 规则线基线复核与混合价值场（2026-12-10）
 

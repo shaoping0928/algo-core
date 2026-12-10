@@ -111,10 +111,12 @@ class ForestBuilderParityTests(unittest.TestCase):
             np.random.RandomState(7),
         )
         new = _build_flat_tree(X.copy(), y.copy(), w.copy(), 5, 4, np.random.RandomState(7))
+        for left, right in zip(old, new):
+            np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
         probe = rng.randn(512, 6)
         old_pred = _predict_forest(_pack_forest([old], 5), probe)
         new_pred = _predict_forest(_pack_forest([new], 5), probe)
-        np.testing.assert_allclose(new_pred, old_pred, rtol=1e-9, atol=1e-9)
+        np.testing.assert_array_equal(new_pred, old_pred)
 
     def test_vectorized_builder_matches_reference_with_positive_quantiles(self):
         rng = np.random.RandomState(2)
@@ -129,10 +131,12 @@ class ForestBuilderParityTests(unittest.TestCase):
             X.copy(), y.copy(), w.copy(), 4, 4,
             np.random.RandomState(11), include_positive_quantiles=True,
         )
+        for left, right in zip(old, new):
+            np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
         probe = rng.randn(256, 5)
         old_pred = _predict_forest(_pack_forest([old], 4), probe)
         new_pred = _predict_forest(_pack_forest([new], 4), probe)
-        np.testing.assert_allclose(new_pred, old_pred, rtol=1e-9, atol=1e-9)
+        np.testing.assert_array_equal(new_pred, old_pred)
 
 
 if __name__ == "__main__":
