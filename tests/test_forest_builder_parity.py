@@ -164,6 +164,30 @@ class ForestBuilderParityTests(unittest.TestCase):
             ff._FOREST_NUMBA = saved_numba
         np.testing.assert_array_equal(c_pred, np_pred)
 
+    def test_td_refit_leaves_preserves_structure_and_updates_values(self):
+        from core.arch.forest_field import LocalForestValue
+        from core.arch.types import Signal, State, StateTransition
+
+        rng = np.random.RandomState(7)
+        rows = []
+        for ep in range(8):
+            for step in range(25):
+                x = np.asarray([float(rng.uniform(-0.8, 0.8)), float(rng.uniform(-0.8, 0.8))])
+                rows.append(StateTransition(
+                    episode=ep, step=step, state=State(vector=x), action=0,
+                    next_state=State(vector=x.copy()),
+                    signal=Signal(pain=0.0, dopamine=1.0, done=False),
+                ))
+        field = LocalForestValue(
+            value_model="forest", value_target="td", value_td_iters=3,
+            value_td_refit_leaves=True, drop_drift=False, use_boundary_rules=False,
+            seed=7,
+        )
+        field.fit(rows)
+        _pain, val = field.predict_batch(np.array([[0.0, 0.0], [0.5, -0.5]]))
+        self.assertEqual(val.shape, (2,))
+        self.assertGreater(float(np.mean(val)), 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

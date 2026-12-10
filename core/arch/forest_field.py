@@ -315,6 +315,29 @@ def _pack_forest(trees, max_depth: int):
     )
 
 
+def _leaf_node_ids(packed, X: np.ndarray) -> np.ndarray:
+    """Return the packed leaf node index reached by every row in each tree."""
+    offsets, fs, ts, ls, rs, _vs, max_depth = packed
+    n = len(X)
+    idx = np.broadcast_to(offsets[None, :], (n, len(offsets))).copy()
+    row_idx = np.arange(n)[:, None]
+    for _ in range(max_depth):
+        idx = np.where(X[row_idx, fs[idx]] <= ts[idx], ls[idx], rs[idx])
+    return idx
+
+
+def _refit_leaves(packed, leaf_idx: np.ndarray, targets: np.ndarray):
+    """Update packed leaf values in place from new targets without rebuilding splits."""
+    offsets, fs, ts, ls, rs, vs, max_depth = packed
+    n_nodes = len(vs)
+    flat_idx = leaf_idx.ravel()
+    flat_tgt = np.repeat(targets, leaf_idx.shape[1])
+    counts = np.bincount(flat_idx, minlength=n_nodes)
+    sums = np.bincount(flat_idx, weights=flat_tgt, minlength=n_nodes)
+    new_vs = np.where(counts > 0, sums / np.maximum(counts, 1), vs)
+    return (offsets, fs, ts, ls, rs, new_vs, max_depth)
+
+
 def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
     if _FOREST_NUMBA is not None:
         offsets, fs, ts, ls, rs, vs, max_depth = packed
@@ -385,8 +408,10 @@ class LocalForestValue:
         value_rules_scale: float = 1.0,
         value_rules_confidence: bool = False,
         value_rules_min_streak: int = 0,
+        value_td_refit_leaves: bool = False,
     ):
         self.n_trees = max(int(n_trees), 1)
+        self.value_td_refit_leaves = bool(value_td_refit_leaves)
         self.max_depth = max(int(max_depth), 1)
         self.min_leaf = max(int(min_leaf), 1)
         self.gamma = float(gamma)
@@ -665,6 +690,12 @@ class LocalForestValue:
 
         packed = _fit_once(targets)
         if self.value_target == "td" and self.value_td_iters > 0:
+            reuse_leaves = bool(
+                getattr(self, "value_td_refit_leaves", False)
+                and self.value_model in ("forest", "boost")
+                and packed is not None
+            )
+            leaf_idx = _leaf_node_ids(packed, X) if reuse_leaves else None
             for _ in range(self.value_td_iters):
                 if self.value_model == "rules" and self._value_rules is not None:
                     next_v = np.where(
@@ -685,7 +716,10 @@ class LocalForestValue:
                     (1.0 - self.value_td_damping) * targets
                     + self.value_td_damping * new_targets
                 )
-                packed = _fit_once(targets)
+                if reuse_leaves:
+                    packed = _refit_leaves(packed, leaf_idx, targets)
+                else:
+                    packed = _fit_once(targets)
         if self.value_model == "boost" and self._value_rules is not None:
             # The persistent rules correct the *previous* field's systematic
             # error on the current round's targets (an honest out-of-sample

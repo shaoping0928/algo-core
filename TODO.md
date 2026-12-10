@@ -26,6 +26,9 @@
       - `s2`: **`1952.1 / min=1390.4 / cap=0.85`**（`P1..P4 = 1929/1968/2000/1968, P4_min=1678`，vs 基线 `1334.6 / 136 / 0.24, P4_min=152`）
       - 3-seed 50 轮均值从 `1533.8` 提升至 **`1926.4`**（`min` 均值 `273.7 -> 1286.7`、`cap` 均值 `0.43 -> 0.74`）。
     - **四任务 20 轮回归（`seed=0`, `--failure-replay-fraction 0.25`）**：`cartpole` `496.5`（10/11 满 `500`）、`flappy` `1970.8`、`pendulum` `400.0`（11/11 满 `400`）、`cartpole_lag2` `398.3`；核心 5 套件单测 `189/189 OK`。
+  - **性能优化（`f65bd96` + 本次提交）**：
+    - `core/arch/_forest_kernel.c`：C 整数树遍历填叶子矩阵 + NumPy `.mean(axis=1)`，`_predict_forest` 微基准提速 **`10.51×`** 且逐位一致；Flappy `seed=0` 20 轮训练 `457s -> 237s`（`1.93×`）并逐轮复现 `1970.8`；
+    - `value_td_refit_leaves`（opt-in，默认 `False`，`--td-refit-leaves`）：TD 迭代复用第 0 次树结构仅用 `np.bincount` 更新叶子，2×3 并行 20 轮 Flappy 平均训练耗时再降至 `221s`（vs `c_only` `299s`），`s0/s1/s2` 为 `1929.6 / 1573.9 / 1970.8`（`191/191 OK`）。
 
 - **`StateTaxonomy` 方向二落地与极性切换闭环探针（2026-12-09，已提交 `c120dd7`）**：
   - `core/arch/taxonomy_world.py::TaxonomyWorldModel` 增加 `history_dim`、`select_history`（自动选择延迟历史维并拦截未见动作）与 `robust_mad` 动作保真护栏；`StateTaxonomy.diagnostics()` 增加 `served_precision`。

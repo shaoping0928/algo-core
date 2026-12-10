@@ -66,7 +66,7 @@ FACTORIES = {
 }
 
 
-def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0, rules_confidence=False, min_streak=0):
+def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0, rules_confidence=False, min_streak=0, td_refit_leaves=False):
     cap = CAPS[task]
     config = SystemConfig(
         rounds=1, steps_per_round=500,
@@ -91,6 +91,7 @@ def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0,
         value_rules_scale=float(rules_scale),
         value_rules_confidence=bool(rules_confidence),
         value_rules_min_streak=int(min_streak),
+        value_td_refit_leaves=bool(td_refit_leaves),
     )
 
 
@@ -98,9 +99,9 @@ def train_task(job):
     (
         task, seed, rounds, eval_from, checkpoint_dir,
         value_model, quality_gate, rules_scale, rules_confidence,
-        min_streak, failure_replay_fraction,
+        min_streak, failure_replay_fraction, td_refit_leaves,
     ) = job
-    system = _build(task, seed, value_model, quality_gate, rules_scale, rules_confidence, min_streak)
+    system = _build(task, seed, value_model, quality_gate, rules_scale, rules_confidence, min_streak, td_refit_leaves)
     replay = []
     fail_replay = (
         FailurePreservingReplay(
@@ -191,6 +192,7 @@ def main():
     parser.add_argument("--rules-confidence", default="off", choices=("on", "off"))
     parser.add_argument("--min-streak", type=int, default=0)
     parser.add_argument("--failure-replay-fraction", type=float, default=0.0)
+    parser.add_argument("--td-refit-leaves", default="off", choices=("on", "off"))
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     names = [item.strip() for item in args.tasks.split(",") if item.strip()]
@@ -204,6 +206,7 @@ def main():
             args.quality_gate == "on", args.rules_scale,
             args.rules_confidence == "on", args.min_streak,
             args.failure_replay_fraction,
+            args.td_refit_leaves == "on",
         )
         for task in names
     ]
