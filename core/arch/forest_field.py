@@ -925,10 +925,11 @@ class LocalForestValue:
     def _rules_correction(self, states: np.ndarray) -> np.ndarray:
         if self._value_rules is None:
             return np.zeros(len(states), dtype=float)
-        if self.value_rules_confidence:
+        scale = float(getattr(self, "value_rules_scale", 1.0))
+        if bool(getattr(self, "value_rules_confidence", False)):
             mean, confidence = self._value_rules.predict_with_confidence(states)
-            return self.value_rules_scale * mean * confidence
-        return self.value_rules_scale * self._value_rules.predict(states)
+            return scale * mean * confidence
+        return scale * self._value_rules.predict(states)
 
     def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(pain, value)`` arrays for a batch of states."""

@@ -211,6 +211,23 @@ forest 自身在 50 轮内也没有收敛：s1/s2 的 P4 仍有 552/472、392/15
    - `tests.test_value_rules` 10/10 通过，但没有 streak 门的测试，也没有断言 `last_rejected > 0`；
    - 绿色测试不能证明 streak 逻辑正确。
 
+### 3.6 修复状态（2026-12-10，待全量测试）
+
+已修复：
+
+1. `min_streak` 与 `quality_gate` 解耦：`min_streak > 0` 时即使 gate off 也会创建 held-out probe 并更新 streak/evidence；不再出现“所有规则永久不生效”。
+2. `_evidence_update()` 对 active / inactive 规则分别使用 removal gain / addition gain；未激活规则不会在平坦残差上自激活。
+3. 恢复 probe 准入否决，`last_rejected` 真实计数；docstring 与测试同步。
+4. 中性证据（deadzone）保持 streak，只有负证据清零；`valid.sum() < 2` 的提前返回改为 `not valid.any()`。
+5. 旧 pickle 缺失 `min_streak` / `evidence_alpha` / `credit_step` / `min_rel_gain` 时用 `getattr` 默认值；`_rules_correction` 对 `value_rules_scale` / `value_rules_confidence` 同样兼容。
+6. 新增 5 条 streak/probe/兼容性回归测试，并给原有 probe rejection 测试补上 `last_rejected > 0` 断言。
+
+验证：
+
+- `tests.test_value_rules` 15/15、`tests.test_architecture` 96/96，合计 111 条通过；
+- 全量测试正在用 `python -m unittest discover -s tests -t .` 复跑，结果待补；
+- 现有 gate-off 50R 结果不经过这些修复路径，结论不受影响。
+
 ---
 
 ## 4. 建议

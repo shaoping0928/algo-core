@@ -5,9 +5,14 @@ import unittest
 
 import numpy as np
 
+from core.arch.boundary_rules import BoundaryLiteral
 from core.arch.forest_field import LocalForestValue
 from core.arch.types import Signal, State, StateTransition
-from core.arch.value_rules import EnsembleValueRuleSet, ValueRuleSet
+from core.arch.value_rules import (
+    EnsembleValueRuleSet,
+    ValueRule,
+    ValueRuleSet,
+)
 
 
 def _make_transition(ep: int, step: int, coords: list[float], dop: float, done: bool = False) -> StateTransition:
@@ -142,6 +147,7 @@ class ValueRulesTests(unittest.TestCase):
         self.assertTrue(
             not young or max(r.credit for r in young) <= 0.35,
         )
+        self.assertGreater(rules.last_rejected, 0)
 
     def test_base_value_stays_fixed_across_rounds(self) -> None:
         rng = np.random.RandomState(6)
@@ -245,6 +251,85 @@ class ValueRulesTests(unittest.TestCase):
         self.assertEqual(val.shape, (3,))
         self.assertIsInstance(field._value_rules, EnsembleValueRuleSet)
         self.assertTrue(np.all(np.isfinite(val)))
+
+
+    def test_streak_gate_updates_when_quality_gate_is_off(self) -> None:
+        rng = np.random.RandomState(11)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
+            init_rules=12, max_rules=128, col_subsample=1.0,
+            cand_credit=0.20, seed=11, quality_gate=False, min_streak=2,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
+        for _ in range(4):
+            rules.fit(X, y)
+        streaks = [int(getattr(rule, "streak", 0)) for rule in rules.rules]
+        self.assertGreater(max(streaks), 0)
+        self.assertGreater(float(np.std(rules.predict(X))), 0.0)
+
+    def test_inactive_rules_do_not_self_activate(self) -> None:
+        rng = np.random.RandomState(12)
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        literals = (
+            BoundaryLiteral(dim=0, magnitude=False, op="<", threshold=10.0),
+            BoundaryLiteral(dim=1, magnitude=False, op="<", threshold=10.0),
+        )
+        rules = ValueRuleSet(min_streak=2, quality_gate=True)
+        rules.base_value = 0.0
+        rules.initialized = True
+        rules.feature_dim = 2
+        rules.rules = [
+            ValueRule(literals=(literals[0],), delta=0.5, credit=1.0),
+            ValueRule(literals=(literals[1],), delta=0.7, credit=1.0),
+        ]
+        rules._invalidate()
+        targets = np.zeros(len(X))
+        for _ in range(3):
+            rules._evidence_update(X, targets)
+            rules._invalidate()
+        self.assertEqual([int(rule.streak) for rule in rules.rules], [0, 0])
+        np.testing.assert_allclose(rules.predict(X), 0.0)
+
+    def test_advance_streak_keeps_neutral_and_resets_on_negative(self) -> None:
+        rule = ValueRule(literals=(), delta=1.0, streak=3)
+        ValueRuleSet._advance_streak(rule, 0.0)
+        self.assertEqual(rule.streak, 3)
+        ValueRuleSet._advance_streak(rule, 1.0)
+        self.assertEqual(rule.streak, 4)
+        ValueRuleSet._advance_streak(rule, -1.0)
+        self.assertEqual(rule.streak, 0)
+
+    def test_probe_veto_counts_rejected_candidates(self) -> None:
+        rng = np.random.RandomState(5)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=6,
+            init_rules=12, max_rules=128, col_subsample=1.0,
+            cand_credit=0.20, seed=5,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y = np.where(X[:, 0] > 0.0, 10.0, 0.0)
+        for _ in range(6):
+            rules.fit(X, y)
+        self.assertGreater(rules.last_rejected, 0)
+
+    def test_missing_new_attributes_fall_back(self) -> None:
+        rng = np.random.RandomState(14)
+        rules = ValueRuleSet(
+            max_depth=3, min_leaf=8, lr=0.4, rules_per_round=4,
+            init_rules=8, max_rules=64, col_subsample=1.0, seed=14,
+        )
+        X = rng.uniform(-1.0, 1.0, size=(160, 2))
+        y = np.where(X[:, 0] > 0.0, 5.0, 0.0)
+        rules.fit(X, y)
+        for attr in (
+            "min_streak", "evidence_alpha", "credit_step", "min_rel_gain",
+        ):
+            if hasattr(rules, attr):
+                delattr(rules, attr)
+        self.assertTrue(np.all(np.isfinite(rules.predict(X))))
+        rules._evidence_update(X, y)
+        self.assertTrue(np.all(np.isfinite(rules.predict(X))))
 
 
 if __name__ == "__main__":

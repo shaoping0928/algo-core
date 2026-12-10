@@ -60,6 +60,7 @@ class ValueRuleSet:
         quality_gate: bool = True,
         probe_fraction: float = 0.2,
         min_probe: int = 64,
+        min_rel_gain: float = 0.005,
         evidence_alpha: float = 0.2,
         credit_step: float = 0.05,
         min_streak: int = 0,
@@ -76,6 +77,7 @@ class ValueRuleSet:
         self.quality_gate = bool(quality_gate)
         self.probe_fraction = float(np.clip(probe_fraction, 0.05, 0.5))
         self.min_probe = max(int(min_probe), 8)
+        self.min_rel_gain = max(float(min_rel_gain), 0.0)
         self.evidence_alpha = float(np.clip(evidence_alpha, 0.02, 0.5))
         self.credit_step = float(np.clip(credit_step, 0.01, 0.2))
         self.min_streak = max(int(min_streak), 0)
@@ -148,10 +150,11 @@ class ValueRuleSet:
             return out
         matches = self._match_matrix(states)
         weights = self._cache[6]
-        if self.min_streak > 0:
+        min_streak = int(getattr(self, "min_streak", 0))
+        if min_streak > 0:
             active = np.fromiter(
                 (
-                    1.0 if int(getattr(rule, "streak", 0)) >= self.min_streak
+                    1.0 if int(getattr(rule, "streak", 0)) >= min_streak
                     else 0.0
                     for rule in self.rules
                 ),
@@ -160,6 +163,14 @@ class ValueRuleSet:
             )
             weights = weights * active
         return out + matches.astype(np.float64) @ weights
+
+    @staticmethod
+    def _advance_streak(rule: ValueRule, sign: float) -> None:
+        """Positive evidence accumulates, negative resets, neutral keeps."""
+        if sign > 0.0:
+            rule.streak = int(getattr(rule, "streak", 0)) + 1
+        elif sign < 0.0:
+            rule.streak = 0
 
     def _consolidate_credits(self, states: np.ndarray, targets: np.ndarray) -> None:
         if not self.rules:
@@ -258,11 +269,15 @@ class ValueRuleSet:
     def _evidence_update(self, states: np.ndarray, targets: np.ndarray) -> None:
         """Slow multi-round credit integration from held-out evidence.
 
-        Each rule accumulates a normalized probe removal gain with a low
-        EMA coefficient (single-round noise moves the evidence by only
-        ``alpha``), and the credit moves toward it by a low step.  No rule
-        is judged on one or a few scenarios: a consistently useful rule
-        rises over many rounds, a harmful one fades just as slowly.
+        Each rule accumulates a normalized probe gain with a low EMA
+        coefficient (single-round noise moves the evidence by only
+        ``alpha``), and the credit moves toward it by a low step.  Active
+        rules are scored by their removal gain; rules filtered out by the
+        streak gate are scored by their addition gain, so an inactive rule
+        must show that adding it would reduce probe error before its streak
+        grows.  No rule is judged on one or a few scenarios: a consistently
+        useful rule rises over many rounds, a harmful one fades just as
+        slowly.
         """
         if not self.rules:
             return
@@ -276,37 +291,51 @@ class ValueRuleSet:
         weights = np.asarray(
             [rule.delta * rule.credit for rule in self.rules], dtype=float,
         )
-        removal = (
-            2.0 * weights * (matches.T @ res)
-            + weights * weights * (matches * matches).sum(axis=0)
-        ) / float(max(n, 1))
         support = matches.sum(axis=0)
         valid = support >= self.min_leaf
-        if int(valid.sum()) < 2:
+        if not valid.any():
             return
-        quality = removal / mse
+        min_streak = int(getattr(self, "min_streak", 0))
+        if min_streak > 0:
+            active = np.asarray(
+                [
+                    int(getattr(rule, "streak", 0)) >= min_streak
+                    for rule in self.rules
+                ],
+                dtype=bool,
+            )
+        else:
+            active = np.ones(len(self.rules), dtype=bool)
+        linear = 2.0 * weights * (matches.T @ res)
+        quadratic = weights * weights * (matches * matches).sum(axis=0)
+        # For an active rule the removal gain is +linear +quadratic; for a
+        # rule filtered out by the streak gate it is not in ``pred``, so the
+        # correct addition gain is +linear -quadratic.
+        gain = np.where(active, linear + quadratic, linear - quadratic)
+        gain = gain / float(max(n, 1))
+        quality = gain / mse
         deadzone = 0.02
         signs = np.where(
             quality > deadzone, 1.0,
             np.where(quality < -deadzone, -1.0, 0.0),
         )
+        alpha = float(getattr(self, "evidence_alpha", 0.2))
+        step = float(getattr(self, "credit_step", 0.05))
         kept: List[ValueRule] = []
         for idx, rule in enumerate(self.rules):
             if bool(valid[idx]):
                 rule.evidence = (
-                    (1.0 - self.evidence_alpha) * rule.evidence
-                    + self.evidence_alpha * float(signs[idx])
+                    (1.0 - alpha) * float(getattr(rule, "evidence", 0.0))
+                    + alpha * float(signs[idx])
                 )
-                if float(signs[idx]) > 0.0:
-                    rule.streak = int(getattr(rule, "streak", 0)) + 1
-                else:
-                    rule.streak = 0
+                self._advance_streak(rule, float(signs[idx]))
                 rule.credit = float(np.clip(
-                    rule.credit + self.credit_step * rule.evidence,
+                    float(getattr(rule, "credit", 0.8))
+                    + step * rule.evidence,
                     0.05, 0.95,
                 ))
-                rule.uses += 1
-            rule.age += 1
+                rule.uses = int(getattr(rule, "uses", 0)) + 1
+            rule.age = int(getattr(rule, "age", 0)) + 1
             if rule.credit >= 0.05:
                 kept.append(rule)
         self.rules = kept
@@ -318,8 +347,13 @@ class ValueRuleSet:
         targets: np.ndarray,
         probe: Optional[tuple] = None,
     ) -> None:
-        """Consolidate credits and grow new rules, admitting only rules that
-        reduce held-out probe error."""
+        """Consolidate credits and grow new rules.
+
+        When the quality gate is on, candidates that harm the held-out probe
+        error are vetoed.  A positive ``min_streak`` also needs held-out
+        evidence, so the probe split is created even when the quality gate
+        is off; in that case only the streak/evidence path is used.
+        """
         states = np.asarray(states, dtype=float)
         targets = np.asarray(targets, dtype=float)
         n, d = states.shape
@@ -330,6 +364,11 @@ class ValueRuleSet:
             self.rules = []
             self._invalidate()
         self.feature_dim = d
+        min_streak = int(getattr(self, "min_streak", 0))
+        min_rel_gain = float(getattr(self, "min_rel_gain", 0.005))
+        probe_fraction = float(getattr(self, "probe_fraction", 0.2))
+        min_probe = max(int(getattr(self, "min_probe", 64)), 8)
+        needs_probe = bool(self.quality_gate or min_streak > 0)
 
         if not self.initialized:
             self.base_value = float(np.mean(targets))
@@ -340,14 +379,14 @@ class ValueRuleSet:
             probe_states = probe_targets = None
             self.weakness = 1.0 if self.quality_gate else 0.0
         else:
-            if self.quality_gate and probe is not None:
+            if needs_probe and probe is not None:
                 probe_states, probe_targets = probe
                 train_states, train_targets = states, targets
-            elif self.quality_gate:
+            elif needs_probe:
                 probe_n = int(min(
-                    max(n * self.probe_fraction, self.min_probe), n // 2,
+                    max(n * probe_fraction, min_probe), n // 2,
                 ))
-                step = max(int(round(1.0 / self.probe_fraction)), 2)
+                step = max(int(round(1.0 / probe_fraction)), 2)
                 probe_idx = np.arange(0, n, step)[:probe_n]
                 train_mask = np.ones(n, dtype=bool)
                 train_mask[probe_idx] = False
@@ -360,24 +399,34 @@ class ValueRuleSet:
                 probe_states = probe_targets = None
             n_grow = self.rules_per_round
             new_rule_credit = self.cand_credit
-            if self.quality_gate and probe_states is not None and len(probe_targets) >= 8:
+            if needs_probe and probe_states is not None and len(probe_targets) >= 8:
                 self._evidence_update(probe_states, probe_targets)
-                pred = self.predict(probe_states)
-                res = probe_targets - pred
-                var = float(np.var(probe_targets))
-                mse = float(np.mean(res * res))
-                raw = 0.0 if var <= 1e-12 else float(
-                    np.clip(mse / var, 0.0, 1.0),
-                )
-                self.weakness = (
-                    raw if self.weakness is None
-                    else 0.5 * self.weakness + 0.5 * raw
-                )
+                if self.quality_gate:
+                    pred = self.predict(probe_states)
+                    res = probe_targets - pred
+                    var = float(np.var(probe_targets))
+                    mse = float(np.mean(res * res))
+                    raw = 0.0 if var <= 1e-12 else float(
+                        np.clip(mse / var, 0.0, 1.0),
+                    )
+                    self.weakness = (
+                        raw if self.weakness is None
+                        else 0.5 * self.weakness + 0.5 * raw
+                    )
             else:
                 self._consolidate_credits(states, targets)
 
         res = train_targets - self.predict(train_states)
         matches = self._match_matrix(train_states)
+        probe_res = None
+        probe_mse0 = 1.0
+        if (
+            self.quality_gate
+            and probe_states is not None
+            and len(probe_targets) >= 8
+        ):
+            probe_res = probe_targets - self.predict(probe_states)
+            probe_mse0 = max(float(np.mean(probe_res * probe_res)), 1e-12)
         all_true = np.ones(len(train_states), dtype=bool)
         qs = np.linspace(0.15, 0.85, 7)
         admitted = 0
@@ -428,6 +477,25 @@ class ValueRuleSet:
                 init_credit = new_rule_credit
             else:
                 init_credit = self.cand_credit
+            m_probe = None
+            if probe_res is not None:
+                m_probe = _match_literals(probe_states, literals)
+                support = int(m_probe.sum())
+                if support < self.min_leaf:
+                    rejected += 1
+                    continue
+                change = delta * init_credit
+                r_probe = probe_res[m_probe]
+                ss_gain = (
+                    2.0 * change * float(r_probe.sum())
+                    - change * change * float(support)
+                )
+                rel = ss_gain / (
+                    probe_mse0 * float(len(probe_targets))
+                )
+                if rel < -min_rel_gain:
+                    rejected += 1
+                    continue
             new_rule = ValueRule(
                 literals=literals,
                 delta=delta,
@@ -439,6 +507,8 @@ class ValueRuleSet:
             full_mask = np.zeros(len(train_states), dtype=bool)
             full_mask[p_mask] = sub_local
             res[full_mask] -= new_rule.delta * new_rule.credit
+            if probe_res is not None and m_probe is not None:
+                probe_res[m_probe] -= new_rule.delta * new_rule.credit
             self.rules.append(new_rule)
             matches = (
                 full_mask[:, None] if matches is None
@@ -473,6 +543,7 @@ class EnsembleValueRuleSet:
             group_kwargs.get("probe_fraction", 0.2), 0.05, 0.5,
         ))
         self.min_probe = max(int(group_kwargs.get("min_probe", 64)), 8)
+        self.min_streak = max(int(group_kwargs.get("min_streak", 0)), 0)
         self.weakness: Optional[float] = None
         self.groups = [
             ValueRuleSet(seed=int(seed) + 17 * g, **group_kwargs)
@@ -488,7 +559,9 @@ class EnsembleValueRuleSet:
 
         The probe split is chronological and computed once here: the probe
         rows are never used to grow rules, so every subgroup admits rules by
-        the same out-of-sample criterion.
+        the same out-of-sample criterion.  A positive ``min_streak`` also
+        requires probe evidence, so the split is created even when the
+        quality gate is off.
         """
         states = np.asarray(states, dtype=float)
         targets = np.asarray(targets, dtype=float)
@@ -496,11 +569,15 @@ class EnsembleValueRuleSet:
         if n == 0:
             return
         probe = None
-        if self.quality_gate and any(group.rules for group in self.groups):
+        min_streak = int(getattr(self, "min_streak", 0))
+        probe_fraction = float(getattr(self, "probe_fraction", 0.2))
+        min_probe = max(int(getattr(self, "min_probe", 64)), 8)
+        needs_probe = bool(self.quality_gate or min_streak > 0)
+        if needs_probe and any(group.rules for group in self.groups):
             probe_n = int(min(
-                max(n * self.probe_fraction, self.min_probe), n // 2,
+                max(n * probe_fraction, min_probe), n // 2,
             ))
-            step = max(int(round(1.0 / self.probe_fraction)), 2)
+            step = max(int(round(1.0 / probe_fraction)), 2)
             probe_idx = np.arange(0, n, step)[:probe_n]
             train_mask = np.ones(n, dtype=bool)
             train_mask[probe_idx] = False
