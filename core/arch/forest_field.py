@@ -92,12 +92,18 @@ def _build_flat_tree(
     n_thresh: int = 10,
     include_positive_quantiles: bool = False,
 ):
-    """Build one weighted regression tree stored in flat index arrays."""
+    """Build one weighted regression tree stored in flat index arrays.
+
+    Split search is vectorized per feature: thresholds are evaluated as a
+    ``(n_thresh, n)`` comparison matrix with BLAS mat-vec sums instead of a
+    Python loop over thresholds.  The split criterion is unchanged.
+    """
     feats: list[int] = []
     thrs: list[float] = []
     lefts: list[int] = []
     rights: list[int] = []
     vals: list[float] = []
+    base_grid = np.linspace(0.05, 0.95, n_thresh)
 
     def build(Xm: np.ndarray, ym: np.ndarray, wm: np.ndarray, depth: int) -> int:
         nid = len(feats)
@@ -121,38 +127,55 @@ def _build_flat_tree(
         wy_tot = float(wy.sum())
         pos_mask = ym > 0.5
         has_pos = bool(include_positive_quantiles and pos_mask.any())
-        for f in cand_f:
-            col = Xm[:, f]
+        cols = Xm[:, cand_f]
+        thr_mat = np.quantile(cols, base_grid, axis=0)
+        pos_thr_mat = None
+        pos_bounds = None
+        if has_pos:
+            pcols = cols[pos_mask]
+            pos_grid = np.linspace(0.0, 1.0, min(len(pcols), 6))
+            pos_thr_mat = np.quantile(pcols, pos_grid, axis=0)
+            pos_bounds = np.vstack([
+                pcols.min(axis=0) - 1e-4,
+                pcols.max(axis=0) + 1e-4,
+            ])
+        for j, f in enumerate(cand_f):
+            col = cols[:, j]
             if float(col.max() - col.min()) < 1e-9:
                 continue
-            candidates = [np.quantile(col, np.linspace(0.05, 0.95, n_thresh))]
-            if has_pos:
-                pcol = col[pos_mask]
-                candidates.append(
-                    np.quantile(pcol, np.linspace(0.0, 1.0, min(len(pcol), 6)))
-                )
-                candidates.append(
-                    np.asarray([float(pcol.min()) - 1e-4, float(pcol.max()) + 1e-4])
-                )
-            qs = np.unique(np.concatenate(candidates))
-            for thr in qs:
-                mask = col <= thr
-                nl = int(mask.sum())
-                if nl < min_leaf or (n - nl) < min_leaf:
-                    continue
-                wl = float(wm[mask].sum())
-                wr = wsum - wl
-                if wl < 1e-9 or wr < 1e-9:
-                    continue
-                sl = float(wy[mask].sum())
-                sr = wy_tot - sl
-                gain = sl * sl / wl + sr * sr / wr - wy_tot * wy_tot / wsum
-                if gain > best_gain:
-                    best_gain = gain
-                    best_split = (int(f), float(thr), mask)
+            parts = [thr_mat[:, j]]
+            if pos_thr_mat is not None:
+                parts.append(pos_thr_mat[:, j])
+                parts.append(pos_bounds[:, j])
+            qs = np.unique(np.concatenate(parts))
+            mask = col[None, :] <= qs[:, None]
+            nl = mask.sum(axis=1)
+            valid = (nl >= min_leaf) & ((n - nl) >= min_leaf)
+            if not valid.any():
+                continue
+            maskf = mask.astype(np.float64)
+            wl = maskf @ wm
+            sl = maskf @ wy
+            wr = wsum - wl
+            sr = wy_tot - sl
+            valid &= (wl >= 1e-9) & (wr >= 1e-9)
+            if not valid.any():
+                continue
+            gains = np.full(len(qs), -np.inf)
+            gains[valid] = (
+                sl[valid] * sl[valid] / wl[valid]
+                + sr[valid] * sr[valid] / wr[valid]
+                - wy_tot * wy_tot / wsum
+            )
+            k = int(np.argmax(gains))
+            gain = float(gains[k])
+            if gain > best_gain:
+                best_gain = gain
+                best_split = (int(f), float(qs[k]))
         if best_split is None:
             return nid
-        f, thr, mask = best_split
+        f, thr = best_split
+        mask = Xm[:, f] <= thr
         l_id = build(Xm[mask], ym[mask], wm[mask], depth + 1)
         r_id = build(Xm[~mask], ym[~mask], wm[~mask], depth + 1)
         feats[nid] = f
