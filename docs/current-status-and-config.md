@@ -592,6 +592,29 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - **修复**：`convergence_min_ratio`（默认 0.9）质量护栏——验证窗口均值必须 ≥ 历史最好值的 90% 才允许停止；测试增至 6 条（含"稳定塌陷不停止"）；
 - **推荐**：即使有护栏，最终产物也应取**验证最好的轮次检查点**而非最后一轮（50 轮探针已逐轮保存检查点，可直接选择）。
 
+### 7.1i 性能优化与加速环境（2026-12-10）
+
+| 优化 | 实测 | 用法 |
+|---|---|---|
+| **树构建向量化**（阈值批量 quantile + 矩阵化分割评估） | `LocalForestValue.fit` 21.4s → **2.64s（8.1×）**；`system.fit` 7.5s → **2.0–2.3s（3.5×）** | 默认启用（`core/arch/forest_field.py`） |
+| **Numba forest 推理** | 微基准 6.5×；**端到端 act 20.0 → 8.3 ms（2.4×）**；parity 2.2e-16 | 环境变量 `ALGO_FOREST_NUMBA=serial` + Python 3.12 venv（见下） |
+| Numba parallel | 微基准 9.2×，但多进程训练下反而慢（10.4ms） | 不推荐 |
+| float32 / take_along / 多环境批量 | 均无收益（forest 遍历内存带宽受限） | 结论已排除 |
+| Cython/MSVC | 不再需要（Numba 免编译器达到目标） | — |
+
+**加速训练命令**（新实验默认使用）：
+
+```powershell
+$py = "C:\Users\HX370\AppData\Local\venvs\numba312\Scripts\python.exe"
+$env:ALGO_FOREST_NUMBA = "serial"
+$env:PYTHONPATH = "D:\workspace\code\algo-core"
+& $py -u -m probes.architecture_oscillation_50r ...   # 任意探针/训练脚本
+```
+
+- `numba312` venv：Python 3.12.10 + numpy 2.5.5 + numba 0.68.1，仅用于性能路径；主 `.venv`（3.15）保持默认 numpy 后端，测试与依赖不变；
+- 基准脚本：`probes/perf_forest_numba.py`（parity + serial/parallel 对比）；
+- 备注：Numba 遍历的求和顺序与 numpy pairwise sum 有 ~1e-16 差异，行为在统计上等同（near-tie 翻转概率可忽略）。
+
 ### 7.1d adaptive 配方的全任务验证（2026-12-09）
 
 `td + bootstrap + terminal + adaptive 4–12`（3 seeds × 5 worlds）：
