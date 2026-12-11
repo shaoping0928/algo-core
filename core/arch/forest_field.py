@@ -22,6 +22,7 @@ import numpy as np
 
 from .boundary_rules import BoundaryRuleSet
 from .static_features import StaticStateFeatures
+from .targets import TargetBuilder, TransitionTargets
 from .types import State, StateTransition
 from .value_rules import EnsembleValueRuleSet
 
@@ -471,6 +472,12 @@ class LocalForestValue:
             if self.value_model in ("rules", "boost") else None
         )
         self._snapshots: list[tuple] = []
+        self.target_builder = TargetBuilder(
+            value_gamma=self.value_gamma,
+            pain_gamma=self.pain_gamma,
+            pain_horizon=self.pain_horizon,
+            risk_target=self.effective_risk_target,
+        )
         self.read_only = False
 
     @property
@@ -498,6 +505,15 @@ class LocalForestValue:
             )
             features.keep_cols = self.__dict__.get("keep_cols")
             self.__dict__["features"] = features
+        if "target_builder" not in self.__dict__:
+            self.__dict__["target_builder"] = TargetBuilder(
+                value_gamma=float(self.__dict__.get("value_gamma", 0.98)),
+                pain_gamma=float(self.__dict__.get("pain_gamma", 0.80)),
+                pain_horizon=int(self.__dict__.get("pain_horizon", 1)),
+                risk_target=str(
+                    self.__dict__.get("effective_risk_target", "horizon")
+                ),
+            )
 
     def _expand(self, Z: np.ndarray) -> np.ndarray:
         return self.features.expand(Z)
@@ -720,6 +736,9 @@ class LocalForestValue:
         self,
         transitions: Sequence[StateTransition],
         imagined: Sequence[StateTransition] = (),
+        *,
+        targets: TransitionTargets | None = None,
+        fit_features: bool = True,
     ) -> None:
         rows = list(transitions) + list(imagined)
         if not rows:
@@ -737,120 +756,44 @@ class LocalForestValue:
         elif self._boundary_rules is None:
             self._boundary_rules = BoundaryRuleSet()
             self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
-        self.features.fit(rows)
-        by_episode: dict[int, list[StateTransition]] = {}
-        for row in rows:
-            by_episode.setdefault(int(row.episode), []).append(row)
-        xs: list[np.ndarray] = []
-        current_xs: list[np.ndarray] = []
-        next_xs: list[np.ndarray] = []
-        actions_out: list[int] = []
-        pains_out: list[float] = []
-        doom_out: list[float] = []
-        doom_ignore_out: list[bool] = []
-        precursor_out: list[float] = []
-        discounted_out: list[float] = []
-        done_out: list[bool] = []
-        has_next_out: list[bool] = []
-        dops_out: list[float] = []
-        vals_out: list[float] = []
-        for ep in sorted(by_episode):
-            items = sorted(by_episode[ep], key=lambda r: int(r.step))
-            n = len(items)
-            pains = [float(r.signal.pain) for r in items]
-            dops = [float(r.signal.dopamine) for r in items]
-            done_ep = [bool(r.signal.done) for r in items]
-            ep_died_pain = bool(n > 0 and pains[-1] > 0.5)
-            ep_doom = np.zeros(n, dtype=float)
-            ep_ignore = np.zeros(n, dtype=bool)
-            if ep_died_pain:
-                # Confirm trailing states where planner foresaw all actions doomed
-                # (do not break if an intermediate step took an epsilon-random action).
-                saw_doom = False
-                first_doom = n
-                for idx in range(n - 1, 0, -1):
-                    if bool(items[idx].state.info.get("predicted_doomed", False)):
-                        ep_doom[idx - 1] = 1.0
-                        first_doom = idx - 1
-                        saw_doom = True
-                    elif saw_doom:
-                        break
-                if saw_doom:
-                    # Exclude narrow horizon-cutoff band right before first_doom
-                    ep_ignore[max(0, first_doom - 4):first_doom] = True
-                else:
-                    # Dying episode without predicted_doomed: exclude last 4 steps
-                    ep_ignore[max(0, n - 4):n] = True
-            returns = np.zeros(n, dtype=float)
-            running = 0.0
-            for idx in range(n - 1, -1, -1):
-                running = dops[idx] + self.value_gamma * running
-                returns[idx] = running
-            precursor = np.zeros(n, dtype=float)
-            running_pain = 0.0
-            for idx in range(n - 1, -1, -1):
-                running_pain = max(pains[idx], self.pain_gamma * running_pain)
-                precursor[idx] = running_pain
-            discounted = np.zeros(n, dtype=float)
-            running_discounted = 0.0
-            for idx in range(n - 1, -1, -1):
-                running_discounted = (
-                    pains[idx] + self.pain_gamma * running_discounted
+        if fit_features:
+            self.features.fit(rows)
+        if targets is None:
+            builder = getattr(self, "target_builder", None)
+            if builder is None:
+                builder = TargetBuilder(
+                    value_gamma=self.value_gamma,
+                    pain_gamma=self.pain_gamma,
+                    pain_horizon=self.pain_horizon,
+                    risk_target=self.effective_risk_target,
                 )
-                discounted[idx] = running_discounted
-            for idx, row in enumerate(items):
-                xs.append(row.next_state.as_array())
-                current_xs.append(row.state.as_array())
-                if idx + 1 < n:
-                    next_xs.append(items[idx + 1].next_state.as_array())
-                    has_next_out.append(True)
-                else:
-                    next_xs.append(xs[-1])
-                    has_next_out.append(False)
-                actions_out.append(int(row.action))
-                discounted_out.append(float(discounted[idx]))
-                done_out.append(bool(done_ep[idx]))
-                dops_out.append(float(dops[idx]))
-                if td_risk:
-                    pains_out.append(float(pains[idx]))
-                    doom_out.append(0.0)
-                    doom_ignore_out.append(False)
-                    precursor_out.append(0.0)
-                elif discounted_pain:
-                    pains_out.append(float(discounted[idx]))
-                    doom_out.append(0.0)
-                    doom_ignore_out.append(False)
-                    precursor_out.append(0.0)
-                else:
-                    end = min(n, idx + self.pain_horizon)
-                    pains_out.append(max(pains[idx:end]))
-                    doom_out.append(float(ep_doom[idx]))
-                    doom_ignore_out.append(bool(ep_ignore[idx]))
-                    precursor_out.append(float(precursor[idx]))
-                vals_out.append(float(returns[idx]))
-        X_raw = np.asarray(xs, dtype=float)
+                self.target_builder = builder
+            built = builder.build(rows)
+        else:
+            built = targets
+        X_raw = built.xs
         Z_raw = self.features.select(X_raw)
         X = self._augment(X_raw)
-        X_state = self._augment(np.asarray(current_xs, dtype=float))
-        X_next_raw = np.asarray(next_xs, dtype=float)
+        X_state = self._augment(built.current_xs)
+        X_next_raw = built.next_xs
         Z_next = self.features.select(X_next_raw)
         X_next = self._augment(X_next_raw)
-        y_p = np.asarray(pains_out, dtype=float)
-        y_doom = np.asarray(doom_out, dtype=float)
-        doom_ignore = np.asarray(doom_ignore_out, dtype=bool)
-        y_pm = np.asarray(precursor_out, dtype=float)
-        y_v = np.asarray(vals_out, dtype=float)
-        dops_arr = np.asarray(dops_out, dtype=float)
-        done_arr = np.asarray(done_out, dtype=bool).astype(float)
-        has_next_arr = np.asarray(has_next_out, dtype=bool)
+        y_p = built.pains
+        y_doom = built.doom
+        doom_ignore = built.doom_ignore
+        y_pm = built.precursor
+        y_v = built.values
+        dops_arr = built.dopamines
+        done_arr = built.done
+        has_next_arr = built.has_next
         if self.risk_model != "forest":
-            targets = np.asarray(discounted_out, dtype=float)
+            risk_targets = built.discounted
             design = self._risk_design(Z_raw)
             self._risk_mean = design.mean(axis=0)
             self._risk_std = design.std(axis=0) + 1e-8
             standardized = (design - self._risk_mean) / self._risk_std
-            self._risk_bias = float(targets.mean())
-            centered_targets = targets - self._risk_bias
+            self._risk_bias = float(risk_targets.mean())
+            centered_targets = risk_targets - self._risk_bias
             gram = (
                 standardized.T @ standardized
                 + self.risk_ridge * np.eye(standardized.shape[1])
@@ -872,11 +815,11 @@ class LocalForestValue:
                 self._snapshots = self._snapshots[-self.ensemble_rounds:]
             return
         if td_risk:
-            targets = np.asarray(discounted_out, dtype=float)
-            immediate = np.asarray(pains_out, dtype=float)
-            done = np.asarray(done_out, dtype=bool).astype(float)
-            has_next = np.asarray(has_next_out, dtype=bool)
-            actions = np.asarray(actions_out, dtype=int)
+            risk_targets = built.discounted
+            immediate = y_p
+            done = done_arr
+            has_next = has_next_arr
+            actions = built.actions
             onehot = np.zeros(
                 (len(rows), len(self.action_space)), dtype=float,
             )
@@ -889,7 +832,7 @@ class LocalForestValue:
             rng = np.random.RandomState(self.seed)
             p_trees = []
             for _ in range(max(self.td_iters, 1)):
-                p_trees = self._build_pain_trees(X_risk, targets, rng)
+                p_trees = self._build_pain_trees(X_risk, risk_targets, rng)
                 packed = _pack_forest(p_trees, self.max_depth)
                 if self.risk_action:
                     next_values = []
@@ -912,11 +855,11 @@ class LocalForestValue:
                     0.0,
                     1.0,
                 )
-                targets = (
-                    (1.0 - self.td_damping) * targets
+                risk_targets = (
+                    (1.0 - self.td_damping) * risk_targets
                     + self.td_damping * new_targets
                 )
-            p_trees = self._build_pain_trees(X_risk, targets, rng)
+            p_trees = self._build_pain_trees(X_risk, risk_targets, rng)
             val_rng = np.random.RandomState(self.seed + 1)
             self._pain_packed = _pack_forest(p_trees, self.max_depth)
             self._pre_packed = None

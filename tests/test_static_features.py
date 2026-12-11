@@ -80,6 +80,44 @@ class StaticFeatureTests(unittest.TestCase):
             system.value.field._augment(X),
         )
 
+    def test_target_builder_and_readout_bank_ownership(self) -> None:
+        from core.arch.forest_field import LocalForestValue
+        from core.arch.targets import TargetBuilder
+
+        rows = _rows()
+        builder = TargetBuilder(value_gamma=0.9, pain_gamma=0.8, pain_horizon=1)
+        built = builder.build(rows)
+        self.assertEqual(built.xs.shape, (10, 2))
+        self.assertEqual(built.has_next.tolist(), [True, True, True, True, False] * 2)
+
+        f1 = LocalForestValue(
+            n_trees=4, max_depth=2, drop_drift=False, use_boundary_rules=False, seed=0,
+        )
+        f1.fit(rows)
+        f2 = LocalForestValue(
+            n_trees=4, max_depth=2, drop_drift=False, use_boundary_rules=False, seed=0,
+        )
+        f2.features.fit(rows)
+        f2.fit(rows, targets=f2.target_builder.build(rows), fit_features=False)
+        probe = np.array([[0.2, 0.1], [0.4, 0.3]])
+        p1, v1 = f1.predict_batch(probe)
+        p2, v2 = f2.predict_batch(probe)
+        np.testing.assert_array_equal(p1, p2)
+        np.testing.assert_array_equal(v1, v2)
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=10, max_episode_steps=5,
+            horizon=1, seed=0,
+        )
+        system = build_search_system(
+            lambda seed: PointMass(seed=seed), config,
+            n_trees=2, max_depth=2, ensemble_rounds=1,
+        )
+        self.assertIsNotNone(system.value.target_builder)
+        del system.value.field.__dict__["target_builder"]
+        system.value.field.__setstate__(system.value.field.__dict__)
+        self.assertIsNotNone(system.value.field.target_builder)
+
 
 if __name__ == "__main__":
     unittest.main()

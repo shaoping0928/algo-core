@@ -450,6 +450,7 @@ def build_search_system(
     value = ReadoutBank(
         value, provider, node_bank=node_bank,
         feature_extractor=feature_extractor,
+        target_builder=value.target_builder,
     )
     if fast_value:
         head = OnlineValueHead(

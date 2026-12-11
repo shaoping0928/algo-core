@@ -1,6 +1,8 @@
 """Architecture layer: one state space, one objective, one closed loop."""
 from .boundary_rules import BoundaryLiteral, BoundaryRule, BoundaryRuleSet
 from .edges import Edge, EdgeBank
+from .score_policy import ScorePolicy
+from .targets import TargetBuilder, TransitionTargets
 from .feature_graph import (
     CompositionCandidate,
     FeatureGraph,

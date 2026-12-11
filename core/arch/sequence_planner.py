@@ -14,6 +14,7 @@ from typing import Sequence
 
 import numpy as np
 
+from .score_policy import ScorePolicy
 from .types import Plan, State
 
 
@@ -95,6 +96,7 @@ class SequenceSearchPlanner:
         curiosity_weight: float = 0.0,
         decision_noise: float = 0.0,
         noise_seed: int | None = None,
+        score_policy: ScorePolicy | None = None,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -147,6 +149,19 @@ class SequenceSearchPlanner:
         if decision_noise < 0.0:
             raise ValueError("decision_noise must be non-negative")
         self.curiosity_weight = float(curiosity_weight)
+        self.score_policy = (
+            score_policy if score_policy is not None
+            else ScorePolicy(
+                risk_weight=self.risk_weight,
+                sum_pain_weight=self.sum_pain_weight,
+                value_weight=self.value_weight,
+                risk_stat=self.risk_stat,
+                value_aggregation=self.value_aggregation,
+                value_blend=self.value_blend,
+                stage_bonus_weight=self.stage_bonus_weight,
+                curiosity_weight=self.curiosity_weight,
+            )
+        )
         self.decision_noise = float(decision_noise)
         self.exploring = False
         self._noise_rng = np.random.default_rng(noise_seed)
@@ -451,48 +466,41 @@ class SequenceSearchPlanner:
                 disc_value *= self.value_gamma
                 frame += 1
 
-            eff_sbw = (
-                10.0 * self.stage_bonus_weight
+            stage_signal = (
+                self.stage_bridge.demand.stage_signal
                 if (
                     self.stage_bridge is not None
                     and self.stage_bridge.demand is not None
-                    and self.stage_bridge.demand.stage_signal.startswith("regime_")
                 )
-                else self.stage_bonus_weight
+                else ""
             )
-            stage_term = np.where(cand_max_pain < 0.99, eff_sbw * cand_stage, 0.0)
-            if self.risk_stat == "max":
-                cand_risk = cand_max_pain
-            elif self.risk_stat == "sum":
-                cand_risk = cand_sum_pain
-            else:
-                cand_risk = (
-                    cand_max_pain + self.sum_pain_weight * cand_sum_pain
+            policy = getattr(self, "score_policy", None)
+            if policy is None:
+                policy = ScorePolicy(
+                    risk_weight=self.risk_weight,
+                    sum_pain_weight=self.sum_pain_weight,
+                    value_weight=self.value_weight,
+                    risk_stat=self.risk_stat,
+                    value_aggregation=self.value_aggregation,
+                    value_blend=self.value_blend,
+                    stage_bonus_weight=self.stage_bonus_weight,
+                    curiosity_weight=self.curiosity_weight,
                 )
-            if self.value_aggregation == "terminal":
-                cand_value = cand_last_val
-            elif self.value_aggregation == "sum":
-                cand_value = cand_sum_val
-            else:
-                mean_value = cand_sum_val / np.maximum(
-                    cand_sum_disc, 1e-12,
-                )
-                cand_value = (
-                    (1.0 - self.value_blend) * cand_last_val
-                    + self.value_blend * mean_value
-                )
+            cand_cost, cand_local, cand_risk, cand_value = policy.score(
+                cand_max_pain,
+                cand_sum_pain,
+                cand_last_val,
+                cand_sum_val,
+                cand_sum_disc,
+                cand_stage,
+                cand_curio if use_curiosity else None,
+                stage_signal=stage_signal,
+            )
             if self.audit_sink is not None:
                 self._audit_frame(
                     cand_last_val, cand_sum_val, cand_sum_disc,
                     cand_risk, cand_first_action, cand_max_pain,
                 )
-            cand_local = (
-                self.risk_weight * cand_risk
-                - self.value_weight * cand_value
-            )
-            if use_curiosity:
-                cand_local = cand_local + self.curiosity_weight * cand_curio
-            cand_cost = cand_local - stage_term
             rank_cost = (
                 cand_local
                 if (self.stage_tie_break or self.stage_veto) else cand_cost

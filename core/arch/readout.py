@@ -66,6 +66,7 @@ class ReadoutBank:
         feature_provider=None,
         node_bank=None,
         feature_extractor=None,
+        target_builder=None,
         risk_pain_weight: float = 1.0,
         risk_uncertainty_weight: float = 0.05,
         risk_error_weight: float = 0.0,
@@ -79,6 +80,7 @@ class ReadoutBank:
         )
         self.node_bank = node_bank
         self.feature_extractor = feature_extractor
+        self.target_builder = target_builder
         self.risk_pain_weight = float(risk_pain_weight)
         self.risk_uncertainty_weight = float(risk_uncertainty_weight)
         self.risk_error_weight = float(risk_error_weight)
@@ -396,7 +398,21 @@ class ReadoutBank:
         rows = list(transitions)
         if self.feature_provider is not None:
             self.feature_provider.fit(rows)
-        return self.field.fit(self._transitions(rows))
+        encoded = self._transitions(rows)
+        if not encoded:
+            return self.field.fit(encoded)
+        fit_features = True
+        if self.feature_extractor is not None:
+            self.feature_extractor.fit(encoded)
+            fit_features = False
+        if self.target_builder is not None:
+            built = self.target_builder.build(encoded)
+            return self.field.fit(
+                encoded, targets=built, fit_features=fit_features,
+            )
+        if not fit_features:
+            return self.field.fit(encoded, fit_features=False)
+        return self.field.fit(encoded)
 
     @property
     def read_only(self) -> bool:
@@ -409,7 +425,7 @@ class ReadoutBank:
     def __setattr__(self, name, value):
         internal = {
             "field", "feature_provider", "feature_dim", "node_bank",
-            "feature_extractor",
+            "feature_extractor", "target_builder",
             "risk_pain_weight", "risk_uncertainty_weight",
             "risk_error_weight", "risk_value_weight",
             "fast_head", "fast_scale", "fast_gamma",
@@ -440,6 +456,7 @@ class ReadoutBank:
             "feature_dim": None,
             "node_bank": None,
             "feature_extractor": None,
+            "target_builder": None,
             "risk_pain_weight": 1.0,
             "risk_uncertainty_weight": 0.05,
             "risk_error_weight": 0.0,

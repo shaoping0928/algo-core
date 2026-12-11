@@ -41,7 +41,10 @@
 - 为避免 replay 重新预测，`collect_round` 把 `input_values` / `next_input_values` 存入 `Transition.info`，`encode_transitions` 直接恢复；legacy transition 缺失时回退到读出头补算。
 - **Phase A 静态特征提取剥离**：新增 `StaticStateFeatures`，把 drift/clock 选择、abs 和 quadratic 展开从 forest 内部移到独立模块；factory 创建一个 extractor，由 forest 与 `ReadoutBank` 共享。`build_search_system` 默认不再启用 forest 内部 boundary/doom 规则，规则学习保留为显式 opt-in。
 - Phase A 验证：`172` 条相关测试通过；Flappy 1000 步 state smoke r2 `89.6`，耗时 28s。
-- 下一步：把 extractor 所有权从 forest 移到预测搜索/`ReadoutBank`（统一 snapshot 特征空间），再剥离 `TargetBuilder`；之后加 `ScorePolicy`。
+- **Phase B 读出所有权与目标/打分剥离（本次提交）**：
+  - 新增 `core/arch/targets.py`（`TargetBuilder` / `TransitionTargets`），将按 episode 构造 `returns / precursor / discounted / doom / ignore / has_next` 从 `LocalForestValue` 剥离；`ReadoutBank.fit()` 统一完成 `feature_extractor.fit` 与 `target_builder.build`，`LocalForestValue` 只做回归拟合。
+  - 新增 `core/arch/score_policy.py`（`ScorePolicy`），将 `risk_stat`、`value_aggregation`、`stage_bonus` 与 `curiosity` 打分策略从 `SequenceSearchPlanner.plan()` 拆出（均对旧 pickle 自动回填兼容）。
+  - 验证：全量测试 `python -m unittest discover -s tests -t .` → **`1246 tests OK`**（`160.43s`）。
 - 下一步：把输入节点作为 edge features 接入 `NodeFeatureMap` / `EdgeAwareQPlanner`；risk 的不确定性来源扩展（forest ensemble / prediction error）；risk 对称 fast head；`feature_readout` 默认切换评估。
 
 ### 本轮待继续
