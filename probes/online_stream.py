@@ -17,7 +17,6 @@ import numpy as np
 
 from core.arch.loop import FailurePreservingReplay, _with_terminal_signal
 from core.arch.online_value import OnlineResidualValue, OnlineValueHead
-from core.arch.readout import FieldReadoutBank
 from core.arch.types import Transition, advance_action_history
 from probes.architecture_oscillation_50r import _build
 
@@ -46,15 +45,22 @@ def _state_dim(system) -> int:
 
 
 def train_stream(args) -> dict:
+    if args.feature_map == "node" and args.online_head == "on":
+        raise ValueError(
+            "feature_map=node currently requires --online-head off "
+            "(the fast head consumes raw state features)",
+        )
     system = _build(
         args.task, args.seed, args.value_model,
         args.quality_gate == "on", args.rules_scale,
         args.rules_confidence == "on", args.min_streak,
         args.td_refit_leaves == "on",
+        feature_readout="node" if args.feature_map == "node" else "state",
+        readout_bank=args.readout_bank == "on",
+        node_include_edges=args.node_include_edges == "on",
+        node_include_rbf=args.node_include_rbf == "on",
+        node_rbf_centers=int(args.node_rbf_centers),
     )
-    if args.readout_bank == "on":
-        system.value = FieldReadoutBank(system.value)
-        system.policy.value = system.value
     online = None
     if args.online_head == "on":
         base = system.value
@@ -252,6 +258,10 @@ def main() -> None:
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--online-head", default="on", choices=("on", "off"))
     parser.add_argument("--readout-bank", default="off", choices=("on", "off"))
+    parser.add_argument("--feature-map", default="none", choices=("none", "node"))
+    parser.add_argument("--node-rbf-centers", type=int, default=64)
+    parser.add_argument("--node-include-edges", default="off", choices=("on", "off"))
+    parser.add_argument("--node-include-rbf", default="off", choices=("on", "off"))
     parser.add_argument("--online-lr", type=float, default=1e-3)
     parser.add_argument("--online-l2", type=float, default=1e-5)
     parser.add_argument("--online-clip", type=float, default=10.0)

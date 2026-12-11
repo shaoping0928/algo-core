@@ -11,6 +11,7 @@ from .forest_field import LocalForestValue
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
+from .readout import FeatureReadoutBank, FieldReadoutBank
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
 from .reference import (
@@ -332,6 +333,11 @@ def build_search_system(
     stage_veto: bool = False,
     node_bank=None,
     edge_bank=None,
+    feature_readout: str = "state",
+    readout_bank: bool = False,
+    node_include_edges: bool = False,
+    node_include_rbf: bool = False,
+    node_rbf_centers: int = 64,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -402,6 +408,20 @@ def build_search_system(
         value_rules_min_streak=value_rules_min_streak,
         value_td_refit_leaves=value_td_refit_leaves,
     )
+    if feature_readout not in ("state", "node"):
+        raise ValueError("feature_readout must be 'state' or 'node'")
+    if feature_readout == "node":
+        provider = NodeFeatureMap(
+            node_bank,
+            edge_bank,
+            include_edges=bool(node_include_edges),
+            include_rbf=bool(node_include_rbf),
+            rbf_centers=int(node_rbf_centers),
+            rbf_seed=int(config.seed),
+        )
+        value = FeatureReadoutBank(value, provider)
+    elif readout_bank:
+        value = FieldReadoutBank(value)
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
         StageBridge(min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)))
