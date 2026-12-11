@@ -65,6 +65,7 @@ class ReadoutBank:
         field,
         feature_provider=None,
         node_bank=None,
+        feature_extractor=None,
         risk_pain_weight: float = 1.0,
         risk_uncertainty_weight: float = 0.05,
         risk_error_weight: float = 0.0,
@@ -77,6 +78,7 @@ class ReadoutBank:
             if feature_provider is not None else None
         )
         self.node_bank = node_bank
+        self.feature_extractor = feature_extractor
         self.risk_pain_weight = float(risk_pain_weight)
         self.risk_uncertainty_weight = float(risk_uncertainty_weight)
         self.risk_error_weight = float(risk_error_weight)
@@ -407,6 +409,7 @@ class ReadoutBank:
     def __setattr__(self, name, value):
         internal = {
             "field", "feature_provider", "feature_dim", "node_bank",
+            "feature_extractor",
             "risk_pain_weight", "risk_uncertainty_weight",
             "risk_error_weight", "risk_value_weight",
             "fast_head", "fast_scale", "fast_gamma",
@@ -436,6 +439,7 @@ class ReadoutBank:
             "feature_provider": None,
             "feature_dim": None,
             "node_bank": None,
+            "feature_extractor": None,
             "risk_pain_weight": 1.0,
             "risk_uncertainty_weight": 0.05,
             "risk_error_weight": 0.0,

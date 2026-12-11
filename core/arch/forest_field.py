@@ -21,6 +21,7 @@ from typing import Sequence, Tuple
 import numpy as np
 
 from .boundary_rules import BoundaryRuleSet
+from .static_features import StaticStateFeatures
 from .types import State, StateTransition
 from .value_rules import EnsembleValueRuleSet
 
@@ -125,70 +126,6 @@ def _load_forest_c_backend():
 
 
 _FOREST_C = _load_forest_c_backend()
-
-
-def _is_pure_clock(
-    by_episode: dict[int, list[StateTransition]], col: int,
-) -> bool:
-    """True when a channel is a deterministic function of time.
-
-    A pure clock has the same value at step ``t`` in every episode.  This
-    distinguishes the alive counter (or a countdown) from informative
-    decreasing features such as a pipe-distance channel, which varies by
-    episode even though it is monotone within one episode.
-    """
-    by_step: dict[int, list[float]] = {}
-    for items in by_episode.values():
-        for row in items:
-            by_step.setdefault(int(row.step), []).append(
-                float(row.state.as_array()[col])
-            )
-    shared = [values for values in by_step.values() if len(values) >= 2]
-    if len(shared) < 2:
-        return False
-    return all(float(np.std(values)) <= 1e-6 for values in shared)
-
-
-def _detect_monotone_drift(
-    rows: Sequence[StateTransition], width: int,
-    drop_decreasing: bool = False,
-) -> set[int]:
-    """Identify channels that advance at a near-constant positive rate."""
-    by_episode: dict[int, list[StateTransition]] = {}
-    for row in rows:
-        by_episode.setdefault(int(row.episode), []).append(row)
-    drift: set[int] = set()
-    for col in range(width):
-        usable = 0
-        mono_const = 0
-        for items in by_episode.values():
-            if len(items) < 4:
-                continue
-            items_sorted = sorted(items, key=lambda r: int(r.step))
-            series = np.asarray(
-                [float(r.state.as_array()[col]) for r in items_sorted],
-                dtype=float,
-            )
-            if abs(float(series[-1] - series[0])) < 1e-8:
-                continue
-            usable += 1
-            diff = np.diff(series)
-            mean_diff = float(np.mean(diff))
-            if drop_decreasing:
-                mean_diff = abs(mean_diff)
-            if (
-                float(np.std(diff)) < 1e-5
-                and mean_diff > 0.0
-                and _is_pure_clock(by_episode, col)
-            ):
-                mono_const += 1
-        if (
-            usable > 0
-            and mono_const / usable >= 0.9
-            and _is_pure_clock(by_episode, col)
-        ):
-            drift.add(col)
-    return drift
 
 
 def _build_flat_tree(
@@ -413,6 +350,7 @@ class LocalForestValue:
         value_rules_confidence: bool = False,
         value_rules_min_streak: int = 0,
         value_td_refit_leaves: bool = False,
+        feature_extractor: StaticStateFeatures | None = None,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.value_td_refit_leaves = bool(value_td_refit_leaves)
@@ -508,7 +446,16 @@ class LocalForestValue:
         self._risk_bias = 0.0
         self.action_space: tuple[int, ...] = ()
         self._action_onehot = None
-        self.keep_cols: list[int] | None = None
+        self.features = (
+            feature_extractor
+            if feature_extractor is not None
+            else StaticStateFeatures(
+                drop_drift=self.drop_drift,
+                drop_decreasing_drift=self.drop_decreasing_drift,
+                augment_abs=self.augment_abs,
+                augment_quadratic=self.augment_quadratic,
+            )
+        )
         self._rules_keep_cols: tuple[int, ...] | None = None
         self._boundary_rules = BoundaryRuleSet() if self.use_boundary_rules else None
         self._doom_rules = BoundaryRuleSet(margin_fraction=0.06) if self.use_boundary_rules else None
@@ -526,23 +473,37 @@ class LocalForestValue:
         self._snapshots: list[tuple] = []
         self.read_only = False
 
+    @property
+    def keep_cols(self):
+        return self.features.keep_cols
+
+    @keep_cols.setter
+    def keep_cols(self, value) -> None:
+        self.features.keep_cols = value
+
+    def __setstate__(self, state) -> None:
+        self.__dict__.update(state)
+        if "features" not in self.__dict__:
+            features = StaticStateFeatures(
+                drop_drift=bool(self.__dict__.get("drop_drift", True)),
+                drop_decreasing_drift=bool(
+                    self.__dict__.get("drop_decreasing_drift", False)
+                ),
+                augment_abs=bool(
+                    self.__dict__.get("augment_abs", True)
+                ),
+                augment_quadratic=bool(
+                    self.__dict__.get("augment_quadratic", False)
+                ),
+            )
+            features.keep_cols = self.__dict__.get("keep_cols")
+            self.__dict__["features"] = features
+
     def _expand(self, Z: np.ndarray) -> np.ndarray:
-        parts = [Z]
-        if self.augment_abs:
-            parts.append(np.abs(Z))
-        if self.augment_quadratic:
-            for index in range(Z.shape[1]):
-                parts.append((Z[:, index] ** 2)[:, None])
-            for first in range(Z.shape[1]):
-                for second in range(first + 1, Z.shape[1]):
-                    parts.append(
-                        (Z[:, first] * Z[:, second])[:, None]
-                    )
-        return np.concatenate(parts, axis=1)
+        return self.features.expand(Z)
 
     def _augment(self, X: np.ndarray) -> np.ndarray:
-        Z = X[:, self.keep_cols] if self.keep_cols is not None else X
-        return self._expand(Z)
+        return self.features.transform(X)
 
     def _risk_design(self, Z: np.ndarray) -> np.ndarray:
         Z = np.asarray(Z, dtype=float)
@@ -557,7 +518,7 @@ class LocalForestValue:
         return np.concatenate(parts, axis=1)
 
     def _predict_ridge_risk(self, states: np.ndarray) -> np.ndarray:
-        Z = states[:, self.keep_cols] if self.keep_cols is not None else states
+        Z = self.features.select(states)
         design = self._risk_design(Z)
         if self._risk_weights is None or self._risk_mean is None:
             return np.zeros(len(states), dtype=float)
@@ -776,15 +737,7 @@ class LocalForestValue:
         elif self._boundary_rules is None:
             self._boundary_rules = BoundaryRuleSet()
             self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
-        width = int(rows[0].next_state.dim)
-        if self.drop_drift:
-            drift = _detect_monotone_drift(
-                rows, width, self.drop_decreasing_drift,
-            )
-            keep = [col for col in range(width) if col not in drift]
-            self.keep_cols = keep if keep else list(range(width))
-        else:
-            self.keep_cols = list(range(width))
+        self.features.fit(rows)
         by_episode: dict[int, list[StateTransition]] = {}
         for row in rows:
             by_episode.setdefault(int(row.episode), []).append(row)
@@ -876,11 +829,11 @@ class LocalForestValue:
                     precursor_out.append(float(precursor[idx]))
                 vals_out.append(float(returns[idx]))
         X_raw = np.asarray(xs, dtype=float)
-        Z_raw = X_raw[:, self.keep_cols] if self.keep_cols is not None else X_raw
+        Z_raw = self.features.select(X_raw)
         X = self._augment(X_raw)
         X_state = self._augment(np.asarray(current_xs, dtype=float))
         X_next_raw = np.asarray(next_xs, dtype=float)
-        Z_next = X_next_raw[:, self.keep_cols] if self.keep_cols is not None else X_next_raw
+        Z_next = self.features.select(X_next_raw)
         X_next = self._augment(X_next_raw)
         y_p = np.asarray(pains_out, dtype=float)
         y_doom = np.asarray(doom_out, dtype=float)

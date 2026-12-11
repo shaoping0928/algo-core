@@ -13,6 +13,7 @@ from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
 from .online_value import OnlineValueHead
 from .readout import ReadoutBank
+from .static_features import StaticStateFeatures
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
 from .reference import (
@@ -350,6 +351,7 @@ def build_search_system(
     fast_value_gate_deadzone: float = 0.01,
     fast_value_gate_warmup: int = 64,
     fast_value_gate_cap_scale: float = 10.0,
+    use_boundary_rules: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -384,6 +386,12 @@ def build_search_system(
         drop_terminal=drop_terminal,
         robust_mad=robust_mad,
     )
+    feature_extractor = StaticStateFeatures(
+        drop_drift=True,
+        drop_decreasing_drift=bool(drop_decreasing_drift),
+        augment_abs=True,
+        augment_quadratic=bool(augment_quadratic),
+    )
     value = LocalForestValue(
         n_trees=n_trees,
         max_depth=max_depth,
@@ -400,6 +408,7 @@ def build_search_system(
         value_td_damping=value_td_damping,
         value_td_truncated=value_td_truncated,
         value_model=value_model,
+        use_boundary_rules=bool(use_boundary_rules),
         value_ridge=value_ridge,
         drop_decreasing_drift=drop_decreasing_drift,
         seed=int(config.seed),
@@ -419,6 +428,7 @@ def build_search_system(
         value_rules_confidence=value_rules_confidence,
         value_rules_min_streak=value_rules_min_streak,
         value_td_refit_leaves=value_td_refit_leaves,
+        feature_extractor=feature_extractor,
     )
     if feature_readout not in ("state", "node"):
         raise ValueError("feature_readout must be 'state' or 'node'")
@@ -437,7 +447,10 @@ def build_search_system(
         fast_dim = int(provider.dim)
     # The readout bank is canonical: value and risk are sibling heads over the
     # same features, and the forest is only its slow field implementation.
-    value = ReadoutBank(value, provider, node_bank=node_bank)
+    value = ReadoutBank(
+        value, provider, node_bank=node_bank,
+        feature_extractor=feature_extractor,
+    )
     if fast_value:
         head = OnlineValueHead(
             fast_dim,

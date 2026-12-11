@@ -107,6 +107,7 @@ from .nodes import (
     NodeRegions,
     SlotNodeBank,
 )
+from .static_features import StaticStateFeatures
 from .rules import (
     AlwaysCondition,
     ContextCondition,
@@ -246,6 +247,7 @@ __all__ = [
     "InputNode",
     "DEFAULT_INPUT_NODES",
     "SlotNodeBank",
+    "StaticStateFeatures",
     "SlotUtilityGate",
     "NullMemory",
     "Objective",
