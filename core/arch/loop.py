@@ -332,6 +332,20 @@ class System:
             return state
         return self.node_bank.annotate(state)
 
+    def _apply_input_values(self, state: State, values) -> State:
+        if not values or self.node_bank is None:
+            return state
+        annotate = getattr(self.node_bank, "annotate_inputs", None)
+        if callable(annotate):
+            return annotate(state, values)
+        return state
+
+    def _annotate_inputs(self, state: State, signal=None) -> State:
+        annotate = getattr(self.value, "annotate_state", None)
+        if callable(annotate):
+            return annotate(state, signal=signal)
+        return state
+
     def begin_training_round(self) -> None:
         """Start a new candidate epoch for one training pass.
 
@@ -420,8 +434,13 @@ class System:
                 self._begin_stage_demand()
                 history = np.zeros(0, dtype=float)
                 last_signal = None
+                last_transition = None
                 for step in range(self.config.max_episode_steps):
                     state = self.state(obs, history, signal=last_signal)
+                    if last_transition is not None:
+                        last_transition.info["next_input_values"] = dict(
+                            state.node_values
+                        )
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     action = int(self.behavior.act(state, history=history))
@@ -473,9 +492,13 @@ class System:
                         step=step,
                         history=history.copy(),
                         prediction_error=prediction_error,
-                        info={"predicted_doomed": predicted_doomed},
+                        info={
+                            "predicted_doomed": predicted_doomed,
+                            "input_values": dict(state.node_values),
+                        },
                     )
                     transitions.append(transition)
+                    last_transition = transition
                     self.encoder.observe(transition)
                     history = next_history
                     obs = next_obs
@@ -503,8 +526,16 @@ class System:
             self.encoder.reset()
             self.memory.reset()
             self.memory.update(rows[0].obs)
+            last_signal = None
             for row in rows:
-                state = self.state(row.obs, row.history, annotate_inputs=False)
+                state = self.state(
+                    row.obs, row.history, annotate_inputs=False,
+                )
+                input_values = row.info.get("input_values")
+                if input_values:
+                    state = self._apply_input_values(state, input_values)
+                elif observe_regions or observe_edges:
+                    state = self._annotate_inputs(state, signal=last_signal)
                 if track_candidates:
                     self._track_candidates(
                         state, int(row.episode), int(row.step),
@@ -529,6 +560,15 @@ class System:
                 else:
                     self.memory.update(row.next_obs, row.signal)
                 next_state = self._compose(observed_next)
+                next_input_values = row.info.get("next_input_values")
+                if next_input_values:
+                    next_state = self._apply_input_values(
+                        next_state, next_input_values,
+                    )
+                elif observe_regions or observe_edges:
+                    next_state = self._annotate_inputs(
+                        next_state, signal=row.signal,
+                    )
                 if track_candidates:
                     self._track_candidates(
                         next_state, int(row.episode), int(row.step),
@@ -573,6 +613,7 @@ class System:
                     node_error=node_error,
                     history=np.asarray(row.history, dtype=float).reshape(-1).copy(),
                 ))
+                last_signal = row.signal
         if (
             observe_edges
             and self.edge_bank is not None

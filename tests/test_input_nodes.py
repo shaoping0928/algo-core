@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 
 from core.arch import (
+    EdgeBank,
     InputNode,
     Node,
     NodeBank,
@@ -110,6 +111,97 @@ class InputNodeTests(unittest.TestCase):
         self.assertEqual(restored.as_array().tolist(), [1.0])
 
 
+class InputGraphTests(unittest.TestCase):
+    def test_edge_bank_records_input_node_edges(self) -> None:
+        bank = _bank()
+        edges = EdgeBank()
+        state = bank.annotate_inputs(bank.annotate(State([0.0])), {
+            "pain": 0.0, "value": 0.0, "risk": 0.0,
+        })
+        next_state = bank.annotate_inputs(bank.annotate(State([1.0])), {
+            "pain": 1.0, "value": 0.8, "risk": 1.0,
+        })
+        edges.observe_state_transition(
+            bank, state, next_state, 1,
+            Signal(pain=1.0, done=True),
+        )
+        for name in ("pain", "value", "risk"):
+            node_id = bank.input_ids[name]
+            self.assertTrue(
+                edges.edges_of(kind="action", source=node_id),
+                name,
+            )
+            self.assertTrue(
+                edges.edges_of(kind="transition", source=node_id),
+                name,
+            )
+        # Pain co-occurs with the changed observed node.
+        self.assertTrue(
+            edges.edges_of(
+                kind="association", source=-1, target=0,
+            ),
+        )
+
+    def test_region_bank_tracks_input_node_values(self) -> None:
+        bank = NodeBank(
+            [Node(
+                id=0, name="x", kind="observed",
+                start=0, stop=1, observed=True,
+            )],
+            region_growth=True,
+            min_count=1,
+            birth_distance=10.0,
+            birth_error=10.0,
+            birth_cooldown=1,
+        )
+        state = bank.annotate_inputs(bank.annotate(State([0.0])), {
+            "pain": 1.0, "value": 0.5, "risk": 0.75,
+        })
+        bank.observe_regions(
+            state, np.zeros(1), Signal(pain=1.0, done=True),
+        )
+        summary = bank.region_bank.summary()["input_nodes"]
+        self.assertEqual(summary["pain"]["count"], 1)
+        self.assertAlmostEqual(summary["pain"]["mean"], 1.0)
+        self.assertEqual(summary["pain"]["terminal_hits"], 1)
+        self.assertAlmostEqual(summary["risk"]["mean"], 0.75)
+
+    def test_risk_pressure_can_trigger_region_birth(self) -> None:
+        def build() -> NodeBank:
+            return NodeBank(
+                [Node(
+                    id=0, name="x", kind="observed",
+                    start=0, stop=1, observed=True,
+                )],
+                region_growth=True,
+                min_count=1,
+                max_per_node=4,
+                birth_distance=10.0,
+                birth_error=10.0,
+                birth_cooldown=1,
+            )
+
+        neutral = build()
+        neutral.observe_regions(
+            neutral.annotate(State([0.0])), np.zeros(1), Signal(),
+        )
+        neutral.observe_regions(
+            neutral.annotate(State([0.0])), np.zeros(1), Signal(),
+        )
+        self.assertEqual(len(neutral.region_bank.regions[0]), 1)
+
+        pressured = build()
+        pressured.observe_regions(
+            pressured.annotate(State([0.0])), np.zeros(1), Signal(),
+        )
+        risky = pressured.annotate_inputs(
+            pressured.annotate(State([0.0])),
+            {"pain": 0.0, "value": 0.0, "risk": 1.0},
+        )
+        pressured.observe_regions(risky, np.zeros(1), Signal())
+        self.assertEqual(len(pressured.region_bank.regions[0]), 2)
+
+
 class ReadoutInputTests(unittest.TestCase):
     def test_annotate_state_uses_world_pain_and_risk_inputs(self) -> None:
         bank = _bank()
@@ -187,6 +279,19 @@ class ReadoutInputTests(unittest.TestCase):
         self.assertAlmostEqual(plan.components["input_pain"], 1.0)
         self.assertAlmostEqual(
             plan.components["input_risk"], values["risk"],
+        )
+        transitions = system.collect_round(2)
+        self.assertTrue(transitions)
+        self.assertIn("input_values", transitions[0].info)
+        encoded = system.encode_transitions(transitions)
+        self.assertTrue(encoded)
+        self.assertEqual(
+            set(system.node_bank.input_values(encoded[0].state)),
+            {"pain", "value", "risk"},
+        )
+        self.assertEqual(
+            set(system.node_bank.input_values(encoded[0].next_state)),
+            {"pain", "value", "risk"},
         )
 
 

@@ -147,8 +147,14 @@ class _InputNodeSupport:
         if not self.input_nodes or not values:
             return state
         merged = dict(state.node_values)
+        known = set(self.input_ids.values())
         for name, value in dict(values).items():
-            node_id = self.input_ids.get(str(name))
+            if isinstance(name, str):
+                node_id = self.input_ids.get(name)
+            else:
+                node_id = int(name)
+                if node_id not in known:
+                    node_id = self.input_ids.get(str(name))
             if node_id is None:
                 continue
             merged[node_id] = float(value)
@@ -263,6 +269,8 @@ class NodeRegions:
         self._seen = set()
         self._seen_order = deque()
         self._next_id = 0
+        self.input_stats = {}
+        self._init_input_stats()
         self.births = 0
         self.prunes = 0
         self.splits = 0
@@ -270,6 +278,65 @@ class NodeRegions:
         self.terminal_hits = 0
         self.terminal_protected = 0
         self.terminal_releases = 0
+
+    def _input_nodes(self):
+        return list(getattr(self.bank, "input_nodes", ()))
+
+    def _init_input_stats(self) -> None:
+        stats = getattr(self, "input_stats", None)
+        if stats is None:
+            stats = {}
+        for node in self._input_nodes():
+            stats.setdefault(int(node.id), {
+                "count": 0,
+                "sum": 0.0,
+                "sum_sq": 0.0,
+                "terminal_hits": 0,
+                "recent": 0.0,
+            })
+        self.input_stats = stats
+
+    def _observe_inputs(
+        self, state: State, terminal: bool,
+    ) -> tuple[float, float]:
+        """Update built-in input-node statistics and return (pain, risk)."""
+        self._init_input_stats()
+        values = dict(getattr(state, "node_values", {}))
+        for node in self._input_nodes():
+            value = float(values.get(node.id, 0.0))
+            item = self.input_stats[int(node.id)]
+            item["count"] = int(item["count"]) + 1
+            item["sum"] = float(item["sum"]) + value
+            item["sum_sq"] = float(item["sum_sq"]) + value * value
+            item["recent"] = 0.95 * float(item["recent"]) + value
+            if terminal:
+                item["terminal_hits"] = int(item["terminal_hits"]) + 1
+        ids = getattr(self.bank, "input_ids", {})
+        pain = float(values.get(ids.get("pain"), 0.0))
+        risk = float(values.get(ids.get("risk"), pain))
+        return pain, risk
+
+    def input_summary(self) -> Dict[str, object]:
+        self._init_input_stats()
+        result = {}
+        for node in self._input_nodes():
+            item = self.input_stats[int(node.id)]
+            count = int(item["count"])
+            mean = float(item["sum"]) / count if count else 0.0
+            variance = (
+                float(item["sum_sq"]) / count - mean * mean
+                if count else 0.0
+            )
+            result[node.name] = {
+                "id": int(node.id),
+                "source": node.source,
+                "count": count,
+                "mean": mean,
+                "std": float(np.sqrt(max(variance, 0.0))),
+                "recent": float(item["recent"]),
+                "terminal_hits": int(item["terminal_hits"]),
+            }
+        return result
 
     def _new_region(self, node_id: int, center: np.ndarray,
                     terminal: bool = False,
@@ -594,7 +661,7 @@ class NodeRegions:
 
     def _should_birth(
         self, node_id: int, nearest: NodeRegion, distance: float,
-        error: float, t: int,
+        error: float, t: int, pressure: float = 0.0,
     ) -> bool:
         if nearest.count < self.min_count:
             return False
@@ -602,6 +669,8 @@ class NodeRegions:
             self.birth_cooldown
         ):
             return False
+        if pressure >= 0.75:
+            return True
         novelty = float(distance) / self.birth_distance
         error_score = float(error) / self.birth_error
         return bool(
@@ -616,6 +685,7 @@ class NodeRegions:
     def _maybe_grow(
         self, node_id: int, local: np.ndarray, error: float,
         terminal: bool, t: int, nearest: NodeRegion, distance: float,
+        pressure: float = 0.0,
     ) -> None:
         regions = self.regions[int(node_id)]
         if len(regions) < self.max_per_node:
@@ -625,7 +695,7 @@ class NodeRegions:
             ):
                 return
             if self._should_birth(
-                node_id, nearest, distance, error, t,
+                node_id, nearest, distance, error, t, pressure,
             ):
                 self._spawn_region(
                     node_id, local, error, terminal, t,
@@ -644,7 +714,7 @@ class NodeRegions:
                     return
 
         if not self._should_birth(
-            node_id, nearest, distance, error, t,
+            node_id, nearest, distance, error, t, pressure,
         ):
             return
         victim = self._victim(node_id, t, exclude=nearest)
@@ -658,6 +728,7 @@ class NodeRegions:
 
     def _observe_adaptive(
         self, values: np.ndarray, errors: np.ndarray, terminal: bool,
+        pressure: float = 0.0,
     ) -> None:
         for node, error in zip(self.bank.nodes, errors):
             self._observations[node.id] += 1
@@ -692,7 +763,7 @@ class NodeRegions:
             distance = float(np.linalg.norm(nearest.center - local))
             self._maybe_grow(
                 node.id, local, float(error), terminal, t,
-                nearest, distance,
+                nearest, distance, pressure,
             )
 
     def _terminal_count(self, node_id: int) -> int:
@@ -737,10 +808,16 @@ class NodeRegions:
         self.prunes += 1
         return True
 
-    def _birth_score(self, distance: float, error: float) -> float:
+    def _birth_score(
+        self, distance: float, error: float, pressure: float = 0.0,
+    ) -> float:
         distance_score = distance / max(self.birth_distance, 1e-6)
         error_score = error / max(self.birth_error, 1e-6)
-        return 0.5 * distance_score + 0.5 * error_score
+        return (
+            0.5 * distance_score
+            + 0.5 * error_score
+            + max(float(pressure), 0.0)
+        )
 
     def observe(self, state: State, node_error: np.ndarray,
                 signal: Signal | None = None, key=None) -> None:
@@ -763,8 +840,12 @@ class NodeRegions:
                 or (bool(signal.done) and float(signal.dopamine) > 0.5)
             )
         )
+        pain, risk = self._observe_inputs(state, terminal)
+        pressure = max(pain, risk)
         if self.adaptive:
-            self._observe_adaptive(values, errors, terminal)
+            self._observe_adaptive(
+                values, errors, terminal, pressure,
+            )
             return
         for node, error in zip(self.bank.nodes, errors):
             self._observations[node.id] += 1
@@ -805,7 +886,9 @@ class NodeRegions:
             if (
                 nearest.count < self.min_count
                 or since_birth < self.birth_cooldown
-                or self._birth_score(distance, float(error)) < 1.0
+                or self._birth_score(
+                    distance, float(error), pressure,
+                ) < 1.0
             ):
                 continue
             if len(regions) >= self.max_per_node:
@@ -849,6 +932,7 @@ class NodeRegions:
             "max_per_node": int(self.max_per_node),
             "max_terminal": int(self.max_terminal),
             "seen": int(len(self._seen)),
+            "input_nodes": self.input_summary(),
         }
 
 

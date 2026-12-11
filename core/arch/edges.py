@@ -64,6 +64,7 @@ class EdgeBank:
         record_action: bool = True,
         record_cross: bool = False,
         change_eps: float = 1e-8,
+        input_change_eps: float = 0.1,
     ):
         self.edges: Dict[
             Tuple[int, int, str, Optional[int], int, Optional[int]], Edge
@@ -75,6 +76,7 @@ class EdgeBank:
         self.record_action = bool(record_action)
         self.record_cross = bool(record_cross)
         self.change_eps = max(float(change_eps), 0.0)
+        self.input_change_eps = max(float(input_change_eps), 0.0)
         self._seen = set()
         self._seen_order = deque()
         self._groups: Dict[
@@ -281,6 +283,9 @@ class EdgeBank:
                 self._seen.discard(old)
         values = state.as_array()
         next_values = next_state.as_array()
+        input_values = dict(getattr(state, "node_values", {}))
+        next_input_values = dict(getattr(next_state, "node_values", {}))
+        input_nodes = list(getattr(node_bank, "input_nodes", ()))
         outcome = {
             "pain": float(signal.pain),
             "dopamine": float(signal.dopamine),
@@ -317,10 +322,44 @@ class EdgeBank:
                         region=source_regions[source.id],
                         outcome=outcome, delta=delta,
                     )
+
+        changed_inputs = []
+        input_pressure = 0.0
+        for input_node in input_nodes:
+            before = float(input_values.get(input_node.id, 0.0))
+            after = float(next_input_values.get(input_node.id, before))
+            if input_node.name in ("pain", "risk"):
+                input_pressure = max(input_pressure, abs(after))
+            delta_value = after - before
+            if abs(delta_value) <= self.input_change_eps:
+                continue
+            changed_inputs.append(int(input_node.id))
+            delta = np.asarray([delta_value], dtype=float)
+            if self.record_action:
+                self.observe_transition(
+                    input_node.id, input_node.id, action=int(action),
+                    lag=1, outcome=outcome, delta=delta,
+                )
+            if self.record_transition:
+                self.observe_transition(
+                    input_node.id, input_node.id, action=None, lag=1,
+                    outcome=outcome, delta=delta,
+                )
+
         if self.record_association:
-            for index, first in enumerate(changed):
-                for second in changed[index + 1:]:
+            changed_all = list(changed) + changed_inputs
+            for index, first in enumerate(changed_all):
+                for second in changed_all[index + 1:]:
                     self.observe_association(first, second)
+            if input_pressure >= 0.5 and changed_inputs:
+                observed = [
+                    int(node.id) for node in node_bank.nodes
+                    if node.observed
+                ]
+                for input_id in changed_inputs:
+                    for node_id in observed:
+                        if node_id != input_id:
+                            self.observe_association(input_id, node_id)
 
     def edges_of(self, kind: Optional[str] = None,
                  source: Optional[int] = None,

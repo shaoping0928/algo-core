@@ -34,10 +34,12 @@
 - fast value head 通过 `ReadoutBank.enable_fast(...)` 内置，承担 per-step TD 残差、trust-region cap 和可选 gate；`OnlineResidualValue` 仅保留为旧调用兼容，不再出现在 factory 路径。
 - `feature_readout="node"` 时，慢/快头共用 `NodeFeatureMap` 特征；factory 负责构造 head 和 transform，probe 不再外挂 wrapper。
 - 性能：batch transform + edge cache 后 full feature 1000 步约 101s；Flappy 5000 步 node/region raw late 1592.8、min 1403.2，normalize on 为 1049.6 / 312.0。
-- 验证：全量 `1236 tests OK`（1 skipped）；state / node fast smoke r2 90.0 / 125.4 与折叠前一致；旧 pickle 字段自动补齐。
+- 验证：全量 `1239 tests OK`（1 skipped）；state / node fast smoke r2 90.0 / 125.4 与折叠前一致；旧 pickle 字段自动补齐。
 - **内置输入节点（Phase C 第一刀）**：`NodeBank.input_nodes` 固定为 `pain(world)`、`value(internal)`、`risk(internal)`；值写入 `State.node_values`，planner 通过 `ReadoutBank.decision_batch()` 直接消费 risk/value 节点，plan 的 root 输入进入 `components`，chosen state 自动回填节点值。
 - 输入节点 smoke：state 路径 r2 `89.6`（与改造前一致）、node+fast 路径 r2 `125.4`（与改造前一致）；旧 pickle/NodeBank summary 均已覆盖。
-- 下一步：输入节点接入 edge/association 与 region 统计；risk 的不确定性来源扩展（forest ensemble / prediction error）；risk 对称 fast head；`feature_readout` 默认切换评估。
+- **输入节点接入图与生长**：`EdgeBank` 为 pain/value/risk 记录显著变化时的 self action/transition 边，并在 pain/risk 高时与变化的/observed 节点记录 association；`NodeRegions` 维护每个输入节点的 count/mean/std/terminal_hits，并用 `max(pain, risk)` 作为 birth pressure 参与 region 生长判断。
+- 为避免 replay 重新预测，`collect_round` 把 `input_values` / `next_input_values` 存入 `Transition.info`，`encode_transitions` 直接恢复；legacy transition 缺失时回退到读出头补算。
+- 下一步：把输入节点作为 edge features 接入 `NodeFeatureMap` / `EdgeAwareQPlanner`；risk 的不确定性来源扩展（forest ensemble / prediction error）；risk 对称 fast head；`feature_readout` 默认切换评估。
 
 ### 本轮待继续
 
@@ -61,7 +63,7 @@
 | Pendulum | **400/400/400** | 400（td+bootstrap 回归 299） | ⚠️ adaptive 配方回归 |
 | DelayedCartPole lag2 | 394.6 | **476.7**（td+bootstrap+adaptive） | ✅ 稳定 |
 
-**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1236 tests OK`**（2026-12-11，1 skipped，正确命令 `discover -s tests -t .`）。
+**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1239 tests OK`**（2026-12-11，1 skipped，正确命令 `discover -s tests -t .`）。
 
 ---
 
