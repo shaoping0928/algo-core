@@ -356,7 +356,13 @@ class System:
         track(state)
         self._candidate_keys.add(key)
 
-    def state(self, obs: np.ndarray, history: np.ndarray) -> State:
+    def state(
+        self,
+        obs: np.ndarray,
+        history: np.ndarray,
+        signal=None,
+        annotate_inputs: bool = True,
+    ) -> State:
         encoded = self.encoder.encode(obs, history)
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
         vector = encoded.as_array()
@@ -366,7 +372,12 @@ class System:
             vector = np.pad(
                 vector, (0, int(self.node_bank.dim) - vector.size),
             )
-        return self._annotate(State(vector))
+        state = self._annotate(State(vector))
+        if annotate_inputs:
+            annotate = getattr(self.value, "annotate_state", None)
+            if callable(annotate):
+                state = annotate(state, signal=signal)
+        return state
 
     def _compose(self, observed: np.ndarray) -> State:
         belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
@@ -408,8 +419,9 @@ class System:
                     begin_ep()
                 self._begin_stage_demand()
                 history = np.zeros(0, dtype=float)
+                last_signal = None
                 for step in range(self.config.max_episode_steps):
-                    state = self.state(obs, history)
+                    state = self.state(obs, history, signal=last_signal)
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     action = int(self.behavior.act(state, history=history))
@@ -428,6 +440,7 @@ class System:
                     )
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
+                    last_signal = signal
                     next_obs = np.asarray(next_obs, dtype=float)
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
@@ -491,7 +504,7 @@ class System:
             self.memory.reset()
             self.memory.update(rows[0].obs)
             for row in rows:
-                state = self.state(row.obs, row.history)
+                state = self.state(row.obs, row.history, annotate_inputs=False)
                 if track_candidates:
                     self._track_candidates(
                         state, int(row.episode), int(row.step),
@@ -977,11 +990,12 @@ class System:
                 self.memory.update(obs)
                 self._begin_stage_demand()
                 history = np.zeros(0, dtype=float)
+                last_signal = None
                 steps = 0
                 episode_return = 0.0
                 world_pain = False
                 for _ in range(self.config.max_episode_steps):
-                    state = self.state(obs, history)
+                    state = self.state(obs, history, signal=last_signal)
                     action = int(self.policy.act(state, history=history))
                     predicted = (
                         self.world.predict(state, action, history)
@@ -989,6 +1003,7 @@ class System:
                     )
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
+                    last_signal = signal
                     next_obs = np.asarray(next_obs, dtype=float)
                     self._advance_stage_demand(next_obs)
                     if self.stage_bridge is not None:

@@ -80,6 +80,105 @@ class NodeRegion:
     last_terminal: int = -1
 
 
+INPUT_NODE_SOURCES = ("world", "internal")
+
+
+@dataclass(frozen=True)
+class InputNode:
+    """A built-in node whose value is supplied at runtime, not encoded in φ.
+
+    Input nodes are first-class graph nodes: they have stable ids and enter
+    ``State.node_values``.  They deliberately do not own a contiguous slice of
+    the flat state vector because their value is an input (pain from the world,
+    value/risk from internal readouts), not an observable coordinate.
+    """
+
+    id: int
+    name: str
+    source: str = "internal"
+    kind: str = "input"
+
+    def __post_init__(self) -> None:
+        if self.source not in INPUT_NODE_SOURCES:
+            raise ValueError("unknown input node source: %s" % self.source)
+        if int(self.id) >= 0:
+            raise ValueError("input node ids must be negative")
+        if not str(self.name):
+            raise ValueError("input node name cannot be empty")
+        object.__setattr__(self, "id", int(self.id))
+        object.__setattr__(self, "name", str(self.name))
+        object.__setattr__(self, "kind", "input")
+
+
+DEFAULT_INPUT_NODES = (
+    InputNode(id=-1, name="pain", source="world"),
+    InputNode(id=-2, name="value", source="internal"),
+    InputNode(id=-3, name="risk", source="internal"),
+)
+
+
+class _InputNodeSupport:
+    """Shared registry/annotation logic for NodeBank and SlotNodeBank."""
+
+    def _init_input_nodes(self, input_nodes=None) -> None:
+        nodes = list(
+            DEFAULT_INPUT_NODES if input_nodes is None else input_nodes
+        )
+        ids = {}
+        for node in nodes:
+            if not isinstance(node, InputNode):
+                raise TypeError("input_nodes must contain InputNode instances")
+            if node.name in ids:
+                raise ValueError("duplicate input node name: %s" % node.name)
+            if node.id in ids.values():
+                raise ValueError("duplicate input node id: %d" % node.id)
+            ids[node.name] = int(node.id)
+        self.input_nodes: List[InputNode] = nodes
+        self.input_ids: Dict[str, int] = ids
+
+    def input_node_for(self, name: str) -> InputNode:
+        name = str(name)
+        if name not in self.input_ids:
+            raise KeyError(name)
+        return next(node for node in self.input_nodes if node.name == name)
+
+    def annotate_inputs(self, state: State, values) -> State:
+        """Return a state copy with built-in input-node values merged in."""
+        if not self.input_nodes or not values:
+            return state
+        merged = dict(state.node_values)
+        for name, value in dict(values).items():
+            node_id = self.input_ids.get(str(name))
+            if node_id is None:
+                continue
+            merged[node_id] = float(value)
+        return State(
+            state.as_array().copy(),
+            info=dict(state.info),
+            node_ids=state.node_ids.copy(),
+            observed_mask=state.observed_mask.copy(),
+            node_values=merged,
+        )
+
+    def input_values(self, state: State) -> Dict[str, float]:
+        return {
+            node.name: float(state.node_values[node.id])
+            for node in self.input_nodes
+            if node.id in state.node_values
+        }
+
+    def input_summary(self) -> List[Dict[str, object]]:
+        return [
+            dict(
+                id=int(node.id),
+                name=node.name,
+                source=node.source,
+                kind=node.kind,
+            )
+            for node in self.input_nodes
+        ]
+
+
 class NodeRegions:
     """Bounded local regions inside fixed nodes, driven by node error.
 
@@ -753,13 +852,17 @@ class NodeRegions:
         }
 
 
-class NodeBank:
+class NodeBank(_InputNodeSupport):
     """A fixed node layout plus node-aware state annotation.
 
     The bank validates that the slices are disjoint and cover the whole vector.
     A future ``SlotNodeBank`` can reuse the same ``annotate`` contract while
     changing the node set; components must never infer node semantics from the
     vector alone.
+
+    Built-in input nodes (pain/value/risk by default) live in ``input_nodes``
+    and carry runtime values through ``State.node_values``.  They are graph
+    nodes with stable negative ids but no slice in ``φ``.
     """
 
     def __init__(
@@ -774,11 +877,13 @@ class NodeBank:
         birth_cooldown: int = 4,
         region_adaptive: bool = False,
         region_options: dict | None = None,
+        input_nodes: Sequence[InputNode] | None = None,
     ):
         self.nodes: List[Node] = list(nodes)
         if not self.nodes:
             raise ValueError("NodeBank requires at least one node")
         self._validate_layout()
+        self._init_input_nodes(input_nodes)
         self.dim = max(node.stop for node in self.nodes)
         self.node_ids = np.zeros(self.dim, dtype=int)
         self.observed_mask = np.zeros(self.dim, dtype=bool)
@@ -833,6 +938,7 @@ class NodeBank:
             info=dict(state.info),
             node_ids=self.node_ids.copy(),
             observed_mask=self.observed_mask.copy(),
+            node_values=dict(state.node_values),
         )
 
     def observe_regions(self, state: State, node_error: np.ndarray,
@@ -857,6 +963,7 @@ class NodeBank:
                 )
                 for node in self.nodes
             ],
+            "input_nodes": self.input_summary(),
         }
         if self.region_bank is not None:
             result["regions"] = self.region_bank.summary()
@@ -891,7 +998,7 @@ class NodeBank:
         return values
 
 
-class SlotNodeBank:
+class SlotNodeBank(_InputNodeSupport):
     """A fixed-slot node layout with an active mask.
 
     The state dimension is fixed at ``max_nodes * slot_dim``.  A slot owns one
@@ -919,6 +1026,7 @@ class SlotNodeBank:
         birth_error: float = 0.05,
         min_count: int = 3,
         birth_cooldown: int = 4,
+        input_nodes: Sequence[InputNode] | None = None,
     ):
         self.max_nodes = max(int(max_nodes), 1)
         self.slot_dim = max(int(slot_dim), 1)
@@ -961,6 +1069,7 @@ class SlotNodeBank:
         self._refresh_masks()
         self._candidate_stats: Dict[int, Dict[str, object]] = {}
         self._reset_candidate_stats()
+        self._init_input_nodes(input_nodes)
         region_config = dict(
             max_per_node=max_per_node,
             max_terminal=max_terminal,
@@ -1230,6 +1339,7 @@ class SlotNodeBank:
             info=info,
             node_ids=self.node_ids.copy(),
             observed_mask=self.observed_mask.copy(),
+            node_values=dict(state.node_values),
         )
 
     def track_candidates(self, state: State) -> None:
@@ -1330,6 +1440,7 @@ class SlotNodeBank:
                 )
                 for node in self.slots
             ],
+            "input_nodes": self.input_summary(),
         }
         if self.region_bank is not None:
             result["regions"] = self.region_bank.summary()

@@ -60,13 +60,27 @@ class _FieldRiskHead:
 class ReadoutBank:
     """One readout over shared features with sibling value/risk heads."""
 
-    def __init__(self, field, feature_provider=None) -> None:
+    def __init__(
+        self,
+        field,
+        feature_provider=None,
+        node_bank=None,
+        risk_pain_weight: float = 1.0,
+        risk_uncertainty_weight: float = 0.05,
+        risk_error_weight: float = 0.0,
+        risk_value_weight: float = 0.0,
+    ) -> None:
         self.field = field
         self.feature_provider = feature_provider
         self.feature_dim = (
             int(feature_provider.dim)
             if feature_provider is not None else None
         )
+        self.node_bank = node_bank
+        self.risk_pain_weight = float(risk_pain_weight)
+        self.risk_uncertainty_weight = float(risk_uncertainty_weight)
+        self.risk_error_weight = float(risk_error_weight)
+        self.risk_value_weight = float(risk_value_weight)
         self.fast_head = None
         self.fast_scale = 0.5
         self.fast_gamma = float(getattr(field, "value_gamma", 0.98))
@@ -153,6 +167,83 @@ class ReadoutBank:
     def _total_value_from_features(self, features: np.ndarray) -> float:
         _, value = self._predict_features(features, count=True)
         return float(value[0])
+
+    def _risk_from_inputs(
+        self, pain: np.ndarray, value: np.ndarray,
+    ) -> np.ndarray:
+        """Compose the risk input node from pain plus runtime uncertainty."""
+        pain = np.asarray(pain, dtype=float)
+        value = np.asarray(value, dtype=float)
+        risk = self.risk_pain_weight * pain
+        if self.fast_head is not None:
+            steps = max(int(self.fast_steps), 0)
+            uncertainty = 1.0 / np.sqrt(1.0 + float(steps))
+            error = min(abs(float(self.fast_last_error)), 1.0)
+            risk = (
+                risk
+                + self.risk_uncertainty_weight * uncertainty
+                + self.risk_error_weight * error
+            )
+        if self.risk_value_weight != 0.0:
+            risk = risk + self.risk_value_weight * np.maximum(-value, 0.0)
+        return np.clip(risk, 0.0, 1.5)
+
+    def input_batch(
+        self, states: np.ndarray, pain=None,
+    ) -> dict:
+        """Return the three built-in input-node values for a state batch."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim == 1:
+            states = states[None, :]
+        pain_pred, value = self.predict_batch(states)
+        value = np.asarray(value, dtype=float).reshape(-1)
+        pain_arr = (
+            np.asarray(pain_pred, dtype=float).reshape(-1)
+            if pain is None
+            else np.asarray(pain, dtype=float).reshape(-1)
+        )
+        if pain_arr.size != len(states):
+            raise ValueError("pain override must have one entry per state")
+        return {
+            "pain": pain_arr,
+            "value": value,
+            "risk": self._risk_from_inputs(pain_arr, value),
+        }
+
+    def decision_batch(self, states: np.ndarray):
+        """Planner-facing ``(risk, value)`` from the built-in input nodes."""
+        inputs = self.input_batch(states)
+        return inputs["risk"], inputs["value"]
+
+    def input_values(self, state) -> dict:
+        if self.node_bank is None:
+            return {}
+        return self.node_bank.input_values(state)
+
+    def annotate_state(self, state, signal=None):
+        """Attach pain/value/risk input-node values to a state.
+
+        ``pain`` is the world input: the realized signal pain (zero when no
+        signal is supplied).  ``risk`` still uses the predicted pain field so a
+        painless state can remain risky.  Imagined planner states have no world
+        signal; there ``input_batch`` treats predicted pain as their pain input.
+        """
+        if self.node_bank is None:
+            return state
+        inputs = self.input_batch(state.as_array()[None])
+        world_pain = (
+            0.0 if signal is None else max(float(signal.pain), 0.0)
+        )
+        risk_pain = np.maximum(
+            inputs["pain"], np.asarray([world_pain], dtype=float),
+        )
+        risk = self._risk_from_inputs(risk_pain, inputs["value"])
+        values = {
+            "pain": float(world_pain),
+            "value": float(inputs["value"][0]),
+            "risk": float(risk[0]),
+        }
+        return self.node_bank.annotate_inputs(state, values)
 
     def observe_transition(self, state, next_state, signal) -> float:
         """Per-step TD update for the fast value head, keeping one bank."""
@@ -315,7 +406,9 @@ class ReadoutBank:
 
     def __setattr__(self, name, value):
         internal = {
-            "field", "feature_provider", "feature_dim",
+            "field", "feature_provider", "feature_dim", "node_bank",
+            "risk_pain_weight", "risk_uncertainty_weight",
+            "risk_error_weight", "risk_value_weight",
             "fast_head", "fast_scale", "fast_gamma",
             "fast_cap_abs", "fast_cap_frac", "fast_use_gate",
             "fast_gate_alpha", "fast_gate_deadzone",
@@ -342,6 +435,11 @@ class ReadoutBank:
         defaults = {
             "feature_provider": None,
             "feature_dim": None,
+            "node_bank": None,
+            "risk_pain_weight": 1.0,
+            "risk_uncertainty_weight": 0.05,
+            "risk_error_weight": 0.0,
+            "risk_value_weight": 0.0,
             "fast_head": None,
             "fast_scale": 0.5,
             "fast_gamma": float(

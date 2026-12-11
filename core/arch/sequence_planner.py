@@ -22,6 +22,8 @@ def _eval_batch_intensities(
     states: np.ndarray,
     template: State,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if hasattr(value, "decision_batch"):
+        return value.decision_batch(states)
     if hasattr(value, "predict_batch"):
         return value.predict_batch(states)
     n = len(states)
@@ -325,6 +327,10 @@ class SequenceSearchPlanner:
         actions = tuple(int(a) for a in action_space)
         if not actions:
             raise ValueError("action_space cannot be empty")
+        input_values = getattr(value, "input_values", None)
+        root_inputs = (
+            dict(input_values(state)) if callable(input_values) else {}
+        )
         hist_dim = max(self.max_history, int(getattr(world, "history_dim", 0) or 0))
         states = state.as_array()[None].copy()
         beam_hist = np.zeros((1, hist_dim), dtype=float)
@@ -593,7 +599,11 @@ class SequenceSearchPlanner:
             info=dict(state.info),
             node_ids=state.node_ids.copy(),
             observed_mask=state.observed_mask.copy(),
+            node_values=dict(state.node_values),
         )
+        annotate = getattr(value, "annotate_state", None)
+        if callable(annotate):
+            chosen_state = annotate(chosen_state)
         all_doomed = bool(
             actions
             and all(
@@ -602,17 +612,21 @@ class SequenceSearchPlanner:
                 for act in actions
             )
         )
+        components = {
+            "max_pain": float(max_pain[best]),
+            "sum_pain": float(sum_pain[best]),
+            "sum_value": float(sum_val[best]),
+            "last_value": float(last_val[best]),
+            "local_cost": float(local_cost[best]),
+            "stage_bonus": float(stage_bonus[best]),
+            "all_doomed": 1.0 if all_doomed else 0.0,
+        }
+        for name in ("pain", "value", "risk"):
+            if name in root_inputs:
+                components["input_%s" % name] = float(root_inputs[name])
         return Plan(
             [int(first_action[best])],
             [chosen_state],
             cost=float(cost[best]),
-            components={
-                "max_pain": float(max_pain[best]),
-                "sum_pain": float(sum_pain[best]),
-                "sum_value": float(sum_val[best]),
-                "last_value": float(last_val[best]),
-                "local_cost": float(local_cost[best]),
-                "stage_bonus": float(stage_bonus[best]),
-                "all_doomed": 1.0 if all_doomed else 0.0,
-            },
+            components=components,
         )

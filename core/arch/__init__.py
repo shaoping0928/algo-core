@@ -98,7 +98,15 @@ from .interfaces import (
 from .loop import System, SystemConfig
 from .local_error import EligibilityTrace, LocalPrediction, LocalTransitionLearner
 from .node_features import NodeFeatureMap
-from .nodes import Node, NodeBank, NodeRegion, NodeRegions, SlotNodeBank
+from .nodes import (
+    DEFAULT_INPUT_NODES,
+    InputNode,
+    Node,
+    NodeBank,
+    NodeRegion,
+    NodeRegions,
+    SlotNodeBank,
+)
 from .rules import (
     AlwaysCondition,
     ContextCondition,
@@ -235,6 +243,8 @@ __all__ = [
     "NodeFeatureMap",
     "NodeRegion",
     "NodeRegions",
+    "InputNode",
+    "DEFAULT_INPUT_NODES",
     "SlotNodeBank",
     "SlotUtilityGate",
     "NullMemory",

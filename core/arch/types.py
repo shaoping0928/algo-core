@@ -57,6 +57,10 @@ class State:
     vector.  A component that does not use nodes can keep both arrays empty;
     a node-aware component can then map every coordinate to its owning node and
     decide whether that coordinate is observed or latent.
+
+    ``node_values`` holds runtime values for built-in input nodes that do not
+    occupy a coordinate in ``vector`` (for example pain/value/risk).  Keys are
+    stable node ids owned by the ``NodeBank``.
     """
 
     vector: np.ndarray
@@ -65,6 +69,7 @@ class State:
     observed_mask: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=bool)
     )
+    node_values: Dict[int, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.vector = np.asarray(self.vector, dtype=float).reshape(-1)
@@ -72,6 +77,10 @@ class State:
         self.observed_mask = np.asarray(
             self.observed_mask, dtype=bool
         ).reshape(-1)
+        self.node_values = {
+            int(key): float(value)
+            for key, value in dict(self.node_values or {}).items()
+        }
         if self.node_ids.size == 0 and self.observed_mask.size == 0:
             return
         if self.node_ids.size != self.vector.size:
@@ -80,6 +89,17 @@ class State:
             raise ValueError(
                 "observed_mask must have one entry per state coordinate"
             )
+
+    def __setstate__(self, state) -> None:
+        # Checkpoints written before ``node_values`` existed must stay readable.
+        self.__dict__.update(state)
+        if "node_values" not in self.__dict__:
+            self.node_values = {}
+        else:
+            self.node_values = {
+                int(key): float(value)
+                for key, value in dict(self.node_values or {}).items()
+            }
 
     @property
     def dim(self) -> int:

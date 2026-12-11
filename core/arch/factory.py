@@ -437,7 +437,7 @@ def build_search_system(
         fast_dim = int(provider.dim)
     # The readout bank is canonical: value and risk are sibling heads over the
     # same features, and the forest is only its slow field implementation.
-    value = ReadoutBank(value, provider)
+    value = ReadoutBank(value, provider, node_bank=node_bank)
     if fast_value:
         head = OnlineValueHead(
             fast_dim,
