@@ -277,6 +277,35 @@ class CircuitMemory:
             parts.append(self.v_cap - self.v_int)
         return np.concatenate(parts).astype(float)
 
+    def step_batch(
+        self, mem_batch: np.ndarray, next_obs_batch: np.ndarray,
+    ) -> np.ndarray:
+        """Advance batched memory vectors deterministically from predicted ``next_obs``."""
+        mem_batch = np.asarray(mem_batch, dtype=float)
+        next_obs_batch = np.asarray(next_obs_batch, dtype=float)
+        d = self.obs_dim
+        if self.include_cap:
+            v_cap = mem_batch[:, :d]
+            v_int = mem_batch[:, d:2 * d] if self.include_int else v_cap
+        elif self.include_int and self.include_diff:
+            v_int = mem_batch[:, :d]
+            v_cap = v_int + mem_batch[:, d:2 * d]
+        else:
+            return mem_batch.copy()
+        leak = float(np.clip(
+            self.dt / (self.resistance * self.capacitance), 1e-4, 1.0,
+        ))
+        next_v_cap = (1.0 - leak) * v_cap + leak * next_obs_batch
+        next_v_int = (1.0 - self.alpha_int) * v_int + self.alpha_int * next_v_cap
+        parts = []
+        if self.include_cap:
+            parts.append(next_v_cap)
+        if self.include_int:
+            parts.append(next_v_int)
+        if self.include_diff:
+            parts.append(next_v_cap - next_v_int)
+        return np.concatenate(parts, axis=1)
+
 
 def _eval_q_values(value, state: State, history: np.ndarray | None = None) -> np.ndarray:
     """Query Q values, passing history only when the value model consumes it."""
@@ -307,6 +336,8 @@ class RidgeWorldModel:
         select_history: bool = True,
         drop_terminal: bool = False,
         robust_mad: float = 0.0,
+        obs_dim: int | None = None,
+        memory_step_fn=None,
     ):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
@@ -315,6 +346,12 @@ class RidgeWorldModel:
         self.select_history = bool(select_history)
         self.drop_terminal = bool(drop_terminal)
         self.robust_mad = float(robust_mad)
+        self.obs_dim = (
+            int(obs_dim)
+            if obs_dim is not None and 0 < int(obs_dim) < self._state_dim
+            else None
+        )
+        self.memory_step_fn = memory_step_fn if self.obs_dim is not None else None
         self.ridge = float(ridge)
         self.outcomes = bool(outcomes)
         self.outcome_ridge = float(outcome_ridge)
@@ -407,6 +444,9 @@ class RidgeWorldModel:
         targets = np.asarray(
             [row.next_state.as_array() for row in fit_rows], dtype=float,
         )
+        if self.obs_dim is not None and self.memory_step_fn is not None:
+            states = states[:, :self.obs_dim]
+            targets = targets[:, :self.obs_dim]
         histories = [getattr(row, "history", None) for row in fit_rows]
         full_features = self._features(states, actions, histories, include_history=True)
         use_history = self.history_dim > 0
@@ -464,7 +504,11 @@ class RidgeWorldModel:
             histories = [getattr(row, "history", None) for row in fit_rows]
             mask = np.ones(len(fit_rows), dtype=bool)
             for _ in range(2):
-                err = np.abs(self.predict_batch(states, actions, histories) - targets)
+                pred = self.predict_batch(states, actions, histories)
+                if self.obs_dim is not None and self.memory_step_fn is not None:
+                    err = np.abs(pred[:, :self.obs_dim] - targets[:, :self.obs_dim])
+                else:
+                    err = np.abs(pred - targets)
                 med = np.median(err[mask], axis=0)
                 mad = np.median(np.abs(err[mask] - med), axis=0)
                 thr = np.maximum(med + self.robust_mad * mad, 1e-3)
@@ -544,6 +588,14 @@ class RidgeWorldModel:
             raise ValueError("states must be a 2D array")
         if self.weights is None:
             return states.copy()
+        if self.obs_dim is not None and self.memory_step_fn is not None:
+            features = self._features(states[:, :self.obs_dim], actions, histories)
+            next_obs = np.asarray(features @ self.weights, dtype=float)
+            next_mem = np.asarray(
+                self.memory_step_fn(states[:, self.obs_dim:], next_obs),
+                dtype=float,
+            )
+            return np.concatenate([next_obs, next_mem], axis=1)
         features = self._features(states, actions, histories)
         return np.asarray(features @ self.weights, dtype=float)
 
@@ -553,10 +605,9 @@ class RidgeWorldModel:
         if self.weights is None:
             vector = state.as_array().copy()
         else:
-            features = self._features(
+            vector = self.predict_batch(
                 state.as_array()[None], np.asarray([int(action)]), [history],
-            )
-            vector = np.asarray(features @ self.weights).reshape(-1)
+            )[0]
         return State(
             vector,
             info=dict(state.info),

@@ -96,12 +96,57 @@ class StaticStateFeatures:
         drop_decreasing_drift: bool = False,
         augment_abs: bool = True,
         augment_quadratic: bool = False,
+        core_dim: int | None = None,
+        min_extra_corr: float = 0.0,
     ) -> None:
         self.drop_drift = bool(drop_drift)
         self.drop_decreasing_drift = bool(drop_decreasing_drift)
         self.augment_abs = bool(augment_abs)
         self.augment_quadratic = bool(augment_quadratic)
+        self.core_dim = None if core_dim is None else int(core_dim)
+        self.min_extra_corr = float(min_extra_corr)
         self.keep_cols: list[int] | None = None
+
+    def _filter_extra_cols(
+        self,
+        rows: Sequence[StateTransition],
+        core_cols: list[int],
+        extra_cols: list[int],
+    ) -> list[int]:
+        if (
+            self.min_extra_corr <= 0.0
+            or not core_cols
+            or not extra_cols
+            or len(rows) < 20
+        ):
+            return extra_cols
+        X = np.asarray([r.state.as_array() for r in rows], dtype=float)
+        X_core = np.hstack([X[:, core_cols], np.ones((len(rows), 1), dtype=float)])
+        gram = X_core.T @ X_core + 1e-4 * np.eye(X_core.shape[1])
+        proj = X_core @ np.linalg.solve(gram, X_core.T)
+        y_val = np.asarray(
+            [float(r.signal.dopamine) - float(r.signal.pain) for r in rows],
+            dtype=float,
+        )
+        y_pain = np.asarray(
+            [1.0 if float(r.signal.pain) > 0.5 else 0.0 for r in rows],
+            dtype=float,
+        )
+        r_val = y_val - proj @ y_val
+        r_pain = y_pain - proj @ y_pain
+        n_val = float(np.linalg.norm(r_val))
+        n_pain = float(np.linalg.norm(r_pain))
+        kept: list[int] = []
+        for col in extra_cols:
+            rc = X[:, col] - proj @ X[:, col]
+            nc = float(np.linalg.norm(rc))
+            if nc <= 1e-8:
+                continue
+            corr_val = abs(float(rc @ r_val)) / (nc * n_val) if n_val > 1e-8 else 0.0
+            corr_pain = abs(float(rc @ r_pain)) / (nc * n_pain) if n_pain > 1e-8 else 0.0
+            if max(corr_val, corr_pain) >= self.min_extra_corr:
+                kept.append(col)
+        return kept
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         rows = list(transitions)
@@ -114,9 +159,13 @@ class StaticStateFeatures:
                 rows, width, self.drop_decreasing_drift,
             )
             keep = [col for col in range(width) if col not in drift]
-            self.keep_cols = keep if keep else list(range(width))
         else:
-            self.keep_cols = list(range(width))
+            keep = list(range(width))
+        if self.core_dim is not None and 0 < self.core_dim < width:
+            core_cols = [c for c in keep if c < self.core_dim]
+            extra_cols = [c for c in keep if c >= self.core_dim]
+            keep = core_cols + self._filter_extra_cols(rows, core_cols, extra_cols)
+        self.keep_cols = keep if keep else list(range(width))
 
     def select(
         self, states: np.ndarray, keep_cols=None,

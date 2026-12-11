@@ -389,18 +389,26 @@ def build_search_system(
         node_bank = NodeBank(nodes)
     if edge_bank is None:
         edge_bank = EdgeBank()
+    memory_step_fn = (
+        getattr(memory, "step_batch", None)
+        if memory.dim > 0 else None
+    )
     world = RidgeWorldModel(
         state_dim, env.action_space,
         ridge=ridge,
         history_dim=config.max_history,
         drop_terminal=drop_terminal,
         robust_mad=robust_mad,
+        obs_dim=encoder.dim if memory_step_fn is not None else None,
+        memory_step_fn=memory_step_fn,
     )
     feature_extractor = StaticStateFeatures(
         drop_drift=True,
         drop_decreasing_drift=bool(drop_decreasing_drift),
         augment_abs=True,
         augment_quadratic=bool(augment_quadratic),
+        core_dim=encoder.dim if memory.dim > 0 else None,
+        min_extra_corr=0.10 if memory.dim > 0 else 0.0,
     )
     value = LocalForestValue(
         n_trees=n_trees,

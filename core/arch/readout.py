@@ -181,7 +181,8 @@ class ReadoutBank:
         head = self.fast_head
         if head is None:
             return np.zeros(len(features), dtype=float), 1.0
-        raw = self.fast_scale * np.asarray(head.predict(features), dtype=float)
+        fast_in = self._mask_fast_features(features)
+        raw = self.fast_scale * np.asarray(head.predict(fast_in), dtype=float)
         if self.fast_use_gate:
             raw = self.fast_gate_value * raw
             cap_scale = self.fast_gate_cap_scale / max(
@@ -190,6 +191,22 @@ class ReadoutBank:
         else:
             cap_scale = 1.0
         return raw, cap_scale
+
+    def _mask_fast_features(self, features: np.ndarray) -> np.ndarray:
+        if (
+            self.feature_provider is not None
+            or self.feature_extractor is None
+            or self.feature_extractor.keep_cols is None
+        ):
+            return features
+        keep = set(int(c) for c in self.feature_extractor.keep_cols)
+        if len(keep) == features.shape[1]:
+            return features
+        masked = np.asarray(features, dtype=float).copy()
+        for col in range(masked.shape[1]):
+            if col not in keep:
+                masked[:, col] = 0.0
+        return masked
 
     def _predict_features(
         self, features: np.ndarray, *, count: bool = False,
@@ -364,7 +381,7 @@ class ReadoutBank:
         _, forest_current = self.field.predict_batch(features[None, :])
         forest_current = float(forest_current[0])
         raw_head = self.fast_scale * float(
-            self.fast_head.predict(features[None, :])[0]
+            self.fast_head.predict(self._mask_fast_features(features[None, :]))[0]
         )
         current = self._total_value_from_features(features[None, :])
         next_value = (
@@ -373,7 +390,9 @@ class ReadoutBank:
         )
         target = float(signal.dopamine) + self.fast_gamma * next_value
         error = target - current
-        self.fast_head.update(features, error)
+        self.fast_head.update(
+            self._mask_fast_features(features[None, :])[0], error,
+        )
         self.fast_steps += 1
         self.fast_last_error = float(error)
         if self.fast_use_gate:

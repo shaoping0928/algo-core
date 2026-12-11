@@ -185,6 +185,57 @@ class StaticFeatureTests(unittest.TestCase):
             system.encoder.dim + system.memory.dim,
         )
 
+    def test_circuit_memory_step_batch_and_extra_col_filtering(self) -> None:
+        from core.arch.reference import CircuitMemory, RidgeWorldModel
+
+        mem = CircuitMemory(2)
+        mem.update(np.asarray([1.0, 2.0]))
+        v0 = mem.vector()[None, :]
+        next_obs = np.asarray([[3.0, -1.0]])
+        stepped = mem.step_batch(v0, next_obs)
+        mem.update(next_obs[0])
+        np.testing.assert_allclose(stepped[0], mem.vector())
+
+        world = RidgeWorldModel(
+            6, (0, 1), obs_dim=2, memory_step_fn=mem.step_batch,
+        )
+        rows = []
+        for i in range(25):
+            s = np.asarray([float(i) * 0.1, 0.5, 0.0, 0.0, 0.0, 0.0])
+            ns = np.asarray([float(i + 1) * 0.1, 0.5, 0.0, 0.0, 0.0, 0.0])
+            rows.append(StateTransition(
+                state=State(s), action=0, next_state=State(ns),
+                signal=Signal(dopamine=0.0, pain=0.0, done=False),
+                episode=0, step=i,
+            ))
+        world.fit(rows)
+        self.assertEqual(world.weights.shape[1], 2)
+        pred = world.predict_batch(
+            np.asarray([[0.0, 0.5, 0.0, 0.0, 0.0, 0.0]]), np.asarray([0]),
+        )
+        self.assertEqual(pred.shape, (1, 6))
+
+        rng = np.random.RandomState(0)
+        filt_rows = []
+        for i in range(40):
+            x0 = float(rng.randn())
+            x_useful = float(rng.randn())
+            x_noise = float(rng.randn())
+            s = np.asarray([x0, 2.0 * x0, x_useful, x_noise])
+            filt_rows.append(StateTransition(
+                state=State(s), action=0, next_state=State(s),
+                signal=Signal(dopamine=3.0 * x_useful, pain=0.0, done=False),
+                episode=i // 10, step=i % 10,
+            ))
+        extractor = StaticStateFeatures(
+            drop_drift=False, core_dim=1, min_extra_corr=0.2,
+        )
+        extractor.fit(filt_rows)
+        self.assertIn(0, extractor.keep_cols)
+        self.assertNotIn(1, extractor.keep_cols)
+        self.assertIn(2, extractor.keep_cols)
+        self.assertNotIn(3, extractor.keep_cols)
+
 
 if __name__ == "__main__":
     unittest.main()
