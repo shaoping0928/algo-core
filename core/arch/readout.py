@@ -115,6 +115,14 @@ class FeatureReadoutBank:
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states[None, :]
+        transform_batch = getattr(
+            self.feature_provider, "transform_batch", None,
+        )
+        if callable(transform_batch):
+            out = np.asarray(transform_batch(states), dtype=float)
+            if out.ndim == 1:
+                out = out[None, :]
+            return out
         rows = [
             np.asarray(
                 self.feature_provider.transform(State(row)),

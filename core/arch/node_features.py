@@ -58,6 +58,7 @@ class NodeFeatureMap:
         self._active_signature = None
         self._mean = None
         self._std = None
+        self._edge_cache = {}
 
     @property
     def feature_nodes(self):
@@ -105,9 +106,14 @@ class NodeFeatureMap:
             or not self.include_edges
         ):
             return [0.0] * self.edge_features
+        cached = self._edge_cache.get(int(node.id))
+        if cached is not None:
+            return cached
         edges = self.edge_bank.edges_of(source=int(node.id))
         if not edges:
-            return [0.0] * self.edge_features
+            cached = [0.0] * self.edge_features
+            self._edge_cache[int(node.id)] = cached
+            return cached
         support = float(sum(edge.support for edge in edges))
         weight = float(np.mean([edge.weight for edge in edges]))
         uncertainty = float(np.mean([edge.uncertainty for edge in edges]))
@@ -122,7 +128,7 @@ class NodeFeatureMap:
             if edge.mean_delta is not None else 0.0
             for edge in edges
         ]))
-        return [
+        cached = [
             float(len(edges)),
             float(np.log1p(support)),
             weight,
@@ -131,6 +137,8 @@ class NodeFeatureMap:
             dopamine,
             delta,
         ]
+        self._edge_cache[int(node.id)] = cached
+        return cached
 
     def _node_block(self, state: State) -> np.ndarray:
         values = state.as_array()
@@ -165,15 +173,67 @@ class NodeFeatureMap:
             parts.extend(self._edge_stats(node))
         return np.asarray(parts, dtype=float)
 
-    def _raw(self, state: State) -> np.ndarray:
-        block = self._node_block(state)
+    def _node_block_batch(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float)
+        n = len(states)
+        region_bank = getattr(self.node_bank, "region_bank", None)
+        parts = []
+        for node in self.feature_nodes:
+            local = states[:, node.slice]
+            if not node.active:
+                if self.include_values:
+                    parts.append(np.zeros((n, int(node.dim)), dtype=float))
+                if self.include_regions:
+                    parts.append(np.zeros((n, self.max_regions), dtype=float))
+                if self.edge_features:
+                    parts.append(np.zeros((n, self.edge_features), dtype=float))
+                continue
+            if self.include_values:
+                parts.append(np.asarray(local, dtype=float))
+            if self.include_regions:
+                regions = (
+                    region_bank.regions.get(node.id, [])
+                    if region_bank is not None else []
+                )
+                sigma = max(float(self._sigma[node.id]), 1e-6)
+                block = np.zeros((n, self.max_regions), dtype=float)
+                for slot in range(min(self.max_regions, len(regions))):
+                    distance = np.linalg.norm(
+                        local - np.asarray(regions[slot].center, dtype=float),
+                        axis=1,
+                    )
+                    block[:, slot] = np.exp(
+                        -(distance * distance) / (2.0 * sigma * sigma),
+                    )
+                parts.append(block)
+            if self.edge_features:
+                parts.append(np.tile(
+                    np.asarray(self._edge_stats(node), dtype=float)[None, :],
+                    (n, 1),
+                ))
+        if not parts:
+            return np.zeros((n, 0), dtype=float)
+        return np.concatenate(parts, axis=1)
+
+    def _raw_batch(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float)
+        block = self._node_block_batch(states)
         if self.normalize and self._mean is not None:
             block = (block - self._mean) / self._std
         parts = [block]
         if self.rbf is not None and self.rbf.centers is not None:
-            parts.append(self.rbf.transform(state.as_array()[None])[0])
-        parts.append(np.asarray([1.0], dtype=float))
-        return np.concatenate(parts, axis=0)
+            parts.append(self.rbf.transform(states))
+        parts.append(np.ones((len(states), 1), dtype=float))
+        return np.concatenate(parts, axis=1)
+
+    def transform_batch(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float)
+        if states.ndim == 1:
+            states = states[None, :]
+        return self._raw_batch(states)
+
+    def _raw(self, state: State) -> np.ndarray:
+        return self.transform_batch(state.as_array()[None])[0]
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         signature = tuple(
@@ -183,6 +243,7 @@ class NodeFeatureMap:
             self._active_signature = signature
             if self.rbf is not None:
                 self.rbf.centers = None
+        self._edge_cache.clear()
         self._fit_sigma()
         rows = list(transitions)
         if not rows:
@@ -195,11 +256,7 @@ class NodeFeatureMap:
         if self.rbf is not None and self.rbf.centers is None:
             self.rbf.fit(states)
         if self.normalize:
-            blocks = np.stack([
-                self._node_block(row.state) for row in rows
-            ] + [
-                self._node_block(row.next_state) for row in rows
-            ])
+            blocks = self._node_block_batch(states)
             self._mean = blocks.mean(axis=0)
             self._std = blocks.std(axis=0) + 1e-6
 
