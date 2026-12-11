@@ -155,6 +155,18 @@ class OnlineValueTests(unittest.TestCase):
             adapter.observe_transition(state, state, signal)
         self.assertLessEqual(adapter.gate_value, 0.01)
 
+    def test_state_transform_feeds_feature_space_head(self) -> None:
+        base = _FakeBase()
+        head = OnlineValueHead(2, learning_rate=0.0)
+        head.weights[:] = np.asarray([1.0, 0.0])
+        adapter = OnlineResidualValue(
+            base, head, scale=1.0,
+            residual_cap_abs=10.0,
+            state_transform=lambda states: np.asarray(states) * 2.0,
+        )
+        _, value = adapter.predict_batch(np.asarray([[1.0, 0.0]]))
+        self.assertAlmostEqual(float(value[0]), 2.0, places=6)
+
     def test_head_dimension_mismatch_raises(self) -> None:
         head = OnlineValueHead(2)
         with self.assertRaises(ValueError):

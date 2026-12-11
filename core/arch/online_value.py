@@ -73,6 +73,7 @@ class OnlineResidualValue:
         gate_deadzone: float = 0.01,
         gate_warmup: int = 64,
         gate_cap_scale: float = 10.0,
+        state_transform=None,
     ) -> None:
         self.base = base
         self.head = head
@@ -88,6 +89,7 @@ class OnlineResidualValue:
         self.gate_deadzone = max(float(gate_deadzone), 0.0)
         self.gate_warmup = max(int(gate_warmup), 0)
         self.gate_cap_scale = max(float(gate_cap_scale), 1.0)
+        self.state_transform = state_transform
         self.advantage = 0.0
         self.gate_value = 0.0
         self.last_td_error = 0.0
@@ -95,10 +97,22 @@ class OnlineResidualValue:
         self.clipped_values = 0
         self.residual_values = 0
 
+    def _features(self, states: np.ndarray) -> np.ndarray:
+        states = np.asarray(states, dtype=float)
+        if states.ndim == 1:
+            states = states[None, :]
+        transform = self.state_transform
+        if transform is None:
+            return states
+        out = np.asarray(transform(states), dtype=float)
+        if out.ndim == 1:
+            out = out[None, :]
+        return out
+
     def predict_batch(self, states: np.ndarray):
         pain, value = self.base.predict_batch(states)
         value = np.asarray(value, dtype=float)
-        raw = self.scale * self.head.predict(states)
+        raw = self.scale * self.head.predict(self._features(states))
         if self.use_gate:
             raw = self.gate_value * raw
             cap_scale = self.gate_cap_scale / max(self.gate_value, 1e-3)
@@ -132,8 +146,8 @@ class OnlineResidualValue:
             "base", "head", "scale", "gamma",
             "residual_cap_abs", "residual_cap_frac",
             "use_gate", "gate_alpha", "gate_deadzone",
-            "gate_warmup", "gate_cap_scale", "advantage",
-            "gate_value", "last_td_error", "steps",
+            "gate_warmup", "gate_cap_scale", "state_transform",
+            "advantage", "gate_value", "last_td_error", "steps",
             "clipped_values", "residual_values",
         }
         base = object.__getattribute__(self, "__dict__").get("base")
@@ -157,17 +171,16 @@ class OnlineResidualValue:
 
     def observe_transition(self, state, next_state, signal) -> float:
         """TD update for one realized decision; returns the pre-update error."""
-        x = state.as_array()
-        xn = next_state.as_array()
-        _, forest_current = self.base.predict_batch(x[None, :])
+        x = self._features(state.as_array()[None])[0]
+        _, forest_current = self.base.predict_batch(state.as_array()[None])
         forest_current = float(forest_current[0])
         raw_head = self.scale * float(self.head.predict(x[None, :])[0])
-        current = self._total_value(x)
+        current = self._total_value(state.as_array())
         done = bool(
             getattr(signal, "done", False)
             or float(signal.pain) > 0.5
         )
-        next_value = 0.0 if done else self._total_value(xn)
+        next_value = 0.0 if done else self._total_value(next_state.as_array())
         target = float(signal.dopamine) + self.gamma * next_value
         error = target - current
         self.head.update(x, error)

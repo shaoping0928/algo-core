@@ -423,6 +423,8 @@ def build_search_system(
     )
     if feature_readout not in ("state", "node"):
         raise ValueError("feature_readout must be 'state' or 'node'")
+    fast_dim = int(state_dim)
+    fast_transform = None
     if feature_readout == "node":
         provider = NodeFeatureMap(
             node_bank,
@@ -434,11 +436,13 @@ def build_search_system(
             normalize=bool(node_normalize),
         )
         value = FeatureReadoutBank(value, provider)
+        fast_dim = int(provider.dim)
+        fast_transform = provider.transform_batch
     elif readout_bank:
         value = FieldReadoutBank(value)
     if fast_value:
         head = OnlineValueHead(
-            int(state_dim),
+            fast_dim,
             learning_rate=float(fast_value_lr),
             clip=float(fast_value_clip),
         )
@@ -454,6 +458,7 @@ def build_search_system(
             gate_deadzone=float(fast_value_gate_deadzone),
             gate_warmup=int(fast_value_gate_warmup),
             gate_cap_scale=float(fast_value_gate_cap_scale),
+            state_transform=fast_transform,
         )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
