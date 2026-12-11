@@ -1,0 +1,288 @@
+"""Continuous-stream training with an optional per-step online value head.
+
+This probe keeps one environment/world alive across the whole run.  A failure
+(or a normal done) starts the next episode; fit boundaries do not reset the
+world.  The forest is fitted every ``--fit-every`` steps on replay, while the
+optional online head is updated from the TD error of every realized decision.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pickle
+import time
+from pathlib import Path
+
+import numpy as np
+
+from core.arch.loop import FailurePreservingReplay, _with_terminal_signal
+from core.arch.online_value import OnlineResidualValue, OnlineValueHead
+from core.arch.types import Transition, advance_action_history
+from probes.architecture_oscillation_50r import _build
+
+
+def evaluate_checkpoint(path):
+    path = Path(path)
+    with open(path, "rb") as handle:
+        system = pickle.load(handle)
+    task = path.parent.name
+    round_number = int(path.stem[1:])
+    metrics = system.evaluate(worlds=5, seed_base=2_000_000)
+    return {
+        "task": task,
+        "round": round_number,
+        "mean_steps": float(metrics["mean_steps"]),
+        "pain_rate": float(metrics["pain_rate"]),
+        "timeout_rate": float(metrics["timeout_rate"]),
+    }
+
+
+def _state_dim(system) -> int:
+    node_bank = getattr(system, "node_bank", None)
+    if node_bank is not None:
+        return int(node_bank.dim)
+    return int(system.encoder.dim) + int(system.memory.dim)
+
+
+def train_stream(args) -> dict:
+    system = _build(
+        args.task, args.seed, args.value_model,
+        args.quality_gate == "on", args.rules_scale,
+        args.rules_confidence == "on", args.min_streak,
+        args.td_refit_leaves == "on",
+    )
+    online = None
+    if args.online_head == "on":
+        base = system.value
+        head = OnlineValueHead(
+            _state_dim(system),
+            learning_rate=float(args.online_lr),
+            l2=float(args.online_l2),
+            clip=float(args.online_clip),
+        )
+        online = OnlineResidualValue(
+            base, head,
+            scale=float(args.online_scale),
+            gamma=float(getattr(base, "value_gamma", system.config.gamma)),
+            residual_cap_abs=float(args.online_cap_abs),
+            residual_cap_frac=float(args.online_cap_frac),
+            gate=args.online_gate == "on",
+            gate_alpha=float(args.online_gate_alpha),
+            gate_deadzone=float(args.online_gate_deadzone),
+            gate_warmup=int(args.online_gate_warmup),
+            gate_cap_scale=float(args.online_gate_cap_scale),
+        )
+        system.value = online
+        system.policy.value = online
+
+    replay_size = int(getattr(system.config, "replay_size", 4000))
+    fail_replay = (
+        FailurePreservingReplay(
+            replay_size,
+            failure_fraction=float(args.failure_replay_fraction),
+            tail_steps=32,
+            seed=100 + int(args.seed),
+        )
+        if float(args.failure_replay_fraction) > 0.0 else None
+    )
+    recent: list = []
+    pending: list = []
+    log: list = []
+    checkpoint_dir = Path(args.checkpoint_dir)
+    out_dir = checkpoint_dir / args.task
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    episode_index = 0
+    env = system.env_factory(int(system.config.seed) + episode_index)
+    obs = np.asarray(env.reset(), dtype=float)
+    system.encoder.reset()
+    system.memory.reset()
+    system.memory.update(obs)
+    begin = getattr(system, "_begin_stage_demand", None)
+    if begin is not None:
+        begin()
+    history = np.zeros(0, dtype=float)
+    step_in_episode = 0
+    started = time.time()
+
+    total_steps = max(int(args.total_steps), 1)
+    fit_every = max(int(args.fit_every), 1)
+    eval_every = max(int(args.eval_every), 1)
+    eval_from = max(int(args.eval_from), 1)
+    rounds = max(total_steps // fit_every, 1)
+    online_errors: list[float] = []
+
+    for step in range(1, total_steps + 1):
+        round_index = (step - 1) // fit_every
+        system.behavior.epsilon = max(
+            system.config.min_epsilon,
+            system.config.epsilon * (system.config.epsilon_decay ** round_index),
+        )
+        state = system.state(obs, history)
+        action = int(system.behavior.act(state, history=history))
+        next_obs, signal, done = env.step(action)
+        signal, done = _with_terminal_signal(signal, done)
+        next_obs = np.asarray(next_obs, dtype=float)
+        next_history = advance_action_history(
+            history, action, int(system.config.max_history),
+        )
+        system.memory.update(next_obs, signal)
+        advance = getattr(system, "_advance_stage_demand", None)
+        if advance is not None:
+            advance(next_obs)
+        next_state = system.state(next_obs, next_history)
+        transition = Transition(
+            obs=obs.copy(),
+            action=action,
+            next_obs=next_obs.copy(),
+            signal=signal,
+            episode=int(episode_index),
+            step=int(step_in_episode),
+            history=history.copy(),
+            info={},
+        )
+        system.encoder.observe(transition)
+        pending.append(transition)
+        if online is not None:
+            online_errors.append(
+                float(online.observe_transition(state, next_state, signal)),
+            )
+        step_in_episode += 1
+        terminal = bool(done or float(signal.pain) > 0.5)
+        if terminal:
+            if (
+                online is not None
+                and args.online_reset_episode == "on"
+            ):
+                online.reset_head()
+            episode_index += 1
+            env = system.env_factory(int(system.config.seed) + episode_index)
+            obs = np.asarray(env.reset(), dtype=float)
+            system.encoder.reset()
+            system.memory.reset()
+            system.memory.update(obs)
+            if begin is not None:
+                begin()
+            history = np.zeros(0, dtype=float)
+            step_in_episode = 0
+        else:
+            obs = next_obs
+            history = next_history
+
+        if step % fit_every == 0:
+            if fail_replay is not None:
+                replay = fail_replay.update(pending)
+            else:
+                recent.extend(pending)
+                recent = recent[-replay_size:]
+                replay = recent
+            system.fit(replay)
+            pending = []
+            fit_index = step // fit_every
+            record = {
+                "step": int(step),
+                "fit_index": int(fit_index),
+                "episodes": int(episode_index),
+                "replay_rows": int(len(replay)),
+                "online": online.stats() if online is not None else None,
+            }
+            log.append(record)
+            if fit_index % max(eval_every // fit_every, 1) == 0 and fit_index >= eval_from:
+                path = out_dir / ("r%03d.pkl" % fit_index)
+                temp = path.with_suffix(".tmp")
+                with open(temp, "wb") as handle:
+                    pickle.dump(system, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                temp.replace(path)
+            print(
+                "train %-14s step=%5d fit=%2d episodes=%3d replay=%4d%s"
+                % (
+                    args.task, step, fit_index, episode_index, len(replay),
+                    (" online_w=%.3f" % online.stats()["weight_norm"])
+                    if online is not None else "",
+                ),
+                flush=True,
+            )
+
+    evaluations = []
+    if not bool(getattr(args, "skip_eval", False)):
+        for path in sorted(out_dir.glob("r*.pkl")):
+            metrics = evaluate_checkpoint(path)
+            evaluations.append(metrics)
+            print(
+                "eval  %-14s r%03d mean=%.1f"
+                % (metrics["task"], metrics["round"], metrics["mean_steps"]),
+                flush=True,
+            )
+
+    return {
+        "task": args.task,
+        "seed": int(args.seed),
+        "online_head": args.online_head == "on",
+        "total_steps": total_steps,
+        "fit_every": fit_every,
+        "eval_every": eval_every,
+        "eval_from": eval_from,
+        "training": log,
+        "evaluations": evaluations,
+        "checkpoints": [
+            str(path) for path in sorted(out_dir.glob("r*.pkl"))
+        ],
+        "online_errors": {
+            "mean_abs": float(np.mean(np.abs(online_errors))) if online_errors else 0.0,
+            "last": float(online_errors[-1]) if online_errors else 0.0,
+        },
+        "total_seconds": time.time() - started,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", default="flappy")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--total-steps", type=int, default=5000)
+    parser.add_argument("--fit-every", type=int, default=500)
+    parser.add_argument("--eval-every", type=int, default=500)
+    parser.add_argument("--eval-from", type=int, default=2)
+    parser.add_argument("--checkpoint-dir", default="")
+    parser.add_argument("--out", default="")
+    parser.add_argument("--skip-eval", action="store_true")
+    parser.add_argument("--online-head", default="on", choices=("on", "off"))
+    parser.add_argument("--online-lr", type=float, default=1e-3)
+    parser.add_argument("--online-l2", type=float, default=1e-5)
+    parser.add_argument("--online-clip", type=float, default=10.0)
+    parser.add_argument("--online-scale", type=float, default=0.5)
+    parser.add_argument("--online-cap-abs", type=float, default=1.0)
+    parser.add_argument("--online-cap-frac", type=float, default=0.05)
+    parser.add_argument("--online-reset-episode", default="off", choices=("on", "off"))
+    parser.add_argument("--online-gate", default="off", choices=("on", "off"))
+    parser.add_argument("--online-gate-alpha", type=float, default=0.02)
+    parser.add_argument("--online-gate-deadzone", type=float, default=0.01)
+    parser.add_argument("--online-gate-warmup", type=int, default=64)
+    parser.add_argument("--online-gate-cap-scale", type=float, default=10.0)
+    parser.add_argument("--failure-replay-fraction", type=float, default=0.25)
+    parser.add_argument("--value-model", default="forest")
+    parser.add_argument("--quality-gate", default="on", choices=("on", "off"))
+    parser.add_argument("--rules-scale", type=float, default=1.0)
+    parser.add_argument("--rules-confidence", default="off", choices=("on", "off"))
+    parser.add_argument("--min-streak", type=int, default=0)
+    parser.add_argument("--td-refit-leaves", default="off", choices=("on", "off"))
+    args = parser.parse_args()
+    if not args.checkpoint_dir:
+        args.checkpoint_dir = str(
+            Path(__file__).resolve().parents[1] / "results" / "online_stream",
+        )
+    report = train_stream(args)
+    text = json.dumps(report, indent=2)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        print(text)
+    print(
+        "report=%s total=%.0fs"
+        % (args.out or "<stdout>", report["total_seconds"]),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

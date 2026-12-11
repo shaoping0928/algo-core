@@ -1,10 +1,41 @@
 # 当前任务看板
 
-> 更新：2026-12-10。
+> 更新：2026-12-11。
 > 技术细节与默认配置：[docs/current-status-and-config.md](current-status-and-config.md)。
 > bug 审计：[docs/logic-bug-audit.md](logic-bug-audit.md)。
 > 设计原则：[docs/hierarchical-state-design.md](hierarchical-state-design.md)。
 > 实验进展流水：[TODO.md](../TODO.md)。
+
+---
+
+## 2026-12-11 本轮改进方案与状态
+
+> 详细结论：[perf-vs-logic-evaluation-2026-12-10.md](perf-vs-logic-evaluation-2026-12-10.md)。
+> 设计：[prediction-failure-memory-design.md](prediction-failure-memory-design.md)、[association-recall-design.md](association-recall-design.md)。
+
+| 方向 | 本轮结论 / 状态 |
+|---|---|
+| 评估方法论 | ✅ 性能优化与逻辑优化已分开；性能路径固定为逐位一致构建器 + Numba OFF；先只读审计，再短轮次接入 |
+| 逐位一致构建器 | ✅ 3/3 seed 逐轮复现 y50；单次 fit 2.5×，端到端 1.1–1.8× |
+| Numba | ✅ 同构建器/同 venv 三 seed：mean 与 cap 3/3 下降；确认默认关闭 |
+| 旧向量化构建器 | ✅ 6 seed 配对 4 正 2 负，95% CI 含 0，符号检验 p=0.34；判定偶发结构漂移，不采用 |
+| 逻辑优化（gate-off boost） | ✅ 四任务 20R / Flappy 10R 均完成；s0/s1 有增益、s2 退化，未通过三项验收；50R 结论保留为历史基线 |
+| 代码审查与修复 | ✅ streak/quality_gate 解耦、未激活规则 addition gain、probe 准入否决、旧 pickle getattr；全量 1197 tests OK |
+| 预测失败记忆 V1 | ✅ `PredictionFailureMemory` + 只读审计探针 + 10R 接入完成；s0/s1 有信号，s2 退化；hybrid 无额外收益 |
+| 连续流 + 每步反馈 | ✅ 5000 步连续 world + online TD 残差，3 seed 完成；r5–r10 均值 1928.8 / min 均值 1754.1 / cap 0.72（10R failure 为 1344.8 / 712.6 / 0.33） |
+| 共现 / 联想方向 | ✅ 设计文档完成：Jaccard、多跳扩散、association value、propose/judge、stage 级联想；尚未实现 |
+| 并行与评测 | ⚠️ 当前连续流按 run 并行，但每个 run 的 checkpoint 评测串行；下一轮需 eval pool / 流水线 |
+
+### 本轮待继续
+
+- [ ] **长程验证**：Flappy 连续流 25,000 步（50 fits），r10–r50，确认 s2 的 cap 能否继续上升。
+- [ ] **多任务连续流**：4 tasks × 3 seeds × 5000 步，continuous on/off，检查 CartPole s2 异常与 lag2 回退。
+- [ ] **online 头消融**：scale 0.25/0.5/1.0、lr 1e-3/3e-3；必要时接 risk 头或只用于 proposal/judgment。
+- [ ] **prediction failure memory 正式接入**：per-head 分层配额、replay 顺序、旧 pickle 兼容；不再用简单 top-score 截断。
+- [ ] **association 落地**：active set/region/stage 共现、Jaccard/PMI、`associate/propose/judge`、只读审计后再接 planner。
+- [ ] **条件门控**：只在 forest 不稳定/低置信区域启用规则修正；避免全局 boost 损伤健康 seed。
+- [ ] **评测并行化**：checkpoint 级 ProcessPool + 训练/评测流水线，避免 6 个 run 只占约 6 核。
+- [ ] **提交整理**：`online_value`、`online_stream`、memory/association 设计、测试与结果按 `HX370:` 前缀提交。
 
 ---
 
@@ -17,7 +48,7 @@
 | Pendulum | **400/400/400** | 400（td+bootstrap 回归 299） | ⚠️ adaptive 配方回归 |
 | DelayedCartPole lag2 | 394.6 | **476.7**（td+bootstrap+adaptive） | ✅ 稳定 |
 
-**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1153/1153 OK`**（远端合并后套件从 103 条扩到 1153 条）。
+**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1197 tests OK`**（2026-12-11，正确命令 `discover -s tests -t .`）。
 
 ---
 
