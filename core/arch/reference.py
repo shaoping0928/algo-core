@@ -197,6 +197,87 @@ class WindowMemory:
         return np.concatenate(parts).astype(float)
 
 
+class CircuitMemory:
+    """Dynamical RC integrator/differentiator working memory over observations.
+
+    Ported from ``core.legacy.memory.circuit_field.ElectronicCircuitNodeField``
+    into the ``Memory`` protocol: maintains a fast capacitor potential ``v_cap``,
+    a slow low-pass integrator ``v_int``, and a high-pass differentiator
+    ``v_diff = v_cap - v_int`` (onset / acceleration / surprise).
+    """
+
+    def __init__(
+        self,
+        obs_dim: int,
+        *,
+        dt: float = 0.25,
+        resistance: float = 4.0,
+        capacitance: float = 2.5,
+        alpha_int: float = 0.12,
+        include_cap: bool = False,
+        include_int: bool = True,
+        include_diff: bool = True,
+    ):
+        self.obs_dim = max(int(obs_dim), 1)
+        self.dt = float(dt)
+        self.resistance = max(float(resistance), 1e-6)
+        self.capacitance = max(float(capacitance), 1e-6)
+        self.alpha_int = float(np.clip(alpha_int, 1e-4, 1.0))
+        self.include_cap = bool(include_cap)
+        self.include_int = bool(include_int)
+        self.include_diff = bool(include_diff)
+        if not (self.include_cap or self.include_int or self.include_diff):
+            raise ValueError("at least one circuit channel must be enabled")
+        self.v_cap = np.zeros(self.obs_dim, dtype=float)
+        self.v_int = np.zeros(self.obs_dim, dtype=float)
+        self._initialized = False
+
+    @property
+    def dim(self) -> int:
+        channels = (
+            int(self.include_cap)
+            + int(self.include_int)
+            + int(self.include_diff)
+        )
+        return self.obs_dim * channels
+
+    def reset(self) -> None:
+        self.v_cap.fill(0.0)
+        self.v_int.fill(0.0)
+        self._initialized = False
+
+    def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
+        del signal
+        x = np.asarray(obs, dtype=float).reshape(-1)
+        if x.size != self.obs_dim:
+            raise ValueError(
+                f"CircuitMemory expected obs_dim={self.obs_dim}, got {x.size}"
+            )
+        if not self._initialized:
+            self.v_cap[:] = x
+            self.v_int[:] = x
+            self._initialized = True
+            return
+        leak = float(np.clip(
+            self.dt / (self.resistance * self.capacitance), 1e-4, 1.0,
+        ))
+        self.v_cap = (1.0 - leak) * self.v_cap + leak * x
+        self.v_int = (
+            (1.0 - self.alpha_int) * self.v_int
+            + self.alpha_int * self.v_cap
+        )
+
+    def vector(self) -> np.ndarray:
+        parts = []
+        if self.include_cap:
+            parts.append(self.v_cap.copy())
+        if self.include_int:
+            parts.append(self.v_int.copy())
+        if self.include_diff:
+            parts.append(self.v_cap - self.v_int)
+        return np.concatenate(parts).astype(float)
+
+
 def _eval_q_values(value, state: State, history: np.ndarray | None = None) -> np.ndarray:
     """Query Q values, passing history only when the value model consumes it."""
     if getattr(value, "history_dim", 0) > 0:

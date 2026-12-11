@@ -1041,6 +1041,21 @@ class LocalForestValue:
             )
         return np.std(np.vstack(per_snapshot), axis=0)
 
+    def predict_value_ensemble_std(self, states: np.ndarray) -> np.ndarray:
+        """Return cross-snapshot standard deviation of value predictions."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        n = len(states)
+        if n == 0 or len(self._snapshots) < 2 or self.value_model == "rules":
+            return np.zeros(n, dtype=float)
+        per_snapshot = []
+        for keep_cols, _pain_packed, _pre_packed, val_packed in self._snapshots:
+            Z = states[:, keep_cols] if keep_cols is not None else states
+            X = self._expand(Z)
+            per_snapshot.append(self._predict_value_packed(val_packed, Z, X))
+        return np.std(np.vstack(per_snapshot), axis=0)
+
     def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         states = np.asarray(states, dtype=float)
         if states.ndim != 2:

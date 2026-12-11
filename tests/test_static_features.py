@@ -156,6 +156,35 @@ class StaticFeatureTests(unittest.TestCase):
         self.assertEqual(stds.shape, (2,))
         self.assertTrue(np.all(stds > 0.0))
 
+    def test_circuit_memory_integrator_and_differentiator(self) -> None:
+        from core.arch.reference import CircuitMemory
+
+        mem = CircuitMemory(2)
+        self.assertEqual(mem.dim, 4)
+        mem.update(np.asarray([1.0, -2.0]))
+        np.testing.assert_allclose(mem.vector(), [1.0, -2.0, 0.0, 0.0])
+        mem.update(np.asarray([2.0, -4.0]))
+        vec = mem.vector()
+        self.assertGreater(vec[2], 0.0)
+        self.assertLess(vec[3], 0.0)
+        mem.reset()
+        np.testing.assert_allclose(mem.vector(), [0.0, 0.0, 0.0, 0.0])
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=2, max_episode_steps=2,
+            horizon=1, seed=0,
+        )
+        system = build_search_system(
+            lambda seed: PointMass(seed=seed), config,
+            n_trees=2, max_depth=1, ensemble_rounds=1,
+            circuit_memory=True,
+        )
+        self.assertIsInstance(system.memory, CircuitMemory)
+        self.assertEqual(
+            system.node_bank.dim,
+            system.encoder.dim + system.memory.dim,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

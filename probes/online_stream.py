@@ -63,7 +63,11 @@ def train_stream(args) -> dict:
         risk_ensemble_uncertainty_weight=float(
             getattr(args, "risk_ensemble_uncertainty_weight", 0.0),
         ),
+        value_uncertainty_bonus=float(
+            getattr(args, "value_uncertainty_bonus", 0.0),
+        ),
         curiosity_weight=float(getattr(args, "curiosity_weight", 0.0)),
+        circuit_memory=getattr(args, "circuit_memory", "off") == "on",
     )
     online = (
         system.value

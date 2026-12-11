@@ -72,6 +72,7 @@ class ReadoutBank:
         risk_error_weight: float = 0.0,
         risk_value_weight: float = 0.0,
         risk_ensemble_uncertainty_weight: float = 0.0,
+        value_uncertainty_bonus: float = 0.0,
     ) -> None:
         self.field = field
         self.feature_provider = feature_provider
@@ -89,6 +90,7 @@ class ReadoutBank:
         self.risk_ensemble_uncertainty_weight = float(
             risk_ensemble_uncertainty_weight,
         )
+        self.value_uncertainty_bonus = float(value_uncertainty_bonus)
         self.fast_head = None
         self.fast_scale = 0.5
         self.fast_gamma = float(getattr(field, "value_gamma", 0.98))
@@ -267,6 +269,14 @@ class ReadoutBank:
             states = states[None, :]
         pain_pred, value = self.predict_batch(states)
         value = np.asarray(value, dtype=float).reshape(-1)
+        if self.value_uncertainty_bonus > 0.0 and not self.read_only:
+            std_fn = getattr(self.field, "predict_value_ensemble_std", None)
+            if not callable(std_fn):
+                std_fn = getattr(self.field, "predict_ensemble_std", None)
+            if callable(std_fn):
+                encoded = self._states(states)
+                value_std = np.asarray(std_fn(encoded), dtype=float).reshape(-1)
+                value = value + self.value_uncertainty_bonus * value_std
         pain_arr = (
             np.asarray(pain_pred, dtype=float).reshape(-1)
             if pain is None
@@ -541,6 +551,7 @@ class ReadoutBank:
             "risk_pain_weight", "risk_uncertainty_weight",
             "risk_error_weight", "risk_value_weight",
             "risk_ensemble_uncertainty_weight",
+            "value_uncertainty_bonus",
             "fast_head", "fast_scale", "fast_gamma",
             "fast_cap_abs", "fast_cap_frac", "fast_use_gate",
             "fast_gate_alpha", "fast_gate_deadzone",
@@ -579,6 +590,7 @@ class ReadoutBank:
             "risk_error_weight": 0.0,
             "risk_value_weight": 0.0,
             "risk_ensemble_uncertainty_weight": 0.0,
+            "value_uncertainty_bonus": 0.0,
             "fast_head": None,
             "fast_scale": 0.5,
             "fast_gamma": float(

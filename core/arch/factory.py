@@ -17,6 +17,7 @@ from .static_features import StaticStateFeatures
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
 from .reference import (
+    CircuitMemory,
     DiverseColdStartBehavior,
     EdgeAwareQPlanner,
     FittedQ,
@@ -357,6 +358,8 @@ def build_search_system(
     fast_risk_scale: float = 0.5,
     fast_risk_clip: float = 2.0,
     risk_ensemble_uncertainty_weight: float = 0.0,
+    value_uncertainty_bonus: float = 0.0,
+    circuit_memory: bool = False,
     use_boundary_rules: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
@@ -368,7 +371,8 @@ def build_search_system(
         )
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
-    memory = memory if memory is not None else NullMemory()
+    if memory is None:
+        memory = CircuitMemory(encoder.dim) if circuit_memory else NullMemory()
     state_dim = encoder.dim + memory.dim
     if node_bank is None:
         nodes = [
@@ -461,6 +465,7 @@ def build_search_system(
         risk_ensemble_uncertainty_weight=float(
             risk_ensemble_uncertainty_weight,
         ),
+        value_uncertainty_bonus=float(value_uncertainty_bonus),
     )
     if fast_value:
         head = OnlineValueHead(

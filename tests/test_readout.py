@@ -272,6 +272,21 @@ class FeatureReadoutTests(unittest.TestCase):
         bank.reset_head()
         self.assertEqual(bank.stats()["fast_risk_steps"], 0)
 
+    def test_value_uncertainty_bonus_training_only(self) -> None:
+        class _ValueUncField(_EchoField):
+            def predict_value_ensemble_std(self, states):
+                return np.full(len(states), 0.75, dtype=float)
+
+        bank = ReadoutBank(_ValueUncField(), value_uncertainty_bonus=2.0)
+        probe = np.asarray([[0.2, 3.0]])
+        bank.read_only = False
+        _, train_val = bank.decision_batch(probe)
+        self.assertAlmostEqual(float(train_val[0]), 3.0 + 2.0 * 0.75)
+
+        bank.read_only = True
+        _, eval_val = bank.decision_batch(probe)
+        self.assertAlmostEqual(float(eval_val[0]), 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

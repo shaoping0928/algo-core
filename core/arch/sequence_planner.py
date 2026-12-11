@@ -457,8 +457,19 @@ class SequenceSearchPlanner:
                 cand_last_val = disc_value * v
                 cand_sum_disc += disc_value
                 if use_curiosity:
-                    phi_prev = self.novelty_model.score_batch(prev_snapshot)
-                    phi_next = self.novelty_model.score_batch(cand_states)
+                    nd = getattr(self.novelty_model, "feature_dim", None)
+                    prev_q = (
+                        prev_snapshot[:, :nd]
+                        if nd is not None and prev_snapshot.shape[1] > nd
+                        else prev_snapshot
+                    )
+                    next_q = (
+                        cand_states[:, :nd]
+                        if nd is not None and cand_states.shape[1] > nd
+                        else cand_states
+                    )
+                    phi_prev = self.novelty_model.score_batch(prev_q)
+                    phi_next = self.novelty_model.score_batch(next_q)
                     cand_curio += phi_prev - phi_next
                 if self.stage_bridge is not None and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
