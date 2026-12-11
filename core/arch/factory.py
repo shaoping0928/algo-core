@@ -11,6 +11,7 @@ from .forest_field import LocalForestValue
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
+from .online_value import OnlineResidualValue, OnlineValueHead
 from .readout import FeatureReadoutBank, FieldReadoutBank
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
@@ -334,10 +335,22 @@ def build_search_system(
     node_bank=None,
     edge_bank=None,
     feature_readout: str = "state",
-    readout_bank: bool = False,
+    readout_bank: bool = True,
     node_include_edges: bool = False,
     node_include_rbf: bool = False,
     node_rbf_centers: int = 64,
+    node_normalize: bool = True,
+    fast_value: bool = False,
+    fast_value_lr: float = 1e-3,
+    fast_value_scale: float = 0.5,
+    fast_value_clip: float = 10.0,
+    fast_value_cap_abs: float = 1.0,
+    fast_value_cap_frac: float = 0.05,
+    fast_value_gate: bool = False,
+    fast_value_gate_alpha: float = 0.02,
+    fast_value_gate_deadzone: float = 0.01,
+    fast_value_gate_warmup: int = 64,
+    fast_value_gate_cap_scale: float = 10.0,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -418,10 +431,30 @@ def build_search_system(
             include_rbf=bool(node_include_rbf),
             rbf_centers=int(node_rbf_centers),
             rbf_seed=int(config.seed),
+            normalize=bool(node_normalize),
         )
         value = FeatureReadoutBank(value, provider)
     elif readout_bank:
         value = FieldReadoutBank(value)
+    if fast_value:
+        head = OnlineValueHead(
+            int(state_dim),
+            learning_rate=float(fast_value_lr),
+            clip=float(fast_value_clip),
+        )
+        value = OnlineResidualValue(
+            value,
+            head,
+            scale=float(fast_value_scale),
+            gamma=float(config.gamma),
+            residual_cap_abs=float(fast_value_cap_abs),
+            residual_cap_frac=float(fast_value_cap_frac),
+            gate=bool(fast_value_gate),
+            gate_alpha=float(fast_value_gate_alpha),
+            gate_deadzone=float(fast_value_gate_deadzone),
+            gate_warmup=int(fast_value_gate_warmup),
+            gate_cap_scale=float(fast_value_gate_cap_scale),
+        )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
         StageBridge(min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)))

@@ -127,6 +127,21 @@ class OnlineResidualValue:
     def read_only(self, value: bool) -> None:
         self.base.read_only = bool(value)
 
+    def __setattr__(self, name, value):
+        internal = {
+            "base", "head", "scale", "gamma",
+            "residual_cap_abs", "residual_cap_frac",
+            "use_gate", "gate_alpha", "gate_deadzone",
+            "gate_warmup", "gate_cap_scale", "advantage",
+            "gate_value", "last_td_error", "steps",
+            "clipped_values", "residual_values",
+        }
+        base = object.__getattribute__(self, "__dict__").get("base")
+        if name in internal or base is None:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(base, name, value)
+
     def __getattr__(self, name):
         # During unpickling this attribute may be requested before ``base`` is
         # restored; never recurse into a missing attribute.

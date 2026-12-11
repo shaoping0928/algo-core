@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 
 from core.arch.loop import FailurePreservingReplay, _with_terminal_signal
-from core.arch.online_value import OnlineResidualValue, OnlineValueHead
 from core.arch.types import Transition, advance_action_history
 from probes.architecture_oscillation_50r import _build
 
@@ -37,19 +36,7 @@ def evaluate_checkpoint(path):
     }
 
 
-def _state_dim(system) -> int:
-    node_bank = getattr(system, "node_bank", None)
-    if node_bank is not None:
-        return int(node_bank.dim)
-    return int(system.encoder.dim) + int(system.memory.dim)
-
-
 def train_stream(args) -> dict:
-    if args.feature_map == "node" and args.online_head == "on":
-        raise ValueError(
-            "feature_map=node currently requires --online-head off "
-            "(the fast head consumes raw state features)",
-        )
     system = _build(
         args.task, args.seed, args.value_model,
         args.quality_gate == "on", args.rules_scale,
@@ -60,30 +47,24 @@ def train_stream(args) -> dict:
         node_include_edges=args.node_include_edges == "on",
         node_include_rbf=args.node_include_rbf == "on",
         node_rbf_centers=int(args.node_rbf_centers),
+        node_normalize=args.node_normalize == "on",
+        fast_value=args.online_head == "on",
+        fast_value_lr=float(args.online_lr),
+        fast_value_scale=float(args.online_scale),
+        fast_value_clip=float(args.online_clip),
+        fast_value_cap_abs=float(args.online_cap_abs),
+        fast_value_cap_frac=float(args.online_cap_frac),
+        fast_value_gate=args.online_gate == "on",
+        fast_value_gate_alpha=float(args.online_gate_alpha),
+        fast_value_gate_deadzone=float(args.online_gate_deadzone),
+        fast_value_gate_warmup=int(args.online_gate_warmup),
+        fast_value_gate_cap_scale=float(args.online_gate_cap_scale),
     )
-    online = None
-    if args.online_head == "on":
-        base = system.value
-        head = OnlineValueHead(
-            _state_dim(system),
-            learning_rate=float(args.online_lr),
-            l2=float(args.online_l2),
-            clip=float(args.online_clip),
-        )
-        online = OnlineResidualValue(
-            base, head,
-            scale=float(args.online_scale),
-            gamma=float(getattr(base, "value_gamma", system.config.gamma)),
-            residual_cap_abs=float(args.online_cap_abs),
-            residual_cap_frac=float(args.online_cap_frac),
-            gate=args.online_gate == "on",
-            gate_alpha=float(args.online_gate_alpha),
-            gate_deadzone=float(args.online_gate_deadzone),
-            gate_warmup=int(args.online_gate_warmup),
-            gate_cap_scale=float(args.online_gate_cap_scale),
-        )
-        system.value = online
-        system.policy.value = online
+    online = (
+        system.value
+        if args.online_head == "on" and hasattr(system.value, "observe_transition")
+        else None
+    )
 
     replay_size = int(getattr(system.config, "replay_size", 4000))
     fail_replay = (
@@ -257,11 +238,12 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--online-head", default="on", choices=("on", "off"))
-    parser.add_argument("--readout-bank", default="off", choices=("on", "off"))
+    parser.add_argument("--readout-bank", default="on", choices=("on", "off"))
     parser.add_argument("--feature-map", default="none", choices=("none", "node"))
     parser.add_argument("--node-rbf-centers", type=int, default=64)
     parser.add_argument("--node-include-edges", default="off", choices=("on", "off"))
     parser.add_argument("--node-include-rbf", default="off", choices=("on", "off"))
+    parser.add_argument("--node-normalize", default="on", choices=("on", "off"))
     parser.add_argument("--online-lr", type=float, default=1e-3)
     parser.add_argument("--online-l2", type=float, default=1e-5)
     parser.add_argument("--online-clip", type=float, default=10.0)
