@@ -486,6 +486,8 @@ class SequenceSearchPlanner:
                     stage_bonus_weight=self.stage_bonus_weight,
                     curiosity_weight=self.curiosity_weight,
                 )
+            else:
+                policy.curiosity_weight = float(self.curiosity_weight)
             cand_cost, cand_local, cand_risk, cand_value = policy.score(
                 cand_max_pain,
                 cand_sum_pain,

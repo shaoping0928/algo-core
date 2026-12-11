@@ -44,6 +44,7 @@ def train_stream(args) -> dict:
         args.td_refit_leaves == "on",
         feature_readout="node" if args.feature_map == "node" else "state",
         node_include_edges=args.node_include_edges == "on",
+        node_include_input_edges=getattr(args, "node_include_input_edges", "off") == "on",
         node_include_rbf=args.node_include_rbf == "on",
         node_rbf_centers=int(args.node_rbf_centers),
         node_normalize=args.node_normalize == "on",
@@ -58,6 +59,11 @@ def train_stream(args) -> dict:
         fast_value_gate_deadzone=float(args.online_gate_deadzone),
         fast_value_gate_warmup=int(args.online_gate_warmup),
         fast_value_gate_cap_scale=float(args.online_gate_cap_scale),
+        fast_risk=getattr(args, "fast_risk", "off") == "on",
+        risk_ensemble_uncertainty_weight=float(
+            getattr(args, "risk_ensemble_uncertainty_weight", 0.0),
+        ),
+        curiosity_weight=float(getattr(args, "curiosity_weight", 0.0)),
     )
     online = (
         system.value
@@ -94,6 +100,23 @@ def train_stream(args) -> dict:
     history = np.zeros(0, dtype=float)
     step_in_episode = 0
     started = time.time()
+    novelty = getattr(system, "novelty", None)
+    if novelty is not None:
+        novelty.observe(obs)
+    planner = getattr(system.policy, "planner", None)
+    saved_exploring = (
+        bool(getattr(planner, "exploring", False))
+        if planner is not None else False
+    )
+    base_curiosity = (
+        float(getattr(planner, "curiosity_weight", 0.0))
+        if planner is not None else 0.0
+    )
+    curio_decay = float(getattr(
+        args, "curiosity_decay", getattr(system.config, "curiosity_decay", 1.0),
+    ))
+    if planner is not None:
+        planner.exploring = True
 
     total_steps = max(int(args.total_steps), 1)
     fit_every = max(int(args.fit_every), 1)
@@ -108,6 +131,8 @@ def train_stream(args) -> dict:
             system.config.min_epsilon,
             system.config.epsilon * (system.config.epsilon_decay ** round_index),
         )
+        if planner is not None and base_curiosity > 0.0:
+            planner.curiosity_weight = base_curiosity * (curio_decay ** round_index)
         state = system.state(obs, history)
         action = int(system.behavior.act(state, history=history))
         next_obs, signal, done = env.step(action)
@@ -137,6 +162,8 @@ def train_stream(args) -> dict:
             online_errors.append(
                 float(online.observe_transition(state, next_state, signal)),
             )
+        if novelty is not None:
+            novelty.observe(next_obs)
         step_in_episode += 1
         terminal = bool(done or float(signal.pain) > 0.5)
         if terminal:
@@ -151,6 +178,8 @@ def train_stream(args) -> dict:
             system.encoder.reset()
             system.memory.reset()
             system.memory.update(obs)
+            if novelty is not None:
+                novelty.observe(obs)
             if begin is not None:
                 begin()
             history = np.zeros(0, dtype=float)
@@ -193,6 +222,9 @@ def train_stream(args) -> dict:
                 flush=True,
             )
 
+    if planner is not None:
+        planner.exploring = saved_exploring
+        planner.curiosity_weight = base_curiosity
     evaluations = []
     if not bool(getattr(args, "skip_eval", False)):
         for path in sorted(out_dir.glob("r*.pkl")):

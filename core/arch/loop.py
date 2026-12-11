@@ -155,6 +155,7 @@ class SystemConfig:
     value_residual_threshold: float = 0.02
     value_residual_patience: int = 2
     curiosity_weight: float = 0.0
+    curiosity_decay: float = 1.0
     decision_noise: float = 0.0
     # Convergence-aware adaptive stopping (opt-in).  When
     # ``convergence_validation_worlds > 0`` the run evaluates a small fixed
