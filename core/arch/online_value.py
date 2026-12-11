@@ -52,11 +52,11 @@ class OnlineValueHead:
 
 
 class OnlineResidualValue:
-    """Wrap a batch value field and add a per-step residual head.
+    """Legacy standalone adapter kept for compatibility.
 
-    ``predict_batch`` and ``fit`` delegate to the base field (the forest), so
-    the planner and ``System.fit`` keep working unchanged.  The residual is
-    updated only by ``observe_transition`` during real environment steps.
+    Production construction goes through ``ReadoutBank.enable_fast`` so the
+    value/risk heads and the fast head share one feature space.  This class is
+    retained only for callers that wrap an arbitrary base field directly.
     """
 
     def __init__(

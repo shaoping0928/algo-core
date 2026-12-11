@@ -67,8 +67,174 @@ class ReadoutBank:
             int(feature_provider.dim)
             if feature_provider is not None else None
         )
+        self.fast_head = None
+        self.fast_scale = 0.5
+        self.fast_gamma = float(getattr(field, "value_gamma", 0.98))
+        self.fast_cap_abs = 1.0
+        self.fast_cap_frac = 0.05
+        self.fast_use_gate = False
+        self.fast_gate_alpha = 0.02
+        self.fast_gate_deadzone = 0.01
+        self.fast_gate_warmup = 64
+        self.fast_gate_cap_scale = 10.0
+        self.fast_advantage = 0.0
+        self.fast_gate_value = 0.0
+        self.fast_steps = 0
+        self.fast_last_error = 0.0
+        self.fast_clipped = 0
+        self.fast_residuals = 0
         self.value_head = _FieldValueHead(self)
         self.risk_head = _FieldRiskHead(self)
+
+    def enable_fast(
+        self,
+        head,
+        *,
+        scale: float = 0.5,
+        gamma: float | None = None,
+        residual_cap_abs: float = 1.0,
+        residual_cap_frac: float = 0.05,
+        gate: bool = False,
+        gate_alpha: float = 0.02,
+        gate_deadzone: float = 0.01,
+        gate_warmup: int = 64,
+        gate_cap_scale: float = 10.0,
+    ) -> None:
+        self.fast_head = head
+        self.fast_scale = float(scale)
+        self.fast_gamma = float(
+            gamma if gamma is not None
+            else getattr(self.field, "value_gamma", 0.98)
+        )
+        self.fast_cap_abs = max(float(residual_cap_abs), 1e-6)
+        self.fast_cap_frac = max(float(residual_cap_frac), 0.0)
+        self.fast_use_gate = bool(gate)
+        self.fast_gate_alpha = float(np.clip(gate_alpha, 1e-4, 0.5))
+        self.fast_gate_deadzone = max(float(gate_deadzone), 0.0)
+        self.fast_gate_warmup = max(int(gate_warmup), 0)
+        self.fast_gate_cap_scale = max(float(gate_cap_scale), 1.0)
+
+    def _fast_residual(
+        self, features: np.ndarray,
+    ) -> tuple[np.ndarray, float]:
+        head = self.fast_head
+        if head is None:
+            return np.zeros(len(features), dtype=float), 1.0
+        raw = self.fast_scale * np.asarray(head.predict(features), dtype=float)
+        if self.fast_use_gate:
+            raw = self.fast_gate_value * raw
+            cap_scale = self.fast_gate_cap_scale / max(
+                self.fast_gate_value, 1e-3,
+            )
+        else:
+            cap_scale = 1.0
+        return raw, cap_scale
+
+    def _predict_features(
+        self, features: np.ndarray, *, count: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pain, base = self.field.predict_batch(features)
+        if self.fast_head is None:
+            return pain, base
+        base = np.asarray(base, dtype=float)
+        raw, cap_scale = self._fast_residual(features)
+        limit = np.maximum(
+            self.fast_cap_abs,
+            self.fast_cap_frac * np.abs(base),
+        ) * cap_scale
+        residual = np.clip(raw, -limit, limit)
+        if count:
+            self.fast_residuals += int(len(residual))
+            self.fast_clipped += int(
+                np.count_nonzero(np.abs(raw) > limit)
+            )
+        return pain, base + residual
+
+    def _total_value_from_features(self, features: np.ndarray) -> float:
+        _, value = self._predict_features(features, count=True)
+        return float(value[0])
+
+    def observe_transition(self, state, next_state, signal) -> float:
+        """Per-step TD update for the fast value head, keeping one bank."""
+        if self.fast_head is None:
+            return 0.0
+        state_vec = np.asarray(state.as_array(), dtype=float).reshape(1, -1)
+        next_vec = np.asarray(next_state.as_array(), dtype=float).reshape(1, -1)
+        features = self._states(state_vec)[0]
+        next_features = self._states(next_vec)[0]
+        _, forest_current = self.field.predict_batch(features[None, :])
+        forest_current = float(forest_current[0])
+        raw_head = self.fast_scale * float(
+            self.fast_head.predict(features[None, :])[0]
+        )
+        current = self._total_value_from_features(features[None, :])
+        done = bool(
+            getattr(signal, "done", False)
+            or float(signal.pain) > 0.5
+        )
+        next_value = (
+            0.0 if done
+            else self._total_value_from_features(next_features[None, :])
+        )
+        target = float(signal.dopamine) + self.fast_gamma * next_value
+        error = target - current
+        self.fast_head.update(features, error)
+        self.fast_steps += 1
+        self.fast_last_error = float(error)
+        if self.fast_use_gate:
+            err_forest = abs(target - forest_current)
+            err_online = abs(target - (forest_current + raw_head))
+            scale = max(err_forest, 1e-6)
+            advantage = float(np.clip(
+                (err_forest - err_online) / scale, -1.0, 1.0,
+            ))
+            self.fast_advantage = (
+                (1.0 - self.fast_gate_alpha) * self.fast_advantage
+                + self.fast_gate_alpha * advantage
+            )
+            if self.fast_steps >= self.fast_gate_warmup:
+                raw_gate = (
+                    (self.fast_advantage - self.fast_gate_deadzone)
+                    / max(0.1, 1.0 - self.fast_gate_deadzone)
+                )
+                self.fast_gate_value = float(np.clip(raw_gate, 0.0, 1.0))
+        return float(error)
+
+    def reset_head(self) -> None:
+        if self.fast_head is None:
+            return
+        self.fast_head.weights.fill(0.0)
+        self.fast_head.bias = 0.0
+        self.fast_head.updates = 0
+        self.fast_head.last_error = 0.0
+        self.fast_steps = 0
+        self.fast_advantage = 0.0
+        self.fast_gate_value = 0.0
+        self.fast_last_error = 0.0
+        self.fast_clipped = 0
+        self.fast_residuals = 0
+
+    def stats(self) -> dict:
+        if self.fast_head is None:
+            return {"fast": False}
+        clip_rate = (
+            float(self.fast_clipped) / float(self.fast_residuals)
+            if self.fast_residuals else 0.0
+        )
+        return {
+            "fast": True,
+            "steps": int(self.fast_steps),
+            "updates": int(self.fast_head.updates),
+            "weight_norm": float(np.linalg.norm(self.fast_head.weights)),
+            "bias": float(self.fast_head.bias),
+            "last_td_error": float(self.fast_last_error),
+            "scale": float(self.fast_scale),
+            "residual_cap_abs": float(self.fast_cap_abs),
+            "residual_cap_frac": float(self.fast_cap_frac),
+            "gate": float(self.fast_gate_value),
+            "advantage": float(self.fast_advantage),
+            "clip_rate": clip_rate,
+        }
 
     def _states(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
@@ -128,7 +294,7 @@ class ReadoutBank:
         return encoded
 
     def predict_batch(self, states: np.ndarray):
-        return self.field.predict_batch(self._states(states))
+        return self._predict_features(self._states(states), count=True)
 
     def predict_risk_actions(self, states: np.ndarray):
         return self.field.predict_risk_actions(self._states(states))
@@ -150,6 +316,12 @@ class ReadoutBank:
     def __setattr__(self, name, value):
         internal = {
             "field", "feature_provider", "feature_dim",
+            "fast_head", "fast_scale", "fast_gamma",
+            "fast_cap_abs", "fast_cap_frac", "fast_use_gate",
+            "fast_gate_alpha", "fast_gate_deadzone",
+            "fast_gate_warmup", "fast_gate_cap_scale",
+            "fast_advantage", "fast_gate_value", "fast_steps",
+            "fast_last_error", "fast_clipped", "fast_residuals",
             "value_head", "risk_head",
         }
         if name in internal or "field" not in self.__dict__:
@@ -162,6 +334,40 @@ class ReadoutBank:
         if base is None:
             raise AttributeError(name)
         return getattr(base, name)
+
+    def __setstate__(self, state) -> None:
+        # Checkpoints written before the fast head lived on the bank do not
+        # carry its attributes; backfill them so old pickles stay usable.
+        self.__dict__.update(state)
+        defaults = {
+            "feature_provider": None,
+            "feature_dim": None,
+            "fast_head": None,
+            "fast_scale": 0.5,
+            "fast_gamma": float(
+                getattr(self.field, "value_gamma", 0.98)
+            ),
+            "fast_cap_abs": 1.0,
+            "fast_cap_frac": 0.05,
+            "fast_use_gate": False,
+            "fast_gate_alpha": 0.02,
+            "fast_gate_deadzone": 0.01,
+            "fast_gate_warmup": 64,
+            "fast_gate_cap_scale": 10.0,
+            "fast_advantage": 0.0,
+            "fast_gate_value": 0.0,
+            "fast_steps": 0,
+            "fast_last_error": 0.0,
+            "fast_clipped": 0,
+            "fast_residuals": 0,
+        }
+        for name, value in defaults.items():
+            if name not in self.__dict__:
+                object.__setattr__(self, name, value)
+        if "value_head" not in self.__dict__:
+            object.__setattr__(self, "value_head", _FieldValueHead(self))
+        if "risk_head" not in self.__dict__:
+            object.__setattr__(self, "risk_head", _FieldRiskHead(self))
 
 
 # Backward-compatible names; both now resolve to the one canonical bank.

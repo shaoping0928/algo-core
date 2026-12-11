@@ -66,7 +66,7 @@ FACTORIES = {
 }
 
 
-def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0, rules_confidence=False, min_streak=0, td_refit_leaves=False, feature_readout="state", readout_bank=True, node_include_edges=False, node_include_rbf=False, node_rbf_centers=64, node_normalize=True, fast_value=False, fast_value_lr=1e-3, fast_value_scale=0.5, fast_value_clip=10.0, fast_value_cap_abs=1.0, fast_value_cap_frac=0.05, fast_value_gate=False, fast_value_gate_alpha=0.02, fast_value_gate_deadzone=0.01, fast_value_gate_warmup=64, fast_value_gate_cap_scale=10.0):
+def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0, rules_confidence=False, min_streak=0, td_refit_leaves=False, feature_readout="state", node_include_edges=False, node_include_rbf=False, node_rbf_centers=64, node_normalize=False, fast_value=False, fast_value_lr=1e-3, fast_value_scale=0.5, fast_value_clip=10.0, fast_value_cap_abs=1.0, fast_value_cap_frac=0.05, fast_value_gate=False, fast_value_gate_alpha=0.02, fast_value_gate_deadzone=0.01, fast_value_gate_warmup=64, fast_value_gate_cap_scale=10.0):
     cap = CAPS[task]
     config = SystemConfig(
         rounds=1, steps_per_round=500,
@@ -93,7 +93,6 @@ def _build(task, seed, value_model="forest", quality_gate=True, rules_scale=1.0,
         value_rules_min_streak=int(min_streak),
         value_td_refit_leaves=bool(td_refit_leaves),
         feature_readout=str(feature_readout),
-        readout_bank=bool(readout_bank),
         node_include_edges=bool(node_include_edges),
         node_include_rbf=bool(node_include_rbf),
         node_rbf_centers=int(node_rbf_centers),

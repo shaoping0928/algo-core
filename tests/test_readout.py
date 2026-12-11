@@ -5,9 +5,11 @@ import unittest
 
 import numpy as np
 
+from core.arch.online_value import OnlineResidualValue, OnlineValueHead
 from core.arch.readout import (
     FeatureReadoutBank,
     FieldReadoutBank,
+    ReadoutBank,
     RiskHead,
     ValueHead,
 )
@@ -72,6 +74,108 @@ class ReadoutTests(unittest.TestCase):
         bank = FieldReadoutBank(_FakeField())
         self.assertIsInstance(bank.value_head, ValueHead)
         self.assertIsInstance(bank.risk_head, RiskHead)
+
+
+class FastReadoutTests(unittest.TestCase):
+    def _bank(self, cap_abs: float = 10.0):
+        field = _FakeField()
+        head = OnlineValueHead(2, learning_rate=0.0)
+        head.weights[:] = np.asarray([1.0, 1.0])
+        bank = ReadoutBank(field)
+        bank.enable_fast(
+            head, scale=1.0,
+            residual_cap_abs=cap_abs,
+            residual_cap_frac=0.05,
+        )
+        return bank, head
+
+    def test_fast_head_adds_residual_to_value_only(self) -> None:
+        bank, _ = self._bank()
+        states = np.asarray([[1.0, 2.0]])
+        risk, value = bank.predict_batch(states)
+        # Base risk/value are (2, 6); the fast head only shifts value.
+        np.testing.assert_allclose(risk, [2.0])
+        np.testing.assert_allclose(value, [9.0])
+        np.testing.assert_allclose(
+            bank.value_head.predict(states), value,
+        )
+        np.testing.assert_allclose(
+            bank.risk_head.predict(states), risk,
+        )
+
+    def test_fast_residual_is_capped_and_counted(self) -> None:
+        bank, _ = self._bank(cap_abs=1.0)
+        head = bank.fast_head
+        head.weights[:] = np.asarray([10.0, 10.0])
+        _, value = bank.predict_batch(np.asarray([[1.0, 2.0]]))
+        # Base value 6, absolute cap 1 applies.
+        np.testing.assert_allclose(value, [7.0])
+        self.assertEqual(bank.stats()["clip_rate"], 1.0)
+
+    def test_fast_head_uses_shared_feature_provider(self) -> None:
+        bank = ReadoutBank(_EchoField(), _DoubleFeatureProvider())
+        head = OnlineValueHead(2, learning_rate=0.0)
+        head.weights[:] = np.asarray([1.0, 0.0])
+        bank.enable_fast(head, scale=1.0, residual_cap_abs=10.0)
+        _, value = bank.predict_batch(np.asarray([[1.0, 2.0]]))
+        # Features (2, 4) -> field value 4 + head output 2.
+        np.testing.assert_allclose(value, [6.0])
+
+    def test_observe_transition_updates_and_resets_head(self) -> None:
+        bank, head = self._bank()
+        state = State(np.asarray([0.0, 1.0]))
+        signal = Signal(dopamine=1.0, pain=0.0, done=True)
+        error = bank.observe_transition(state, state, signal)
+        self.assertLess(error, 0.0)
+        self.assertGreater(bank.stats()["weight_norm"], 0.0)
+        self.assertEqual(bank.stats()["steps"], 1)
+        bank.reset_head()
+        self.assertEqual(bank.stats()["steps"], 0)
+        self.assertEqual(float(np.linalg.norm(head.weights)), 0.0)
+
+    def test_bank_matches_legacy_adapter(self) -> None:
+        states = np.asarray([[1.0, 2.0], [3.0, 4.0], [0.5, -1.0]])
+        signal = Signal(dopamine=1.0, pain=0.0, done=False)
+
+        legacy_base = _FakeField()
+        legacy_head = OnlineValueHead(2, learning_rate=0.1)
+        legacy = OnlineResidualValue(
+            legacy_base, legacy_head, scale=0.5,
+            residual_cap_abs=2.0, residual_cap_frac=0.05,
+        )
+
+        bank, bank_head = self._bank()
+        bank_head.weights.fill(0.0)
+        bank_head.bias = 0.0
+        bank_head.learning_rate = 0.1
+        bank.fast_scale = 0.5
+        bank.fast_cap_abs = 2.0
+        bank.fast_cap_frac = 0.05
+
+        for row in states:
+            state = State(row)
+            legacy_error = legacy.observe_transition(state, state, signal)
+            bank_error = bank.observe_transition(state, state, signal)
+            self.assertAlmostEqual(legacy_error, bank_error, places=9)
+
+        _, legacy_value = legacy.predict_batch(states)
+        _, bank_value = bank.predict_batch(states)
+        np.testing.assert_allclose(bank_value, legacy_value, rtol=1e-9)
+        self.assertEqual(
+            bank.stats()["clip_rate"], legacy.stats()["clip_rate"],
+        )
+
+    def test_old_pickle_state_backfills_fast_defaults(self) -> None:
+        bank = ReadoutBank(_FakeField())
+        state = dict(bank.__dict__)
+        for name in [key for key in state if key.startswith("fast_")]:
+            del state[name]
+        legacy = ReadoutBank.__new__(ReadoutBank)
+        legacy.__setstate__(state)
+        risk, value = legacy.predict_batch(np.asarray([[1.0, 2.0]]))
+        np.testing.assert_allclose(risk, [2.0])
+        np.testing.assert_allclose(value, [6.0])
+        self.assertIsNone(legacy.fast_head)
 
 
 class _EchoField:

@@ -25,6 +25,17 @@
 | 连续流 + 每步反馈 | ✅ 5000 步连续 world + online TD 残差，3 seed 完成；r5–r10 均值 1928.8 / min 均值 1754.1 / cap 0.72（10R failure 为 1344.8 / 712.6 / 0.33） |
 | 共现 / 联想方向 | ✅ 设计文档完成：Jaccard、多跳扩散、association value、propose/judge、stage 级联想；尚未实现 |
 | 并行与评测 | ⚠️ 当前连续流按 run 并行，但每个 run 的 checkpoint 评测串行；下一轮需 eval pool / 流水线 |
+| readout 架构收敛 | ✅ Phase A/B 完成：`ReadoutBank` 成为唯一 value/risk 读出头；forest 只是其慢速 field；fast value head 由 bank 内部管理，factory 不再产生 wrapper |
+| 节点特征批量路径 | ✅ `NodeFeatureMap.transform_batch` + edge cache：full node/region/edge/RBF 1000 步 801s→101s，r2 不变；`node-normalize=off` 5000 步 late 1592.8（normalize on 为 1049.6） |
+
+### readout 架构收敛（2026-12-11）
+
+- `System.value` 统一为 `ReadoutBank`：`value_head` / `risk_head` 是同一特征空间上的 sibling heads，`LocalForestValue` 只作为慢速 field 实现。
+- fast value head 通过 `ReadoutBank.enable_fast(...)` 内置，承担 per-step TD 残差、trust-region cap 和可选 gate；`OnlineResidualValue` 仅保留为旧调用兼容，不再出现在 factory 路径。
+- `feature_readout="node"` 时，慢/快头共用 `NodeFeatureMap` 特征；factory 负责构造 head 和 transform，probe 不再外挂 wrapper。
+- 性能：batch transform + edge cache 后 full feature 1000 步约 101s；Flappy 5000 步 node/region raw late 1592.8、min 1403.2，normalize on 为 1049.6 / 312.0。
+- 验证：全量 `1227 tests OK`（1 skipped）；state / node fast smoke r2 90.0 / 125.4 与折叠前一致；旧 pickle 字段自动补齐。
+- 下一步：risk 对称 fast head；`feature_readout` 默认切换评估；Phase C 将 value/risk 变成 NodeBank 的 special readout nodes。
 
 ### 本轮待继续
 
@@ -48,7 +59,7 @@
 | Pendulum | **400/400/400** | 400（td+bootstrap 回归 299） | ⚠️ adaptive 配方回归 |
 | DelayedCartPole lag2 | 394.6 | **476.7**（td+bootstrap+adaptive） | ✅ 稳定 |
 
-**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1197 tests OK`**（2026-12-11，正确命令 `discover -s tests -t .`）。
+**默认栈**：`value_target=mc + blend .25 + alternate cold start + gated risk .8 + 固定 r4`；全量测试 **`1227 tests OK`**（2026-12-11，1 skipped，正确命令 `discover -s tests -t .`）。
 
 ---
 

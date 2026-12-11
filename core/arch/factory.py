@@ -11,8 +11,8 @@ from .forest_field import LocalForestValue
 from .interfaces import Environment
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
-from .online_value import OnlineResidualValue, OnlineValueHead
-from .readout import FeatureReadoutBank, FieldReadoutBank
+from .online_value import OnlineValueHead
+from .readout import ReadoutBank
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
 from .reference import (
@@ -335,11 +335,10 @@ def build_search_system(
     node_bank=None,
     edge_bank=None,
     feature_readout: str = "state",
-    readout_bank: bool = True,
     node_include_edges: bool = False,
     node_include_rbf: bool = False,
     node_rbf_centers: int = 64,
-    node_normalize: bool = True,
+    node_normalize: bool = False,
     fast_value: bool = False,
     fast_value_lr: float = 1e-3,
     fast_value_scale: float = 0.5,
@@ -424,7 +423,7 @@ def build_search_system(
     if feature_readout not in ("state", "node"):
         raise ValueError("feature_readout must be 'state' or 'node'")
     fast_dim = int(state_dim)
-    fast_transform = None
+    provider = None
     if feature_readout == "node":
         provider = NodeFeatureMap(
             node_bank,
@@ -435,19 +434,17 @@ def build_search_system(
             rbf_seed=int(config.seed),
             normalize=bool(node_normalize),
         )
-        value = FeatureReadoutBank(value, provider)
         fast_dim = int(provider.dim)
-        fast_transform = provider.transform_batch
-    elif readout_bank:
-        value = FieldReadoutBank(value)
+    # The readout bank is canonical: value and risk are sibling heads over the
+    # same features, and the forest is only its slow field implementation.
+    value = ReadoutBank(value, provider)
     if fast_value:
         head = OnlineValueHead(
             fast_dim,
             learning_rate=float(fast_value_lr),
             clip=float(fast_value_clip),
         )
-        value = OnlineResidualValue(
-            value,
+        value.enable_fast(
             head,
             scale=float(fast_value_scale),
             gamma=float(config.gamma),
@@ -458,7 +455,6 @@ def build_search_system(
             gate_deadzone=float(fast_value_gate_deadzone),
             gate_warmup=int(fast_value_gate_warmup),
             gate_cap_scale=float(fast_value_gate_cap_scale),
-            state_transform=fast_transform,
         )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
