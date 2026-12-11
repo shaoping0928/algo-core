@@ -125,19 +125,33 @@ class StaticStateFeatures:
         cols = self.keep_cols if keep_cols is None else keep_cols
         return states[:, cols] if cols is not None else states
 
+    @staticmethod
+    def interaction_design(
+        states: np.ndarray, *, quadratic: bool = True,
+    ) -> np.ndarray:
+        """Build linear or quadratic-interaction design matrix from features."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim == 1:
+            states = states[None, :]
+        if not quadratic or states.shape[1] == 0:
+            return states
+        parts = [states]
+        for index in range(states.shape[1]):
+            parts.append((states[:, index] ** 2)[:, None])
+        for first in range(states.shape[1]):
+            for second in range(first + 1, states.shape[1]):
+                parts.append((states[:, first] * states[:, second])[:, None])
+        return np.concatenate(parts, axis=1)
+
     def expand(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         parts = [states]
         if self.augment_abs:
             parts.append(np.abs(states))
         if self.augment_quadratic:
-            for index in range(states.shape[1]):
-                parts.append((states[:, index] ** 2)[:, None])
-            for first in range(states.shape[1]):
-                for second in range(first + 1, states.shape[1]):
-                    parts.append(
-                        (states[:, first] * states[:, second])[:, None]
-                    )
+            quad = self.interaction_design(states, quadratic=True)
+            if quad.shape[1] > states.shape[1]:
+                parts.append(quad[:, states.shape[1]:])
         return np.concatenate(parts, axis=1)
 
     def transform(

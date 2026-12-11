@@ -71,6 +71,7 @@ class ReadoutBank:
         risk_uncertainty_weight: float = 0.05,
         risk_error_weight: float = 0.0,
         risk_value_weight: float = 0.0,
+        risk_ensemble_uncertainty_weight: float = 0.0,
     ) -> None:
         self.field = field
         self.feature_provider = feature_provider
@@ -85,6 +86,9 @@ class ReadoutBank:
         self.risk_uncertainty_weight = float(risk_uncertainty_weight)
         self.risk_error_weight = float(risk_error_weight)
         self.risk_value_weight = float(risk_value_weight)
+        self.risk_ensemble_uncertainty_weight = float(
+            risk_ensemble_uncertainty_weight,
+        )
         self.fast_head = None
         self.fast_scale = 0.5
         self.fast_gamma = float(getattr(field, "value_gamma", 0.98))
@@ -101,8 +105,45 @@ class ReadoutBank:
         self.fast_last_error = 0.0
         self.fast_clipped = 0
         self.fast_residuals = 0
+        self.fast_risk_head = None
+        self.fast_risk_scale = 0.5
+        self.fast_risk_gamma = float(getattr(field, "pain_gamma", 0.8))
+        self.fast_risk_cap_abs = 0.5
+        self.fast_risk_cap_frac = 0.5
+        self.fast_risk_steps = 0
+        self.fast_risk_last_error = 0.0
+        self.fast_risk_clipped = 0
+        self.fast_risk_residuals = 0
         self.value_head = _FieldValueHead(self)
         self.risk_head = _FieldRiskHead(self)
+
+    def enable_fast_risk(
+        self,
+        head,
+        *,
+        scale: float = 0.5,
+        gamma: float | None = None,
+        residual_cap_abs: float = 0.5,
+        residual_cap_frac: float = 0.5,
+    ) -> None:
+        """Attach an online fast residual head for the risk/pain channel."""
+        head_dim = getattr(head, "dim", None)
+        if (
+            head_dim is not None
+            and self.feature_dim is not None
+            and int(head_dim) != int(self.feature_dim)
+        ):
+            raise ValueError(
+                f"fast risk head dim {head_dim} != feature_dim {self.feature_dim}"
+            )
+        self.fast_risk_head = head
+        self.fast_risk_scale = float(scale)
+        self.fast_risk_gamma = (
+            float(getattr(self.field, "pain_gamma", 0.8))
+            if gamma is None else float(gamma)
+        )
+        self.fast_risk_cap_abs = float(residual_cap_abs)
+        self.fast_risk_cap_frac = float(residual_cap_frac)
 
     def enable_fast(
         self,
@@ -152,6 +193,22 @@ class ReadoutBank:
         self, features: np.ndarray, *, count: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         pain, base = self.field.predict_batch(features)
+        if self.fast_risk_head is not None:
+            pain = np.asarray(pain, dtype=float)
+            raw_risk = self.fast_risk_scale * np.asarray(
+                self.fast_risk_head.predict(features), dtype=float,
+            )
+            risk_limit = np.maximum(
+                self.fast_risk_cap_abs,
+                self.fast_risk_cap_frac * np.abs(pain),
+            )
+            risk_residual = np.clip(raw_risk, -risk_limit, risk_limit)
+            if count:
+                self.fast_risk_residuals += int(len(risk_residual))
+                self.fast_risk_clipped += int(
+                    np.count_nonzero(np.abs(raw_risk) > risk_limit)
+                )
+            pain = np.clip(pain + risk_residual, 0.0, 1.5)
         if self.fast_head is None:
             return pain, base
         base = np.asarray(base, dtype=float)
@@ -173,7 +230,10 @@ class ReadoutBank:
         return float(value[0])
 
     def _risk_from_inputs(
-        self, pain: np.ndarray, value: np.ndarray,
+        self,
+        pain: np.ndarray,
+        value: np.ndarray,
+        states: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compose the risk input node from pain plus runtime uncertainty."""
         pain = np.asarray(pain, dtype=float)
@@ -188,6 +248,12 @@ class ReadoutBank:
                 + self.risk_uncertainty_weight * uncertainty
                 + self.risk_error_weight * error
             )
+        if self.risk_ensemble_uncertainty_weight > 0.0 and states is not None:
+            std_fn = getattr(self.field, "predict_ensemble_std", None)
+            if callable(std_fn):
+                encoded = self._states(states)
+                ensemble_std = np.asarray(std_fn(encoded), dtype=float).reshape(-1)
+                risk = risk + self.risk_ensemble_uncertainty_weight * ensemble_std
         if self.risk_value_weight != 0.0:
             risk = risk + self.risk_value_weight * np.maximum(-value, 0.0)
         return np.clip(risk, 0.0, 1.5)
@@ -211,7 +277,7 @@ class ReadoutBank:
         return {
             "pain": pain_arr,
             "value": value,
-            "risk": self._risk_from_inputs(pain_arr, value),
+            "risk": self._risk_from_inputs(pain_arr, value, states=states),
         }
 
     def decision_batch(self, states: np.ndarray):
@@ -241,7 +307,9 @@ class ReadoutBank:
         risk_pain = np.maximum(
             inputs["pain"], np.asarray([world_pain], dtype=float),
         )
-        risk = self._risk_from_inputs(risk_pain, inputs["value"])
+        risk = self._risk_from_inputs(
+            risk_pain, inputs["value"], states=state.as_array()[None],
+        )
         values = {
             "pain": float(world_pain),
             "value": float(inputs["value"][0]),
@@ -250,23 +318,45 @@ class ReadoutBank:
         return self.node_bank.annotate_inputs(state, values)
 
     def observe_transition(self, state, next_state, signal) -> float:
-        """Per-step TD update for the fast value head, keeping one bank."""
-        if self.fast_head is None:
+        """Per-step TD update for the fast value and risk heads."""
+        if self.fast_head is None and self.fast_risk_head is None:
             return 0.0
         state_vec = np.asarray(state.as_array(), dtype=float).reshape(1, -1)
         next_vec = np.asarray(next_state.as_array(), dtype=float).reshape(1, -1)
         features = self._states(state_vec)[0]
         next_features = self._states(next_vec)[0]
+        done = bool(
+            getattr(signal, "done", False)
+            or float(signal.pain) > 0.5
+        )
+        pain_error = 0.0
+        if self.fast_risk_head is not None:
+            cur_pain = float(
+                self._predict_features(features[None, :], count=True)[0][0]
+            )
+            next_pain = (
+                0.0 if done
+                else float(
+                    self._predict_features(next_features[None, :], count=True)[0][0]
+                )
+            )
+            pain_target = float(np.clip(
+                max(float(signal.pain), 0.0) + self.fast_risk_gamma * next_pain,
+                0.0,
+                1.5,
+            ))
+            pain_error = pain_target - cur_pain
+            self.fast_risk_head.update(features, pain_error)
+            self.fast_risk_steps += 1
+            self.fast_risk_last_error = float(pain_error)
+        if self.fast_head is None:
+            return float(pain_error)
         _, forest_current = self.field.predict_batch(features[None, :])
         forest_current = float(forest_current[0])
         raw_head = self.fast_scale * float(
             self.fast_head.predict(features[None, :])[0]
         )
         current = self._total_value_from_features(features[None, :])
-        done = bool(
-            getattr(signal, "done", False)
-            or float(signal.pain) > 0.5
-        )
         next_value = (
             0.0 if done
             else self._total_value_from_features(next_features[None, :])
@@ -296,40 +386,62 @@ class ReadoutBank:
         return float(error)
 
     def reset_head(self) -> None:
-        if self.fast_head is None:
-            return
-        self.fast_head.weights.fill(0.0)
-        self.fast_head.bias = 0.0
-        self.fast_head.updates = 0
-        self.fast_head.last_error = 0.0
-        self.fast_steps = 0
-        self.fast_advantage = 0.0
-        self.fast_gate_value = 0.0
-        self.fast_last_error = 0.0
-        self.fast_clipped = 0
-        self.fast_residuals = 0
+        if self.fast_head is not None:
+            self.fast_head.weights.fill(0.0)
+            self.fast_head.bias = 0.0
+            self.fast_head.updates = 0
+            self.fast_head.last_error = 0.0
+            self.fast_steps = 0
+            self.fast_advantage = 0.0
+            self.fast_gate_value = 0.0
+            self.fast_last_error = 0.0
+            self.fast_clipped = 0
+            self.fast_residuals = 0
+        if self.fast_risk_head is not None:
+            self.fast_risk_head.weights.fill(0.0)
+            self.fast_risk_head.bias = 0.0
+            self.fast_risk_head.updates = 0
+            self.fast_risk_head.last_error = 0.0
+            self.fast_risk_steps = 0
+            self.fast_risk_last_error = 0.0
+            self.fast_risk_clipped = 0
+            self.fast_risk_residuals = 0
 
     def stats(self) -> dict:
-        if self.fast_head is None:
+        if self.fast_head is None and self.fast_risk_head is None:
             return {"fast": False}
-        clip_rate = (
-            float(self.fast_clipped) / float(self.fast_residuals)
-            if self.fast_residuals else 0.0
-        )
-        return {
-            "fast": True,
-            "steps": int(self.fast_steps),
-            "updates": int(self.fast_head.updates),
-            "weight_norm": float(np.linalg.norm(self.fast_head.weights)),
-            "bias": float(self.fast_head.bias),
-            "last_td_error": float(self.fast_last_error),
-            "scale": float(self.fast_scale),
-            "residual_cap_abs": float(self.fast_cap_abs),
-            "residual_cap_frac": float(self.fast_cap_frac),
-            "gate": float(self.fast_gate_value),
-            "advantage": float(self.fast_advantage),
-            "clip_rate": clip_rate,
-        }
+        result = {"fast": self.fast_head is not None}
+        if self.fast_head is not None:
+            clip_rate = (
+                float(self.fast_clipped) / float(self.fast_residuals)
+                if self.fast_residuals else 0.0
+            )
+            result.update({
+                "steps": int(self.fast_steps),
+                "updates": int(self.fast_head.updates),
+                "weight_norm": float(np.linalg.norm(self.fast_head.weights)),
+                "bias": float(self.fast_head.bias),
+                "last_td_error": float(self.fast_last_error),
+                "scale": float(self.fast_scale),
+                "residual_cap_abs": float(self.fast_cap_abs),
+                "residual_cap_frac": float(self.fast_cap_frac),
+                "gate": float(self.fast_gate_value),
+                "advantage": float(self.fast_advantage),
+                "clip_rate": clip_rate,
+            })
+        if self.fast_risk_head is not None:
+            risk_clip_rate = (
+                float(self.fast_risk_clipped) / float(self.fast_risk_residuals)
+                if self.fast_risk_residuals else 0.0
+            )
+            result.update({
+                "fast_risk": True,
+                "fast_risk_steps": int(self.fast_risk_steps),
+                "fast_risk_updates": int(self.fast_risk_head.updates),
+                "fast_risk_last_td_error": float(self.fast_risk_last_error),
+                "fast_risk_clip_rate": risk_clip_rate,
+            })
+        return result
 
     def _states(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
@@ -428,12 +540,17 @@ class ReadoutBank:
             "feature_extractor", "target_builder",
             "risk_pain_weight", "risk_uncertainty_weight",
             "risk_error_weight", "risk_value_weight",
+            "risk_ensemble_uncertainty_weight",
             "fast_head", "fast_scale", "fast_gamma",
             "fast_cap_abs", "fast_cap_frac", "fast_use_gate",
             "fast_gate_alpha", "fast_gate_deadzone",
             "fast_gate_warmup", "fast_gate_cap_scale",
             "fast_advantage", "fast_gate_value", "fast_steps",
             "fast_last_error", "fast_clipped", "fast_residuals",
+            "fast_risk_head", "fast_risk_scale", "fast_risk_gamma",
+            "fast_risk_cap_abs", "fast_risk_cap_frac",
+            "fast_risk_steps", "fast_risk_last_error",
+            "fast_risk_clipped", "fast_risk_residuals",
             "value_head", "risk_head",
         }
         if name in internal or "field" not in self.__dict__:
@@ -461,6 +578,7 @@ class ReadoutBank:
             "risk_uncertainty_weight": 0.05,
             "risk_error_weight": 0.0,
             "risk_value_weight": 0.0,
+            "risk_ensemble_uncertainty_weight": 0.0,
             "fast_head": None,
             "fast_scale": 0.5,
             "fast_gamma": float(
@@ -479,6 +597,17 @@ class ReadoutBank:
             "fast_last_error": 0.0,
             "fast_clipped": 0,
             "fast_residuals": 0,
+            "fast_risk_head": None,
+            "fast_risk_scale": 0.5,
+            "fast_risk_gamma": float(
+                getattr(self.field, "pain_gamma", 0.8)
+            ),
+            "fast_risk_cap_abs": 0.5,
+            "fast_risk_cap_frac": 0.5,
+            "fast_risk_steps": 0,
+            "fast_risk_last_error": 0.0,
+            "fast_risk_clipped": 0,
+            "fast_risk_residuals": 0,
         }
         for name, value in defaults.items():
             if name not in self.__dict__:

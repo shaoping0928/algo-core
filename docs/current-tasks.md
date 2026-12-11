@@ -45,7 +45,12 @@
   - 新增 `core/arch/targets.py`（`TargetBuilder` / `TransitionTargets`），将按 episode 构造 `returns / precursor / discounted / doom / ignore / has_next` 从 `LocalForestValue` 剥离；`ReadoutBank.fit()` 统一完成 `feature_extractor.fit` 与 `target_builder.build`，`LocalForestValue` 只做回归拟合。
   - 新增 `core/arch/score_policy.py`（`ScorePolicy`），将 `risk_stat`、`value_aggregation`、`stage_bonus` 与 `curiosity` 打分策略从 `SequenceSearchPlanner.plan()` 拆出（均对旧 pickle 自动回填兼容）。
   - 验证：全量测试 `python -m unittest discover -s tests -t .` → **`1246 tests OK`**（`160.43s`）。
-- 下一步：把输入节点作为 edge features 接入 `NodeFeatureMap` / `EdgeAwareQPlanner`；risk 的不确定性来源扩展（forest ensemble / prediction error）；risk 对称 fast head；`feature_readout` 默认切换评估。
+- **Phase C 剩余特征/读出迁移完成（本次提交）**：
+  - `StaticStateFeatures.interaction_design` 接管线性/二次交互特征展开，`LocalForestValue._risk_design` 统一委托给共享特征层，并新增 `LocalForestValue.predict_ensemble_std` 暴露跨快照集成不确定性。
+  - `NodeFeatureMap` 新增 `include_input_edges: bool = False`（默认 opt-in，兼容旧维度），支持将 `NodeBank.input_nodes`（`pain` / `value` / `risk`）的边统计并入节点特征，`build_search_system` 透传 `node_include_input_edges`。
+  - `ReadoutBank` 新增对称 `fast_risk` 在线残差头（`enable_fast_risk`、`observe_transition` TD 更新、bounded residual、`reset_head`、`stats` 与旧 pickle 自动回填）以及 `risk_ensemble_uncertainty_weight`（联合 `predict_ensemble_std` 注入 risk 不确定性），并在 `build_search_system` 暴露对应参数。
+  - 验证：针对性测试 `32` 条（`test_static_features` / `test_input_nodes` / `test_readout`）全部通过；全量测试 `python -m unittest discover -s tests -t .` → **`1249 tests OK`**（`194.69s`）。
+- 下一步：`feature_readout` 默认切换评估与长程/多任务连续流消融（`fast_risk` / `node_include_input_edges` / `risk_ensemble_uncertainty_weight`）。
 
 ### 本轮待继续
 

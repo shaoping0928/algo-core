@@ -31,6 +31,7 @@ class NodeFeatureMap:
         include_values: bool = True,
         include_regions: bool = True,
         include_edges: bool = True,
+        include_input_edges: bool = False,
         include_rbf: bool = True,
         rbf_centers: int = 64,
         rbf_seed: int = 0,
@@ -41,6 +42,7 @@ class NodeFeatureMap:
         self.include_values = bool(include_values)
         self.include_regions = bool(include_regions)
         self.include_edges = bool(include_edges)
+        self.include_input_edges = bool(include_input_edges)
         self.rbf = (
             RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
             if include_rbf
@@ -67,13 +69,20 @@ class NodeFeatureMap:
         ))
 
     @property
+    def input_nodes(self):
+        return list(getattr(self.node_bank, "input_nodes", ()))
+
+    @property
     def node_feature_dim(self) -> int:
-        return int(sum(
+        total = int(sum(
             (int(node.dim) if self.include_values else 0)
             + (self.max_regions if self.include_regions else 0)
             + self.edge_features
             for node in self.feature_nodes
         ))
+        if self.include_input_edges and self.edge_features:
+            total += len(self.input_nodes) * self.edge_features
+        return total
 
     @property
     def dim(self) -> int:
@@ -101,7 +110,7 @@ class NodeFeatureMap:
 
     def _edge_stats(self, node: Node) -> List[float]:
         if (
-            not node.active
+            not getattr(node, "active", True)
             or self.edge_bank is None
             or not self.include_edges
         ):
@@ -209,6 +218,12 @@ class NodeFeatureMap:
             if self.edge_features:
                 parts.append(np.tile(
                     np.asarray(self._edge_stats(node), dtype=float)[None, :],
+                    (n, 1),
+                ))
+        if self.include_input_edges and self.edge_features:
+            for inode in self.input_nodes:
+                parts.append(np.tile(
+                    np.asarray(self._edge_stats(inode), dtype=float)[None, :],
                     (n, 1),
                 ))
         if not parts:

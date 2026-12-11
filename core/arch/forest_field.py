@@ -522,16 +522,9 @@ class LocalForestValue:
         return self.features.transform(X)
 
     def _risk_design(self, Z: np.ndarray) -> np.ndarray:
-        Z = np.asarray(Z, dtype=float)
-        if self.risk_model == "linear":
-            return Z
-        parts = [Z]
-        for index in range(Z.shape[1]):
-            parts.append((Z[:, index] ** 2)[:, None])
-        for first in range(Z.shape[1]):
-            for second in range(first + 1, Z.shape[1]):
-                parts.append((Z[:, first] * Z[:, second])[:, None])
-        return np.concatenate(parts, axis=1)
+        return StaticStateFeatures.interaction_design(
+            Z, quadratic=(self.risk_model != "linear"),
+        )
 
     def _predict_ridge_risk(self, states: np.ndarray) -> np.ndarray:
         Z = self.features.select(states)
@@ -950,12 +943,111 @@ class LocalForestValue:
             return scale * mean * confidence
         return scale * self._value_rules.predict(states)
 
-    def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Return ``(pain, value)`` arrays for a batch of states."""
+    def _rule_pain_prediction(self, states: np.ndarray, n: int):
+        has_pain_rules = bool(
+            self._boundary_rules is not None and self._boundary_rules.rules_
+        )
+        has_doom_rules = bool(
+            self._doom_rules is not None and self._doom_rules.rules_
+        )
+        if not (has_pain_rules or has_doom_rules):
+            return None
+        Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
+        rule_p1 = np.zeros(n, dtype=float)
+        if has_pain_rules:
+            rule_p1 = np.maximum(
+                rule_p1,
+                self._boundary_rules.predict(
+                    Z_rule, track_uses=not self.read_only,
+                ),
+            )
+        if has_doom_rules:
+            rule_p1 = np.maximum(
+                rule_p1,
+                self._doom_rules.predict(
+                    Z_rule, track_uses=not self.read_only,
+                ),
+            )
+        return rule_p1
+
+    def _snapshot_pain(
+        self,
+        pain_packed,
+        pre_packed,
+        X: np.ndarray,
+        rule_p1,
+        n: int,
+    ) -> np.ndarray:
+        if rule_p1 is not None and not self.risk_action:
+            if self.risk_combine == "rules_only":
+                p1 = rule_p1
+            else:
+                forest_p1 = (
+                    np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+                    if pain_packed is not None
+                    else np.zeros(n, dtype=float)
+                )
+                if self.risk_combine == "max":
+                    p1 = np.maximum(rule_p1, forest_p1)
+                elif self.risk_combine == "gated":
+                    p1 = np.where(
+                        rule_p1 > 0.0,
+                        rule_p1,
+                        np.where(
+                            forest_p1 >= self.risk_forest_threshold,
+                            forest_p1,
+                            0.0,
+                        ),
+                    )
+                else:
+                    p1 = np.where(rule_p1 > 0.0, rule_p1, forest_p1)
+        elif rule_p1 is not None:
+            p1 = rule_p1
+        elif pain_packed is not None and self.risk_action:
+            values = []
+            for column, _action in enumerate(self.action_space):
+                onehot = np.zeros(
+                    (len(X), len(self.action_space)), dtype=float,
+                )
+                onehot[:, column] = 1.0
+                values.append(_predict_forest(
+                    pain_packed, np.hstack([X, onehot]),
+                ))
+            p1 = np.clip(np.min(np.vstack(values), axis=0), 0.0, 1.0)
+        elif pain_packed is not None:
+            p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+        else:
+            p1 = np.zeros(n, dtype=float)
+        if pre_packed is not None and self.precursor_weight > 0.0:
+            pm = np.clip(_predict_forest(pre_packed, X), 0.0, 1.0)
+            return np.clip(p1 + self.precursor_weight * pm, 0.0, 1.5)
+        return p1
+
+    def predict_ensemble_std(self, states: np.ndarray) -> np.ndarray:
+        """Return cross-snapshot standard deviation of pain predictions."""
         states = np.asarray(states, dtype=float)
         if states.ndim != 2:
             raise ValueError("states must be a 2D array")
         n = len(states)
+        if n == 0 or len(self._snapshots) < 2 or self.risk_model != "forest":
+            return np.zeros(n, dtype=float)
+        rule_p1 = self._rule_pain_prediction(states, n)
+        per_snapshot = []
+        for keep_cols, pain_packed, pre_packed, _val_packed in self._snapshots:
+            Z = states[:, keep_cols] if keep_cols is not None else states
+            X = self._expand(Z)
+            per_snapshot.append(
+                self._snapshot_pain(pain_packed, pre_packed, X, rule_p1, n)
+            )
+        return np.std(np.vstack(per_snapshot), axis=0)
+
+    def predict_batch(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        n = len(states)
+        if n == 0:
+            return np.zeros(0, dtype=float), np.zeros(0, dtype=float)
         if not self._snapshots:
             return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
         if self.risk_model != "forest":
@@ -977,79 +1069,13 @@ class LocalForestValue:
             return pain, val_total / float(len(self._snapshots))
         pain_total = np.zeros(n, dtype=float)
         val_total = np.zeros(n, dtype=float)
-        has_pain_rules = bool(
-            self._boundary_rules is not None and self._boundary_rules.rules_
-        )
-        has_doom_rules = bool(
-            self._doom_rules is not None and self._doom_rules.rules_
-        )
-        rule_p1 = None
-        if has_pain_rules or has_doom_rules:
-            Z_rule = states[:, self.keep_cols] if self.keep_cols is not None else states
-            rule_p1 = np.zeros(n, dtype=float)
-            if has_pain_rules:
-                rule_p1 = np.maximum(
-                    rule_p1,
-                    self._boundary_rules.predict(
-                        Z_rule, track_uses=not self.read_only,
-                    ),
-                )
-            if has_doom_rules:
-                rule_p1 = np.maximum(
-                    rule_p1,
-                    self._doom_rules.predict(
-                        Z_rule, track_uses=not self.read_only,
-                    ),
-                )
+        rule_p1 = self._rule_pain_prediction(states, n)
         for keep_cols, pain_packed, pre_packed, val_packed in self._snapshots:
             Z = states[:, keep_cols] if keep_cols is not None else states
             X = self._expand(Z)
-            if rule_p1 is not None and not self.risk_action:
-                if self.risk_combine == "rules_only":
-                    p1 = rule_p1
-                else:
-                    forest_p1 = (
-                        np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
-                        if pain_packed is not None
-                        else np.zeros(n, dtype=float)
-                    )
-                    if self.risk_combine == "max":
-                        p1 = np.maximum(rule_p1, forest_p1)
-                    elif self.risk_combine == "gated":
-                        p1 = np.where(
-                            rule_p1 > 0.0,
-                            rule_p1,
-                            np.where(
-                                forest_p1 >= self.risk_forest_threshold,
-                                forest_p1,
-                                0.0,
-                            ),
-                        )
-                    else:
-                        p1 = np.where(rule_p1 > 0.0, rule_p1, forest_p1)
-            elif rule_p1 is not None:
-                p1 = rule_p1
-            elif pain_packed is not None and self.risk_action:
-                values = []
-                for column, _action in enumerate(self.action_space):
-                    onehot = np.zeros(
-                        (len(X), len(self.action_space)), dtype=float,
-                    )
-                    onehot[:, column] = 1.0
-                    values.append(_predict_forest(
-                        pain_packed, np.hstack([X, onehot]),
-                    ))
-                p1 = np.clip(np.min(np.vstack(values), axis=0), 0.0, 1.0)
-            elif pain_packed is not None:
-                p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
-            else:
-                p1 = np.zeros(n, dtype=float)
-            if pre_packed is not None and self.precursor_weight > 0.0:
-                pm = np.clip(_predict_forest(pre_packed, X), 0.0, 1.0)
-                pains = np.clip(p1 + self.precursor_weight * pm, 0.0, 1.5)
-            else:
-                pains = p1
-            pain_total += pains
+            pain_total += self._snapshot_pain(
+                pain_packed, pre_packed, X, rule_p1, n,
+            )
             if self.value_model != "rules":
                 val_total += self._predict_value_packed(val_packed, Z, X)
         count = float(len(self._snapshots))

@@ -340,6 +340,7 @@ def build_search_system(
     node_include_rbf: bool = False,
     node_rbf_centers: int = 64,
     node_normalize: bool = False,
+    node_include_input_edges: bool = False,
     fast_value: bool = False,
     fast_value_lr: float = 1e-3,
     fast_value_scale: float = 0.5,
@@ -351,6 +352,11 @@ def build_search_system(
     fast_value_gate_deadzone: float = 0.01,
     fast_value_gate_warmup: int = 64,
     fast_value_gate_cap_scale: float = 10.0,
+    fast_risk: bool = False,
+    fast_risk_lr: float = 1e-3,
+    fast_risk_scale: float = 0.5,
+    fast_risk_clip: float = 2.0,
+    risk_ensemble_uncertainty_weight: float = 0.0,
     use_boundary_rules: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
@@ -439,6 +445,7 @@ def build_search_system(
             node_bank,
             edge_bank,
             include_edges=bool(node_include_edges),
+            include_input_edges=bool(node_include_input_edges),
             include_rbf=bool(node_include_rbf),
             rbf_centers=int(node_rbf_centers),
             rbf_seed=int(config.seed),
@@ -451,6 +458,9 @@ def build_search_system(
         value, provider, node_bank=node_bank,
         feature_extractor=feature_extractor,
         target_builder=value.target_builder,
+        risk_ensemble_uncertainty_weight=float(
+            risk_ensemble_uncertainty_weight,
+        ),
     )
     if fast_value:
         head = OnlineValueHead(
@@ -469,6 +479,17 @@ def build_search_system(
             gate_deadzone=float(fast_value_gate_deadzone),
             gate_warmup=int(fast_value_gate_warmup),
             gate_cap_scale=float(fast_value_gate_cap_scale),
+        )
+    if fast_risk:
+        risk_head = OnlineValueHead(
+            fast_dim,
+            learning_rate=float(fast_risk_lr),
+            clip=float(fast_risk_clip),
+        )
+        value.enable_fast_risk(
+            risk_head,
+            scale=float(fast_risk_scale),
+            gamma=float(getattr(value.field, "pain_gamma", 0.8)),
         )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (

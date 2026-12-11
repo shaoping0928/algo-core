@@ -294,6 +294,45 @@ class ReadoutInputTests(unittest.TestCase):
             {"pain", "value", "risk"},
         )
 
+    def test_node_feature_map_can_include_input_node_edges(self) -> None:
+        from core.arch.edges import EdgeBank
+        from core.arch.node_features import NodeFeatureMap
+
+        bank = _bank()
+        edges = EdgeBank()
+        edges.observe(
+            bank.input_nodes[0].id, bank.feature_nodes[0].id,
+            kind="association",
+        )
+        base_map = NodeFeatureMap(
+            bank, edges, include_edges=True, include_input_edges=False,
+            include_rbf=False, normalize=False,
+        )
+        with_inputs = NodeFeatureMap(
+            bank, edges, include_edges=True, include_input_edges=True,
+            include_rbf=False, normalize=False,
+        )
+        self.assertEqual(
+            with_inputs.node_feature_dim,
+            base_map.node_feature_dim + len(bank.input_nodes) * 7,
+        )
+        X = np.asarray([[0.5], [1.0]])
+        out = with_inputs.transform_batch(X)
+        self.assertEqual(out.shape, (2, with_inputs.dim))
+        self.assertTrue(np.any(out[:, base_map.dim:] != 0.0))
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=2, max_episode_steps=2,
+            horizon=1, seed=0,
+        )
+        system = build_search_system(
+            lambda seed: PointMass(seed=seed), config,
+            n_trees=2, max_depth=1, ensemble_rounds=1,
+            feature_readout="node", node_include_edges=True,
+            node_include_input_edges=True,
+        )
+        self.assertTrue(system.value.feature_provider.include_input_edges)
+
 
 if __name__ == "__main__":
     unittest.main()

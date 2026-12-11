@@ -118,6 +118,44 @@ class StaticFeatureTests(unittest.TestCase):
         system.value.field.__setstate__(system.value.field.__dict__)
         self.assertIsNotNone(system.value.field.target_builder)
 
+    def test_interaction_design_and_ensemble_std(self) -> None:
+        from core.arch.forest_field import LocalForestValue
+
+        Z = np.asarray([[1.0, -2.0], [0.5, 3.0]])
+        np.testing.assert_allclose(
+            StaticStateFeatures.interaction_design(Z, quadratic=False), Z,
+        )
+        quad = StaticStateFeatures.interaction_design(Z, quadratic=True)
+        self.assertEqual(quad.shape, (2, 5))
+        field = LocalForestValue(
+            n_trees=2, max_depth=1, drop_drift=False,
+            use_boundary_rules=False, risk_model="quadratic", seed=0,
+        )
+        np.testing.assert_allclose(field._risk_design(Z), quad)
+        field_lin = LocalForestValue(
+            n_trees=2, max_depth=1, drop_drift=False,
+            use_boundary_rules=False, risk_model="linear", seed=0,
+        )
+        np.testing.assert_allclose(field_lin._risk_design(Z), Z)
+
+        forest = LocalForestValue(
+            n_trees=2, max_depth=1, drop_drift=False,
+            use_boundary_rules=False, ensemble_rounds=2, seed=0,
+        )
+        forest.fit(_rows())
+        np.testing.assert_allclose(forest.predict_ensemble_std(Z), [0.0, 0.0])
+        rows_b = [
+            StateTransition(
+                state=r.state, action=r.action, next_state=r.next_state,
+                signal=Signal(dopamine=r.signal.dopamine, pain=1.0, done=True),
+            )
+            for r in _rows()
+        ]
+        forest.fit(rows_b)
+        stds = forest.predict_ensemble_std(np.asarray([[0.0, 0.0], [1.0, 1.0]]))
+        self.assertEqual(stds.shape, (2,))
+        self.assertTrue(np.all(stds > 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

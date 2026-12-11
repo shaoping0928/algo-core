@@ -239,6 +239,39 @@ class FeatureReadoutTests(unittest.TestCase):
         self.assertEqual(field.fit_calls, 1)
         np.testing.assert_allclose(field.last_fit_states[0], [2.0, 4.0])
 
+    def test_fast_risk_head_and_ensemble_uncertainty(self) -> None:
+        class _EnsembleField(_EchoField):
+            pain_gamma = 0.8
+
+            def predict_ensemble_std(self, states):
+                return np.full(len(states), 0.4, dtype=float)
+
+        bank = ReadoutBank(
+            _EnsembleField(), risk_ensemble_uncertainty_weight=0.5,
+        )
+        risk_head = OnlineValueHead(2, learning_rate=0.5, clip=2.0)
+        bank.enable_fast_risk(
+            risk_head, scale=1.0, residual_cap_abs=0.5, residual_cap_frac=0.5,
+        )
+        state = State(np.asarray([0.1, 1.0]))
+        err = bank.observe_transition(
+            state, state, Signal(dopamine=0.0, pain=1.0, done=True),
+        )
+        self.assertGreater(err, 0.0)
+        stats = bank.stats()
+        self.assertTrue(stats["fast_risk"])
+        self.assertEqual(stats["fast_risk_steps"], 1)
+        pain_after, _ = bank.predict_batch(np.asarray([[0.1, 1.0]]))
+        self.assertGreater(float(pain_after[0]), 0.1)
+
+        inputs = bank.input_batch(np.asarray([[0.1, 1.0]]))
+        self.assertAlmostEqual(
+            float(inputs["risk"][0]),
+            float(inputs["pain"][0]) + 0.5 * 0.4,
+        )
+        bank.reset_head()
+        self.assertEqual(bank.stats()["fast_risk_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
