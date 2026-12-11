@@ -38,6 +38,7 @@ def main() -> None:
     parser.add_argument("--tasks", default="cartpole,pendulum,cartpole_lag2")
     parser.add_argument("--seeds", default="0,1,2")
     parser.add_argument("--modes", default="off,on")
+    parser.add_argument("--readout-bank", default="off", choices=("on", "off"))
     parser.add_argument("--total-steps", type=int, default=5000)
     parser.add_argument("--fit-every", type=int, default=500)
     parser.add_argument("--eval-every", type=int, default=1000)
@@ -81,6 +82,7 @@ def main() -> None:
         "online_gate_deadzone": args.online_gate_deadzone,
         "online_gate_warmup": args.online_gate_warmup,
         "online_gate_cap_scale": args.online_gate_cap_scale,
+        "readout_bank": args.readout_bank,
         "failure_replay_fraction": args.failure_replay_fraction,
         "value_model": "forest",
         "quality_gate": "on",

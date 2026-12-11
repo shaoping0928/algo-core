@@ -17,6 +17,7 @@ import numpy as np
 
 from core.arch.loop import FailurePreservingReplay, _with_terminal_signal
 from core.arch.online_value import OnlineResidualValue, OnlineValueHead
+from core.arch.readout import FieldReadoutBank
 from core.arch.types import Transition, advance_action_history
 from probes.architecture_oscillation_50r import _build
 
@@ -51,6 +52,9 @@ def train_stream(args) -> dict:
         args.rules_confidence == "on", args.min_streak,
         args.td_refit_leaves == "on",
     )
+    if args.readout_bank == "on":
+        system.value = FieldReadoutBank(system.value)
+        system.policy.value = system.value
     online = None
     if args.online_head == "on":
         base = system.value
@@ -247,6 +251,7 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--online-head", default="on", choices=("on", "off"))
+    parser.add_argument("--readout-bank", default="off", choices=("on", "off"))
     parser.add_argument("--online-lr", type=float, default=1e-3)
     parser.add_argument("--online-l2", type=float, default=1e-5)
     parser.add_argument("--online-clip", type=float, default=10.0)
