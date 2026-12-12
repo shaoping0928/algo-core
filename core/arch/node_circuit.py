@@ -196,7 +196,7 @@ class NodeCircuitField:
         self.v_diff[:count] = vd_new
         self.v_out[:count] = vout_new
 
-    def adapt_rc(self, node_errors: np.ndarray, *, lr: float = 0.05) -> None:
+    def adapt_rc(self, node_errors: np.ndarray, *, lr: float = 0.005) -> None:
         """Adapt per-node ``(R, C)`` from prediction error magnitudes."""
         err = np.asarray(node_errors, dtype=float).reshape(-1)
         count = min(len(err), self.n_nodes)
