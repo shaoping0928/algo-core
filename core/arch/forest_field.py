@@ -309,12 +309,30 @@ def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
     return vs[idx].mean(axis=1)
 
 
+def _release_forest_gpu_cache(gpu, gpu_cache: dict) -> None:
+    if gpu is None or not gpu_cache:
+        gpu_cache.clear()
+        return
+    for entry in gpu_cache.values():
+        for buf_key in ("b_offsets", "b_fs", "b_ts", "b_ls", "b_rs", "b_vs"):
+            buf = entry.get(buf_key)
+            if buf is not None:
+                gpu.release_buffer(buf)
+    gpu_cache.clear()
+
+
 def _predict_forest_gpu(gpu, gpu_cache: dict, packed, X: np.ndarray) -> np.ndarray:
     offsets, fs, ts, ls, rs, vs, max_depth = packed
     key = id(packed)
     entry = gpu_cache.get(key)
-    if entry is None:
+    if entry is None or entry.get("packed") is not packed:
+        if entry is not None:
+            for buf_key in ("b_offsets", "b_fs", "b_ts", "b_ls", "b_rs", "b_vs"):
+                buf = entry.get(buf_key)
+                if buf is not None:
+                    gpu.release_buffer(buf)
         entry = {
+            "packed": packed,
             "b_offsets": gpu.create_buffer_from_array(np.ascontiguousarray(offsets, dtype=np.int32), read_only=True),
             "b_fs": gpu.create_buffer_from_array(np.ascontiguousarray(fs, dtype=np.int32), read_only=True),
             "b_ts": gpu.create_buffer_from_array(np.ascontiguousarray(ts, dtype=np.float32), read_only=True),
@@ -528,6 +546,41 @@ class LocalForestValue:
         state["gpu"] = None
         state["_gpu_cache"] = {}
         return state
+
+    def __del__(self) -> None:
+        try:
+            _release_forest_gpu_cache(
+                getattr(self, "gpu", None), getattr(self, "_gpu_cache", {}),
+            )
+        except Exception:
+            pass
+
+    def _prune_gpu_cache(self) -> None:
+        cache = getattr(self, "_gpu_cache", None)
+        gpu = getattr(self, "gpu", None)
+        if not cache:
+            return
+        active_ids = set()
+        for attr in ("_pain_packed", "_pre_packed", "_val_packed"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                active_ids.add(id(obj))
+                if isinstance(obj, dict) and obj.get("trees") is not None:
+                    active_ids.add(id(obj["trees"]))
+        for _kc, p_p, pre_p, v_p in getattr(self, "_snapshots", ()):
+            for obj in (p_p, pre_p, v_p):
+                if obj is not None:
+                    active_ids.add(id(obj))
+                    if isinstance(obj, dict) and obj.get("trees") is not None:
+                        active_ids.add(id(obj["trees"]))
+        stale = [k for k in list(cache) if k not in active_ids]
+        for k in stale:
+            entry = cache.pop(k)
+            if gpu is not None:
+                for buf_key in ("b_offsets", "b_fs", "b_ts", "b_ls", "b_rs", "b_vs"):
+                    buf = entry.get(buf_key)
+                    if buf is not None:
+                        gpu.release_buffer(buf)
 
     def _predict_packed(self, packed, X: np.ndarray) -> np.ndarray:
         if getattr(self, "gpu", None) is not None and len(X) >= getattr(self, "gpu_min_batch", 1024):
@@ -867,6 +920,7 @@ class LocalForestValue:
             ))
             if len(self._snapshots) > self.ensemble_rounds:
                 self._snapshots = self._snapshots[-self.ensemble_rounds:]
+            self._prune_gpu_cache()
             return
         if td_risk:
             risk_targets = built.discounted
@@ -927,6 +981,7 @@ class LocalForestValue:
             ))
             if len(self._snapshots) > self.ensemble_rounds:
                 self._snapshots = self._snapshots[-self.ensemble_rounds:]
+            self._prune_gpu_cache()
             return
         if self._boundary_rules is not None:
             cur_cols = tuple(self.keep_cols) if self.keep_cols is not None else None
@@ -994,6 +1049,7 @@ class LocalForestValue:
         ))
         if len(self._snapshots) > self.ensemble_rounds:
             self._snapshots = self._snapshots[-self.ensemble_rounds:]
+        self._prune_gpu_cache()
 
     def _rules_correction(self, states: np.ndarray) -> np.ndarray:
         if self._value_rules is None:

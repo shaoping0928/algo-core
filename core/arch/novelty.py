@@ -88,6 +88,7 @@ class InputNovelty:
 
     def observe(self, features) -> float:
         """Update the density with one vector and return its pre-update score."""
+        arr = self._quantized(features)
         if self.auto_scale:
             vec = np.asarray(features, dtype=float).reshape(-1)
             if self._mean is None or self._m2 is None:
@@ -98,7 +99,8 @@ class InputNovelty:
             self._mean += delta / float(self._count)
             delta2 = vec - self._mean
             self._m2 += delta * delta2
-        row = self._quantized(features)[0]
+            arr = self._quantized(features)
+        row = arr[0]
         key = tuple(row)
         score = float(1.0 / np.sqrt(1.0 + self.counts.get(key, 0)))
         if key not in self.counts and len(self.counts) >= self.max_patterns:

@@ -213,7 +213,7 @@ class NodeFeatureMap:
                 parts.extend(self._edge_stats(inode))
         if self.circuit_features:
             snap = state.info.get("circuit")
-            if snap is not None:
+            if snap is not None and len(snap) == 4 * len(self.feature_nodes):
                 parts.extend(
                     float(v) for v in np.asarray(snap, dtype=float).reshape(-1)
                 )

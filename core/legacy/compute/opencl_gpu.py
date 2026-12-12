@@ -1397,6 +1397,8 @@ class OpenCLAccelerator:
         k_fw_fwd = ocl.clCreateKernel(prog, b"fast_weight_scan_fwd_kernel", ctypes.byref(err))
         k_fw_bwd = ocl.clCreateKernel(prog, b"fast_weight_scan_bwd_kernel", ctypes.byref(err))
         k_forest = ocl.clCreateKernel(prog, b"forest_traverse_kernel", ctypes.byref(err))
+        if err.value != 0 or not k_forest:
+            k_forest = None
 
         self._ocl = ocl
         self._ctx = ctx
@@ -1631,6 +1633,8 @@ class OpenCLAccelerator:
         *,
         sync: bool = True,
     ) -> None:
+        if n <= 0 or self._k_forest is None:
+            return
         vp = ctypes.sizeof(ctypes.c_void_p)
         self._set_args(self._k_forest, [
             (ctypes.c_int32(n), 4),

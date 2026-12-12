@@ -444,8 +444,8 @@ class ReadoutInputTests(unittest.TestCase):
             atol=1e-5, rtol=1e-5,
         )
 
-        f_cpu = LocalForestValue(n_trees=8, max_depth=3, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=False)
-        f_gpu = LocalForestValue(n_trees=8, max_depth=3, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=True, gpu_min_batch=4)
+        f_cpu = LocalForestValue(n_trees=8, max_depth=3, ensemble_rounds=1, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=False)
+        f_gpu = LocalForestValue(n_trees=8, max_depth=3, ensemble_rounds=1, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=True, gpu_min_batch=4)
         f_cpu.fit(rows)
         f_gpu.fit(rows)
         p_cpu, v_cpu = f_cpu.predict_batch(probe)
@@ -457,6 +457,27 @@ class ReadoutInputTests(unittest.TestCase):
         for v in (-0.05, -0.02, 0.0, 0.02, 0.05):
             nov.observe(np.asarray([0.0, v]))
         self.assertGreater(len(nov.counts), 1)
+        prev_count = nov._count
+        with self.assertRaises(ValueError):
+            nov.observe(np.asarray([0.0, float("nan")]))
+        self.assertEqual(nov._count, prev_count)
+
+        # Verify GPU cache pruning across snapshot evictions.
+        rows2 = [
+            StateTransition(
+                state=r.state, action=r.action, next_state=r.next_state,
+                signal=Signal(dopamine=r.signal.dopamine + 1.0, pain=1.0, done=True),
+                episode=r.episode, step=r.step,
+            )
+            for r in rows
+        ]
+        f_cpu.fit(rows2)
+        f_gpu.fit(rows2)
+        p_cpu2, v_cpu2 = f_cpu.predict_batch(probe)
+        p_gpu2, v_gpu2 = f_gpu.predict_batch(probe)
+        np.testing.assert_allclose(p_gpu2, p_cpu2, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(v_gpu2, v_cpu2, atol=1e-5, rtol=1e-5)
+        self.assertLessEqual(len(f_gpu._gpu_cache), 2)
 
 
 if __name__ == "__main__":
