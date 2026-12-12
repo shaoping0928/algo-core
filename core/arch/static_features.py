@@ -99,6 +99,7 @@ class StaticStateFeatures:
         core_dim: int | None = None,
         core_cols: Sequence[int] | None = None,
         min_extra_corr: float = 0.0,
+        min_next_corr: float = 0.0,
     ) -> None:
         self.drop_drift = bool(drop_drift)
         self.drop_decreasing_drift = bool(drop_decreasing_drift)
@@ -107,6 +108,7 @@ class StaticStateFeatures:
         self.core_dim = None if core_dim is None else int(core_dim)
         self.core_cols = None if core_cols is None else [int(c) for c in core_cols]
         self.min_extra_corr = float(min_extra_corr)
+        self.min_next_corr = float(min_next_corr)
         self.keep_cols: list[int] | None = None
 
     def _filter_extra_cols(
@@ -138,6 +140,14 @@ class StaticStateFeatures:
         r_pain = y_pain - proj @ y_pain
         n_val = float(np.linalg.norm(r_val))
         n_pain = float(np.linalg.norm(r_pain))
+        min_next_corr = float(getattr(self, "min_next_corr", 0.0))
+        r_next = None
+        n_next = None
+        if min_next_corr > 0.0:
+            X_next = np.asarray([r.next_state.as_array() for r in rows], dtype=float)
+            d_core = X_next[:, core_cols] - X[:, core_cols]
+            r_next = d_core - proj @ d_core
+            n_next = np.linalg.norm(r_next, axis=0)
         kept: list[int] = []
         for col in extra_cols:
             rc = X[:, col] - proj @ X[:, col]
@@ -146,7 +156,15 @@ class StaticStateFeatures:
                 continue
             corr_val = abs(float(rc @ r_val)) / (nc * n_val) if n_val > 1e-8 else 0.0
             corr_pain = abs(float(rc @ r_pain)) / (nc * n_pain) if n_pain > 1e-8 else 0.0
-            if max(corr_val, corr_pain) >= self.min_extra_corr:
+            corr_next = 0.0
+            if r_next is not None and n_next is not None:
+                valid = n_next > 1e-8
+                if np.any(valid):
+                    dots = np.abs(rc @ r_next[:, valid])
+                    corr_next = float(np.max(dots / (nc * n_next[valid])))
+            if max(corr_val, corr_pain) >= self.min_extra_corr or (
+                min_next_corr > 0.0 and corr_next >= min_next_corr
+            ):
                 kept.append(col)
         return kept
 

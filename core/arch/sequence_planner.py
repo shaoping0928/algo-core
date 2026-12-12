@@ -98,6 +98,8 @@ class SequenceSearchPlanner:
         noise_seed: int | None = None,
         score_policy: ScorePolicy | None = None,
         hop_steps: int = 0,
+        virtual_bridge=None,
+        virtual_bridge_weight: float = 0.0,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -167,6 +169,8 @@ class SequenceSearchPlanner:
         self.exploring = False
         self._noise_rng = np.random.default_rng(noise_seed)
         self.hop_steps = max(int(hop_steps), 0)
+        self.virtual_bridge = virtual_bridge
+        self.virtual_bridge_weight = float(virtual_bridge_weight)
 
     def _audit_frame(
         self,
@@ -511,6 +515,13 @@ class SequenceSearchPlanner:
                 cand_curio if use_curiosity else None,
                 stage_signal=stage_signal,
             )
+            vb = getattr(self, "virtual_bridge", None)
+            vb_w = float(getattr(self, "virtual_bridge_weight", 0.0))
+            if vb is not None and vb_w > 0.0:
+                vb_scores = vb.score_batch(state.as_array(), cand_states)
+                vb_bonus = np.where(cand_max_pain < 0.99, vb_w * vb_scores, 0.0)
+                cand_cost = cand_cost - vb_bonus
+                cand_local = cand_local - vb_bonus
             if self.audit_sink is not None:
                 self._audit_frame(
                     cand_last_val, cand_sum_val, cand_sum_disc,

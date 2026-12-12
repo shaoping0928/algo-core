@@ -6,7 +6,11 @@ import numpy as np
 from core.arch import (
     BidirectionalVirtualNodeDAG,
     SequenceSearchPlanner,
+    Signal,
     State,
+    StateTransition,
+    StaticStateFeatures,
+    VirtualBridgeAdvisor,
     VirtualNode,
     build_search_system,
     make_flappy_env,
@@ -172,6 +176,74 @@ class BidirectionalVirtualNodeDAGTests(unittest.TestCase):
         self.assertEqual(child_sets, {frozenset({2, 3}), frozenset({4, 5})})
         evicted = dag.prune_under_pressure(0.8)
         self.assertGreaterEqual(evicted, 0)
+
+    def test_virtual_bridge_advisor_scores_goal_precursors(self):
+        rng = np.random.default_rng(7)
+        transitions = []
+        # Create trajectories: x=0 -> x=0.5 -> x=1.0 (dopamine=10.0)
+        # vs decoy: x=0 -> x=-0.5 -> x=-1.0 (dopamine=0.0)
+        for ep in range(15):
+            for step, (s0, s1, rew) in enumerate([
+                (0.0, 0.5, 0.0),
+                (0.5, 1.0, 10.0),
+                (0.0, -0.5, 0.0),
+                (-0.5, -1.0, 0.0),
+            ]):
+                noise = float(rng.normal(0.0, 0.02))
+                transitions.append(
+                    StateTransition(
+                        state=State(np.array([s0 + noise, 0.0])),
+                        action=1 if s1 > s0 else 0,
+                        next_state=State(np.array([s1 + noise, 0.0])),
+                        signal=Signal(dopamine=rew, pain=0.0),
+                        episode=ep,
+                        step=step,
+                    )
+                )
+        advisor = VirtualBridgeAdvisor(n_bins=5, min_trigger_count=3, min_pair_count=2, min_lift=1.05)
+        advisor.fit(transitions)
+        root = np.array([0.0, 0.0])
+        cands = np.array([[0.5, 0.0], [-0.5, 0.0], [1.0, 0.0]])
+        scores = advisor.score_batch(root, cands)
+        self.assertGreater(scores[0], scores[1])
+        self.assertEqual(scores[2], 1.0)
+
+    def test_static_features_min_next_corr_retains_transition_column(self):
+        rng = np.random.default_rng(0)
+        rows = []
+        # Zero reward everywhere, but extra col 2 predicts next_state[0] - state[0]
+        for step in range(40):
+            x0 = float(rng.uniform(-1.0, 1.0))
+            x1 = float(rng.uniform(-1.0, 1.0))
+            x2 = float(np.cos(3.0 * x0))
+            nx0 = x0 + 0.5 * x2
+            rows.append(
+                StateTransition(
+                    state=State(np.array([x0, x1, x2])),
+                    action=0,
+                    next_state=State(np.array([nx0, x1, x2])),
+                    signal=Signal(dopamine=0.0, pain=0.0),
+                    episode=0,
+                    step=step,
+                )
+            )
+        strict = StaticStateFeatures(core_cols=[0, 1], min_extra_corr=0.1, min_next_corr=0.0)
+        strict.fit(rows)
+        self.assertNotIn(2, strict.keep_cols)
+
+        aware = StaticStateFeatures(core_cols=[0, 1], min_extra_corr=0.1, min_next_corr=0.2)
+        aware.fit(rows)
+        self.assertIn(2, aware.keep_cols)
+
+    def test_build_search_system_wires_virtual_bridge(self):
+        sys = build_search_system(
+            make_flappy_env(),
+            virtual_bridge=True,
+            virtual_bridge_weight=0.5,
+            node_min_next_corr=0.2,
+        )
+        self.assertIsNotNone(sys.virtual_bridge)
+        self.assertEqual(sys.planner.virtual_bridge_weight, 0.5)
 
 
 if __name__ == "__main__":

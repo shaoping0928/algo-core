@@ -52,6 +52,10 @@
   - `SequenceSearchPlanner` 新增 `hop_steps: int = 0`（默认 `0` 保持单步逐层剪枝向后兼容；`hop_steps > 1` 时在每个 hop 内部全量展开，仅在 hop 边界按 `beam_width` 剪枝），`build_search_system` 透传 `hop_steps`。
   - 新增 `core/arch/virtual_nodes.py`（`VirtualNode`、`BidirectionalVirtualNodeDAG`）并在 `core/arch/__init__.py` 导出，支持前向 `Post(x)` / 后向 `Pre(y)` 转换像概念节点、包含边、交集/差集派生、2-step 双模拟分裂细化以及双向桥接 `Post(start) ∩ Pre(goal)`。
   - 验证：新增 4 条单元测试（`tests/test_arch_chained_and_virtual_nodes.py`），全量 `1259 tests OK`（`163.24s`）；Flappy 2 轮快速检查 `hop_steps=0/2` 均正常完成。
+- **稀疏期转移特征保留与双向虚拟节点闭环桥接（2026-12-12）**：
+  - `StaticStateFeatures` 新增 `min_next_corr: float = 0.0`（`build_search_system` 透传 `node_min_next_corr`），在保留核心列外，额外保护对下一状态转移残差 `next_core - core` 有解释力的派生/电路列不被稀疏无回报期裁剪。
+  - 新增 `VirtualBridgeAdvisor`（`core/arch/virtual_nodes.py`）并在 `System.fit`、`SequenceSearchPlanner` 与 `build_search_system` 接入（默认 `virtual_bridge=False, virtual_bridge_weight=0.0` 向后兼容），通过 `Post(start) ∩ Pre(goal)` 与 `Pre(goal)` 为单步推演提供长程时序桥接打分。
+  - 验证：全量 **`1262 tests OK`**（`164.80s`）；2 种子 A/B 评测显示 CartPole `kept_cols` 4→59（`s0/s1`: 500.0/414.2 vs 374.8/500.0）、MountainCar `vb_nodes` 达 92–101（`s0/s1`: `succ=0.50/0.10` vs `0.40/0.10`），默认关闭以保持基线稳定。
   - `ReadoutBank` 新增对称 `fast_risk` 在线残差头（`enable_fast_risk`、`observe_transition` TD 更新、bounded residual、`reset_head`、`stats` 与旧 pickle 自动回填）以及 `risk_ensemble_uncertainty_weight`（联合 `predict_ensemble_std` 注入 risk 不确定性），并在 `build_search_system` 暴露对应参数。
   - 验证：针对性测试 `32` 条（`test_static_features` / `test_input_nodes` / `test_readout`）全部通过；全量测试 `python -m unittest discover -s tests -t .` → **`1249 tests OK`**（`194.69s`）。
 - **Phase D 节点图电路、统一筛选与全栈 GPU 默认化（`4916bf9`..`b96d327`）**：

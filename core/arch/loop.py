@@ -243,6 +243,7 @@ class System:
         behavior=None,
         stage_bridge=None,
         novelty=None,
+        virtual_bridge=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -257,6 +258,7 @@ class System:
         self.termination = termination
         self.stage_bridge = stage_bridge
         self.novelty = novelty
+        self.virtual_bridge = virtual_bridge
         if node_bank is not None:
             expected = int(encoder.dim) + int(memory.dim)
             if int(node_bank.dim) < expected:
@@ -1059,6 +1061,8 @@ class System:
             self._install_stage_wiring(transitions)
         if self.stage_bridge is not None:
             self.stage_bridge.fit(transitions)
+        if getattr(self, "virtual_bridge", None) is not None:
+            self.virtual_bridge.fit(transitions)
         mark_fitted = getattr(self.behavior, "mark_fitted", None)
         if callable(mark_fitted):
             mark_fitted()

@@ -481,3 +481,158 @@ class BidirectionalVirtualNodeDAG:
             backward_nodes=n_bwd,
             dag_edges=n_edges,
         )
+
+
+class VirtualBridgeAdvisor:
+    """Discretizes continuous trajectories into a ``BidirectionalVirtualNodeDAG``
+    and scores candidate rollout states by ``Post(start) ∩ Pre(goal)`` reachability.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_bins: int = 5,
+        max_dims: int = 4,
+        min_trigger_count: int = 3,
+        min_pair_count: int = 2,
+        min_lift: float = 1.05,
+    ) -> None:
+        self.n_bins = max(int(n_bins), 2)
+        self.max_dims = max(int(max_dims), 1)
+        self.min_trigger_count = max(int(min_trigger_count), 1)
+        self.min_pair_count = max(int(min_pair_count), 1)
+        self.min_lift = float(min_lift)
+        self._edges: List[np.ndarray] = []
+        self._active_dims = 0
+        self._strides: np.ndarray | None = None
+        self.dag: Optional[BidirectionalVirtualNodeDAG] = None
+        self._goal_syms: List[int] = []
+        self._pre_goal_weights: Dict[int, float] = {}
+
+    def _discretize(self, X: np.ndarray) -> np.ndarray:
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if not self._edges or self._strides is None:
+            return np.ones(len(arr), dtype=np.int64)
+        codes = np.ones(len(arr), dtype=np.int64)
+        for d, edges in enumerate(self._edges):
+            bins = np.digitize(arr[:, d], edges, right=False)
+            codes += bins * int(self._strides[d])
+        return codes
+
+    def fit(self, transitions) -> "VirtualBridgeAdvisor":
+        rows = list(transitions)
+        if len(rows) < 4:
+            self.dag = None
+            return self
+        states = np.asarray(
+            [
+                r.state.as_array() if hasattr(r, "state") else np.asarray(r.obs, dtype=float)
+                for r in rows
+            ],
+            dtype=float,
+        )
+        next_states = np.asarray(
+            [
+                r.next_state.as_array() if hasattr(r, "next_state") else np.asarray(r.next_obs, dtype=float)
+                for r in rows
+            ],
+            dtype=float,
+        )
+        d = min(int(states.shape[1]), self.max_dims)
+        self._active_dims = d
+        self._edges = []
+        for col in range(d):
+            vals = states[:, col]
+            lo = float(np.min(vals))
+            hi = float(np.max(vals))
+            if hi - lo < 1e-8:
+                self._edges.append(np.asarray([lo], dtype=float))
+            else:
+                self._edges.append(np.linspace(lo, hi, self.n_bins + 1)[1:-1])
+        self._strides = np.asarray(
+            [self.n_bins ** i for i in range(d)], dtype=np.int64,
+        )
+        vocab_size = int(self.n_bins ** d) + 2
+        src_syms = self._discretize(states)
+        dst_syms = self._discretize(next_states)
+        dag = BidirectionalVirtualNodeDAG(
+            vocab_size=vocab_size,
+            min_trigger_count=self.min_trigger_count,
+            min_pair_count=self.min_pair_count,
+            min_lift=self.min_lift,
+            min_shared_members=2,
+        )
+        dag.fit_transitions(list(zip(src_syms.tolist(), dst_syms.tolist())))
+        self.dag = dag
+
+        scores = np.asarray(
+            [
+                float(r.signal.dopamine) - float(r.signal.pain)
+                for r in rows
+            ],
+            dtype=float,
+        )
+        pos_mask = np.asarray(
+            [
+                float(r.signal.dopamine) > 0.5 and float(r.signal.pain) < 0.5
+                for r in rows
+            ],
+            dtype=bool,
+        )
+        if np.any(pos_mask):
+            goal_arr = dst_syms[pos_mask]
+        elif float(np.ptp(scores)) > 1e-6:
+            thresh = float(np.percentile(scores, 90))
+            goal_arr = dst_syms[scores >= thresh]
+        else:
+            goal_arr = np.empty(0, dtype=np.int64)
+        uniq_goals, g_counts = np.unique(goal_arr, return_counts=True)
+        order = np.argsort(-g_counts)
+        self._goal_syms = [int(uniq_goals[i]) for i in order[:8]]
+
+        pre_weights: Dict[int, float] = {}
+        for g in self._goal_syms:
+            bn = dag.backward_node(g)
+            if bn is None:
+                continue
+            for mid, w in bn.member_weights.items():
+                pre_weights[mid] = max(pre_weights.get(mid, 0.0), float(w))
+        if pre_weights:
+            max_w = max(pre_weights.values())
+            if max_w > 1e-12:
+                pre_weights = {k: v / max_w for k, v in pre_weights.items()}
+        self._pre_goal_weights = pre_weights
+        return self
+
+    def score_batch(
+        self,
+        root_state: np.ndarray,
+        cand_states: np.ndarray,
+    ) -> np.ndarray:
+        n = len(cand_states)
+        if self.dag is None or not self._goal_syms or n == 0:
+            return np.zeros(n, dtype=float)
+        start_sym = int(self._discretize(root_state)[0])
+        cand_syms = self._discretize(cand_states)
+        bridge_weights: Dict[int, float] = {}
+        for g in self._goal_syms:
+            for mid, w in self.dag.bridge_lookup(start_sym, g):
+                bridge_weights[mid] = max(bridge_weights.get(mid, 0.0), float(w))
+        if bridge_weights:
+            max_bw = max(bridge_weights.values())
+            if max_bw > 1e-12:
+                bridge_weights = {k: v / max_bw for k, v in bridge_weights.items()}
+        goal_set = set(self._goal_syms)
+        pre_w = self._pre_goal_weights
+        out = np.zeros(n, dtype=float)
+        for i, sym in enumerate(cand_syms.tolist()):
+            if sym in goal_set:
+                out[i] = 1.0
+            else:
+                out[i] = max(
+                    bridge_weights.get(sym, 0.0),
+                    0.5 * pre_w.get(sym, 0.0),
+                )
+        return out

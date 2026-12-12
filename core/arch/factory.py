@@ -345,6 +345,7 @@ def build_search_system(
     node_include_circuit: bool = True,
     node_circuit_gpu: bool = True,
     node_select_features: bool = True,
+    node_min_next_corr: float = 0.0,
     fast_value: bool = False,
     fast_value_lr: float = 1e-3,
     fast_value_scale: float = 0.5,
@@ -365,6 +366,8 @@ def build_search_system(
     circuit_memory: bool = False,
     use_boundary_rules: bool = False,
     hop_steps: int = 0,
+    virtual_bridge: bool = False,
+    virtual_bridge_weight: float = 0.0,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -483,6 +486,7 @@ def build_search_system(
         if node_select_features or node_include_circuit:
             feature_extractor.core_cols = provider.core_feature_indices
             feature_extractor.min_extra_corr = 0.10
+            feature_extractor.min_next_corr = float(node_min_next_corr)
     # The readout bank is canonical: value and risk are sibling heads over the
     # same features, and the forest is only its slow field implementation.
     value = ReadoutBank(
@@ -528,6 +532,10 @@ def build_search_system(
         StageBridge(min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)))
         if use_stage else None
     )
+    vbridge = None
+    if virtual_bridge:
+        from .virtual_nodes import VirtualBridgeAdvisor
+        vbridge = VirtualBridgeAdvisor()
     planner = SequenceSearchPlanner(
         horizon=int(config.horizon),
         step_stride=step_stride,
@@ -558,6 +566,8 @@ def build_search_system(
         ),
         noise_seed=int(config.seed),
         hop_steps=int(hop_steps),
+        virtual_bridge=vbridge,
+        virtual_bridge_weight=float(virtual_bridge_weight),
     )
     objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
     behavior = (
@@ -583,4 +593,5 @@ def build_search_system(
         edge_bank=edge_bank,
         stage_bridge=bridge,
         novelty=planner.novelty_model,
+        virtual_bridge=vbridge,
     )
