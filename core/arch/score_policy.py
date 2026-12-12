@@ -23,6 +23,7 @@ class ScorePolicy:
         value_blend: float = 0.0,
         stage_bonus_weight: float = 0.0,
         curiosity_weight: float = 0.0,
+        stage_risk_guard: float = 0.0,
     ) -> None:
         if risk_stat not in ("max", "sum", "max_plus_sum"):
             raise ValueError(
@@ -40,6 +41,7 @@ class ScorePolicy:
         self.value_blend = float(np.clip(value_blend, 0.0, 1.0))
         self.stage_bonus_weight = float(stage_bonus_weight)
         self.curiosity_weight = float(curiosity_weight)
+        self.stage_risk_guard = max(float(stage_risk_guard), 0.0)
 
     def score(
         self,
@@ -59,13 +61,20 @@ class ScorePolicy:
             if stage_signal.startswith("regime_")
             else self.stage_bonus_weight
         )
-        stage_term = np.where(cand_max_pain < 0.99, eff_sbw * cand_stage, 0.0)
         if self.risk_stat == "max":
             cand_risk = cand_max_pain
         elif self.risk_stat == "sum":
             cand_risk = cand_sum_pain
         else:
             cand_risk = cand_max_pain + self.sum_pain_weight * cand_sum_pain
+
+        guard = float(getattr(self, "stage_risk_guard", 0.0))
+        if guard > 0.0 and len(cand_risk) > 0:
+            min_risk = float(np.min(cand_risk))
+            stage_eligible = (cand_max_pain < 0.99) & ((cand_risk - min_risk) <= guard)
+        else:
+            stage_eligible = cand_max_pain < 0.99
+        stage_term = np.where(stage_eligible, eff_sbw * cand_stage, 0.0)
 
         if self.value_aggregation == "terminal":
             cand_value = cand_last_val

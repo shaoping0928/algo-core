@@ -100,6 +100,8 @@ class SequenceSearchPlanner:
         hop_steps: int = 0,
         virtual_bridge=None,
         virtual_bridge_weight: float = 0.0,
+        stage_risk_guard: float = 0.0,
+        stage_cooldown_steps: int = 0,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -163,8 +165,13 @@ class SequenceSearchPlanner:
                 value_blend=self.value_blend,
                 stage_bonus_weight=self.stage_bonus_weight,
                 curiosity_weight=self.curiosity_weight,
+                stage_risk_guard=float(stage_risk_guard),
             )
         )
+        self.stage_risk_guard = max(float(stage_risk_guard), 0.0)
+        self.stage_cooldown_steps = max(int(stage_cooldown_steps), 0)
+        self._stage_cooldown_left = 0
+        self._stage_last_demand_key = None
         self.decision_noise = float(decision_noise)
         self.exploring = False
         self._noise_rng = np.random.default_rng(noise_seed)
@@ -390,6 +397,20 @@ class SequenceSearchPlanner:
             and self.curiosity_weight > 0.0
             and self.novelty_model is not None
         )
+        demand_key = (
+            (
+                getattr(self.stage_bridge.demand, "stage_signal", None),
+                getattr(self.stage_bridge.demand, "factor_id", None),
+            )
+            if (self.stage_bridge is not None and getattr(self.stage_bridge, "demand", None) is not None)
+            else None
+        )
+        if demand_key != getattr(self, "_stage_last_demand_key", None):
+            self._stage_last_demand_key = demand_key
+            self._stage_cooldown_left = 0
+        cooldown_active = getattr(self, "_stage_cooldown_left", 0) > 0
+        if cooldown_active:
+            self._stage_cooldown_left -= 1
         curio = np.zeros(1, dtype=float)
         cost = np.zeros(1, dtype=float)
         local_cost = np.zeros(1, dtype=float)
@@ -490,7 +511,7 @@ class SequenceSearchPlanner:
                     phi_prev = self.novelty_model.score_batch(prev_q)
                     phi_next = self.novelty_model.score_batch(next_q)
                     cand_curio += phi_prev - phi_next
-                if self.stage_bridge is not None and frame < self.horizon:
+                if self.stage_bridge is not None and not cooldown_active and frame < self.horizon:
                     cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
                 disc *= self.gamma
                 disc_value *= self.value_gamma
@@ -635,9 +656,10 @@ class SequenceSearchPlanner:
                 int(first_action[best]) != int(first_action[local_best])
             )
         self.stage_decisions += 1
-        self.stage_changes += int(
-            int(first_action[best]) != int(first_action[local_best])
-        )
+        changed = int(first_action[best]) != int(first_action[local_best])
+        self.stage_changes += int(changed)
+        if changed and getattr(self, "stage_cooldown_steps", 0) > 0:
+            self._stage_cooldown_left = int(self.stage_cooldown_steps)
         if self.stage_bridge is not None and not getattr(self.stage_bridge, "read_only", False):
             horizon_by_action: dict[int, np.ndarray] = {}
             for act in actions:

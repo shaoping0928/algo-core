@@ -32,6 +32,8 @@ class InputNovelty:
         precision: int = 1,
         max_patterns: int = 200000,
         auto_scale: bool = False,
+        mask_drift: bool = False,
+        masked_cols=None,
     ):
         self.feature_dim = None if feature_dim is None else int(feature_dim)
         if self.feature_dim is not None and self.feature_dim < 1:
@@ -43,6 +45,11 @@ class InputNovelty:
             raise ValueError("max_patterns must be positive")
         self.max_patterns = int(max_patterns)
         self.auto_scale = bool(auto_scale)
+        self.mask_drift = bool(mask_drift)
+        self.masked_cols: tuple[int, ...] = (
+            tuple(sorted({int(c) for c in masked_cols}))
+            if masked_cols is not None else ()
+        )
         self._count = 0
         self._mean: np.ndarray | None = None
         self._m2: np.ndarray | None = None
@@ -66,7 +73,20 @@ class InputNovelty:
         if self.auto_scale and self._count >= 2 and self._mean is not None and self._m2 is not None:
             scale = np.maximum(np.sqrt(self._m2 / float(self._count)), 1e-3)
             x = (x - self._mean) / scale
+        masked = getattr(self, "masked_cols", ())
+        if masked:
+            x = x.copy()
+            for col in masked:
+                if 0 <= col < x.shape[1]:
+                    x[:, col] = 0.0
         return np.round(x, self.precision)
+
+    def set_masked_cols(self, cols) -> None:
+        new_masked = tuple(sorted({int(c) for c in cols}))
+        if new_masked == getattr(self, "masked_cols", ()):
+            return
+        self.masked_cols = new_masked
+        self.counts.clear()
 
     def score(self, features) -> float:
         """Count-based information-gain proxy; scoring does not update."""

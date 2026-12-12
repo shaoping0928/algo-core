@@ -100,6 +100,7 @@ class StaticStateFeatures:
         core_cols: Sequence[int] | None = None,
         min_extra_corr: float = 0.0,
         min_next_corr: float = 0.0,
+        max_next_cols: int = 0,
     ) -> None:
         self.drop_drift = bool(drop_drift)
         self.drop_decreasing_drift = bool(drop_decreasing_drift)
@@ -109,6 +110,7 @@ class StaticStateFeatures:
         self.core_cols = None if core_cols is None else [int(c) for c in core_cols]
         self.min_extra_corr = float(min_extra_corr)
         self.min_next_corr = float(min_next_corr)
+        self.max_next_cols = max(int(max_next_cols), 0)
         self.keep_cols: list[int] | None = None
 
     def _filter_extra_cols(
@@ -141,6 +143,7 @@ class StaticStateFeatures:
         n_val = float(np.linalg.norm(r_val))
         n_pain = float(np.linalg.norm(r_pain))
         min_next_corr = float(getattr(self, "min_next_corr", 0.0))
+        max_next_cols = max(int(getattr(self, "max_next_cols", 0)), 0)
         r_next = None
         n_next = None
         if min_next_corr > 0.0:
@@ -149,6 +152,7 @@ class StaticStateFeatures:
             r_next = d_core - proj @ d_core
             n_next = np.linalg.norm(r_next, axis=0)
         kept: list[int] = []
+        next_candidates: list[tuple[float, int]] = []
         for col in extra_cols:
             rc = X[:, col] - proj @ X[:, col]
             nc = float(np.linalg.norm(rc))
@@ -156,17 +160,69 @@ class StaticStateFeatures:
                 continue
             corr_val = abs(float(rc @ r_val)) / (nc * n_val) if n_val > 1e-8 else 0.0
             corr_pain = abs(float(rc @ r_pain)) / (nc * n_pain) if n_pain > 1e-8 else 0.0
-            corr_next = 0.0
+            if max(corr_val, corr_pain) >= self.min_extra_corr:
+                kept.append(col)
+                continue
             if r_next is not None and n_next is not None:
                 valid = n_next > 1e-8
                 if np.any(valid):
                     dots = np.abs(rc @ r_next[:, valid])
                     corr_next = float(np.max(dots / (nc * n_next[valid])))
-            if max(corr_val, corr_pain) >= self.min_extra_corr or (
-                min_next_corr > 0.0 and corr_next >= min_next_corr
-            ):
-                kept.append(col)
+                    if corr_next >= min_next_corr:
+                        next_candidates.append((corr_next, col))
+        if next_candidates:
+            if max_next_cols <= 0:
+                kept.extend(col for _score, col in next_candidates)
+            else:
+                kept.extend(
+                    self._select_orthogonal_next_cols(
+                        X, proj, r_next, [c for _s, c in next_candidates],
+                        min_next_corr, max_next_cols,
+                    )
+                )
         return kept
+
+    @staticmethod
+    def _select_orthogonal_next_cols(
+        X: np.ndarray,
+        proj: np.ndarray,
+        r_next: np.ndarray,
+        candidates: list[int],
+        min_next_corr: float,
+        max_next_cols: int,
+    ) -> list[int]:
+        """Greedy orthogonal forward selection of transition-predictive columns."""
+        selected: list[int] = []
+        pool = list(candidates)
+        res_target = r_next.copy()
+        res_cols = {col: X[:, col] - proj @ X[:, col] for col in pool}
+        for _ in range(max_next_cols):
+            n_t = np.linalg.norm(res_target, axis=0)
+            valid = n_t > 1e-8
+            if not np.any(valid) or not pool:
+                break
+            best_score = -1.0
+            best_col = None
+            for col in pool:
+                rc = res_cols[col]
+                nc = float(np.linalg.norm(rc))
+                if nc <= 1e-8:
+                    continue
+                score = float(np.max(np.abs(rc @ res_target[:, valid]) / (nc * n_t[valid])))
+                if score > best_score:
+                    best_score = score
+                    best_col = col
+            if best_col is None or best_score < min_next_corr:
+                break
+            selected.append(best_col)
+            pool.remove(best_col)
+            u = res_cols[best_col]
+            u = u / max(float(np.linalg.norm(u)), 1e-12)
+            # Orthogonalize remaining candidates and target against chosen direction.
+            res_target = res_target - np.outer(u, u @ res_target)
+            for col in pool:
+                res_cols[col] = res_cols[col] - float(u @ res_cols[col]) * u
+        return selected
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         rows = list(transitions)

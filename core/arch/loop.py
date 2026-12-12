@@ -1064,6 +1064,21 @@ class System:
             self.stage_bridge.fit(transitions)
         if getattr(self, "virtual_bridge", None) is not None:
             self.virtual_bridge.fit(transitions)
+        if self.novelty is not None and getattr(self.novelty, "mask_drift", False) and transitions:
+            from .static_features import _detect_monotone_drift
+            obs_rows = [
+                StateTransition(
+                    state=State(np.asarray(r.obs, dtype=float)),
+                    action=int(r.action),
+                    next_state=State(np.asarray(r.next_obs, dtype=float)),
+                    signal=r.signal,
+                    episode=int(r.episode),
+                    step=int(r.step),
+                )
+                for r in transitions
+            ]
+            drift = _detect_monotone_drift(obs_rows, int(obs_rows[0].state.dim), True)
+            self.novelty.set_masked_cols(drift)
         mark_fitted = getattr(self.behavior, "mark_fitted", None)
         if callable(mark_fitted):
             mark_fitted()

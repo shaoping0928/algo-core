@@ -336,6 +336,8 @@ def build_search_system(
     stage_tie_break: bool = False,
     stage_tie_margin: float = 0.05,
     stage_veto: bool = False,
+    stage_risk_guard: float = 0.0,
+    stage_cooldown_steps: int = 0,
     node_bank=None,
     edge_bank=None,
     feature_readout: str = "node",
@@ -348,6 +350,8 @@ def build_search_system(
     node_circuit_gpu: bool = True,
     node_select_features: bool = True,
     node_min_next_corr: float = 0.0,
+    node_max_next_cols: int = 0,
+    novelty_mask_drift: bool = False,
     fast_value: bool = False,
     fast_value_lr: float = 1e-3,
     fast_value_scale: float = 0.5,
@@ -489,6 +493,7 @@ def build_search_system(
             feature_extractor.core_cols = provider.core_feature_indices
             feature_extractor.min_extra_corr = 0.10
             feature_extractor.min_next_corr = float(node_min_next_corr)
+            feature_extractor.max_next_cols = int(node_max_next_cols)
     # The readout bank is canonical: value and risk are sibling heads over the
     # same features, and the forest is only its slow field implementation.
     value = ReadoutBank(
@@ -560,8 +565,10 @@ def build_search_system(
         stage_tie_break=stage_tie_break,
         stage_tie_margin=stage_tie_margin,
         stage_veto=stage_veto,
+        stage_risk_guard=stage_risk_guard,
+        stage_cooldown_steps=stage_cooldown_steps,
         risk_action_weight=risk_action_weight,
-        novelty_model=InputNovelty(auto_scale=True),
+        novelty_model=InputNovelty(auto_scale=True, mask_drift=bool(novelty_mask_drift)),
         curiosity_weight=(
             float(config.curiosity_weight)
             if curiosity_weight is None else float(curiosity_weight)

@@ -5,6 +5,8 @@ import numpy as np
 
 from core.arch import (
     BidirectionalVirtualNodeDAG,
+    InputNovelty,
+    ScorePolicy,
     SequenceSearchPlanner,
     Signal,
     State,
@@ -241,9 +243,71 @@ class BidirectionalVirtualNodeDAGTests(unittest.TestCase):
             virtual_bridge=True,
             virtual_bridge_weight=0.5,
             node_min_next_corr=0.2,
+            node_max_next_cols=4,
+            novelty_mask_drift=True,
+            stage_risk_guard=0.05,
+            stage_cooldown_steps=2,
         )
         self.assertIsNotNone(sys.virtual_bridge)
         self.assertEqual(sys.planner.virtual_bridge_weight, 0.5)
+        self.assertEqual(sys.planner.stage_risk_guard, 0.05)
+        self.assertEqual(sys.planner.stage_cooldown_steps, 2)
+        self.assertTrue(sys.novelty.mask_drift)
+        self.assertEqual(sys.value.feature_extractor.max_next_cols, 4)
+
+    def test_score_policy_stage_risk_guard_blocks_risky_override(self):
+        policy = ScorePolicy(
+            risk_weight=10.0,
+            value_weight=0.0,
+            stage_bonus_weight=5.0,
+            stage_risk_guard=0.05,
+        )
+        # Candidate 0 is safe (risk=0.01, stage=0.0);
+        # Candidate 1 is riskier (risk=0.20, stage=1.0) -> exceeds guard (0.19 > 0.05)
+        cost, _local, _risk, _val = policy.score(
+            cand_max_pain=np.array([0.01, 0.20]),
+            cand_sum_pain=np.array([0.0, 0.0]),
+            cand_last_val=np.array([0.0, 0.0]),
+            cand_sum_val=np.array([0.0, 0.0]),
+            cand_sum_disc=np.array([1.0, 1.0]),
+            cand_stage=np.array([0.0, 1.0]),
+        )
+        self.assertLess(cost[0], cost[1])
+
+    def test_input_novelty_masked_cols_ignores_clock(self):
+        nov = InputNovelty(precision=1, mask_drift=True)
+        nov.set_masked_cols([2])
+        s1 = nov.observe(np.array([0.0, 0.0, 1.0]))
+        s2 = nov.observe(np.array([0.0, 0.0, 99.0]))
+        # Because col 2 is masked, s2 hits the exact same bucket as s1!
+        self.assertGreater(s1, s2)
+        self.assertEqual(len(nov.counts), 1)
+
+    def test_static_features_orthogonal_top_k_deduplicates_collinear(self):
+        rng = np.random.default_rng(1)
+        rows = []
+        for step in range(40):
+            x0 = float(rng.uniform(-1.0, 1.0))
+            x1 = float(rng.uniform(-1.0, 1.0))
+            x2 = float(np.cos(3.0 * x0))
+            x3 = 2.0 * x2  # Collinear duplicate of col 2
+            nx0 = x0 + 0.5 * x2
+            rows.append(
+                StateTransition(
+                    state=State(np.array([x0, x1, x2, x3])),
+                    action=0,
+                    next_state=State(np.array([nx0, x1, x2, x3])),
+                    signal=Signal(dopamine=0.0, pain=0.0),
+                    episode=0,
+                    step=step,
+                )
+            )
+        topk = StaticStateFeatures(
+            core_cols=[0, 1], min_extra_corr=0.1, min_next_corr=0.2, max_next_cols=1,
+        )
+        topk.fit(rows)
+        extra_kept = [c for c in topk.keep_cols if c >= 2]
+        self.assertEqual(len(extra_kept), 1)
 
 
 if __name__ == "__main__":
