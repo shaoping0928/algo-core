@@ -50,7 +50,13 @@
   - `NodeFeatureMap` 新增 `include_input_edges: bool = False`（默认 opt-in，兼容旧维度），支持将 `NodeBank.input_nodes`（`pain` / `value` / `risk`）的边统计并入节点特征，`build_search_system` 透传 `node_include_input_edges`。
   - `ReadoutBank` 新增对称 `fast_risk` 在线残差头（`enable_fast_risk`、`observe_transition` TD 更新、bounded residual、`reset_head`、`stats` 与旧 pickle 自动回填）以及 `risk_ensemble_uncertainty_weight`（联合 `predict_ensemble_std` 注入 risk 不确定性），并在 `build_search_system` 暴露对应参数。
   - 验证：针对性测试 `32` 条（`test_static_features` / `test_input_nodes` / `test_readout`）全部通过；全量测试 `python -m unittest discover -s tests -t .` → **`1249 tests OK`**（`194.69s`）。
-- 下一步：`feature_readout` 默认切换评估与长程/多任务连续流消融（`fast_risk` / `node_include_input_edges` / `risk_ensemble_uncertainty_weight`）。
+- **Phase D 节点图电路、统一筛选与全栈 GPU 默认化（`4916bf9`..`b96d327`）**：
+  - 新增 `core/arch/node_circuit.py`（`NodeCircuitField`）：把旧版 RC 积分-差分电路作为节点图派生节点挂在 `NodeBank.circuit_field` 上，保留 `State` / `RidgeWorldModel` 为纯粹 `obs` 维度；每步记录 `State.info["circuit"]` 与 `Transition.info["circuit_values" / "next_circuit_values"]` 对齐历史回放，并通过 `StaticStateFeatures(core_cols=..., min_extra_corr=0.10)` 与 `ReadoutBank._mask_fast_features` 做正交增量准入筛选。
+  - 接入 `OpenCLAccelerator`（`gfx1201` 共享进程单例，`gpu_min_batch=1024`）加速 `NodeCircuitField`、`LocalForestValue`（新增 `forest_traverse_kernel`）与 `RidgeWorldModel`（`launch_sgemm`），并已在 `build_search_system` 切换为默认栈（`feature_readout="node"` + 边 + 输入边 + 电路 + GPU + 筛选）。
+  - 接入每步预测误差驱动的 `adapt_rc(lr=0.005)` 慢速巩固、训练期 `InputNovelty(auto_scale=True)` + `curiosity_decay=0.65` 退火探索（评测期 `evaluate()` 自动归零）。
+  - 实测（5000 步 3 种子连续流，当前默认栈 `b96d327` / `f34bb40`）：`pendulum = 400.0`、`pendulum_lag2 = 400.0`、`cartpole = 491.9`、`cartpole_lag2 = 433.1`、`flappy = 1818.0`（`s0/s2` 全满 `2000.0`，`s1` 末轮 `2000.0`）；`mountaincar_lag0`（`goals=0`, `max_pos=-0.014`）与 `cue_match_visible`（`5.78`）仍受限于冷启动零正样本及线性世界模型双线性匹配。
+  - 验证：全量单元测试 `python -m unittest discover -s tests -t .` → **`1255 tests OK`**（`176.72s`）。
+- 下一步：接回 `virtual_node_dag` / `graph_memory` 共现联想与 `chained_search`（攻克 `MountainCar` / `CueMatch` 等长程稀疏/非线性任务），并推进 `PredictionFailureMemory` 正式接入与 `25,000` 步长程验证。
 
 ### 本轮待继续
 
