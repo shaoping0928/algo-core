@@ -31,6 +31,7 @@ class InputNovelty:
         feature_dim: int | None = None,
         precision: int = 1,
         max_patterns: int = 200000,
+        auto_scale: bool = False,
     ):
         self.feature_dim = None if feature_dim is None else int(feature_dim)
         if self.feature_dim is not None and self.feature_dim < 1:
@@ -41,6 +42,10 @@ class InputNovelty:
         if max_patterns < 1:
             raise ValueError("max_patterns must be positive")
         self.max_patterns = int(max_patterns)
+        self.auto_scale = bool(auto_scale)
+        self._count = 0
+        self._mean: np.ndarray | None = None
+        self._m2: np.ndarray | None = None
         self.counts: OrderedDict[tuple, int] = OrderedDict()
 
     def _quantized(self, features: np.ndarray) -> np.ndarray:
@@ -58,6 +63,9 @@ class InputNovelty:
                 "novelty feature dimension mismatch: expected %d, got %d"
                 % (self.feature_dim, x.shape[1])
             )
+        if self.auto_scale and self._count >= 2 and self._mean is not None and self._m2 is not None:
+            scale = np.maximum(np.sqrt(self._m2 / float(self._count)), 1e-3)
+            x = (x - self._mean) / scale
         return np.round(x, self.precision)
 
     def score(self, features) -> float:
@@ -80,6 +88,16 @@ class InputNovelty:
 
     def observe(self, features) -> float:
         """Update the density with one vector and return its pre-update score."""
+        if self.auto_scale:
+            vec = np.asarray(features, dtype=float).reshape(-1)
+            if self._mean is None or self._m2 is None:
+                self._mean = np.zeros_like(vec)
+                self._m2 = np.zeros_like(vec)
+            self._count += 1
+            delta = vec - self._mean
+            self._mean += delta / float(self._count)
+            delta2 = vec - self._mean
+            self._m2 += delta * delta2
         row = self._quantized(features)[0]
         key = tuple(row)
         score = float(1.0 / np.sqrt(1.0 + self.counts.get(key, 0)))

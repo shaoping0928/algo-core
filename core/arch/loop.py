@@ -422,12 +422,37 @@ class System:
         if callable(step_fn):
             step_fn(self._compose(obs).as_array(), self.edge_bank)
 
-    def _step_node_circuit(self, obs: np.ndarray) -> None:
+    def _step_node_circuit(
+        self,
+        obs: np.ndarray,
+        *,
+        state: State | None = None,
+        action: int | None = None,
+        history: np.ndarray | None = None,
+    ) -> None:
         if self.node_bank is None:
             return
+        cf = getattr(self.node_bank, "circuit_field", None)
+        if cf is None:
+            return
+        actual = self._compose(obs).as_array()
+        if state is not None and action is not None and getattr(self.world, "weights", None) is not None:
+            pred = self.world.predict(
+                state, int(action), np.zeros(0, dtype=float) if history is None else history,
+            ).as_array()
+            node_err = np.asarray(
+                [
+                    float(np.mean(np.abs(actual[node.slice] - pred[node.slice])))
+                    for node in self.node_bank.nodes
+                ],
+                dtype=float,
+            )
+            adapt_fn = getattr(self.node_bank, "adapt_circuit", None)
+            if callable(adapt_fn):
+                adapt_fn(node_err)
         step_fn = getattr(self.node_bank, "step_circuit", None)
         if callable(step_fn):
-            step_fn(self._compose(obs).as_array(), self.edge_bank)
+            step_fn(actual, self.edge_bank)
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -502,7 +527,9 @@ class System:
                         ))
                     else:
                         self.memory.update(next_obs, signal)
-                    self._step_node_circuit(next_obs)
+                    self._step_node_circuit(
+                        next_obs, state=state, action=action, history=history,
+                    )
                     next_circuit = (
                         self.node_bank.circuit_snapshot()
                         if self.node_bank is not None and hasattr(self.node_bank, "circuit_snapshot")
@@ -1113,7 +1140,9 @@ class System:
                         )))
                     else:
                         self.memory.update(next_obs, signal)
-                    self._step_node_circuit(next_obs)
+                    self._step_node_circuit(
+                        next_obs, state=state, action=action, history=history,
+                    )
                     history = next_history
                     obs = next_obs
                     if done:

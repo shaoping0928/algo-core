@@ -416,6 +416,48 @@ class ReadoutInputTests(unittest.TestCase):
         self.assertIn("circuit", enc[0].state.info)
         self.assertIn("circuit", enc[0].next_state.info)
 
+    def test_forest_and_world_gpu_parity_and_novelty_auto_scale(self) -> None:
+        from core.arch.forest_field import LocalForestValue
+        from core.arch.novelty import InputNovelty
+        from core.arch.reference import RidgeWorldModel
+        from core.arch.types import StateTransition
+
+        rng = np.random.RandomState(0)
+        rows = []
+        for i in range(40):
+            s = rng.randn(3)
+            ns = 0.8 * s + 0.1 * rng.randn(3)
+            rows.append(StateTransition(
+                state=State(s), action=i % 2, next_state=State(ns),
+                signal=Signal(dopamine=float(s[0]), pain=1.0 if s[1] > 1.0 else 0.0, done=False),
+                episode=i // 10, step=i % 10,
+            ))
+        w_cpu = RidgeWorldModel(3, (0, 1), use_gpu=False)
+        w_gpu = RidgeWorldModel(3, (0, 1), use_gpu=True, gpu_min_batch=4)
+        w_cpu.fit(rows)
+        w_gpu.fit(rows)
+        probe = rng.randn(10, 3)
+        acts = np.arange(10) % 2
+        np.testing.assert_allclose(
+            w_gpu.predict_batch(probe, acts),
+            w_cpu.predict_batch(probe, acts),
+            atol=1e-5, rtol=1e-5,
+        )
+
+        f_cpu = LocalForestValue(n_trees=8, max_depth=3, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=False)
+        f_gpu = LocalForestValue(n_trees=8, max_depth=3, drop_drift=False, use_boundary_rules=False, seed=0, use_gpu=True, gpu_min_batch=4)
+        f_cpu.fit(rows)
+        f_gpu.fit(rows)
+        p_cpu, v_cpu = f_cpu.predict_batch(probe)
+        p_gpu, v_gpu = f_gpu.predict_batch(probe)
+        np.testing.assert_allclose(p_gpu, p_cpu, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(v_gpu, v_cpu, atol=1e-5, rtol=1e-5)
+
+        nov = InputNovelty(precision=1, auto_scale=True)
+        for v in (-0.05, -0.02, 0.0, 0.02, 0.05):
+            nov.observe(np.asarray([0.0, v]))
+        self.assertGreater(len(nov.counts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

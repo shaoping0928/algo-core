@@ -413,6 +413,7 @@ def build_search_system(
         robust_mad=robust_mad,
         obs_dim=encoder.dim if memory_step_fn is not None else None,
         memory_step_fn=memory_step_fn,
+        use_gpu=bool(node_circuit_gpu),
     )
     feature_extractor = StaticStateFeatures(
         drop_drift=True,
@@ -459,6 +460,7 @@ def build_search_system(
         value_rules_min_streak=value_rules_min_streak,
         value_td_refit_leaves=value_td_refit_leaves,
         feature_extractor=feature_extractor,
+        use_gpu=bool(node_circuit_gpu),
     )
     if feature_readout not in ("state", "node"):
         raise ValueError("feature_readout must be 'state' or 'node'")
@@ -544,7 +546,7 @@ def build_search_system(
         stage_tie_margin=stage_tie_margin,
         stage_veto=stage_veto,
         risk_action_weight=risk_action_weight,
-        novelty_model=InputNovelty(),
+        novelty_model=InputNovelty(auto_scale=True),
         curiosity_weight=(
             float(config.curiosity_weight)
             if curiosity_weight is None else float(curiosity_weight)

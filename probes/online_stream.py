@@ -150,7 +150,9 @@ def train_stream(args) -> dict:
             history, action, int(system.config.max_history),
         )
         system.memory.update(next_obs, signal)
-        system._step_node_circuit(next_obs)
+        system._step_node_circuit(
+            next_obs, state=state, action=action, history=history,
+        )
         next_circuit = (
             system.node_bank.circuit_snapshot()
             if system.node_bank is not None and hasattr(system.node_bank, "circuit_snapshot")

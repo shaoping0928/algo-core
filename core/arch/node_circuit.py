@@ -19,13 +19,22 @@ from __future__ import annotations
 import numpy as np
 
 
+_SHARED_OCL = None
+_SHARED_OCL_CHECKED = False
+
+
 def _load_opencl_accelerator():
+    global _SHARED_OCL, _SHARED_OCL_CHECKED
+    if _SHARED_OCL_CHECKED:
+        return _SHARED_OCL
+    _SHARED_OCL_CHECKED = True
     try:
         from core.legacy.compute.opencl_gpu import OpenCLAccelerator
         acc = OpenCLAccelerator()
-        return acc if acc.available else None
+        _SHARED_OCL = acc if acc.available else None
     except Exception:
-        return None
+        _SHARED_OCL = None
+    return _SHARED_OCL
 
 
 class NodeCircuitField:
@@ -48,7 +57,7 @@ class NodeCircuitField:
         c_min: float = 0.6,
         c_max: float = 8.0,
         use_gpu: bool = False,
-        gpu_min_batch: int = 32,
+        gpu_min_batch: int = 1024,
     ) -> None:
         self.n_nodes = max(int(n_nodes), 1)
         self.dt = float(dt)

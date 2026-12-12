@@ -1177,6 +1177,39 @@ __kernel void fast_weight_scan_bwd_kernel(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+__kernel void forest_traverse_kernel(
+    const int n,
+    const int n_trees,
+    const int n_cols,
+    const int max_depth,
+    __global const int* offsets,
+    __global const int* fs,
+    __global const float* ts,
+    __global const int* ls,
+    __global const int* rs,
+    __global const float* vs,
+    __global const float* X,
+    __global float* out)
+{
+    int i = get_global_id(0);
+    if (i >= n) return;
+    float acc = 0.0f;
+    int row_base = i * n_cols;
+    for (int j = 0; j < n_trees; ++j) {
+        int node = offsets[j];
+        for (int d = 0; d < max_depth; ++d) {
+            int f = fs[node];
+            if (X[row_base + f] <= ts[node]) {
+                node = ls[node];
+            } else {
+                node = rs[node];
+            }
+        }
+        acc += vs[node];
+    }
+    out[i] = acc / (float)n_trees;
+}
 """
 
 
@@ -1363,6 +1396,7 @@ class OpenCLAccelerator:
         k_emb_add1 = ocl.clCreateKernel(prog, b"embed_add_1_kernel", ctypes.byref(err))
         k_fw_fwd = ocl.clCreateKernel(prog, b"fast_weight_scan_fwd_kernel", ctypes.byref(err))
         k_fw_bwd = ocl.clCreateKernel(prog, b"fast_weight_scan_bwd_kernel", ctypes.byref(err))
+        k_forest = ocl.clCreateKernel(prog, b"forest_traverse_kernel", ctypes.byref(err))
 
         self._ocl = ocl
         self._ctx = ctx
@@ -1399,6 +1433,7 @@ class OpenCLAccelerator:
         self._k_embed_add_1 = k_emb_add1
         self._k_fw_fwd = k_fw_fwd
         self._k_fw_bwd = k_fw_bwd
+        self._k_forest = k_forest
         self.platform_name = pname
         self.device_name = dname
         self.compute_units = cu_val
@@ -1578,6 +1613,49 @@ class OpenCLAccelerator:
             raise RuntimeError(f"clEnqueueNDRangeKernel(beam) failed: {rc}")
         if sync:
             ocl.clFinish(self._queue)
+
+    def launch_forest_traverse(
+        self,
+        n: int,
+        n_trees: int,
+        n_cols: int,
+        max_depth: int,
+        b_offsets: ctypes.c_void_p,
+        b_fs: ctypes.c_void_p,
+        b_ts: ctypes.c_void_p,
+        b_ls: ctypes.c_void_p,
+        b_rs: ctypes.c_void_p,
+        b_vs: ctypes.c_void_p,
+        b_X: ctypes.c_void_p,
+        b_out: ctypes.c_void_p,
+        *,
+        sync: bool = True,
+    ) -> None:
+        vp = ctypes.sizeof(ctypes.c_void_p)
+        self._set_args(self._k_forest, [
+            (ctypes.c_int32(n), 4),
+            (ctypes.c_int32(n_trees), 4),
+            (ctypes.c_int32(n_cols), 4),
+            (ctypes.c_int32(max_depth), 4),
+            (ctypes.c_void_p(b_offsets), vp),
+            (ctypes.c_void_p(b_fs), vp),
+            (ctypes.c_void_p(b_ts), vp),
+            (ctypes.c_void_p(b_ls), vp),
+            (ctypes.c_void_p(b_rs), vp),
+            (ctypes.c_void_p(b_vs), vp),
+            (ctypes.c_void_p(b_X), vp),
+            (ctypes.c_void_p(b_out), vp),
+        ])
+        gs = ctypes.c_size_t(((n + 255) // 256) * 256)
+        ls = ctypes.c_size_t(256)
+        rc = self._ocl.clEnqueueNDRangeKernel(
+            self._queue, self._k_forest, 1, None,
+            ctypes.byref(gs), ctypes.byref(ls), 0, None, None,
+        )
+        if rc != 0:
+            raise RuntimeError(f"clEnqueueNDRangeKernel(forest) failed: {rc}")
+        if sync:
+            self._ocl.clFinish(self._queue)
 
     def finish(self) -> None:
         if self._ocl is not None and self._queue is not None:

@@ -309,6 +309,39 @@ def _predict_forest(packed, X: np.ndarray) -> np.ndarray:
     return vs[idx].mean(axis=1)
 
 
+def _predict_forest_gpu(gpu, gpu_cache: dict, packed, X: np.ndarray) -> np.ndarray:
+    offsets, fs, ts, ls, rs, vs, max_depth = packed
+    key = id(packed)
+    entry = gpu_cache.get(key)
+    if entry is None:
+        entry = {
+            "b_offsets": gpu.create_buffer_from_array(np.ascontiguousarray(offsets, dtype=np.int32), read_only=True),
+            "b_fs": gpu.create_buffer_from_array(np.ascontiguousarray(fs, dtype=np.int32), read_only=True),
+            "b_ts": gpu.create_buffer_from_array(np.ascontiguousarray(ts, dtype=np.float32), read_only=True),
+            "b_ls": gpu.create_buffer_from_array(np.ascontiguousarray(ls, dtype=np.int32), read_only=True),
+            "b_rs": gpu.create_buffer_from_array(np.ascontiguousarray(rs, dtype=np.int32), read_only=True),
+            "b_vs": gpu.create_buffer_from_array(np.ascontiguousarray(vs, dtype=np.float32), read_only=True),
+        }
+        gpu_cache[key] = entry
+    n, d = X.shape
+    Xq = np.ascontiguousarray(X, dtype=np.float32)
+    b_X = gpu.create_buffer_from_array(Xq, read_only=True)
+    b_out = gpu.create_empty_buffer(n * 4)
+    try:
+        gpu.launch_forest_traverse(
+            n, len(offsets), d, int(max_depth),
+            entry["b_offsets"], entry["b_fs"], entry["b_ts"],
+            entry["b_ls"], entry["b_rs"], entry["b_vs"],
+            b_X, b_out, sync=True,
+        )
+        out = np.empty(n, dtype=np.float32)
+        gpu.read_buffer(b_out, out)
+    finally:
+        gpu.release_buffer(b_X)
+        gpu.release_buffer(b_out)
+    return out.astype(np.float64)
+
+
 class LocalForestValue:
     """Task-agnostic local regression-forest field for ``(pain, value)``."""
 
@@ -352,6 +385,8 @@ class LocalForestValue:
         value_rules_min_streak: int = 0,
         value_td_refit_leaves: bool = False,
         feature_extractor: StaticStateFeatures | None = None,
+        use_gpu: bool = False,
+        gpu_min_batch: int = 1024,
     ):
         self.n_trees = max(int(n_trees), 1)
         self.value_td_refit_leaves = bool(value_td_refit_leaves)
@@ -479,6 +514,25 @@ class LocalForestValue:
             risk_target=self.effective_risk_target,
         )
         self.read_only = False
+        self.use_gpu = bool(use_gpu)
+        self.gpu_min_batch = max(int(gpu_min_batch), 1)
+        if self.use_gpu:
+            from .node_circuit import _load_opencl_accelerator
+            self.gpu = _load_opencl_accelerator()
+        else:
+            self.gpu = None
+        self._gpu_cache: dict = {}
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["gpu"] = None
+        state["_gpu_cache"] = {}
+        return state
+
+    def _predict_packed(self, packed, X: np.ndarray) -> np.ndarray:
+        if getattr(self, "gpu", None) is not None and len(X) >= getattr(self, "gpu_min_batch", 1024):
+            return _predict_forest_gpu(self.gpu, self._gpu_cache, packed, X)
+        return _predict_forest(packed, X)
 
     @property
     def keep_cols(self):
@@ -514,6 +568,14 @@ class LocalForestValue:
                     self.__dict__.get("effective_risk_target", "horizon")
                 ),
             )
+        self.__dict__.setdefault("use_gpu", False)
+        self.__dict__.setdefault("gpu_min_batch", 1024)
+        self.__dict__["_gpu_cache"] = {}
+        if self.__dict__.get("use_gpu", False):
+            from .node_circuit import _load_opencl_accelerator
+            self.__dict__["gpu"] = _load_opencl_accelerator()
+        else:
+            self.__dict__["gpu"] = None
 
     def _expand(self, Z: np.ndarray) -> np.ndarray:
         return self.features.expand(Z)
@@ -604,20 +666,19 @@ class LocalForestValue:
             total += self._predict_value_packed(val_packed, Z_snap, X_snap)
         return total / float(max(len(snapshots), 1))
 
-    @classmethod
-    def _predict_value_packed(cls, val_packed, Z: np.ndarray, X: np.ndarray) -> np.ndarray:
+    def _predict_value_packed(self, val_packed, Z: np.ndarray, X: np.ndarray) -> np.ndarray:
         if val_packed is None:
             return np.zeros(len(Z), dtype=float)
         if isinstance(val_packed, dict):
             out = (
-                cls._predict_quad_ridge(val_packed["base"], Z)
+                self._predict_quad_ridge(val_packed["base"], Z)
                 if val_packed.get("base") is not None
                 else np.zeros(len(Z), dtype=float)
             )
             if val_packed.get("trees") is not None:
-                out = out + _predict_forest(val_packed["trees"], X)
+                out = out + self._predict_packed(val_packed["trees"], X)
             return out
-        return _predict_forest(val_packed, X)
+        return self._predict_packed(val_packed, X)
 
     def _fit_value_packed(
         self,
@@ -983,7 +1044,7 @@ class LocalForestValue:
                 p1 = rule_p1
             else:
                 forest_p1 = (
-                    np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+                    np.clip(self._predict_packed(pain_packed, X), 0.0, 1.0)
                     if pain_packed is not None
                     else np.zeros(n, dtype=float)
                 )
@@ -1015,7 +1076,7 @@ class LocalForestValue:
                 ))
             p1 = np.clip(np.min(np.vstack(values), axis=0), 0.0, 1.0)
         elif pain_packed is not None:
-            p1 = np.clip(_predict_forest(pain_packed, X), 0.0, 1.0)
+            p1 = np.clip(self._predict_packed(pain_packed, X), 0.0, 1.0)
         else:
             p1 = np.zeros(n, dtype=float)
         if pre_packed is not None and self.precursor_weight > 0.0:

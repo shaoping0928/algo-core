@@ -338,6 +338,8 @@ class RidgeWorldModel:
         robust_mad: float = 0.0,
         obs_dim: int | None = None,
         memory_step_fn=None,
+        use_gpu: bool = False,
+        gpu_min_batch: int = 1024,
     ):
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
@@ -358,6 +360,47 @@ class RidgeWorldModel:
         self.positive_weight = float(positive_weight)
         self.weights = None
         self.signal_weights = None
+        self.use_gpu = bool(use_gpu)
+        self.gpu_min_batch = max(int(gpu_min_batch), 1)
+        if self.use_gpu:
+            from .node_circuit import _load_opencl_accelerator
+            self.gpu = _load_opencl_accelerator()
+        else:
+            self.gpu = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["gpu"] = None
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self.__dict__.setdefault("use_gpu", False)
+        self.__dict__.setdefault("gpu_min_batch", 1024)
+        if self.__dict__.get("use_gpu", False):
+            from .node_circuit import _load_opencl_accelerator
+            self.gpu = _load_opencl_accelerator()
+        else:
+            self.gpu = None
+
+    def _matmul(self, features: np.ndarray, weights: np.ndarray) -> np.ndarray:
+        gpu = getattr(self, "gpu", None)
+        if gpu is not None and len(features) >= getattr(self, "gpu_min_batch", 1024):
+            m, k = features.shape
+            n = weights.shape[1]
+            b_A = gpu.create_buffer_from_array(np.ascontiguousarray(features, dtype=np.float32), read_only=True)
+            b_B = gpu.create_buffer_from_array(np.ascontiguousarray(weights, dtype=np.float32), read_only=True)
+            b_C = gpu.create_empty_buffer(m * n * 4)
+            try:
+                gpu.launch_sgemm(m, n, k, b_A, b_B, b_C, sync=True)
+                out = np.empty((m, n), dtype=np.float32)
+                gpu.read_buffer(b_C, out)
+            finally:
+                gpu.release_buffer(b_A)
+                gpu.release_buffer(b_B)
+                gpu.release_buffer(b_C)
+            return out.astype(float)
+        return np.asarray(features @ weights, dtype=float)
 
     @property
     def state_dim(self) -> int:
@@ -590,14 +633,14 @@ class RidgeWorldModel:
             return states.copy()
         if self.obs_dim is not None and self.memory_step_fn is not None:
             features = self._features(states[:, :self.obs_dim], actions, histories)
-            next_obs = np.asarray(features @ self.weights, dtype=float)
+            next_obs = self._matmul(features, self.weights)
             next_mem = np.asarray(
                 self.memory_step_fn(states[:, self.obs_dim:], next_obs),
                 dtype=float,
             )
             return np.concatenate([next_obs, next_mem], axis=1)
         features = self._features(states, actions, histories)
-        return np.asarray(features @ self.weights, dtype=float)
+        return self._matmul(features, self.weights)
 
     def predict(
         self, state: State, action: int, history: np.ndarray,
