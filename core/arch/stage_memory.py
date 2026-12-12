@@ -27,6 +27,8 @@ class StageStep:
     readings: tuple[tuple[int, float], ...]
     signals: tuple[str, ...]
     role: str = "commit"
+    dopamine: float = 0.0
+    pain: float = 0.0
 
     def __post_init__(self) -> None:
         if self.role not in SAMPLE_ROLES:
@@ -69,7 +71,7 @@ class SignalCut:
 
 @dataclass(frozen=True)
 class StageSegment:
-    """One homogeneous run. ``summary`` is the compressed instant mean."""
+    """Compressed readings of a signal run (mean) or a completed passage (median)."""
 
     key_signal: str
     start: int
@@ -77,6 +79,16 @@ class StageSegment:
     summary: tuple[float, ...]
     homogeneous: bool
     support: int
+
+
+@dataclass(frozen=True)
+class StagePassage(StageSegment):
+    """One real transition from the previous cut up to and including this cut."""
+
+    trajectory_index: int
+    source: str
+    reached: bool
+    native_return: float
 
 
 @dataclass(frozen=True)
@@ -280,6 +292,49 @@ def _segment_one(
         segments.append(segment)
         details.append(stored)
     return tuple(segments), tuple(details)
+
+
+def build_passage_memory(
+    trajectories: tuple[Trajectory, ...],
+    admitted: dict[str, float],
+    instant_ids: tuple[int, ...],
+    *,
+    homogeneous_std: float = 0.25,
+) -> StageMemory:
+    """Compress whole passages for planning, not just frames carrying a tag.
+
+    Inputs have already passed the refractory gate. Use the first admitted
+    signal as in online execution. An unfinished tail has no observed target.
+    """
+    segments = []
+    details = []
+    for trajectory_index, trajectory in enumerate(trajectories):
+        source = "start"
+        start = 0
+        bucket = []
+        for index, step in enumerate(trajectory.steps):
+            if not _writable(step):
+                continue
+            bucket.append(step)
+            target = next((tag for tag in step.signals if tag in admitted), None)
+            if target is None and step.role != "terminal":
+                continue
+            target = target or "terminal"
+            matrix = np.vstack([_vector(item, instant_ids) for item in bucket])
+            summary = tuple(float(x) for x in np.median(matrix, axis=0))
+            segments.append(StagePassage(
+                target, start, index + 1, summary,
+                bool(np.max(matrix.std(axis=0)) <= homogeneous_std), len(bucket),
+                trajectory_index, source, step.pain <= 0.5,
+                sum(item.dopamine for item in bucket),
+            ))
+            details.append(tuple(zip(instant_ids, summary)))
+            if step.role == "terminal":
+                break
+            source = target
+            start = index + 1
+            bucket = []
+    return StageMemory(instant_ids, tuple(segments), tuple(details))
 
 
 def build_memory(

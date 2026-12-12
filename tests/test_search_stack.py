@@ -834,6 +834,8 @@ class SearchStackTests(unittest.TestCase):
         bridge._pending_return = 1.0
         bridge._pending_nodes = []
 
+        bridge._default_demand = demand
+        first_trace = bridge._last_trace
         # jump_1 fires, but the demand asked for jump_0.  This is a boundary
         # away from the demanded stage, not a successful arrival.
         bridge.observe_step(
@@ -844,7 +846,9 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(bridge.belief.value_of(stage_id), 0.0)
         self.assertIsNone(bridge.belief.factor_of(stage_id, 0))
 
-        # Now the demanded signal fires and the factor is present.
+        # A fresh decision is required after a cut. Never reuse the old action.
+        self.assertIsNone(bridge._last_trace)
+        bridge._last_trace = first_trace
         bridge._pending_return = 1.0
         bridge._pending_nodes = []
         bridge.observe_step(

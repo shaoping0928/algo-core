@@ -35,6 +35,7 @@ from .stage_demand import (
 from .stage_memory import (
     SignalCut,
     StageMemory,
+    StagePassage,
     StageSegment,
     StageStep,
     StageView,
@@ -42,6 +43,7 @@ from .stage_memory import (
     TransitionReport,
     admit_signals,
     build_memory,
+    build_passage_memory,
     expand_for_demand,
     predict_transitions,
 )
@@ -342,6 +344,7 @@ __all__ = [
     "connect_world",
     "make_flappy_env",
     "build_memory",
+    "build_passage_memory",
     "build_reference_q_system",
     "build_reference_system",
     "build_search_system",
@@ -361,6 +364,7 @@ __all__ = [
     "StateTaxonomy",
     "TaxonomyWorldModel",
     "StageMemory",
+    "StagePassage",
     "StageSegment",
     "StageStep",
     "StageView",

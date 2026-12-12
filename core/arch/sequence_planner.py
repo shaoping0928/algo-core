@@ -172,6 +172,19 @@ class SequenceSearchPlanner:
         self.virtual_bridge = virtual_bridge
         self.virtual_bridge_weight = float(virtual_bridge_weight)
 
+    @property
+    def stage_bonus_weight(self) -> float:
+        policy = getattr(self, "score_policy", None)
+        return getattr(policy, "stage_bonus_weight", self.__dict__.get("stage_bonus_weight", 0.05))
+
+    @stage_bonus_weight.setter
+    def stage_bonus_weight(self, weight: float) -> None:
+        # Keep the legacy fallback and the live scoring policy in sync.
+        self.__dict__["stage_bonus_weight"] = float(weight)
+        policy = getattr(self, "score_policy", None)
+        if policy is not None:
+            policy.stage_bonus_weight = float(weight)
+
     def _audit_frame(
         self,
         last_val: np.ndarray,
@@ -625,7 +638,7 @@ class SequenceSearchPlanner:
         self.stage_changes += int(
             int(first_action[best]) != int(first_action[local_best])
         )
-        if self.stage_bridge is not None:
+        if self.stage_bridge is not None and not getattr(self.stage_bridge, "read_only", False):
             horizon_by_action: dict[int, np.ndarray] = {}
             for act in actions:
                 mask = first_action == act
@@ -661,6 +674,8 @@ class SequenceSearchPlanner:
             "sum_value": float(sum_val[best]),
             "last_value": float(last_val[best]),
             "local_cost": float(local_cost[best]),
+            "local_action": int(first_action[local_best]),
+            "local_cost_gap": float(local_cost[best] - local_cost[local_best]),
             "stage_bonus": float(stage_bonus[best]),
             "all_doomed": 1.0 if all_doomed else 0.0,
         }

@@ -330,6 +330,8 @@ def build_search_system(
     risk_forest_threshold: float = 0.8,
     risk_action_weight: float = 0.0,
     stage_search: bool | None = None,
+    stage_prefer_validated_factor: bool = False,
+    stage_guard_return: bool = False,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
     stage_tie_margin: float = 0.05,
@@ -529,7 +531,11 @@ def build_search_system(
         )
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
-        StageBridge(min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)))
+        StageBridge(
+            min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)),
+            prefer_validated_factor=stage_prefer_validated_factor,
+            guard_stage_return=stage_guard_return,
+        )
         if use_stage else None
     )
     vbridge = None

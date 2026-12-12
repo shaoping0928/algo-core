@@ -15,6 +15,7 @@ the transition as the prediction-error feedback channel.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Callable, Dict, List, Sequence
@@ -517,7 +518,7 @@ class System:
                     observed_next = self._observed(next_obs, next_history)
                     self._advance_stage_demand(next_obs)
                     if self.stage_bridge is not None:
-                        self.stage_bridge.observe_step(obs, next_obs, signal, done)
+                        self.stage_bridge.observe_step(obs, next_obs, signal, done, action=action)
                     prediction_error = 0.0
                     if self.predictive_memory:
                         self.memory.correct(
@@ -1081,22 +1082,8 @@ class System:
         errors = []
         world_returns = []
         world_pains = []
-        stage_bridge = self.stage_bridge
-        stage_read_only = None
-        if stage_bridge is not None:
-            stage_read_only = bool(getattr(stage_bridge, "read_only", False))
-            stage_bridge.read_only = True
-        value_read_only = bool(getattr(self.value, "read_only", False))
-        self.value.read_only = True
-        planner = getattr(self.policy, "planner", None)
-        saved_curiosity = float(getattr(planner, "curiosity_weight", 0.0))
-        saved_noise = float(getattr(planner, "decision_noise", 0.0))
-        saved_exploring = bool(getattr(planner, "exploring", False))
-        if planner is not None:
-            planner.curiosity_weight = 0.0
-            planner.decision_noise = 0.0
-            planner.exploring = False
-        try:
+        stage_events = []
+        with self.evaluation_mode():
             for world in range(int(worlds)):
                 env = self.env_factory(seed_base + world)
                 obs = np.asarray(env.reset(), dtype=float)
@@ -1123,7 +1110,26 @@ class System:
                     next_obs = np.asarray(next_obs, dtype=float)
                     self._advance_stage_demand(next_obs)
                     if self.stage_bridge is not None:
-                        self.stage_bridge.observe_step(obs, next_obs, signal, done)
+                        bridge = self.stage_bridge
+                        demand = bridge.demand
+                        hits = bridge.observe_step(obs, next_obs, signal, done)
+                        plan = getattr(self.policy, "last_plan", None) if details else None
+                        scores = plan.components if plan is not None else {}
+                        if details and (hits or done or scores.get("local_action", action) != action):
+                            stage_events.append({
+                                "world": seed_base + world, "step": steps,
+                                "target": demand.stage_signal if demand else None,
+                                "factor": demand.factor_id if demand else None,
+                                "action": action,
+                                "local_action": scores.get("local_action"),
+                                "stage_bonus": scores.get("stage_bonus", 0.0),
+                                "local_cost_gap": scores.get("local_cost_gap"),
+                                "hits": hits, "done": done,
+                                "next_target": (
+                                    bridge.demand.stage_signal
+                                    if not done and bridge.demand else None
+                                ),
+                            })
                     steps += 1
                     episode_return += float(signal.dopamine)
                     if signal.pain > 0.5:
@@ -1144,9 +1150,8 @@ class System:
                         )))
                     else:
                         self.memory.update(next_obs, signal)
-                    self._step_node_circuit(
-                        next_obs, state=state, action=action, history=history,
-                    )
+                    # Advance transient potentials without fitting R/C on eval data.
+                    self._step_node_circuit(next_obs)
                     history = next_history
                     obs = next_obs
                     if done:
@@ -1175,10 +1180,28 @@ class System:
             if details:
                 result["world_returns"] = world_returns
                 result["world_pains"] = world_pains
+                if self.stage_bridge is not None:
+                    result["stage_events"] = stage_events
             return result
+
+    @contextmanager
+    def evaluation_mode(self):
+        """Shared by the standard evaluator and instrumented world replays."""
+        bridge = self.stage_bridge
+        value_read_only = bool(getattr(self.value, "read_only", False))
+        self.value.read_only = True
+        planner = getattr(self.policy, "planner", None)
+        saved_curiosity = float(getattr(planner, "curiosity_weight", 0.0))
+        saved_noise = float(getattr(planner, "decision_noise", 0.0))
+        saved_exploring = bool(getattr(planner, "exploring", False))
+        if planner is not None:
+            planner.curiosity_weight = 0.0
+            planner.decision_noise = 0.0
+            planner.exploring = False
+        try:
+            with bridge.evaluation() if bridge is not None else nullcontext():
+                yield
         finally:
-            if stage_bridge is not None:
-                stage_bridge.read_only = bool(stage_read_only)
             self.value.read_only = value_read_only
             if planner is not None:
                 planner.curiosity_weight = saved_curiosity

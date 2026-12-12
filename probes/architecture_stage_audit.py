@@ -3,6 +3,7 @@
 Modes:
   off      -- no StageBridge
   gated    -- StageBridge with support/confidence/action-feasibility gates
+  verified -- gated, prefer validated factors with positive source-specific lift
   active   -- gated plus validated-demand persistence, regime default off
   tiebreak -- active plus stage tie-break (margin 0.01)
   veto     -- active plus stage veto
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.arch import SystemConfig, build_search_system
-from probes.architecture_flappy_compare import play, train_factory
+from probes.architecture_flappy_compare import TRAIN_SEED, play, train_factory
 
 CAP = 2000
 FRAMES = 2000
@@ -36,7 +37,7 @@ def _mean(values):
     return float(np.mean(values)) if values else 0.0
 
 
-def _train(mode):
+def _train(mode, *, guard_training=False):
     per_round = max(1, FRAMES // ROUNDS)
     stage_on = mode != "off"
     system = build_search_system(
@@ -55,6 +56,8 @@ def _train(mode):
         ),
         beam_width=64,
         stage_search=stage_on,
+        stage_guard_return=guard_training,
+        stage_prefer_validated_factor=(mode == "verified"),
         stage_tie_break=(mode == "tiebreak"),
         stage_tie_margin=0.01,
         stage_veto=(mode == "veto"),
@@ -114,20 +117,84 @@ def _summarize_bridge(bridge):
     return report
 
 
+def paired_calibration(steps, seeds, *, guard_training=False):
+    """Gather fresh training feedback after the final refit and compare frozen scores."""
+    system, bridge, calls, trained = _train("gated", guard_training=guard_training)
+    planner = system.planner
+    weight = planner.stage_bonus_weight
+    initial = bridge.diagnostics()
+    planner.stage_bonus_weight = 0.0
+    if steps:
+        system.collect_round(steps)
+    bridge.guard_stage_return = True
+    after = bridge.diagnostics()
+    belief = bridge.belief
+    rows = []
+    for seed in seeds:
+        for w, guard in ((0.0, True), (weight, False), (weight, True)):
+            bridge.guard_stage_return = guard
+            planner.stage_bonus_weight = w
+            assert planner.score_policy.stage_bonus_weight == w
+            before = calls.copy()
+            changes = planner.stage_changes
+            # train_factory adds the training seed offset to its input.
+            result = system.evaluate(
+                worlds=1, seed_base=(seed - TRAIN_SEED) * 10000, details=True,
+            )
+            assert bridge.belief is belief
+            events = result["stage_events"]
+            rows.append(dict(
+                seed=seed * 10000, weight=w, guard=guard, frames=int(result["mean_steps"]),
+                replans=sum(bool(e["hits"]) and not e["done"] for e in events),
+                bonus_calls=calls[0] - before[0], positive=calls[1] - before[1],
+                changes=planner.stage_changes - changes,
+                trace=events,
+            ))
+            print({k: v for k, v in rows[-1].items() if k != "trace"}, flush=True)
+    return dict(train_steps=trained, extra=steps, initial=initial, after=after, worlds=rows)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--mode", choices=("off", "gated", "active", "tiebreak", "veto"),
+        "--mode", choices=("off", "gated", "verified", "active", "tiebreak", "veto"),
         default="gated",
     )
+    parser.add_argument(
+        "--paired-calibration", type=int, metavar="STEPS",
+        help="compare stage weights 0 and 0.05 after extra training steps without a refit",
+    )
+    parser.add_argument(
+        "--guard-training", action="store_true",
+        help="apply the arrival-return gate during data collection as well",
+    )
     args = parser.parse_args()
+    if args.paired_calibration is not None:
+        if args.mode != "gated" or args.paired_calibration < 0:
+            parser.error("paired calibration requires gated mode and non-negative steps")
+        report = paired_calibration(
+            args.paired_calibration, SEEDS, guard_training=args.guard_training,
+        )
+        prefix = "stage_arrival_comparison" if args.guard_training else "stage_frozen_comparison"
+        out = ROOT / "results" / ("%s_%d.json" % (prefix, args.paired_calibration))
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return
 
-    system, bridge, calls, trained = _train(args.mode)
+    system, bridge, calls, trained = _train(args.mode, guard_training=args.guard_training)
+    before = system.planner.diagnostics()
+    calls[:] = [0, 0, 0.0]
     evals = [play(system, seed * 10000) for seed in SEEDS]
     frames = [row["frames"] for row in evals]
     passes = [row["passes"] for row in evals]
     bridge_report = _summarize_bridge(bridge)
     planner_report = system.planner.diagnostics()
+    for key in ("stage_decisions", "stage_changes", "tie_break_decisions",
+                "tie_break_changes", "veto_decisions", "veto_changes"):
+        planner_report[key] -= before[key]
+    planner_report["stage_change_rate"] = (
+        planner_report["stage_changes"] / max(planner_report["stage_decisions"], 1)
+    )
     bonus = {
         "calls": int(calls[0]),
         "nonzero_calls": int(calls[1]),

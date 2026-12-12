@@ -61,11 +61,17 @@ def train_factory(index: int) -> object:
 
 
 def play(system, env_seed: int) -> dict:
+    with system.evaluation_mode():
+        return _play(system, env_seed)
+
+
+def _play(system, env_seed: int) -> dict:
     env = connect_world(LegacyWorld(env_seed))
     obs = env.reset()
     system.encoder.reset()
     system.memory.reset()
     system.memory.update(obs)
+    system._reset_node_circuit(obs)
     system._begin_stage_demand()
     history = np.zeros(0, dtype=float)
     flaps = 0
@@ -74,8 +80,12 @@ def play(system, env_seed: int) -> dict:
         state = system.state(obs, history)
         action = int(system.policy.act(state, history=history))
         flaps += int(action == 1)
-        obs, _signal, _done = env.step(action)
-        system.memory.update(obs)
+        previous = obs
+        obs, signal, done = env.step(action)
+        if system.stage_bridge is not None:
+            system.stage_bridge.observe_step(previous, obs, signal, done)
+        system.memory.update(obs, signal)
+        system._step_node_circuit(obs)
         system._advance_stage_demand(obs)
         history = advance_action_history(history, action, system.config.max_history)
         frames += 1
