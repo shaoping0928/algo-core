@@ -99,6 +99,7 @@ from .interfaces import (
 )
 from .loop import System, SystemConfig
 from .local_error import EligibilityTrace, LocalPrediction, LocalTransitionLearner
+from .node_circuit import NodeCircuitField
 from .node_features import NodeFeatureMap
 from .nodes import (
     DEFAULT_INPUT_NODES,
@@ -244,6 +245,7 @@ __all__ = [
     "LocalTransitionLearner",
     "Node",
     "NodeBank",
+    "NodeCircuitField",
     "NodeFeatureMap",
     "NodeRegion",
     "NodeRegions",

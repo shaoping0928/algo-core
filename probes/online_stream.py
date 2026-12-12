@@ -45,6 +45,9 @@ def train_stream(args) -> dict:
         feature_readout="node" if args.feature_map == "node" else "state",
         node_include_edges=args.node_include_edges == "on",
         node_include_input_edges=getattr(args, "node_include_input_edges", "off") == "on",
+        node_include_circuit=getattr(args, "node_include_circuit", "off") == "on",
+        node_circuit_gpu=getattr(args, "node_circuit_gpu", "off") == "on",
+        node_select_features=getattr(args, "node_select_features", "off") == "on",
         node_include_rbf=args.node_include_rbf == "on",
         node_rbf_centers=int(args.node_rbf_centers),
         node_normalize=args.node_normalize == "on",
@@ -98,6 +101,7 @@ def train_stream(args) -> dict:
     system.encoder.reset()
     system.memory.reset()
     system.memory.update(obs)
+    system._reset_node_circuit(obs)
     begin = getattr(system, "_begin_stage_demand", None)
     if begin is not None:
         begin()
@@ -146,10 +150,22 @@ def train_stream(args) -> dict:
             history, action, int(system.config.max_history),
         )
         system.memory.update(next_obs, signal)
+        system._step_node_circuit(next_obs)
+        next_circuit = (
+            system.node_bank.circuit_snapshot()
+            if system.node_bank is not None and hasattr(system.node_bank, "circuit_snapshot")
+            else None
+        )
         advance = getattr(system, "_advance_stage_demand", None)
         if advance is not None:
             advance(next_obs)
         next_state = system.state(next_obs, next_history)
+        tr_info = {"input_values": dict(state.node_values)}
+        cur_circuit = state.info.get("circuit")
+        if cur_circuit is not None:
+            tr_info["circuit_values"] = cur_circuit
+        if next_circuit is not None:
+            tr_info["next_circuit_values"] = next_circuit
         transition = Transition(
             obs=obs.copy(),
             action=action,
@@ -158,7 +174,7 @@ def train_stream(args) -> dict:
             episode=int(episode_index),
             step=int(step_in_episode),
             history=history.copy(),
-            info={},
+            info=tr_info,
         )
         system.encoder.observe(transition)
         pending.append(transition)

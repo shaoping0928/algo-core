@@ -97,6 +97,7 @@ class StaticStateFeatures:
         augment_abs: bool = True,
         augment_quadratic: bool = False,
         core_dim: int | None = None,
+        core_cols: Sequence[int] | None = None,
         min_extra_corr: float = 0.0,
     ) -> None:
         self.drop_drift = bool(drop_drift)
@@ -104,6 +105,7 @@ class StaticStateFeatures:
         self.augment_abs = bool(augment_abs)
         self.augment_quadratic = bool(augment_quadratic)
         self.core_dim = None if core_dim is None else int(core_dim)
+        self.core_cols = None if core_cols is None else [int(c) for c in core_cols]
         self.min_extra_corr = float(min_extra_corr)
         self.keep_cols: list[int] | None = None
 
@@ -161,7 +163,12 @@ class StaticStateFeatures:
             keep = [col for col in range(width) if col not in drift]
         else:
             keep = list(range(width))
-        if self.core_dim is not None and 0 < self.core_dim < width:
+        if self.core_cols is not None:
+            core_set = set(self.core_cols)
+            core_cols = [c for c in keep if c in core_set]
+            extra_cols = [c for c in keep if c not in core_set]
+            keep = core_cols + self._filter_extra_cols(rows, core_cols, extra_cols)
+        elif self.core_dim is not None and 0 < self.core_dim < width:
             core_cols = [c for c in keep if c < self.core_dim]
             extra_cols = [c for c in keep if c >= self.core_dim]
             keep = core_cols + self._filter_extra_cols(rows, core_cols, extra_cols)

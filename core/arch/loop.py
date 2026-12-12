@@ -389,6 +389,12 @@ class System:
             )
         state = self._annotate(State(vector))
         if annotate_inputs:
+            if self.node_bank is not None:
+                snap_fn = getattr(self.node_bank, "circuit_snapshot", None)
+                if callable(snap_fn):
+                    snap = snap_fn()
+                    if snap is not None:
+                        state.info["circuit"] = snap
             annotate = getattr(self.value, "annotate_state", None)
             if callable(annotate):
                 state = annotate(state, signal=signal)
@@ -405,6 +411,23 @@ class System:
                 vector, (0, int(self.node_bank.dim) - vector.size),
             )
         return self._annotate(State(vector))
+
+    def _reset_node_circuit(self, obs: np.ndarray) -> None:
+        if self.node_bank is None:
+            return
+        reset_fn = getattr(self.node_bank, "reset_circuit", None)
+        if callable(reset_fn):
+            reset_fn()
+        step_fn = getattr(self.node_bank, "step_circuit", None)
+        if callable(step_fn):
+            step_fn(self._compose(obs).as_array(), self.edge_bank)
+
+    def _step_node_circuit(self, obs: np.ndarray) -> None:
+        if self.node_bank is None:
+            return
+        step_fn = getattr(self.node_bank, "step_circuit", None)
+        if callable(step_fn):
+            step_fn(self._compose(obs).as_array(), self.edge_bank)
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -425,6 +448,7 @@ class System:
                 self.encoder.reset()
                 self.memory.reset()
                 self.memory.update(obs)
+                self._reset_node_circuit(obs)
                 if novelty is not None:
                     novelty.observe(obs)
                 if self.local_learner is not None:
@@ -478,12 +502,27 @@ class System:
                         ))
                     else:
                         self.memory.update(next_obs, signal)
+                    self._step_node_circuit(next_obs)
+                    next_circuit = (
+                        self.node_bank.circuit_snapshot()
+                        if self.node_bank is not None and hasattr(self.node_bank, "circuit_snapshot")
+                        else None
+                    )
                     if novelty is not None:
                         novelty.observe(next_obs)
                     if local_prediction is not None:
                         self.local_learner.observe(
                             local_prediction, self._compose(observed_next),
                         )
+                    info = {
+                        "predicted_doomed": predicted_doomed,
+                        "input_values": dict(state.node_values),
+                    }
+                    cur_circuit = state.info.get("circuit")
+                    if cur_circuit is not None:
+                        info["circuit_values"] = cur_circuit
+                    if next_circuit is not None:
+                        info["next_circuit_values"] = next_circuit
                     transition = Transition(
                         obs=obs.copy(),
                         action=action,
@@ -493,10 +532,7 @@ class System:
                         step=step,
                         history=history.copy(),
                         prediction_error=prediction_error,
-                        info={
-                            "predicted_doomed": predicted_doomed,
-                            "input_values": dict(state.node_values),
-                        },
+                        info=info,
                     )
                     transitions.append(transition)
                     last_transition = transition
@@ -537,6 +573,9 @@ class System:
                     state = self._apply_input_values(state, input_values)
                 elif observe_regions or observe_edges:
                     state = self._annotate_inputs(state, signal=last_signal)
+                cur_circuit = row.info.get("circuit_values")
+                if cur_circuit is not None:
+                    state.info["circuit"] = cur_circuit
                 if track_candidates:
                     self._track_candidates(
                         state, int(row.episode), int(row.step),
@@ -566,6 +605,9 @@ class System:
                     next_state = self._apply_input_values(
                         next_state, next_input_values,
                     )
+                next_circuit = row.info.get("next_circuit_values")
+                if next_circuit is not None:
+                    next_state.info["circuit"] = next_circuit
                 elif observe_regions or observe_edges:
                     next_state = self._annotate_inputs(
                         next_state, signal=row.signal,
@@ -1030,6 +1072,7 @@ class System:
                 self.encoder.reset()
                 self.memory.reset()
                 self.memory.update(obs)
+                self._reset_node_circuit(obs)
                 self._begin_stage_demand()
                 history = np.zeros(0, dtype=float)
                 last_signal = None
@@ -1070,6 +1113,7 @@ class System:
                         )))
                     else:
                         self.memory.update(next_obs, signal)
+                    self._step_node_circuit(next_obs)
                     history = next_history
                     obs = next_obs
                     if done:

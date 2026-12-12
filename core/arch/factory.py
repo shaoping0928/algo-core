@@ -342,6 +342,9 @@ def build_search_system(
     node_rbf_centers: int = 64,
     node_normalize: bool = False,
     node_include_input_edges: bool = False,
+    node_include_circuit: bool = False,
+    node_circuit_gpu: bool = False,
+    node_select_features: bool = False,
     fast_value: bool = False,
     fast_value_lr: float = 1e-3,
     fast_value_scale: float = 0.5,
@@ -386,7 +389,16 @@ def build_search_system(
             )
             for idx in range(state_dim)
         ]
-        node_bank = NodeBank(nodes)
+        node_bank = NodeBank(
+            nodes,
+            circuit_field=bool(node_include_circuit),
+            circuit_gpu=bool(node_circuit_gpu),
+        )
+    elif node_include_circuit and getattr(node_bank, "circuit_field", None) is None:
+        from .node_circuit import NodeCircuitField
+        node_bank.circuit_field = NodeCircuitField(
+            len(node_bank.nodes), use_gpu=bool(node_circuit_gpu),
+        )
     if edge_bank is None:
         edge_bank = EdgeBank()
     memory_step_fn = (
@@ -458,12 +470,16 @@ def build_search_system(
             edge_bank,
             include_edges=bool(node_include_edges),
             include_input_edges=bool(node_include_input_edges),
+            include_circuit=bool(node_include_circuit),
             include_rbf=bool(node_include_rbf),
             rbf_centers=int(node_rbf_centers),
             rbf_seed=int(config.seed),
             normalize=bool(node_normalize),
         )
         fast_dim = int(provider.dim)
+        if node_select_features or node_include_circuit:
+            feature_extractor.core_cols = provider.core_feature_indices
+            feature_extractor.min_extra_corr = 0.10
     # The readout bank is canonical: value and risk are sibling heads over the
     # same features, and the forest is only its slow field implementation.
     value = ReadoutBank(

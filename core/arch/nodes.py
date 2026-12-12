@@ -962,6 +962,8 @@ class NodeBank(_InputNodeSupport):
         region_adaptive: bool = False,
         region_options: dict | None = None,
         input_nodes: Sequence[InputNode] | None = None,
+        circuit_field=False,
+        circuit_gpu: bool = False,
     ):
         self.nodes: List[Node] = list(nodes)
         if not self.nodes:
@@ -993,6 +995,15 @@ class NodeBank(_InputNodeSupport):
             if region_growth
             else None
         )
+        if circuit_field is True:
+            from .node_circuit import NodeCircuitField
+            self.circuit_field = NodeCircuitField(
+                len(self.nodes), use_gpu=bool(circuit_gpu),
+            )
+        elif circuit_field:
+            self.circuit_field = circuit_field
+        else:
+            self.circuit_field = None
 
     def _validate_layout(self) -> None:
         ordered = sorted(self.nodes, key=lambda node: node.start)
@@ -1029,6 +1040,25 @@ class NodeBank(_InputNodeSupport):
                         signal: Signal | None = None, key=None) -> None:
         if self.region_bank is not None:
             self.region_bank.observe(state, node_error, signal, key=key)
+
+    def reset_circuit(self) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.reset()
+
+    def step_circuit(self, state_vec: np.ndarray, edge_bank=None) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.step(state_vec, self.nodes, edge_bank=edge_bank)
+
+    def adapt_circuit(self, node_errors: np.ndarray) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.adapt_rc(node_errors)
+
+    def circuit_snapshot(self) -> np.ndarray | None:
+        cf = getattr(self, "circuit_field", None)
+        return cf.snapshot() if cf is not None else None
 
     def summary(self) -> Dict[str, object]:
         result = {
@@ -1111,6 +1141,8 @@ class SlotNodeBank(_InputNodeSupport):
         min_count: int = 3,
         birth_cooldown: int = 4,
         input_nodes: Sequence[InputNode] | None = None,
+        circuit_field=False,
+        circuit_gpu: bool = False,
     ):
         self.max_nodes = max(int(max_nodes), 1)
         self.slot_dim = max(int(slot_dim), 1)
@@ -1173,6 +1205,15 @@ class SlotNodeBank(_InputNodeSupport):
             if region_growth
             else None
         )
+        if circuit_field is True:
+            from .node_circuit import NodeCircuitField
+            self.circuit_field = NodeCircuitField(
+                len(self.nodes), use_gpu=bool(circuit_gpu),
+            )
+        elif circuit_field:
+            self.circuit_field = circuit_field
+        else:
+            self.circuit_field = None
 
     @property
     def nodes(self) -> List[Node]:
@@ -1479,6 +1520,25 @@ class SlotNodeBank(_InputNodeSupport):
                         signal: Signal | None = None, key=None) -> None:
         if self.region_bank is not None:
             self.region_bank.observe(state, node_error, signal, key=key)
+
+    def reset_circuit(self) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.reset()
+
+    def step_circuit(self, state_vec: np.ndarray, edge_bank=None) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.step(state_vec, self.nodes, edge_bank=edge_bank)
+
+    def adapt_circuit(self, node_errors: np.ndarray) -> None:
+        cf = getattr(self, "circuit_field", None)
+        if cf is not None:
+            cf.adapt_rc(node_errors)
+
+    def circuit_snapshot(self) -> np.ndarray | None:
+        cf = getattr(self, "circuit_field", None)
+        return cf.snapshot() if cf is not None else None
 
     def errors(self, predicted: State, actual: State) -> np.ndarray:
         if predicted.dim != self.dim or actual.dim != self.dim:

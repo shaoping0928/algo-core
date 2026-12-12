@@ -333,6 +333,89 @@ class ReadoutInputTests(unittest.TestCase):
         )
         self.assertTrue(system.value.feature_provider.include_input_edges)
 
+    def test_node_circuit_field_on_node_graph_keeps_obs_dim(self) -> None:
+        from core.arch.edges import EdgeBank
+        from core.arch.node_features import NodeFeatureMap
+
+        bank = NodeBank(
+            [
+                Node(id=0, name="x0", kind="observed", start=0, stop=1, observed=True),
+                Node(id=1, name="x1", kind="observed", start=1, stop=2, observed=True),
+            ],
+            circuit_field=True,
+        )
+        edges = EdgeBank()
+        edges.observe(0, 1, kind="association")
+        fmap = NodeFeatureMap(
+            bank, edges, include_edges=False, include_circuit=True,
+            include_rbf=False, normalize=False,
+        )
+        self.assertEqual(fmap.circuit_features, 4)
+        self.assertEqual(fmap.node_feature_dim, 2 + 2 * 4)
+
+        bank.reset_circuit()
+        bank.step_circuit(np.asarray([1.0, 0.0]), edges)
+        bank.step_circuit(np.asarray([2.0, 0.5]), edges)
+        self.assertGreater(bank.circuit_field.v_diff[0], 0.0)
+        self.assertGreater(bank.circuit_field.v_cap[1], 0.0)
+        bank.adapt_circuit(np.asarray([1.0, 0.0]))
+        self.assertLess(bank.circuit_field.R[0], 4.0)
+
+        out = fmap.transform_batch(np.asarray([[3.0, 1.0], [0.0, 0.0]]))
+        self.assertEqual(out.shape, (2, fmap.dim))
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=4, max_episode_steps=4,
+            horizon=1, seed=0,
+        )
+        system = build_search_system(
+            lambda seed: PointMass(seed=seed), config,
+            n_trees=2, max_depth=1, ensemble_rounds=1,
+            feature_readout="node", node_include_edges=True,
+            node_include_circuit=True,
+        )
+        self.assertEqual(system.world.state_dim, system.encoder.dim)
+        self.assertTrue(system.value.feature_provider.include_circuit)
+        system.collect_round(4)
+        self.assertIsNotNone(system.node_bank.circuit_field)
+
+    def test_node_circuit_gpu_parity_and_snapshot_replay(self) -> None:
+        from core.arch.node_circuit import NodeCircuitField
+
+        nodes = [
+            Node(id=0, name="x0", kind="observed", start=0, stop=1, observed=True),
+            Node(id=1, name="x1", kind="observed", start=1, stop=2, observed=True),
+        ]
+        cpu = NodeCircuitField(2, use_gpu=False)
+        gpu = NodeCircuitField(2, use_gpu=True, gpu_min_batch=4)
+        step_vec = np.asarray([0.5, -1.2])
+        cpu.step(step_vec, nodes)
+        cpu.step(np.asarray([1.0, 0.3]), nodes)
+        gpu.step(step_vec, nodes)
+        gpu.step(np.asarray([1.0, 0.3]), nodes)
+
+        batch = np.asarray([[float(i) * 0.1, -float(i) * 0.05] for i in range(8)])
+        out_cpu = cpu.eval_batch(batch, nodes)
+        out_gpu = gpu.eval_batch(batch, nodes)
+        np.testing.assert_allclose(out_gpu, out_cpu, atol=1e-5, rtol=1e-5)
+
+        config = SystemConfig(
+            rounds=1, steps_per_round=6, max_episode_steps=6,
+            horizon=1, seed=0,
+        )
+        system = build_search_system(
+            lambda seed: PointMass(seed=seed), config,
+            n_trees=2, max_depth=1, ensemble_rounds=1,
+            feature_readout="node", node_include_edges=True,
+            node_include_circuit=True, node_circuit_gpu=True,
+            node_select_features=True,
+        )
+        rows = system.collect_round(6)
+        self.assertIn("next_circuit_values", rows[0].info)
+        enc = system.encode_transitions(rows)
+        self.assertIn("circuit", enc[0].state.info)
+        self.assertIn("circuit", enc[0].next_state.info)
+
 
 if __name__ == "__main__":
     unittest.main()

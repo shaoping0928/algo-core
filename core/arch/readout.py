@@ -194,12 +194,11 @@ class ReadoutBank:
 
     def _mask_fast_features(self, features: np.ndarray) -> np.ndarray:
         if (
-            self.feature_provider is not None
-            or self.feature_extractor is None
+            self.feature_extractor is None
             or self.feature_extractor.keep_cols is None
         ):
             return features
-        keep = set(int(c) for c in self.feature_extractor.keep_cols)
+        keep = {int(c) for c in self.feature_extractor.keep_cols if 0 <= int(c) < features.shape[1]}
         if len(keep) == features.shape[1]:
             return features
         masked = np.asarray(features, dtype=float).copy()

@@ -32,6 +32,7 @@ class NodeFeatureMap:
         include_regions: bool = True,
         include_edges: bool = True,
         include_input_edges: bool = False,
+        include_circuit: bool = False,
         include_rbf: bool = True,
         rbf_centers: int = 64,
         rbf_seed: int = 0,
@@ -43,6 +44,7 @@ class NodeFeatureMap:
         self.include_regions = bool(include_regions)
         self.include_edges = bool(include_edges)
         self.include_input_edges = bool(include_input_edges)
+        self.include_circuit = bool(include_circuit)
         self.rbf = (
             RBFFeatureMap(n_centers=rbf_centers, seed=rbf_seed)
             if include_rbf
@@ -73,6 +75,31 @@ class NodeFeatureMap:
         return list(getattr(self.node_bank, "input_nodes", ()))
 
     @property
+    def circuit_features(self) -> int:
+        if (
+            self.include_circuit
+            and getattr(self.node_bank, "circuit_field", None) is not None
+        ):
+            return 4
+        return 0
+
+    @property
+    def core_feature_indices(self) -> List[int]:
+        """Indices of raw observed/feature node values in the output vector."""
+        if not self.include_values:
+            return []
+        indices: List[int] = []
+        cursor = 0
+        for node in self.feature_nodes:
+            if self.include_values:
+                indices.extend(range(cursor, cursor + int(node.dim)))
+                cursor += int(node.dim)
+            if self.include_regions:
+                cursor += self.max_regions
+            cursor += self.edge_features
+        return indices
+
+    @property
     def node_feature_dim(self) -> int:
         total = int(sum(
             (int(node.dim) if self.include_values else 0)
@@ -80,6 +107,7 @@ class NodeFeatureMap:
             + self.edge_features
             for node in self.feature_nodes
         ))
+        total += len(self.feature_nodes) * self.circuit_features
         if self.include_input_edges and self.edge_features:
             total += len(self.input_nodes) * self.edge_features
         return total
@@ -180,6 +208,22 @@ class NodeFeatureMap:
                     parts.append(float(np.exp(-distance * distance
                                               / (2.0 * sigma * sigma))))
             parts.extend(self._edge_stats(node))
+        if self.include_input_edges and self.edge_features:
+            for inode in self.input_nodes:
+                parts.extend(self._edge_stats(inode))
+        if self.circuit_features:
+            snap = state.info.get("circuit")
+            if snap is not None:
+                parts.extend(
+                    float(v) for v in np.asarray(snap, dtype=float).reshape(-1)
+                )
+            else:
+                parts.extend(
+                    float(v)
+                    for v in self.node_bank.circuit_field.eval_batch(
+                        values[None, :], self.feature_nodes,
+                    )[0]
+                )
         return np.asarray(parts, dtype=float)
 
     def _node_block_batch(self, states: np.ndarray) -> np.ndarray:
@@ -226,6 +270,12 @@ class NodeFeatureMap:
                     np.asarray(self._edge_stats(inode), dtype=float)[None, :],
                     (n, 1),
                 ))
+        if self.circuit_features:
+            parts.append(
+                self.node_bank.circuit_field.eval_batch(
+                    states, self.feature_nodes,
+                )
+            )
         if not parts:
             return np.zeros((n, 0), dtype=float)
         return np.concatenate(parts, axis=1)
