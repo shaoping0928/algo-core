@@ -364,6 +364,7 @@ def build_search_system(
     value_uncertainty_bonus: float = 0.0,
     circuit_memory: bool = False,
     use_boundary_rules: bool = False,
+    hop_steps: int = 0,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -556,6 +557,7 @@ def build_search_system(
             if decision_noise is None else float(decision_noise)
         ),
         noise_seed=int(config.seed),
+        hop_steps=int(hop_steps),
     )
     objective = ScalarObjective(config.gamma, risk_weight=float(risk_weight))
     behavior = (

@@ -2,6 +2,7 @@
 from .boundary_rules import BoundaryLiteral, BoundaryRule, BoundaryRuleSet
 from .edges import Edge, EdgeBank
 from .score_policy import ScorePolicy
+from .virtual_nodes import BidirectionalVirtualNodeDAG, VirtualNode
 from .targets import TargetBuilder, TransitionTargets
 from .feature_graph import (
     CompositionCandidate,
@@ -310,6 +311,8 @@ __all__ = [
     "TransitionGoal",
     "TransitionRequest",
     "ValueModel",
+    "VirtualNode",
+    "BidirectionalVirtualNodeDAG",
     "WindowMemory",
     "WiredPlanner",
     "WiringBelief",

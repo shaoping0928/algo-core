@@ -48,6 +48,10 @@
 - **Phase C 剩余特征/读出迁移完成（本次提交）**：
   - `StaticStateFeatures.interaction_design` 接管线性/二次交互特征展开，`LocalForestValue._risk_design` 统一委托给共享特征层，并新增 `LocalForestValue.predict_ensemble_std` 暴露跨快照集成不确定性。
   - `NodeFeatureMap` 新增 `include_input_edges: bool = False`（默认 opt-in，兼容旧维度），支持将 `NodeBank.input_nodes`（`pain` / `value` / `risk`）的边统计并入节点特征，`build_search_system` 透传 `node_include_input_edges`。
+- **链式多跳搜索与双向虚拟节点 DAG 迁移（2026-12-12）**：
+  - `SequenceSearchPlanner` 新增 `hop_steps: int = 0`（默认 `0` 保持单步逐层剪枝向后兼容；`hop_steps > 1` 时在每个 hop 内部全量展开，仅在 hop 边界按 `beam_width` 剪枝），`build_search_system` 透传 `hop_steps`。
+  - 新增 `core/arch/virtual_nodes.py`（`VirtualNode`、`BidirectionalVirtualNodeDAG`）并在 `core/arch/__init__.py` 导出，支持前向 `Post(x)` / 后向 `Pre(y)` 转换像概念节点、包含边、交集/差集派生、2-step 双模拟分裂细化以及双向桥接 `Post(start) ∩ Pre(goal)`。
+  - 验证：新增 4 条单元测试（`tests/test_arch_chained_and_virtual_nodes.py`），全量 `1259 tests OK`（`163.24s`）；Flappy 2 轮快速检查 `hop_steps=0/2` 均正常完成。
   - `ReadoutBank` 新增对称 `fast_risk` 在线残差头（`enable_fast_risk`、`observe_transition` TD 更新、bounded residual、`reset_head`、`stats` 与旧 pickle 自动回填）以及 `risk_ensemble_uncertainty_weight`（联合 `predict_ensemble_std` 注入 risk 不确定性），并在 `build_search_system` 暴露对应参数。
   - 验证：针对性测试 `32` 条（`test_static_features` / `test_input_nodes` / `test_readout`）全部通过；全量测试 `python -m unittest discover -s tests -t .` → **`1249 tests OK`**（`194.69s`）。
 - **Phase D 节点图电路、统一筛选与全栈 GPU 默认化（`4916bf9`..`b96d327`）**：

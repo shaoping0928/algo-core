@@ -1,0 +1,178 @@
+"""Tests for chained multi-hop SequenceSearchPlanner and BidirectionalVirtualNodeDAG."""
+import unittest
+
+import numpy as np
+
+from core.arch import (
+    BidirectionalVirtualNodeDAG,
+    SequenceSearchPlanner,
+    State,
+    VirtualNode,
+    build_search_system,
+    make_flappy_env,
+)
+
+
+class _TrapWorld:
+    """Deterministic 2-action world where a low-value detour leads to a high-value goal."""
+
+    def predict_batch(self, states, actions, histories):
+        s = np.asarray(states, dtype=float)
+        act = np.asarray(actions, dtype=float)
+        nxt = s.copy()
+        nxt[:, 0] = nxt[:, 0] + np.where(act > 0.5, 1.0, -1.0)
+        nxt[:, 1] = nxt[:, 1] + 1.0
+        return nxt
+
+
+class _TrapValue:
+    """Deceptive value: x < 0 has small positive value, but x == +3 has huge value."""
+
+    def intensities_batch(self, states):
+        s = np.asarray(states, dtype=float)
+        x = s[:, 0]
+        # At x == -1 or -2, small reward (+1.0), at x == +1 or +2, slight penalty (-0.5),
+        # but at x >= 3, huge reward (+100.0).
+        val = np.where(x >= 3.0, 100.0, np.where(x < 0.0, 1.0, -0.5))
+        pain = np.zeros(len(s), dtype=float)
+        return pain, val
+
+    def intensities(self, state):
+        pain, val = self.intensities_batch(np.asarray(state.as_array()).reshape(1, -1))
+        return float(pain[0]), float(val[0])
+
+
+class ChainedSequenceSearchTests(unittest.TestCase):
+    def test_hop_steps_defers_pruning_to_hop_boundaries(self):
+        world = _TrapWorld()
+        value = _TrapValue()
+        root = State(np.array([0.0, 0.0], dtype=float))
+
+        # With beam_width=1 and hop_steps=0, per-step pruning at step 0 picks x=-1 (val=+1)
+        # over x=+1 (val=-0.5), so it never reaches x=+3.
+        greedy_planner = SequenceSearchPlanner(
+            horizon=3,
+            beam_width=1,
+            value_weight=1.0,
+            risk_weight=0.0,
+            hop_steps=0,
+        )
+        greedy_plan = greedy_planner.plan(
+            root, world, value, None, (0, 1), np.zeros(4, dtype=float),
+        )
+        self.assertEqual(greedy_plan.actions[0], 0)
+
+        # With beam_width=1 and hop_steps=3, pruning is deferred until the hop boundary
+        # at step 3, so all 2^3=8 trajectories are explored and x=+3 (action 1) wins.
+        chained_planner = SequenceSearchPlanner(
+            horizon=3,
+            beam_width=1,
+            value_weight=1.0,
+            risk_weight=0.0,
+            hop_steps=3,
+        )
+        chained_plan = chained_planner.plan(
+            root, world, value, None, (0, 1), np.zeros(4, dtype=float),
+        )
+        self.assertEqual(chained_plan.actions[0], 1)
+        self.assertGreater(chained_plan.components["last_value"], 50.0)
+
+    def test_build_search_system_wires_hop_steps(self):
+        sys = build_search_system(
+            make_flappy_env(),
+            hop_steps=3,
+        )
+        self.assertEqual(sys.planner.hop_steps, 3)
+
+
+class BidirectionalVirtualNodeDAGTests(unittest.TestCase):
+    def test_fit_transitions_bridge_intersection_and_difference(self):
+        # Build synthetic transitions with clear forward/backward structure
+        # Start 1 -> {10, 11, 12}, Start 2 -> {11, 12, 13}, Goal 20 <- {11, 12, 14}
+        pairs = []
+        for _ in range(15):
+            for mid in (10, 11, 12):
+                pairs.append((1, mid))
+            for mid in (11, 12, 13):
+                pairs.append((2, mid))
+            for mid in (11, 12, 14):
+                pairs.append((mid, 20))
+        # Add background noise so global_p is realistic and lift > 1.5
+        for bg in range(30, 50):
+            pairs.append((bg, bg + 1))
+
+        dag = BidirectionalVirtualNodeDAG(
+            vocab_size=60,
+            min_trigger_count=5,
+            min_pair_count=3,
+            min_lift=1.2,
+            min_shared_members=2,
+        )
+        dag.fit_transitions(pairs)
+
+        post1 = dag.forward_node(1)
+        post2 = dag.forward_node(2)
+        pre20 = dag.backward_node(20)
+        self.assertIsInstance(post1, VirtualNode)
+        self.assertIsInstance(post2, VirtualNode)
+        self.assertIsInstance(pre20, VirtualNode)
+        self.assertEqual(post1.members, frozenset({10, 11, 12}))
+        self.assertEqual(pre20.members, frozenset({11, 12, 14}))
+
+        # Bidirectional bridge: Post(1) ∩ Pre(20) == {11, 12}
+        bridge = dag.bridge_lookup(1, 20)
+        bridge_syms = {sym for sym, _w in bridge}
+        self.assertEqual(bridge_syms, {11, 12})
+
+        # Intersection and difference
+        inter = dag.derive_intersection(post1.node_id, post2.node_id)
+        self.assertIsNotNone(inter)
+        self.assertEqual(inter.members, frozenset({11, 12}))
+        diff = dag.derive_difference(post1.node_id, post2.node_id)
+        self.assertIsNotNone(diff)
+        self.assertEqual(diff.members, frozenset({10}))
+
+        # Containing virtual nodes lookup
+        containing = dag.containing_virtual_nodes(11, direction="forward")
+        self.assertGreaterEqual(len(containing), 3)
+
+        snap = dag.snapshot()
+        self.assertGreater(snap["total_nodes"], 0)
+        self.assertGreater(snap["forward_nodes"], 0)
+        self.assertGreater(snap["backward_nodes"], 0)
+
+    def test_fit_sequence_and_refine_virtual_node(self):
+        # Sequence where trigger 1 transitions to 2, 3, 4, 5,
+        # with {2, 3} continuing to 10 and {4, 5} continuing to 20.
+        seq = []
+        for _ in range(12):
+            seq.extend([1, 2, 10, 30, 1, 3, 10, 31, 1, 4, 20, 32, 1, 5, 20, 33])
+        # Add background variety
+        for bg in range(40, 55):
+            seq.extend([bg, bg + 1])
+
+        dag = BidirectionalVirtualNodeDAG(
+            vocab_size=70,
+            min_trigger_count=5,
+            min_pair_count=3,
+            min_lift=1.2,
+            min_shared_members=2,
+        )
+        dag.fit_sequence(seq)
+        post1 = dag.forward_node(1)
+        self.assertIsNotNone(post1)
+        children = dag.refine_virtual_node(
+            post1.node_id,
+            max_splits=2,
+            min_member_support=4,
+            min_split_dissimilarity=0.4,
+        )
+        self.assertEqual(len(children), 2)
+        child_sets = {c.members for c in children}
+        self.assertEqual(child_sets, {frozenset({2, 3}), frozenset({4, 5})})
+        evicted = dag.prune_under_pressure(0.8)
+        self.assertGreaterEqual(evicted, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

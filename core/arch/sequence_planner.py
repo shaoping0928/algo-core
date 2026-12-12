@@ -97,6 +97,7 @@ class SequenceSearchPlanner:
         decision_noise: float = 0.0,
         noise_seed: int | None = None,
         score_policy: ScorePolicy | None = None,
+        hop_steps: int = 0,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -165,6 +166,7 @@ class SequenceSearchPlanner:
         self.decision_noise = float(decision_noise)
         self.exploring = False
         self._noise_rng = np.random.default_rng(noise_seed)
+        self.hop_steps = max(int(hop_steps), 0)
 
     def _audit_frame(
         self,
@@ -518,7 +520,16 @@ class SequenceSearchPlanner:
                 cand_local
                 if (self.stage_tie_break or self.stage_veto) else cand_cost
             )
-            keep = self._prune_indices(rank_cost, cand_first_action, actions)
+            if (
+                self.hop_steps <= 1
+                or (step_idx + 1) % self.hop_steps == 0
+                or (frame + stride) >= self.max_horizon
+            ):
+                keep: slice | np.ndarray = self._prune_indices(
+                    rank_cost, cand_first_action, actions,
+                )
+            else:
+                keep = slice(None)
             states = cand_states[keep]
             beam_hist = cand_hist[keep]
             first_action = cand_first_action[keep]
