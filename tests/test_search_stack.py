@@ -1347,6 +1347,32 @@ class SearchStackTests(unittest.TestCase):
         self.assertEqual(d2.factor_id, 1)
         self.assertEqual(d2.stage_signal, "goal")
 
+    def test_regime_direction_follows_observed_return(self):
+        from core.arch import Signal, StageBridge, Transition
+
+        for sign in (1., -1.):
+            rows = []
+            for ep in range(80):
+                xs = (-1.) ** ep * np.linspace(-1., 1., 16) ** 3
+                good = xs[-1] * sign > 0
+                for step, (x, y) in enumerate(zip(xs, xs[1:])):
+                    done = step == 14
+                    rows.append(Transition(
+                        np.array([x]), ep % 2, np.array([y]),
+                        Signal(float(good and done), float(not good and done), done),
+                        ep, step,
+                    ))
+            bridge = StageBridge(min_separation=.01, min_support=2)
+            bridge.fit(rows)
+            demand = bridge.demand
+            self.assertIsNotNone(demand)
+            self.assertEqual(demand.stage_signal, "regime_enter" if sign > 0 else "regime_exit")
+            self.assertGreater(demand.utility, 0.)
+            np.testing.assert_array_equal(
+                bridge.factor_satisfied(np.array([[sign], [-sign]])), [True, False])
+            # A proposed direction still needs independent factor credit.
+            np.testing.assert_array_equal(bridge.stage_bonus(np.array([[sign]])), [0.])
+
     def test_stage_bridge_admits_continuous_regime_view_without_jumps(self):
         from core.arch import StageBridge, Transition
 

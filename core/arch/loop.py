@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Sequence
 
 import numpy as np
 
+from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
 from .reference import EpsilonGreedy, PlannerPolicy
@@ -131,6 +132,8 @@ class SystemConfig:
     slot_gate_mode: str = "control"
     slot_gate_min_gain: float = 0.02
     slot_gate_ridge: float = 1e-3
+    # Legacy rollout settings are inert. Only max_group and prediction
+    # gain govern control-mode selection on the collected stream.
     slot_control_worlds: int = 10
     slot_control_seed_base: int = 20_000
     slot_control_min_return: float = 0.01
@@ -158,20 +161,17 @@ class SystemConfig:
     curiosity_weight: float = 0.0
     curiosity_decay: float = 1.0
     decision_noise: float = 0.0
-    # Convergence-aware adaptive stopping (opt-in).  When
-    # ``convergence_validation_worlds > 0`` the run evaluates a small fixed
-    # validation set each round and only stops when BOTH the Bellman residual
-    # is below threshold AND the validation band over the last ``patience``
-    # rounds is at most ``convergence_band`` of the episode cap.
+    # Positive values enable a stability check on collected net returns.
+    # The fixed evaluation worlds provide reporting metrics only.
     convergence_validation_worlds: int = 0
     convergence_band: float = 0.05
     failure_replay_fraction: float = 0.0
     failure_replay_tail_steps: int = 32
     convergence_seed_base: int = 9_000_000
     # Quality guard against stopping on a stable but collapsed plateau:
-    # the validation window mean must be at least this fraction of the best
-    # validation mean seen so far.
+    # relative tolerance is 1 - min_ratio, including negative returns.
     convergence_min_ratio: float = 0.9
+    experience_tree: bool = False
 
 
 class FailurePreservingReplay:
@@ -258,6 +258,7 @@ class System:
         self.edge_bank = edge_bank
         self.termination = termination
         self.stage_bridge = stage_bridge
+        self.experience_tree = ExperienceTree() if self.config.experience_tree else None
         self.novelty = novelty
         self.virtual_bridge = virtual_bridge
         if node_bank is not None:
@@ -425,37 +426,40 @@ class System:
         if callable(step_fn):
             step_fn(self._compose(obs).as_array(), self.edge_bank)
 
-    def _step_node_circuit(
-        self,
-        obs: np.ndarray,
-        *,
-        state: State | None = None,
-        action: int | None = None,
-        history: np.ndarray | None = None,
-    ) -> None:
-        if self.node_bank is None:
-            return
-        cf = getattr(self.node_bank, "circuit_field", None)
-        if cf is None:
+    def _observe_world_residual(self, observed, predicted):
+        bias = getattr(self.world, "residual_bias", None)
+        if bias is None or predicted is None or self.world.weights is None:
+            return None
+        raw = bias.observe(observed, self._predicted_observed(predicted))
+        return float(np.linalg.norm(raw))
+
+    def _feedback_prediction(self, state, action, history):
+        # Unfitted ridge models return an identity placeholder. Do not count
+        # that as prediction evidence for node growth or RC adaptation.
+        if self.predictive_memory or (
+            self.node_bank is not None and getattr(self.world, "weights", True) is not None
+        ):
+            return self.world.predict(state, int(action), history)
+        return None
+
+    def _step_node_circuit(self, obs: np.ndarray, *, predicted=None) -> None:
+        if self.node_bank is None or getattr(self.node_bank, "circuit_field", None) is None:
             return
         actual = self._compose(obs).as_array()
-        if state is not None and action is not None and getattr(self.world, "weights", None) is not None:
-            pred = self.world.predict(
-                state, int(action), np.zeros(0, dtype=float) if history is None else history,
-            ).as_array()
-            node_err = np.asarray(
-                [
-                    float(np.mean(np.abs(actual[node.slice] - pred[node.slice])))
-                    for node in self.node_bank.nodes
-                ],
-                dtype=float,
-            )
-            adapt_fn = getattr(self.node_bank, "adapt_circuit", None)
-            if callable(adapt_fn):
-                adapt_fn(node_err)
+        # The committed frame uses the same RC parameters as its forecast.
+        # Evidence from this transition can only change future dynamics.
         step_fn = getattr(self.node_bank, "step_circuit", None)
         if callable(step_fn):
             step_fn(actual, self.edge_bank)
+        if predicted is not None and getattr(self.world, "weights", True) is not None:
+            pred = predicted.as_array()
+            node_err = np.asarray([
+                float(np.mean(np.abs(actual[node.slice] - pred[node.slice]))) if node.active else 0.
+                for node in self.node_bank.feature_nodes
+            ])
+            adapt_fn = getattr(self.node_bank, "adapt_circuit", None)
+            if callable(adapt_fn):
+                adapt_fn(node_err)
 
     # ---- collection --------------------------------------------------------
     def collect_round(self, steps: int | None = None) -> List[Transition]:
@@ -464,9 +468,15 @@ class System:
         planner = getattr(self.policy, "planner", None)
         if planner is not None and hasattr(planner, "exploring"):
             planner.exploring = True
+        tree = self.experience_tree
+        schema = self.stage_bridge.cut_schema() if tree is not None and self.stage_bridge else ""
         novelty = self.novelty
+        bias = getattr(self.world, "residual_bias", None)
         try:
             while len(transitions) < budget:
+                if tree is not None:
+                    tree.truncate()
+                    self._episode_counter = max(self._episode_counter, tree.next_episode)
                 episode = self._episode_counter
                 # Keep training worlds distinct across rounds.  Episode IDs are
                 # already globally increasing and also provide reproducible seeds.
@@ -477,6 +487,8 @@ class System:
                 self.memory.reset()
                 self.memory.update(obs)
                 self._reset_node_circuit(obs)
+                if bias is not None:
+                    bias.reset()
                 if novelty is not None:
                     novelty.observe(obs)
                 if self.local_learner is not None:
@@ -502,37 +514,46 @@ class System:
                         last_plan is not None
                         and float(last_plan.components.get("all_doomed", 0.0)) > 0.5
                     )
-                    predicted = (
-                        self.world.predict(state, action, history)
-                        if self.predictive_memory else None
-                    )
+                    predicted = self._feedback_prediction(state, action, history)
                     local_prediction = (
                         self.local_learner.predict(state, action, real=True)
                         if self.local_learner is not None else None
                     )
+                    if tree is not None:
+                        demand = self.stage_bridge.demand if self.stage_bridge else None
+                        local = None
+                        if last_plan is not None and last_plan.first_action == action:
+                            local = last_plan.components.get("local_action")
+                        forecast = None
+                        if predicted is not None and getattr(self.world, "weights", True) is not None:
+                            forecast = self._predicted_observed(predicted).copy()
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
                     next_obs = np.asarray(next_obs, dtype=float)
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
+                    patches = getattr(self.world, "patches", None)
+                    if patches is not None and predicted is not None:
+                        patches.observe((episode, step), self.world.concept_inputs(state.as_array()[None]),
+                                        action, self._predicted_observed(predicted), observed_next)
                     self._advance_stage_demand(next_obs)
+                    hits = ()
                     if self.stage_bridge is not None:
-                        self.stage_bridge.observe_step(obs, next_obs, signal, done, action=action)
+                        hits = self.stage_bridge.observe_step(obs, next_obs, signal, done, action=action)
                     prediction_error = 0.0
                     if self.predictive_memory:
                         self.memory.correct(
                             self._memory_state(predicted), observed_next,
                         )
-                        predicted_observed = self._predicted_observed(predicted)
-                        prediction_error = float(np.linalg.norm(
-                            observed_next - predicted_observed
-                        ))
                     else:
                         self.memory.update(next_obs, signal)
-                    self._step_node_circuit(
-                        next_obs, state=state, action=action, history=history,
-                    )
+                    if predicted is not None:
+                        prediction_error = float(np.linalg.norm(
+                            observed_next - self._predicted_observed(predicted)
+                        ))
+                    raw_error = self._observe_world_residual(observed_next, predicted)
+                    self._step_node_circuit(next_obs, predicted=predicted)
                     next_circuit = (
                         self.node_bank.circuit_snapshot()
                         if self.node_bank is not None and hasattr(self.node_bank, "circuit_snapshot")
@@ -548,6 +569,8 @@ class System:
                         "predicted_doomed": predicted_doomed,
                         "input_values": dict(state.node_values),
                     }
+                    if raw_error is not None:
+                        info["raw_prediction_error"] = raw_error
                     cur_circuit = state.info.get("circuit")
                     if cur_circuit is not None:
                         info["circuit_values"] = cur_circuit
@@ -564,6 +587,16 @@ class System:
                         prediction_error=prediction_error,
                         info=info,
                     )
+                    if tree is not None:
+                        tree.append(
+                            replace(transition, obs=self._predicted_observed(state), next_obs=observed_next),
+                            cut=hits[0] if hits else None, schema=schema, prediction=forecast,
+                            local_action=int(local) if local is not None else None,
+                            demand=demand.stage_signal if demand else None,
+                            factor=int(demand.factor_id) if demand else None,
+                        )
+                        if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
+                            tree.truncate()
                     transitions.append(transition)
                     last_transition = transition
                     self.encoder.observe(transition)
@@ -572,6 +605,8 @@ class System:
                     if done or len(transitions) >= budget:
                         break
         finally:
+            if bias is not None:
+                bias.reset()
             if planner is not None and hasattr(planner, "exploring"):
                 planner.exploring = False
         return transitions
@@ -615,20 +650,17 @@ class System:
                 )
                 observed_next = self._observed(row.next_obs, next_history)
                 prediction_error = 0.0
-                predicted = None
+                predicted = self._feedback_prediction(state, row.action, row.history)
                 if self.predictive_memory:
-                    predicted = self.world.predict(
-                        state, int(row.action), row.history,
-                    )
                     self.memory.correct(
                         self._memory_state(predicted), observed_next,
                     )
-                    predicted_observed = self._predicted_observed(predicted)
-                    prediction_error = float(np.linalg.norm(
-                        observed_next - predicted_observed
-                    ))
                 else:
                     self.memory.update(row.next_obs, row.signal)
+                if predicted is not None:
+                    prediction_error = float(np.linalg.norm(
+                        observed_next - self._predicted_observed(predicted)
+                    ))
                 next_state = self._compose(observed_next)
                 next_input_values = row.info.get("next_input_values")
                 if next_input_values:
@@ -732,65 +764,16 @@ class System:
         if callable(request):
             request()
 
-    def _bind_state_map(self, value) -> None:
-        state_map = getattr(value, "state_map", None)
-        if state_map is None:
-            return
-        if hasattr(state_map, "node_bank"):
-            state_map.node_bank = self.node_bank
-        if hasattr(state_map, "edge_bank"):
-            state_map.edge_bank = self.edge_bank
-
-    def _bind_models(self, world, value, termination) -> None:
-        """Install the fitted models that share one state representation."""
-        self.world, self.value = world, value
-        self.policy.world, self.policy.value = world, value
-        if (self.termination is not None or termination is not None) and hasattr(
-            self.planner, "termination",
-        ):
-            self.planner.termination = termination
-        self.termination = termination
-
-    def _evaluate_models(
-        self, world, value, worlds: int, seed_base: int, *, termination=None,
-    ):
-        previous = self.world, self.value, self.termination
-        previous_policy = self.policy.world, self.policy.value
-        previous_head = getattr(self.planner, "termination", None)
-        try:
-            self._bind_models(world, value, termination)
-            return self.evaluate(
-                worlds=worlds, seed_base=seed_base, details=True,
-            )
-        finally:
-            self._bind_models(*previous)
-            self.policy.world, self.policy.value = previous_policy
-            if hasattr(self.planner, "termination"):
-                self.planner.termination = previous_head
-
-    def _grow_slots_control(
-        self, transitions, candidates, base_encoded=None,
-    ):
+    def _grow_slots_control(self, transitions, candidates, base_encoded=None):
+        """Rank groups on later real episodes without interacting with a new world."""
         if not transitions or not candidates:
             return None
-        worlds = max(int(self.config.slot_control_worlds), 1)
         if base_encoded is None:
             base_encoded = self.encode_transitions(
                 transitions, observe_regions=False, observe_edges=False,
             )
-        base_world = copy.deepcopy(self.world)
-        base_value = copy.deepcopy(self.value)
-        base_termination = copy.deepcopy(self.termination)
-        self._bind_state_map(base_value)
-        base_world.fit(base_encoded)
-        base_value.fit(base_encoded)
-        if base_termination is not None:
-            base_termination.fit(base_encoded)
-        base_metrics = self._evaluate_models(
-            base_world, base_value, worlds,
-            seed_base=int(self.config.slot_control_seed_base),
-            termination=base_termination,
-        )
+        unique = {(int(r.episode), int(r.step)): r for r in base_encoded}
+        base_encoded = [unique[k] for k in sorted(unique)]
         prediction_gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
             min_gain=float(
@@ -819,132 +802,29 @@ class System:
                 self.node_bank, group, base_encoded,
                 target="next_state",
             )
+            arrival = prediction_gate.evaluate_group(
+                self.node_bank, group, base_encoded, target="arrival_reward",
+            )
             if (
-                not reward_prediction["accepted"]
+                not arrival["accepted"]
+                and not reward_prediction["accepted"]
                 and not state_prediction["accepted"]
             ):
                 prediction_rejected += 1
                 continue
-            prediction = (
-                reward_prediction
-                if reward_prediction["accepted"]
-                else state_prediction
-            )
-            prediction["reward"] = reward_prediction
-            prediction["next_state"] = state_prediction
-            prepared.append((float(prediction["gain"]), group, prediction))
-        prepared.sort(key=lambda item: item[0], reverse=True)
-        top_groups = int(self.config.slot_control_top_groups)
-        if top_groups > 0:
-            prepared = prepared[:top_groups]
-        results = []
-        best = None
-        for gain, group, prediction in prepared:
-            with self.node_bank.trial_activation(group):
-                candidate_encoded = self.encode_transitions(
-                    transitions, observe_regions=False, observe_edges=False,
-                )
-                candidate_world = copy.deepcopy(base_world)
-                candidate_value = copy.deepcopy(base_value)
-                candidate_termination = copy.deepcopy(base_termination)
-                self._bind_state_map(candidate_value)
-                request = getattr(candidate_value, "request_feature_refit", None)
-                if callable(request):
-                    request()
-                candidate_world.fit(candidate_encoded)
-                candidate_value.fit(candidate_encoded)
-                if candidate_termination is not None:
-                    candidate_termination.fit(candidate_encoded)
-                metrics = self._evaluate_models(
-                    candidate_world, candidate_value, worlds,
-                    seed_base=int(self.config.slot_control_seed_base),
-                    termination=candidate_termination,
-                )
-            base_returns = list(base_metrics.get("world_returns", []))
-            candidate_returns = list(metrics.get("world_returns", []))
-            paired_rows = min(len(base_returns), len(candidate_returns))
-            tolerance = float(
-                self.config.slot_control_world_tolerance
-            )
-            wins = sum(
-                candidate_returns[index]
-                >= base_returns[index] - tolerance
-                for index in range(paired_rows)
-            )
-            required = max(
-                1,
-                int(np.ceil(
-                    float(self.config.slot_control_min_wins)
-                    * paired_rows
-                )),
-            )
-            paired = bool(
-                paired_rows > 0 and wins >= required
-            )
-            accepted = bool(
-                paired
-                and metrics["mean_return"]
-                >= base_metrics["mean_return"]
-                + float(self.config.slot_control_min_return)
-                and metrics["pain_rate"]
-                <= base_metrics["pain_rate"]
-                + float(self.config.slot_control_pain_tolerance)
-            )
-            result = dict(
-                slots=list(group),
-                accepted=accepted,
-                base_return=float(base_metrics["mean_return"]),
-                candidate_return=float(metrics["mean_return"]),
-                base_pain=float(base_metrics["pain_rate"]),
-                candidate_pain=float(metrics["pain_rate"]),
-                wins=int(wins),
-                paired_rows=int(paired_rows),
-                required_wins=int(required),
-                prediction=prediction,
-                base_world_returns=base_returns,
-                candidate_world_returns=candidate_returns,
-            )
-            results.append(result)
-            candidate_key = (
-                result["candidate_return"],
-                float(result["prediction"].get("gain", 0.0)),
-                len(result["slots"]),
-            )
-            best_key = (
-                None if best is None else (
-                    best["result"]["candidate_return"],
-                    float(
-                        best["result"]["prediction"].get("gain", 0.0)
-                    ),
-                    len(best["result"]["slots"]),
-                )
-            )
-            if accepted and (best_key is None or candidate_key > best_key):
-                best = dict(
-                    result=result,
-                    world=candidate_world,
-                    value=candidate_value,
-                    termination=candidate_termination,
-                )
-        self.last_growth = {
-            "base": dict(base_metrics),
-            "control_seed_base": int(
-                self.config.slot_control_seed_base
-            ),
-            "control_worlds": int(worlds),
-            "groups": results,
-            "prediction_rejected": int(prediction_rejected),
-            "evaluated_groups": int(len(prepared)),
-            "accepted": (
-                None if best is None else list(best["result"]["slots"])
-            ),
-        }
-        if best is None:
+            gain = sum(float(result["gain"]) for result in
+                       (reward_prediction, state_prediction, arrival) if result["accepted"])
+            prepared.append(dict(slots=list(group), gain=gain,
+                                 reward=reward_prediction, arrival_reward=arrival, next_state=state_prediction))
+        prepared.sort(key=lambda item: (-item["gain"], len(item["slots"])))
+        chosen = prepared[0]["slots"] if prepared else None
+        self.last_growth = dict(selection="heldout_episodes", control_worlds=0,
+                                prediction_rejected=prediction_rejected,
+                                groups=prepared, accepted=chosen)
+        if not chosen:
             return None
-        activated = None
-        for slot in best["result"]["slots"]:
-            activated = self.node_bank.activate(int(slot))
-        self._bind_models(best["world"], best["value"], best["termination"])
+        for slot in chosen:
+            activated = self.node_bank.activate(slot)
         self._request_feature_refit()
         return activated
 
@@ -1033,6 +913,9 @@ class System:
             transitions, observe_edges=not refresh_edges,
             track_candidates=True,
         )
+        if getattr(self.world, "concept_growth", False):
+            from .concepts import learn_concepts
+            self.world.concepts = learn_concepts(self.experience_tree, encoded, self.world)
         self.world.fit(encoded)
         self.value.fit(encoded)
         if self.termination is not None:
@@ -1099,6 +982,7 @@ class System:
         world_pains = []
         stage_events = []
         with self.evaluation_mode():
+            bias = getattr(self.world, "residual_bias", None)
             for world in range(int(worlds)):
                 env = self.env_factory(seed_base + world)
                 obs = np.asarray(env.reset(), dtype=float)
@@ -1106,6 +990,8 @@ class System:
                 self.memory.reset()
                 self.memory.update(obs)
                 self._reset_node_circuit(obs)
+                if bias is not None:
+                    bias.reset()
                 self._begin_stage_demand()
                 history = np.zeros(0, dtype=float)
                 last_signal = None
@@ -1115,10 +1001,7 @@ class System:
                 for _ in range(self.config.max_episode_steps):
                     state = self.state(obs, history, signal=last_signal)
                     action = int(self.policy.act(state, history=history))
-                    predicted = (
-                        self.world.predict(state, action, history)
-                        if self.predictive_memory else None
-                    )
+                    predicted = self._feedback_prediction(state, action, history)
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
@@ -1160,11 +1043,13 @@ class System:
                         self.memory.correct(
                             self._memory_state(predicted), observed_next,
                         )
+                    else:
+                        self.memory.update(next_obs, signal)
+                    if predicted is not None:
                         errors.append(float(np.linalg.norm(
                             observed_next - self._predicted_observed(predicted)
                         )))
-                    else:
-                        self.memory.update(next_obs, signal)
+                    self._observe_world_residual(observed_next, predicted)
                     # Advance transient potentials without fitting R/C on eval data.
                     self._step_node_circuit(next_obs)
                     history = next_history
@@ -1209,19 +1094,32 @@ class System:
         saved_curiosity = float(getattr(planner, "curiosity_weight", 0.0))
         saved_noise = float(getattr(planner, "decision_noise", 0.0))
         saved_exploring = bool(getattr(planner, "exploring", False))
+        saved_cooldown = {
+            key: getattr(planner, key)
+            for key in ("_stage_last_demand_key", "_stage_cooldown_left")
+            if hasattr(planner, key)
+        }
         if planner is not None:
             planner.curiosity_weight = 0.0
             planner.decision_noise = 0.0
             planner.exploring = False
+        saved_bias = getattr(self.world, "residual_bias", None)
+        if saved_bias is not None:
+            self.world.residual_bias = copy.deepcopy(saved_bias)
+            self.world.residual_bias.reset()
         try:
             with bridge.evaluation() if bridge is not None else nullcontext():
                 yield
         finally:
+            if saved_bias is not None:
+                self.world.residual_bias = saved_bias
             self.value.read_only = value_read_only
             if planner is not None:
                 planner.curiosity_weight = saved_curiosity
                 planner.decision_noise = saved_noise
                 planner.exploring = saved_exploring
+                for key, value in saved_cooldown.items():
+                    setattr(planner, key, value)
 
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
@@ -1307,7 +1205,7 @@ class System:
             max(float(getattr(self.config, "convergence_min_ratio", 0.9)), 0.0),
             1.0,
         )
-        validation_means: list[float] = []
+        training_means: list[float] = []
         while round_index < total_rounds:
             self.begin_training_round()
             if round_index > 0:
@@ -1333,27 +1231,8 @@ class System:
                 training = replay
             else:
                 training = transitions
-            pre_metrics = history[-1] if history else None
-            if self.config.slot_post_validate and pre_metrics is None:
-                pre_metrics = self.evaluate(
-                    worlds=int(self.config.slot_control_worlds),
-                )
-            base_world = None
-            base_value = None
-            base_termination = None
-            active_before = []
-            if self.config.slot_post_validate:
-                base_world = copy.deepcopy(self.world)
-                base_value = copy.deepcopy(self.value)
-                if self.termination is not None:
-                    base_termination = copy.deepcopy(self.termination)
-                if self.node_bank is not None:
-                    active_before = [
-                        int(node.id) for node in self.node_bank.nodes
-                    ]
-            node = None
             if round_index >= self.config.slot_growth_start_round:
-                node = self.grow_slots(training)
+                self.grow_slots(training)
             self.fit(training)
             if convergence_worlds > 0:
                 metrics = self.evaluate(
@@ -1362,28 +1241,6 @@ class System:
                 )
             else:
                 metrics = self.evaluate()
-            if (
-                self.config.slot_post_validate
-                and node is not None
-                and pre_metrics is not None
-            ):
-                worse = bool(
-                    metrics["mean_return"] < pre_metrics["mean_return"]
-                    or metrics["pain_rate"]
-                    > pre_metrics["pain_rate"]
-                    + float(self.config.slot_control_pain_tolerance)
-                )
-                if worse:
-                    if hasattr(self.node_bank, "deactivate"):
-                        for active in list(self.node_bank.nodes):
-                            if int(active.id) not in active_before:
-                                self.node_bank.deactivate(int(active.id))
-                    if base_world is not None and base_value is not None:
-                        self._bind_models(base_world, base_value, base_termination)
-                        self._bind_state_map(self.value)
-                    self.fit(training)
-                    metrics = self.evaluate()
-                    metrics["post_growth_rejected"] = 1.0
             metrics["round"] = round_index
             metrics["transitions"] = len(transitions)
             metrics["training_rows"] = len(training)
@@ -1395,24 +1252,32 @@ class System:
                 residual = self._value_residual(training)
                 metrics["value_residual"] = residual
                 if convergence_worlds > 0:
-                    validation_means.append(float(metrics["mean_steps"]))
+                    # Only complete episodes from this collection count. Do not
+                    # reward longer episodes or double-count replay rows.
+                    totals = {}
+                    completed = []
+                    for row in transitions:
+                        ep = row.episode
+                        totals[ep] = totals.get(ep, 0.) + float(row.signal.dopamine) - float(row.signal.pain)
+                        if row.signal.done or row.step + 1 >= self.config.max_episode_steps:
+                            completed.append(totals.pop(ep))
+                    if completed:
+                        training_means.append(float(np.mean(completed)))
                     patience = max(
                         int(self.config.value_residual_patience), 1,
                     )
-                    window = validation_means[-patience:]
-                    band = convergence_band * float(
-                        self.config.max_episode_steps,
-                    )
+                    window = training_means[-patience:]
+                    best_seen = max(training_means, default=0.)
+                    scale = max(abs(best_seen), 1e-8)
                     stable = bool(
-                        len(window) >= patience
-                        and (max(window) - min(window)) <= band
+                        completed and len(window) >= patience
+                        and max(window) - min(window) <= convergence_band * scale
                     )
-                    best_seen = max(validation_means)
-                    window_mean = float(sum(window)) / float(len(window))
                     quality = bool(
-                        best_seen <= 0.0
-                        or window_mean >= convergence_min_ratio * best_seen
+                        completed and window and np.mean(window)
+                        >= best_seen - (1. - convergence_min_ratio) * scale
                     )
+                    metrics["training_mean_return"] = float(np.mean(completed)) if completed else None
                     metrics["validation_stable"] = 1.0 if stable else 0.0
                     metrics["validation_quality"] = 1.0 if quality else 0.0
                     if (

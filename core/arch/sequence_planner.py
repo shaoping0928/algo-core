@@ -10,6 +10,7 @@ close or risk is elevated.
 """
 from __future__ import annotations
 
+from copy import copy, deepcopy
 from typing import Sequence
 
 import numpy as np
@@ -148,6 +149,8 @@ class SequenceSearchPlanner:
         self.adaptive_margin = max(float(adaptive_margin), 0.0)
         self.fine_steps = None if fine_steps is None else max(int(fine_steps), 1)
         self.audit_sink = None
+        self.selected_path_sink = None
+        self.stage_action_sink = None
         self.novelty_model = novelty_model
         if curiosity_weight < 0.0:
             raise ValueError("curiosity_weight must be non-negative")
@@ -191,6 +194,10 @@ class SequenceSearchPlanner:
         policy = getattr(self, "score_policy", None)
         if policy is not None:
             policy.stage_bonus_weight = float(weight)
+
+    def begin_episode(self) -> None:
+        self._stage_last_demand_key = None
+        self._stage_cooldown_left = 0
 
     def _audit_frame(
         self,
@@ -364,6 +371,7 @@ class SequenceSearchPlanner:
         objective,
         action_space: Sequence[int],
         history: np.ndarray,
+        *, _local_retry: bool = False,
     ) -> Plan:
         actions = tuple(int(a) for a in action_space)
         if not actions:
@@ -382,6 +390,19 @@ class SequenceSearchPlanner:
                 beam_hist[0, :take] = hist_arr[:take]
         first_action = np.asarray([actions[0]], dtype=int)
         first_state = states.copy()
+        provider = getattr(value, "feature_provider", None)
+        circuit = None
+        root_kwargs = {}
+        if getattr(provider, "circuit_features", 0):
+            circuit = provider.node_bank.circuit_field
+            nodes = provider.feature_nodes
+            coupling = circuit.coupling_matrix(nodes, provider.edge_bank)
+            snapshot = state.info.get("circuit")
+            if snapshot is None:
+                snapshot = (circuit.snapshot() if circuit._initialized
+                            else circuit.advance_batch(states, nodes, None)[0])
+            beam_circuits = np.asarray(snapshot, dtype=float)[None]
+            root_kwargs["circuits"] = beam_circuits
         max_pain = np.zeros(1, dtype=float)
         sum_pain = np.zeros(1, dtype=float)
         sum_val = np.zeros(1, dtype=float)
@@ -401,6 +422,7 @@ class SequenceSearchPlanner:
             (
                 getattr(self.stage_bridge.demand, "stage_signal", None),
                 getattr(self.stage_bridge.demand, "factor_id", None),
+                getattr(self.stage_bridge, "_last_cut_step", None),
             )
             if (self.stage_bridge is not None and getattr(self.stage_bridge, "demand", None) is not None)
             else None
@@ -411,6 +433,44 @@ class SequenceSearchPlanner:
         cooldown_active = getattr(self, "_stage_cooldown_left", 0) > 0
         if cooldown_active:
             self._stage_cooldown_left -= 1
+        mode = getattr(self.stage_bridge, "reward_mode", "repeat")
+        stage_active = self.stage_bridge is not None and not cooldown_active
+        demand = getattr(self.stage_bridge, "demand", None)
+        if stage_active and mode in ("first", "consume"):
+            # wire_factor_demand excludes factors already held at the root.
+            # Only consume remembers a hit after the factor disappears.
+            stage_active = demand is not None and not (
+                (mode == "consume" and self.stage_bridge.demand_met)
+                or self.stage_bridge.factor_satisfied(states)[0]
+            )
+        returns = getattr(self.stage_bridge, "returns", None)
+        # A demand may score an intermediate frame and disappear by the
+        # horizon. Credit must follow the selected path even without a veto.
+        track_hit = (
+            returns is not None or getattr(self.stage_bridge, "split_credit", False)
+            or (mode in ("first", "consume") and demand is not None)
+        ) and not self.stage_bridge.read_only
+        action_sink = getattr(self, "stage_action_sink", None) if stage_active else None
+        trace_hit = track_hit or action_sink is not None
+        if action_sink is not None:
+            earliest = {}
+        if trace_hit:
+            first_hit = np.zeros(1, dtype=int)
+        delayed_guard = returns is not None and stage_active and not _local_retry
+        eligible = set()
+        if delayed_guard:
+            eligible = {
+                a for a in actions if returns.supported(
+                    self.stage_bridge.return_key(), a,
+                    self.stage_bridge.min_factor_support, actions,
+                )
+            }
+        score_stage = stage_active and not _local_retry and (not delayed_guard or bool(eligible))
+        scored = False
+        guided = False
+        # Fitted arrival advantages are in return units, like the value head.
+        # Legacy direct bonuses are already in cost units.
+        fitted = getattr(demand, "utility", None) is not None
         curio = np.zeros(1, dtype=float)
         cost = np.zeros(1, dtype=float)
         local_cost = np.zeros(1, dtype=float)
@@ -419,7 +479,7 @@ class SequenceSearchPlanner:
             value, "predict_risk_actions"
         ):
             q_risk = np.asarray(
-                value.predict_risk_actions(state.as_array()[None]),
+                value.predict_risk_actions(state.as_array()[None], **root_kwargs),
                 dtype=float,
             ).reshape(-1)
             if q_risk.size != len(actions):
@@ -453,12 +513,19 @@ class SequenceSearchPlanner:
             fine_steps = min(self.max_horizon, max(hist_dim, 1))
         frame = 0
         step_idx = 0
+        # Optional diagnostic. Keep ancestry through pruning, including all
+        # physical frames of a stride. Only emit the final selected branch.
+        ancestry = [] if self.selected_path_sink is not None else None
         while frame < self.max_horizon:
             stride = 1 if frame < fine_steps else self.step_stride
             stride = min(stride, self.max_horizon - frame)
             beam_n = len(states)
             cand_states = np.repeat(states, n_actions, axis=0)
             cand_hist = np.repeat(beam_hist, n_actions, axis=0)
+            if circuit is not None:
+                cand_circuits = np.repeat(beam_circuits, n_actions, axis=0)
+                if step_idx:
+                    cand_first_circuit = np.repeat(first_circuit, n_actions, axis=0)
             cand_actions = np.tile(action_vec, beam_n)
             if step_idx == 0:
                 cand_first_action = cand_actions.copy()
@@ -472,8 +539,12 @@ class SequenceSearchPlanner:
             cand_sum_disc = np.repeat(sum_disc, n_actions)
             cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
+            if trace_hit:
+                cand_hit = np.repeat(first_hit, n_actions)
             cand_curio = np.repeat(curio, n_actions)
 
+            if ancestry is not None:
+                snapshots = []
             for s_idx in range(stride):
                 if use_curiosity:
                     prev_snapshot = cand_states.copy()
@@ -490,7 +561,15 @@ class SequenceSearchPlanner:
                     cand_hist[:, 0] = cand_actions
                 if step_idx == 0 and s_idx == 0:
                     cand_first_state = cand_states.copy()
-                p, v = _eval_batch_intensities(value, cand_states, state)
+                if circuit is not None:
+                    cand_circuits = circuit.advance_batch(cand_states, nodes, cand_circuits, coupling)
+                    if step_idx == 0 and s_idx == 0:
+                        cand_first_circuit = cand_circuits
+                    p, v = value.decision_batch(cand_states, circuits=cand_circuits)
+                else:
+                    p, v = _eval_batch_intensities(value, cand_states, state)
+                if ancestry is not None:
+                    snapshots.append((cand_states.copy(), p.copy()))
                 cand_max_pain = np.maximum(cand_max_pain, p)
                 cand_sum_pain += disc * p
                 cand_sum_val += disc_value * v
@@ -511,8 +590,22 @@ class SequenceSearchPlanner:
                     phi_prev = self.novelty_model.score_batch(prev_q)
                     phi_next = self.novelty_model.score_batch(next_q)
                     cand_curio += phi_prev - phi_next
-                if self.stage_bridge is not None and not cooldown_active and frame < self.horizon:
-                    cand_stage += disc * self.stage_bridge.stage_bonus(cand_states)
+                if trace_hit and stage_active and frame < self.horizon:
+                    reached = self.stage_bridge.factor_satisfied(cand_states)
+                    cand_hit[(cand_hit == 0) & reached] = frame + 1
+                if score_stage and frame < self.horizon:
+                    bonus = disc * self.stage_bridge.stage_bonus(cand_states)
+                    if action_sink is not None and len(earliest) < n_actions:
+                        for a in np.unique(cand_first_action[bonus > 0]):
+                            earliest.setdefault(int(a), frame + 1)
+                    if not guided and np.any(bonus):
+                        guided = True
+                        scored = delayed_guard
+                    # cand_stage follows its own path through expansion and pruning.
+                    if mode == "repeat":
+                        cand_stage += bonus
+                    else:
+                        np.copyto(cand_stage, bonus, where=cand_stage == 0.0)
                 disc *= self.gamma
                 disc_value *= self.value_gamma
                 frame += 1
@@ -545,7 +638,7 @@ class SequenceSearchPlanner:
                 cand_last_val,
                 cand_sum_val,
                 cand_sum_disc,
-                cand_stage,
+                cand_stage * policy.value_weight if fitted else cand_stage,
                 cand_curio if use_curiosity else None,
                 stage_signal=stage_signal,
             )
@@ -575,10 +668,15 @@ class SequenceSearchPlanner:
                 )
             else:
                 keep = slice(None)
+            if ancestry is not None:
+                ancestry.append((np.arange(len(cand_actions))[keep], cand_actions, snapshots))
             states = cand_states[keep]
             beam_hist = cand_hist[keep]
             first_action = cand_first_action[keep]
             first_state = cand_first_state[keep]
+            if circuit is not None:
+                beam_circuits = cand_circuits[keep]
+                first_circuit = cand_first_circuit[keep]
             max_pain = cand_max_pain[keep]
             sum_pain = cand_sum_pain[keep]
             sum_val = cand_sum_val[keep]
@@ -586,6 +684,8 @@ class SequenceSearchPlanner:
             last_val = cand_last_val[keep]
             curio = cand_curio[keep]
             stage_bonus = cand_stage[keep]
+            if trace_hit:
+                first_hit = cand_hit[keep]
             cost = cand_cost[keep]
             local_cost = cand_local[keep]
             step_idx += 1
@@ -626,7 +726,22 @@ class SequenceSearchPlanner:
             rank = rank + self.risk_action_weight * risk_term
         local_best = int(np.argmin(local_cost))
         best = int(np.argmin(rank))
+        # Re-ranking survivors cannot recover a local path lost to guided
+        # pruning or adaptive stopping. Replay only on active interventions.
+        baseline = None
+        if guided and self.stage_bonus_weight and not (self.stage_tie_break or self.stage_veto):
+            shadow = copy(self)
+            shadow.stage_bridge = shadow.audit_sink = shadow.selected_path_sink = None
+            shadow._noise_rng = deepcopy(self._noise_rng)
+            # Instance-level tracing hooks may close over the live planner.
+            view = getattr(value, "shadow_readout", None)
+            baseline = SequenceSearchPlanner.plan(
+                shadow, state, world, view() if callable(view) else value, objective, actions, history,
+            )
+        saved_noise = None
         if self.exploring and self.decision_noise > 0.0 and len(rank) > 1:
+            if scored:
+                saved_noise = self._noise_rng.bit_generator.state
             spread = float(
                 np.percentile(rank, 75) - np.percentile(rank, 25),
             )
@@ -635,43 +750,89 @@ class SequenceSearchPlanner:
                 0.0, sigma, size=len(rank),
             )
             best = int(np.argmin(noisy))
-        if self.stage_tie_break:
+        before_override = best
+        if guided and self.stage_tie_break:
             tied = self._tie_break_choice(
                 local_cost, stage_bonus, first_action, actions,
             )
             if tied is not None:
                 best = tied
-            self.tie_break_decisions += 1
-            self.tie_break_changes += int(
-                int(first_action[best]) != int(first_action[local_best])
-            )
-        elif self.stage_veto:
+        elif guided and self.stage_veto:
             vetoed = self._veto_choice(
                 local_cost, stage_bonus, first_action, actions,
             )
             if vetoed is not None:
                 best = vetoed
+        if scored and int(first_action[best]) not in eligible:
+            # Suppressing individual bonus terms would manufacture a new
+            # preference. Rebuild the entire local beam, including pruning.
+            if saved_noise is not None:
+                self._noise_rng.bit_generator.state = saved_noise
+            return self.plan(state, world, value, objective, actions, history, _local_retry=True)
+        if self.stage_tie_break:
+            self.tie_break_decisions += 1
+            self.tie_break_changes += int(
+                int(first_action[best]) != int(first_action[before_override])
+            )
+        elif self.stage_veto:
             self.veto_decisions += 1
             self.veto_changes += int(
-                int(first_action[best]) != int(first_action[local_best])
+                int(first_action[best]) != int(first_action[before_override])
             )
         self.stage_decisions += 1
-        changed = int(first_action[best]) != int(first_action[local_best])
+        local_action = int(first_action[before_override])
+        local_reference = float(local_cost[before_override])
+        if baseline is not None:
+            local_action = int(baseline.first_action)
+            local_reference = baseline.components["local_cost"]
+        changed = int(first_action[best]) != local_action
+        if action_sink is not None and guided:
+            by_action = {}
+            for act in actions:
+                indices = np.flatnonzero(first_action == act)
+                if not len(indices):
+                    continue
+                idx = best if act == first_action[best] else indices[np.argmin(rank[indices])]
+                by_action[act] = dict(
+                    earliest=earliest.get(act), hit=int(first_hit[idx]) or None,
+                    terminal=bool(self.stage_bridge.factor_satisfied(states[idx:idx+1])[0]),
+                    survivors=int(len(indices)), hits=int(np.count_nonzero(first_hit[indices])),
+                    local=float(local_cost[idx]), bonus=float(stage_bonus[idx]),
+                    applied=float(local_cost[idx] - cost[idx]), rank=float(rank[idx]),
+                )
+            action_sink(dict(local=local_action, chosen=int(first_action[best]),
+                             held=bool(self.stage_bridge.factor_satisfied(state.as_array()[None])[0]),
+                             signal=stage_signal, branches=by_action))
         self.stage_changes += int(changed)
         if changed and getattr(self, "stage_cooldown_steps", 0) > 0:
             self._stage_cooldown_left = int(self.stage_cooldown_steps)
         if self.stage_bridge is not None and not getattr(self.stage_bridge, "read_only", False):
             horizon_by_action: dict[int, np.ndarray] = {}
+            hit_steps = {}
             for act in actions:
                 mask = first_action == act
                 if np.any(mask):
                     act_indices = np.flatnonzero(mask)
                     pick = int(act_indices[int(np.argmin(rank[act_indices]))])
+                    if track_hit and act == first_action[best]:
+                        pick = best
                     horizon_by_action[act] = states[pick].copy()
+                    if track_hit and first_hit[pick]:
+                        hit_steps[int(act)] = int(first_hit[pick])
             if horizon_by_action:
                 self.stage_bridge.record_decision(
                     state.as_array(), int(first_action[best]), horizon_by_action,
+                    **({"hit_steps": hit_steps} if track_hit else {}),
                 )
+        if ancestry is not None:
+            index = int(best)
+            reverse = []
+            for survivors, controls, snapshots in reversed(ancestry):
+                child = int(survivors[index])
+                for predicted, risks in reversed(snapshots):
+                    reverse.append((int(controls[child]), predicted[child].copy(), float(risks[child])))
+                index = child // n_actions
+            self.selected_path_sink(tuple(reversed(reverse)))
         chosen_state = State(
             first_state[best],
             info=dict(state.info),
@@ -679,6 +840,8 @@ class SequenceSearchPlanner:
             observed_mask=state.observed_mask.copy(),
             node_values=dict(state.node_values),
         )
+        if circuit is not None:
+            chosen_state.info["circuit"] = first_circuit[best].copy()
         annotate = getattr(value, "annotate_state", None)
         if callable(annotate):
             chosen_state = annotate(chosen_state)
@@ -696,8 +859,9 @@ class SequenceSearchPlanner:
             "sum_value": float(sum_val[best]),
             "last_value": float(last_val[best]),
             "local_cost": float(local_cost[best]),
-            "local_action": int(first_action[local_best]),
-            "local_cost_gap": float(local_cost[best] - local_cost[local_best]),
+            "local_action": local_action,
+            "retained_local_action": int(first_action[local_best]),
+            "local_cost_gap": float(local_cost[best] - local_reference),
             "stage_bonus": float(stage_bonus[best]),
             "all_doomed": 1.0 if all_doomed else 0.0,
         }

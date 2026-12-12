@@ -13,6 +13,7 @@ from core.arch.stage_memory import (
     StageStep,
     Trajectory,
     admit_signals,
+    boundary_separation,
     build_memory,
     expand_for_demand,
     predict_transitions,
@@ -56,6 +57,19 @@ def split(count=8):
 
 
 class StageMemoryTests(unittest.TestCase):
+    def test_transition_signal_uses_own_post_state_even_on_first_frame(self):
+        def transition(a, b, on=True):
+            return StageStep(((0, a),), ("edge",) if on else (), next_readings=((0, b),))
+
+        def separation(*steps):
+            return boundary_separation((Trajectory(steps),), "edge", (0,))
+
+        self.assertEqual(separation(transition(0, 0, False), transition(0, 10)), 10)
+        self.assertEqual(separation(transition(0, 10, False), transition(10, 10)), 0)
+        self.assertEqual(separation(transition(0, 10), transition(10, 12)), 10)
+        self.assertEqual(separation(transition(0, 10), transition(10, 9, False),
+                                    transition(9, 7)), 6)
+
     def test_summary_predicts_the_next_stage_and_the_name_does_not(self):
         train, holdout = split()
         report = predict_transitions(train, holdout, INSTANTS)

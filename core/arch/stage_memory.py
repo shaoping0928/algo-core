@@ -29,6 +29,7 @@ class StageStep:
     role: str = "commit"
     dopamine: float = 0.0
     pain: float = 0.0
+    next_readings: tuple[tuple[int, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.role not in SAMPLE_ROLES:
@@ -43,6 +44,10 @@ class StageStep:
                 raise ValueError("duplicate reading: %s" % node_id)
             seen.add(node_id)
             cleaned.append((node_id, float(value)))
+        after = tuple((int(k), float(v)) for k, v in self.next_readings)
+        if len(dict(after)) != len(after) or any(not np.isfinite(v) for _, v in after):
+            raise ValueError("invalid post-transition readings")
+        object.__setattr__(self, "next_readings", after)
         names = []
         for signal in self.signals:
             if not signal or signal in names:
@@ -89,6 +94,14 @@ class StagePassage(StageSegment):
     source: str
     reached: bool
     native_return: float
+    # Endpoints refer to the pre-action readings used for the median.
+    # The observation beyond the cut belongs to the next passage.
+    entry: tuple[float, ...]
+    displacement: tuple[float, ...]
+    # Side information only. Never feed the realized successor into the
+    # pre-action summary, factor selection or stage cut admission.
+    arrival: tuple[float, ...] = ()
+    crossing_delta: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,10 +184,18 @@ def boundary_separation(
             if not _writable(step):
                 continue
             on = key_signal in step.signals
-            if on and not previous_on and previous is not None:
-                before = _vector(previous, instant_ids)
-                after = _vector(step, instant_ids)
-                deltas.append(float(np.abs(after - before).sum()))
+            if on and not previous_on:
+                if step.next_readings:
+                    # Transition labels name the step that caused the change.
+                    before = _vector(step, instant_ids)
+                    post = dict(step.next_readings)
+                    after = np.asarray([post[k] for k in instant_ids], dtype=float)
+                    deltas.append(float(np.abs(after - before).sum()))
+                elif previous is not None:
+                    # Legacy samples label the newly observed state itself.
+                    before = _vector(previous, instant_ids)
+                    after = _vector(step, instant_ids)
+                    deltas.append(float(np.abs(after - before).sum()))
             previous = step
             previous_on = on
     if not deltas:
@@ -322,11 +343,16 @@ def build_passage_memory(
             target = target or "terminal"
             matrix = np.vstack([_vector(item, instant_ids) for item in bucket])
             summary = tuple(float(x) for x in np.median(matrix, axis=0))
+            after = dict(step.next_readings)
+            arrival = tuple(after[k] for k in instant_ids) if after else ()
+            crossing = tuple(map(float, arrival - matrix[-1])) if arrival else ()
             segments.append(StagePassage(
                 target, start, index + 1, summary,
                 bool(np.max(matrix.std(axis=0)) <= homogeneous_std), len(bucket),
                 trajectory_index, source, step.pain <= 0.5,
                 sum(item.dopamine for item in bucket),
+                tuple(map(float, matrix[0])),
+                tuple(map(float, matrix[-1] - matrix[0])), arrival, crossing,
             ))
             details.append(tuple(zip(instant_ids, summary)))
             if step.role == "terminal":

@@ -252,6 +252,7 @@ class ReadoutBank:
         pain: np.ndarray,
         value: np.ndarray,
         states: np.ndarray | None = None,
+        circuits=None,
     ) -> np.ndarray:
         """Compose the risk input node from pain plus runtime uncertainty."""
         pain = np.asarray(pain, dtype=float)
@@ -269,7 +270,7 @@ class ReadoutBank:
         if self.risk_ensemble_uncertainty_weight > 0.0 and states is not None:
             std_fn = getattr(self.field, "predict_ensemble_std", None)
             if callable(std_fn):
-                encoded = self._states(states)
+                encoded = self._states(states, circuits)
                 ensemble_std = np.asarray(std_fn(encoded), dtype=float).reshape(-1)
                 risk = risk + self.risk_ensemble_uncertainty_weight * ensemble_std
         if self.risk_value_weight != 0.0:
@@ -277,20 +278,20 @@ class ReadoutBank:
         return np.clip(risk, 0.0, 1.5)
 
     def input_batch(
-        self, states: np.ndarray, pain=None,
+        self, states: np.ndarray, pain=None, *, circuits=None,
     ) -> dict:
         """Return the three built-in input-node values for a state batch."""
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states[None, :]
-        pain_pred, value = self.predict_batch(states)
+        pain_pred, value = self.predict_batch(states, circuits=circuits)
         value = np.asarray(value, dtype=float).reshape(-1)
-        if self.value_uncertainty_bonus > 0.0 and not self.read_only:
+        if self.value_uncertainty_bonus > 0.0 and (not self.read_only or getattr(self, "_shadow_explore", False)):
             std_fn = getattr(self.field, "predict_value_ensemble_std", None)
             if not callable(std_fn):
                 std_fn = getattr(self.field, "predict_ensemble_std", None)
             if callable(std_fn):
-                encoded = self._states(states)
+                encoded = self._states(states, circuits)
                 value_std = np.asarray(std_fn(encoded), dtype=float).reshape(-1)
                 value = value + self.value_uncertainty_bonus * value_std
         pain_arr = (
@@ -303,12 +304,22 @@ class ReadoutBank:
         return {
             "pain": pain_arr,
             "value": value,
-            "risk": self._risk_from_inputs(pain_arr, value, states=states),
+            "risk": self._risk_from_inputs(pain_arr, value, states=states, circuits=circuits),
         }
 
-    def decision_batch(self, states: np.ndarray):
+    def shadow_readout(self):
+        """Keep exploration scoring while excluding shadow rule uses and counts."""
+        from copy import copy
+        view = copy(self)
+        view._shadow_explore = not self.read_only
+        if hasattr(self.field, "read_only"):
+            view.field = copy(self.field)
+            view.field.read_only = True
+        return view
+
+    def decision_batch(self, states: np.ndarray, *, circuits=None):
         """Planner-facing ``(risk, value)`` from the built-in input nodes."""
-        inputs = self.input_batch(states)
+        inputs = self.input_batch(states, circuits=circuits)
         return inputs["risk"], inputs["value"]
 
     def input_values(self, state) -> dict:
@@ -326,7 +337,8 @@ class ReadoutBank:
         """
         if self.node_bank is None:
             return state
-        inputs = self.input_batch(state.as_array()[None])
+        circuits = self._snapshot(state)
+        inputs = self.input_batch(state.as_array()[None], circuits=circuits)
         world_pain = (
             0.0 if signal is None else max(float(signal.pain), 0.0)
         )
@@ -334,7 +346,7 @@ class ReadoutBank:
             inputs["pain"], np.asarray([world_pain], dtype=float),
         )
         risk = self._risk_from_inputs(
-            risk_pain, inputs["value"], states=state.as_array()[None],
+            risk_pain, inputs["value"], states=state.as_array()[None], circuits=circuits,
         )
         values = {
             "pain": float(world_pain),
@@ -349,8 +361,8 @@ class ReadoutBank:
             return 0.0
         state_vec = np.asarray(state.as_array(), dtype=float).reshape(1, -1)
         next_vec = np.asarray(next_state.as_array(), dtype=float).reshape(1, -1)
-        features = self._states(state_vec)[0]
-        next_features = self._states(next_vec)[0]
+        features = self._states(state_vec, self._snapshot(state))[0]
+        next_features = self._states(next_vec, self._snapshot(next_state))[0]
         done = bool(
             getattr(signal, "done", False)
             or float(signal.pain) > 0.5
@@ -471,7 +483,12 @@ class ReadoutBank:
             })
         return result
 
-    def _states(self, states: np.ndarray) -> np.ndarray:
+    def _snapshot(self, state):
+        if getattr(self.feature_provider, "circuit_features", 0):
+            return self.feature_provider.snapshot_batch([state])
+        return None
+
+    def _states(self, states: np.ndarray, circuits=None) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states[None, :]
@@ -480,7 +497,8 @@ class ReadoutBank:
             return states
         transform_batch = getattr(provider, "transform_batch", None)
         if callable(transform_batch):
-            out = np.asarray(transform_batch(states), dtype=float)
+            batch = transform_batch(states) if circuits is None else transform_batch(states, circuits=circuits)
+            out = np.asarray(batch, dtype=float)
             if out.ndim == 1:
                 out = out[None, :]
             return out
@@ -528,11 +546,11 @@ class ReadoutBank:
             ))
         return encoded
 
-    def predict_batch(self, states: np.ndarray):
-        return self._predict_features(self._states(states), count=True)
+    def predict_batch(self, states: np.ndarray, *, circuits=None):
+        return self._predict_features(self._states(states, circuits), count=True)
 
-    def predict_risk_actions(self, states: np.ndarray):
-        return self.field.predict_risk_actions(self._states(states))
+    def predict_risk_actions(self, states: np.ndarray, *, circuits=None):
+        return self.field.predict_risk_actions(self._states(states, circuits))
 
     def fit(self, transitions):
         rows = list(transitions)

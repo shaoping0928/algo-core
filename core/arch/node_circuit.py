@@ -146,55 +146,56 @@ class NodeCircuitField:
             )
         return drive
 
-    def _coupling_current(self, nodes, edge_bank) -> np.ndarray:
-        if edge_bank is None or self.coupling_gain == 0.0:
-            return np.zeros(len(nodes), dtype=float)
-        id_to_idx = {int(node.id): i for i, node in enumerate(nodes)}
-        spread = np.zeros(len(nodes), dtype=float)
-        for dst_idx, node in enumerate(nodes):
-            edges = edge_bank.edges_of(target=int(node.id))
-            total = 0.0
-            for edge in edges:
-                src_idx = id_to_idx.get(int(edge.source))
-                if src_idx is not None and src_idx != dst_idx:
-                    total += float(edge.weight) * float(self.v_cap[src_idx])
-            spread[dst_idx] = self.coupling_gain * total
-        return spread
+    def coupling_matrix(self, nodes, edge_bank=None):
+        """Freeze node-to-node conduction for one plan, never its potentials."""
+        if edge_bank is None or not self.coupling_gain:
+            return None
+        indices = {int(node.id): i for i, node in enumerate(nodes) if node.active}
+        weights = np.zeros((len(nodes), len(nodes)), dtype=float)
+        for dst, j in indices.items():
+            for edge in edge_bank.edges_of(target=dst):
+                i = indices.get(int(edge.source))
+                if i is not None and i != j:
+                    weights[i, j] += self.coupling_gain * float(edge.weight)
+        return weights
+
+    def advance_batch(self, states, nodes, previous, coupling=None):
+        """One independent step per row from interleaved parent snapshots."""
+        drive = self._node_drive(np.asarray(states, dtype=float), nodes)
+        n, m = drive.shape
+        if m != self.n_nodes:
+            raise ValueError("circuit node count does not match layout")
+        if previous is None:
+            vc = vi = drive
+        else:
+            previous = np.asarray(previous, dtype=float)
+            if previous.shape != (n, 4*m):
+                raise ValueError("expected one circuit snapshot per parent")
+            cap = previous[:, 0::4]
+            if coupling is not None:
+                drive += cap @ coupling
+            c = np.maximum(self.C, 1e-4)
+            decay = np.maximum(1. - self.dt / (np.maximum(self.R, 1e-4) * c), 0.)
+            vc = decay * cap + (self.dt / c) * drive
+            vi = (1. - self.alpha_int) * previous[:, 1::4] + self.alpha_int * vc
+        vd = vc - vi
+        out = np.tanh(self.w_cap * vc + self.w_int * vi + self.w_diff * vd)
+        block = np.stack((vc, vi, vd, out), axis=2)
+        for i, node in enumerate(nodes):
+            if not node.active:
+                block[:, i, :] = 0.
+        return block.reshape(n, 4*m)
 
     def step(self, state_vec: np.ndarray, nodes, edge_bank=None) -> None:
-        """Advance live node-graph circuit potentials by one step."""
-        vec = np.asarray(state_vec, dtype=float).reshape(1, -1)
-        drive = self._node_drive(vec, nodes)[0]
-        count = min(len(drive), self.n_nodes)
-        if not self._initialized:
-            self.v_cap[:count] = drive[:count]
-            self.v_int[:count] = drive[:count]
-            self.v_diff[:count] = 0.0
-            self.v_out[:count] = np.tanh(
-                self.w_cap * self.v_cap[:count]
-                + self.w_int * self.v_int[:count]
-            )
-            self._initialized = True
-            return
-        spread = self._coupling_current(nodes, edge_bank)
-        r = np.maximum(self.R[:count], 1e-4)
-        c = np.maximum(self.C[:count], 1e-4)
-        decay = np.maximum(1.0 - self.dt / (r * c), 0.0)
-        inv_c = self.dt / c
-        inp = drive[:count] + spread[:count]
-        vc_new = decay * self.v_cap[:count] + inv_c * inp
-        vi_new = (
-            (1.0 - self.alpha_int) * self.v_int[:count]
-            + self.alpha_int * vc_new
-        )
-        vd_new = vc_new - vi_new
-        vout_new = np.tanh(
-            self.w_cap * vc_new + self.w_int * vi_new + self.w_diff * vd_new
-        )
-        self.v_cap[:count] = vc_new
-        self.v_int[:count] = vi_new
-        self.v_diff[:count] = vd_new
-        self.v_out[:count] = vout_new
+        """Advance the committed circuit with the same dynamics as a branch."""
+        previous = self.snapshot()[None] if self._initialized else None
+        row = self.advance_batch(
+            np.asarray(state_vec).reshape(1, -1), nodes, previous,
+            self.coupling_matrix(nodes, edge_bank),
+        )[0]
+        self.v_cap[:], self.v_int[:] = row[0::4], row[1::4]
+        self.v_diff[:], self.v_out[:] = row[2::4], row[3::4]
+        self._initialized = True
 
     def adapt_rc(self, node_errors: np.ndarray, *, lr: float = 0.005) -> None:
         """Adapt per-node ``(R, C)`` from prediction error magnitudes."""

@@ -37,7 +37,8 @@ def _mean(values):
     return float(np.mean(values)) if values else 0.0
 
 
-def _train(mode, *, guard_training=False):
+def _train(mode, *, guard_training=False, replay_out=None, seed=0,
+           stage_weight=0.05, action_sink=None, world_residual=False, experience_tree=False):
     per_round = max(1, FRAMES // ROUNDS)
     stage_on = mode != "off"
     system = build_search_system(
@@ -51,11 +52,14 @@ def _train(mode, *, guard_training=False):
             epsilon=0.25,
             epsilon_decay=0.65,
             min_epsilon=0.05,
-            seed=0,
+            seed=seed,
             replay_size=FRAMES,
+            experience_tree=experience_tree,
         ),
         beam_width=64,
         stage_search=stage_on,
+        stage_bonus_weight=stage_weight,
+        world_residual=world_residual,
         stage_guard_return=guard_training,
         stage_prefer_validated_factor=(mode == "verified"),
         stage_tie_break=(mode == "tiebreak"),
@@ -63,6 +67,63 @@ def _train(mode, *, guard_training=False):
         stage_veto=(mode == "veto"),
     )
     bridge = system.stage_bridge
+    if action_sink is not None and bridge is not None:
+        # Keep observations paired with the predicate in force at decision
+        # time. A refit can change both the threshold and the projection.
+        pending = []
+        observed = 0
+
+        def capture(row):
+            d = bridge.demand
+            row.update(index=observed, factor=d.factor_id, source=bridge._current_stage,
+                       threshold=d.threshold, above=d.above, confidence=d.confidence,
+                       utility=d.utility, actual_hit=None, exit=None, observed_steps=0,
+                       passage_hit=None, boundary=None, return_steps=0, net_return=0.,
+                       end="truncated")
+            pending.append(row)
+            action_sink(row)
+
+        def credit(demand):
+            factor = bridge.belief.factor_of(demand.stage_id, demand.factor_id)
+            return float(factor.credit) if factor else 0.
+
+        observe = bridge.observe_step
+
+        def observe_real(obs, nxt, signal, done, **kwargs):
+            nonlocal observed
+            active = [row for row in pending if row["boundary"] is None]
+            d = bridge.demand
+            satisfied = bool(active and bridge.factor_satisfied(nxt[None])[0])
+            before = credit(d) if active else None
+            cuts = observe(obs, nxt, signal, done, **kwargs)
+            observed += 1
+            terminal = bool(done or signal.done)
+            for row in active:
+                age = observed - row["index"]
+                if satisfied and row["passage_hit"] is None:
+                    row["passage_hit"] = age
+                if age <= system.planner.horizon:
+                    row["observed_steps"] = age
+                    row["actual_hit"] = row["passage_hit"]
+                    if cuts:
+                        row["exit"] = cuts[0]
+                if cuts or terminal:
+                    # This update belongs to the whole passage, not every
+                    # decision in it. Group by boundary index before summing.
+                    row["boundary"] = dict(index=observed - 1, age=age,
+                                           signal=cuts[0] if cuts else "terminal",
+                                           terminal=terminal, pain=float(signal.pain),
+                                           credit_before=before, credit_after=credit(d))
+            for row in pending:
+                row["return_steps"] += 1
+                row["net_return"] += float(signal.dopamine) - float(signal.pain)
+                if terminal or row["return_steps"] == 64:
+                    row["end"] = "terminal" if terminal else "horizon"
+            pending[:] = [row for row in pending if row["end"] == "truncated"]
+            return cuts
+
+        system.planner.stage_action_sink = capture
+        bridge.observe_step = observe_real
     if bridge is not None and mode in ("active", "tiebreak", "veto"):
         bridge.persist_validated_demand = True
         bridge.use_regime = False
@@ -85,11 +146,18 @@ def _train(mode, *, guard_training=False):
                 system.config.min_epsilon,
                 system.config.epsilon * (system.config.epsilon_decay ** round_index),
             )
+        if action_sink is not None and bridge is not None:
+            pending.clear()
         rows = system.collect_round(per_round)
         replay.extend(rows)
         if len(replay) > FRAMES:
             replay = replay[-FRAMES:]
         system.fit(replay)
+    if action_sink is not None and bridge is not None:
+        system.planner.stage_action_sink = None
+        bridge.observe_step = observe
+    if replay_out is not None:
+        replay_out.extend(replay)
     return system, bridge, calls, len(replay)
 
 
@@ -168,7 +236,47 @@ def main():
         "--guard-training", action="store_true",
         help="apply the arrival-return gate during data collection as well",
     )
+    parser.add_argument("--trace-actions", type=int, metavar="SEED",
+                        help="trace first-action branches and committed hits during training")
+    parser.add_argument("--trace-weight", type=float, default=0.05)
+    parser.add_argument("--world-residual", action="store_true",
+                        help="record transient online corrections with --trace-actions")
+    parser.add_argument("--experience-tree", action="store_true",
+                        help="save the incremental training tree alongside the trace")
     args = parser.parse_args()
+    if args.experience_tree and args.trace_actions is None:
+        parser.error("--experience-tree requires --trace-actions")
+    if args.world_residual and args.trace_actions is None:
+        parser.error("--world-residual requires --trace-actions")
+    if args.trace_actions is not None:
+        if args.mode == "off" or args.paired_calibration is not None:
+            parser.error("action traces require stage training without paired calibration")
+        paths, replay = [], []
+        system, _, _, _ = _train(args.mode, seed=args.trace_actions, stage_weight=args.trace_weight,
+               action_sink=paths.append, replay_out=replay, guard_training=args.guard_training,
+               world_residual=args.world_residual, experience_tree=args.experience_tree)
+        report = dict(paths=paths, actions=[int(row.action) for row in replay])
+        suffix = ""
+        if args.world_residual:
+            suffix = "_residual"
+            report["errors"] = [
+                dict(index=i, episode=row.episode, step=row.step, done=bool(row.signal.done),
+                     raw=row.info["raw_prediction_error"], corrected=row.prediction_error)
+                for i, row in enumerate(replay) if "raw_prediction_error" in row.info
+            ]
+        if args.experience_tree:
+            suffix += "_tree"
+        out = ROOT / "results" / f"stage_actions_{args.mode}_{args.trace_actions}_{args.trace_weight}{suffix}.json"
+        out.parent.mkdir(exist_ok=True)
+        if args.experience_tree:
+            tree = system.experience_tree
+            snapshot = out.with_suffix(".memory.json")
+            tree.save(snapshot)
+            report["tree"] = dict(path=snapshot.name, frames=len(tree.frames),
+                                  passages=len(tree.passages), episodes=len(tree.episodes))
+        out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(out)
+        return
     if args.paired_calibration is not None:
         if args.mode != "gated" or args.paired_calibration < 0:
             parser.error("paired calibration requires gated mode and non-negative steps")

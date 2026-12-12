@@ -1620,7 +1620,7 @@ class ArchitectureNodeTests(unittest.TestCase):
             places=8,
         )
 
-    def test_slot_control_uses_configured_selection_world_seed_range(self):
+    def test_slot_control_uses_only_collected_episodes(self):
         seed_base = 23_000
         config = SystemConfig(
             rounds=1, steps_per_round=120, max_episode_steps=3,
@@ -1639,28 +1639,15 @@ class ArchitectureNodeTests(unittest.TestCase):
             node_bank=bank,
         )
         transitions = system.collect_round()
-        used_seed_bases = []
-        original_evaluate_models = system._evaluate_models
+        def unexpected(*args, **kwargs):
+            self.fail("slot growth must not query another environment")
 
-        def recording_evaluate_models(
-            world, value, worlds, seed_base, *, termination=None,
-        ):
-            used_seed_bases.append(int(seed_base))
-            return original_evaluate_models(
-                world, value, worlds, seed_base, termination=termination,
-            )
-
-        system._evaluate_models = recording_evaluate_models
+        system.evaluate = system.env_factory = unexpected
         system.grow_slots(transitions)
+        self.assertEqual(system.last_growth["selection"], "heldout_episodes")
+        self.assertEqual(system.last_growth["control_worlds"], 0)
 
-        self.assertTrue(used_seed_bases)
-        self.assertEqual(set(used_seed_bases), {seed_base})
-        self.assertEqual(
-            system.last_growth["control_seed_base"], seed_base,
-        )
-        self.assertEqual(system.last_growth["control_worlds"], 2)
-
-    def test_slot_control_fits_and_switches_termination_for_each_layout(self):
+    def test_slot_control_refits_only_the_selected_layout(self):
         config = SystemConfig(
             rounds=1, steps_per_round=300, max_episode_steps=3,
             horizon=2, epsilon=0.5, slot_control_worlds=5,
@@ -1677,60 +1664,20 @@ class ArchitectureNodeTests(unittest.TestCase):
         system.fit(rows)
         original_models = system.world, system.value, system.termination
         initial_weights = {k: v.copy() for k, v in system.termination.weights.items()}
-        heads = {}
-        evaluate = system.evaluate
-        candidate_stats = bank.candidate_stats()
-
-        def interrupt_candidate(*args, **kwargs):
-            if len(bank.nodes) > 1:
-                raise RuntimeError("interrupted candidate")
-            return evaluate(*args, **kwargs)
-
-        system.evaluate = interrupt_candidate
-        with self.assertRaisesRegex(RuntimeError, "interrupted candidate"):
-            system.grow_slots(rows)
-        self.assertEqual([node.id for node in bank.nodes], [0])
-        self.assertEqual(bank.candidate_stats(), candidate_stats)
-        self.assertEqual((system.world, system.value, system.termination), original_models)
-        self.assertIs(system.planner.termination, original_models[2])
-
-        def recording_evaluate(*args, **kwargs):
-            active = tuple(node.id for node in bank.nodes)
-            head = system.termination
-            self.assertIs(system.planner.termination, head)
-            self.assertIsNot(head, original_models[2])
-            encoded = system.encode_transitions(rows, observe_regions=False, observe_edges=False)
-            expected = TerminationModel(
-                head.state_dim, head.action_space, horizons=head.horizons,
-            )
-            expected.fit(encoded)
-            for horizon in expected.weights:
-                np.testing.assert_allclose(head.weights[horizon], expected.weights[horizon])
-            heads[active] = head
-            return evaluate(*args, **kwargs)
-
-        system.evaluate = recording_evaluate
+        system.evaluate = lambda *a, **kw: self.fail("unexpected rollout")
         system.grow_slots(rows)
-        self.assertIn((0,), heads)
-        self.assertGreater(len(heads), 1)
-        self.assertEqual(len({id(head) for head in heads.values()}), len(heads))
-        active = tuple(node.id for node in bank.nodes)
-        self.assertGreater(len(active), 1)
-        expected_head = heads[active]
-        self.assertIs(system.planner.termination, expected_head)
-        self.assertIs(system.termination, expected_head)
+        self.assertGreater(len(bank.nodes), 1)
+        self.assertEqual((system.world, system.value, system.termination), original_models)
+        head = system.termination
+        self.assertIs(system.planner.termination, head)
         for horizon, weights in initial_weights.items():
-            np.testing.assert_array_equal(original_models[2].weights[horizon], weights)
-
-        def fail_evaluate(*args, **kwargs):
-            raise RuntimeError("interrupted evaluation")
-
-        system.evaluate = fail_evaluate
-        current_models = system.world, system.value, system.termination
-        with self.assertRaisesRegex(RuntimeError, "interrupted evaluation"):
-            system._evaluate_models(*original_models[:2], 1, 20_000, termination=original_models[2])
-        self.assertEqual((system.world, system.value, system.termination), current_models)
-        self.assertIs(system.planner.termination, expected_head)
+            np.testing.assert_array_equal(head.weights[horizon], weights)
+        system.fit(rows)
+        encoded = system.encode_transitions(rows, observe_regions=False, observe_edges=False)
+        expected = TerminationModel(head.state_dim, head.action_space, horizons=head.horizons)
+        expected.fit(encoded)
+        for horizon in expected.weights:
+            np.testing.assert_allclose(head.weights[horizon], expected.weights[horizon])
 
     def test_slot_node_bank_errors_and_regions_follow_active_slots(self):
         bank = SlotNodeBank(
@@ -1979,7 +1926,7 @@ class ArchitectureNodeTests(unittest.TestCase):
         )
         self.assertTrue(system.config.slot_growth)
         self.assertTrue(system.config.slot_gate)
-        self.assertTrue(system.config.slot_post_validate)
+        self.assertFalse(system.config.slot_post_validate)
         self.assertEqual(system.config.slot_gate_mode, "control")
 
     def test_belief_filter_uses_observed_mask(self):

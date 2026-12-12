@@ -56,11 +56,8 @@ class ScorePolicy:
         stage_signal: str = "",
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(cand_cost, cand_local, cand_risk, cand_value)`` for beams."""
-        eff_sbw = (
-            10.0 * self.stage_bonus_weight
-            if stage_signal.startswith("regime_")
-            else self.stage_bonus_weight
-        )
+        # Signal names identify boundaries, not reward scales.
+        eff_sbw = self.stage_bonus_weight
         if self.risk_stat == "max":
             cand_risk = cand_max_pain
         elif self.risk_stat == "sum":

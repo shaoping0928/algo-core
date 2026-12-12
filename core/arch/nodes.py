@@ -998,7 +998,7 @@ class NodeBank(_InputNodeSupport):
         if circuit_field is True:
             from .node_circuit import NodeCircuitField
             self.circuit_field = NodeCircuitField(
-                len(self.nodes), use_gpu=bool(circuit_gpu),
+                len(self.feature_nodes), use_gpu=bool(circuit_gpu),
             )
         elif circuit_field:
             self.circuit_field = circuit_field
@@ -1049,7 +1049,7 @@ class NodeBank(_InputNodeSupport):
     def step_circuit(self, state_vec: np.ndarray, edge_bank=None) -> None:
         cf = getattr(self, "circuit_field", None)
         if cf is not None:
-            cf.step(state_vec, self.nodes, edge_bank=edge_bank)
+            cf.step(state_vec, self.feature_nodes, edge_bank=edge_bank)
 
     def adapt_circuit(self, node_errors: np.ndarray) -> None:
         cf = getattr(self, "circuit_field", None)
@@ -1208,7 +1208,7 @@ class SlotNodeBank(_InputNodeSupport):
         if circuit_field is True:
             from .node_circuit import NodeCircuitField
             self.circuit_field = NodeCircuitField(
-                len(self.nodes), use_gpu=bool(circuit_gpu),
+                len(self.feature_nodes), use_gpu=bool(circuit_gpu),
             )
         elif circuit_field:
             self.circuit_field = circuit_field
@@ -1529,7 +1529,7 @@ class SlotNodeBank(_InputNodeSupport):
     def step_circuit(self, state_vec: np.ndarray, edge_bank=None) -> None:
         cf = getattr(self, "circuit_field", None)
         if cf is not None:
-            cf.step(state_vec, self.nodes, edge_bank=edge_bank)
+            cf.step(state_vec, self.feature_nodes, edge_bank=edge_bank)
 
     def adapt_circuit(self, node_errors: np.ndarray) -> None:
         cf = getattr(self, "circuit_field", None)

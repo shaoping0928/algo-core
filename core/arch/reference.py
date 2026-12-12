@@ -190,6 +190,10 @@ class WindowMemory:
     def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
         self.frames.append(np.asarray(obs, dtype=float).reshape(-1).copy())
 
+    def advance_window(self, memory, next_obs):
+        """Shift each simulated branch without writing the real deque."""
+        return np.column_stack((next_obs, memory[:, :-self.obs_dim]))
+
     def vector(self) -> np.ndarray:
         parts = list(reversed(self.frames))
         while len(parts) < self.history:
@@ -321,6 +325,32 @@ def _eval_intensities(value, state: State, history: np.ndarray | None = None) ->
     return value.intensities(state)
 
 
+class ResidualBias:
+    """One transient offset per observed channel, based on actual steps only."""
+
+    def __init__(self, width: int):
+        self.offset = np.zeros(width, dtype=float)
+        self.previous = np.zeros(width, dtype=float)
+
+    def reset(self):
+        self.offset.fill(0.)
+        self.previous.fill(0.)
+
+    def observe(self, actual, prediction):
+        # Recover the innovation of the uncorrected model. Otherwise a
+        # successful correction would cancel itself on the next step.
+        raw = np.asarray(actual) - np.asarray(prediction) + self.offset
+        same = (np.sign(raw) == np.sign(self.previous))
+        stable = np.abs(raw - self.previous) < .1 * np.abs(raw)
+        self.offset[:] = np.where(same & stable, raw, 0.)
+        self.previous[:] = raw
+        return raw
+
+    def apply(self, prediction):
+        prediction[:, :len(self.offset)] += self.offset
+        return prediction
+
+
 class RidgeWorldModel:
     """One-step least-squares predictor over ``[state, action one-hot, history, 1]``."""
 
@@ -340,8 +370,18 @@ class RidgeWorldModel:
         memory_step_fn=None,
         use_gpu: bool = False,
         gpu_min_batch: int = 1024,
+        residual_width: int = 0,
+        transition_patches: bool = False,
     ):
         self._state_dim = int(state_dim)
+        if not 0 <= residual_width <= (obs_dim or state_dim):
+            raise ValueError("residual_width must fit the observed state")
+        self.residual_bias = ResidualBias(residual_width) if residual_width else None
+        self.concept_growth = False
+        self.concept_lag = False
+        self.concepts = None
+        self.transition_patches = transition_patches
+        self.patches = None
         self.action_space = tuple(int(a) for a in action_space)
         self.history_dim = max(int(history_dim), 0)
         self.active_history_dim = self.history_dim
@@ -375,6 +415,12 @@ class RidgeWorldModel:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault("residual_bias", None)
+        self.__dict__.setdefault("concept_growth", False)
+        self.__dict__.setdefault("concept_lag", False)
+        self.__dict__.setdefault("concepts", None)
+        self.__dict__.setdefault("transition_patches", False)
+        self.__dict__.setdefault("patches", None)
         self.__dict__.setdefault("use_gpu", False)
         self.__dict__.setdefault("gpu_min_batch", 1024)
         if self.__dict__.get("use_gpu", False):
@@ -431,16 +477,25 @@ class RidgeWorldModel:
                     block[index, :take] = values[:take]
         return block
 
+    def concept_inputs(self, states):
+        if self.concept_lag:
+            d = self.obs_dim
+            # WindowMemory begins with a second copy of the current observation.
+            return np.column_stack((states[:, :d], states[:, 2*d:3*d]))
+        return states[:, :self.obs_dim]
+
     def _features(
         self, states: np.ndarray, actions: np.ndarray, histories=None,
-        include_history: bool = True,
+        include_history: bool = True, include_concepts: bool = True,
     ) -> np.ndarray:
         states = np.asarray(states, dtype=float).reshape(len(states), -1)
         actions = np.asarray(actions, dtype=int).reshape(-1)
         onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
         for column, action in enumerate(self.action_space):
             onehot[actions == action, column] = 1.0
-        parts = [states, onehot]
+        parts = [states[:, :self.obs_dim] if self.memory_step_fn is not None else states, onehot]
+        if include_concepts and self.concepts is not None and self.concepts.roots:
+            parts.append(self.concepts.columns(self.concept_inputs(states), actions))
         if include_history and self.history_dim:
             parts.append(self._history_block(histories, len(actions)))
         parts.append(np.ones((len(actions), 1)))
@@ -488,7 +543,6 @@ class RidgeWorldModel:
             [row.next_state.as_array() for row in fit_rows], dtype=float,
         )
         if self.obs_dim is not None and self.memory_step_fn is not None:
-            states = states[:, :self.obs_dim]
             targets = targets[:, :self.obs_dim]
         histories = [getattr(row, "history", None) for row in fit_rows]
         full_features = self._features(states, actions, histories, include_history=True)
@@ -521,7 +575,7 @@ class RidgeWorldModel:
                 states, actions, None, include_history=False,
             )
             w_no = self._solve_ridge(no_hist_features, targets)
-            base_cols = states.shape[1] + len(self.action_space)
+            base_cols = no_hist_features.shape[1] - 1
             self.weights = self._embed_no_history_weights(w_no, base_cols)
         else:
             self.active_history_dim = 0
@@ -530,6 +584,10 @@ class RidgeWorldModel:
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         if not transitions:
             return
+        if self.residual_bias is not None:
+            self.residual_bias.reset()
+        previous_patches = self.patches
+        self.patches = None
         fit_rows = list(transitions)
         if self.drop_terminal:
             kept = [row for row in fit_rows if not bool(row.signal.done)]
@@ -560,6 +618,17 @@ class RidgeWorldModel:
                     break
                 mask = new_mask
                 self._fit_weights_only([fit_rows[idx] for idx in np.flatnonzero(mask)])
+        if self.transition_patches:
+            from .transition_patches import TransitionPatches
+            # A repeated replay position supplies no additional support.
+            real = list({(r.episode, r.step): r for r in fit_rows}.values())
+            states = np.stack([r.state.as_array() for r in real])
+            actions = np.array([r.action for r in real])
+            observed = np.stack([r.next_state.as_array() for r in real])[:, :self.obs_dim]
+            pred = self.predict_batch(states, actions, [r.history for r in real])
+            self.patches = TransitionPatches()
+            self.patches.fit(self.concept_inputs(states), actions,
+                             observed - pred[:, :self.obs_dim], self.concepts, previous_patches)
         if self.outcomes:
             all_states = np.asarray(
                 [row.state.as_array() for row in transitions], dtype=float,
@@ -632,15 +701,22 @@ class RidgeWorldModel:
         if self.weights is None:
             return states.copy()
         if self.obs_dim is not None and self.memory_step_fn is not None:
-            features = self._features(states[:, :self.obs_dim], actions, histories)
+            features = self._features(states, actions, histories)
             next_obs = self._matmul(features, self.weights)
+            if self.patches is not None:
+                self.patches.apply(self.concept_inputs(states), actions, next_obs)
+            if self.residual_bias is not None:
+                self.residual_bias.apply(next_obs)
             next_mem = np.asarray(
                 self.memory_step_fn(states[:, self.obs_dim:], next_obs),
                 dtype=float,
             )
             return np.concatenate([next_obs, next_mem], axis=1)
         features = self._features(states, actions, histories)
-        return self._matmul(features, self.weights)
+        result = self._matmul(features, self.weights)
+        if self.patches is not None:
+            self.patches.apply(self.concept_inputs(states), actions, result)
+        return self.residual_bias.apply(result) if self.residual_bias is not None else result
 
     def predict(
         self, state: State, action: int, history: np.ndarray,

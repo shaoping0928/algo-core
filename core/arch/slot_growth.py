@@ -85,8 +85,11 @@ class SlotUtilityGate:
         candidate_rows = []
         targets = []
         for row in rows:
-            state = row.state.as_array()
-            raw = bank.raw_vector(row.state)
+            # A value head also reads the arrival representation. A slot
+            # silent before the action can carry information at arrival.
+            view = row.next_state if target == "arrival_reward" else row.state
+            state = view.as_array()
+            raw = bank.raw_vector(view)
             onehot = np.zeros(len(actions), dtype=float)
             if int(row.action) in action_index:
                 onehot[action_index[int(row.action)]] = 1.0

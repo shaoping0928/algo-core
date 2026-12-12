@@ -24,6 +24,7 @@ from .reference import (
     IdentityEncoder,
     MonteCarloValue,
     NullMemory,
+    WindowMemory,
     QPlanner,
     RidgeWorldModel,
     RiskAwareQPlanner,
@@ -55,8 +56,7 @@ def build_slot_growth_system(
         slot_growth_start_round=1,
         slot_gate=True,
         slot_gate_mode="control",
-        slot_control_top_groups=8,
-        slot_post_validate=True,
+        slot_post_validate=False,
     )
     kwargs.setdefault("feature_map", "quadratic")
     kwargs.setdefault("lookahead", True)
@@ -332,6 +332,9 @@ def build_search_system(
     stage_search: bool | None = None,
     stage_prefer_validated_factor: bool = False,
     stage_guard_return: bool = False,
+    stage_reward_mode: str = "first",
+    stage_return_horizon: int = 0,
+    stage_split_credit: bool = False,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
     stage_tie_margin: float = 0.05,
@@ -374,9 +377,14 @@ def build_search_system(
     hop_steps: int = 0,
     virtual_bridge: bool = False,
     virtual_bridge_weight: float = 0.0,
+    world_residual: bool = False,
+    concept_growth: bool = False,
+    transition_patches: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
+    if concept_growth:
+        config = replace(config, experience_tree=True)
     if int(config.replay_size) <= 0:
         config = replace(
             config,
@@ -407,7 +415,7 @@ def build_search_system(
     elif node_include_circuit and getattr(node_bank, "circuit_field", None) is None:
         from .node_circuit import NodeCircuitField
         node_bank.circuit_field = NodeCircuitField(
-            len(node_bank.nodes), use_gpu=bool(node_circuit_gpu),
+            len(node_bank.feature_nodes), use_gpu=bool(node_circuit_gpu),
         )
     if edge_bank is None:
         edge_bank = EdgeBank()
@@ -415,6 +423,9 @@ def build_search_system(
         getattr(memory, "step_batch", None)
         if memory.dim > 0 else None
     )
+    lag = concept_growth and isinstance(memory, WindowMemory) and memory.history >= 2
+    if lag:
+        memory_step_fn = memory.advance_window
     world = RidgeWorldModel(
         state_dim, env.action_space,
         ridge=ridge,
@@ -424,7 +435,11 @@ def build_search_system(
         obs_dim=encoder.dim if memory_step_fn is not None else None,
         memory_step_fn=memory_step_fn,
         use_gpu=bool(node_circuit_gpu),
+        residual_width=encoder.dim if world_residual else 0,
+        transition_patches=transition_patches,
     )
+    world.concept_growth = concept_growth
+    world.concept_lag = lag
     feature_extractor = StaticStateFeatures(
         drop_drift=True,
         drop_decreasing_drift=bool(drop_decreasing_drift),
@@ -540,6 +555,9 @@ def build_search_system(
             min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)),
             prefer_validated_factor=stage_prefer_validated_factor,
             guard_stage_return=stage_guard_return,
+            reward_mode=stage_reward_mode,
+            return_horizon=stage_return_horizon,
+            split_credit=stage_split_credit,
         )
         if use_stage else None
     )

@@ -50,8 +50,8 @@ class ScorePolicyTests(unittest.TestCase):
         np.testing.assert_allclose(risk, [0.45, 2.0])
         np.testing.assert_allclose(val, [11.0, 11.0])
         np.testing.assert_allclose(local, [10.0 * 0.45 - 1.1 + 0.2, 10.0 * 2.0 - 1.1 + 0.2])
-        # First beam gets regime stage bonus (20.0); second is pain-gated (>=0.99)
-        np.testing.assert_allclose(cost, [10.0 * 0.45 - 1.1 + 0.2 - 20.0, 10.0 * 2.0 - 1.1 + 0.2])
+        # First beam gets the configured stage bonus (2.0); second is pain-gated (>=0.99)
+        np.testing.assert_allclose(cost, [10.0 * 0.45 - 1.1 + 0.2 - 2.0, 10.0 * 2.0 - 1.1 + 0.2])
 
     def test_planner_accepts_custom_score_policy_and_backfills_missing(self) -> None:
         world = _DummyWorld()

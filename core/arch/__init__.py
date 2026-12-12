@@ -32,6 +32,8 @@ from .stage_demand import (
     replay_nodes,
     wire_factor_demand,
 )
+from .experience_tree import ExperienceTree
+from .concepts import ConceptGraph
 from .stage_memory import (
     SignalCut,
     StageMemory,
@@ -363,6 +365,8 @@ __all__ = [
     "StateNode",
     "StateTaxonomy",
     "TaxonomyWorldModel",
+    "ExperienceTree",
+    "ConceptGraph",
     "StageMemory",
     "StagePassage",
     "StageSegment",

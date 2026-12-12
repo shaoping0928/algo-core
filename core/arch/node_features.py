@@ -178,55 +178,22 @@ class NodeFeatureMap:
         return cached
 
     def _node_block(self, state: State) -> np.ndarray:
-        values = state.as_array()
-        parts: List[float] = []
-        region_bank = getattr(self.node_bank, "region_bank", None)
-        for node in self.feature_nodes:
-            local = values[node.slice]
-            if not node.active:
-                if self.include_values:
-                    parts.extend([0.0] * int(node.dim))
-                if self.include_regions:
-                    parts.extend([0.0] * self.max_regions)
-                parts.extend([0.0] * self.edge_features)
-                continue
-            if self.include_values:
-                parts.extend(float(value) for value in local)
-            if self.include_regions:
-                regions = (
-                    region_bank.regions.get(node.id, [])
-                    if region_bank is not None else []
-                )
-                sigma = max(float(self._sigma[node.id]), 1e-6)
-                for slot in range(self.max_regions):
-                    if slot >= len(regions):
-                        parts.append(0.0)
-                        continue
-                    distance = float(np.linalg.norm(
-                        regions[slot].center - local
-                    ))
-                    parts.append(float(np.exp(-distance * distance
-                                              / (2.0 * sigma * sigma))))
-            parts.extend(self._edge_stats(node))
-        if self.include_input_edges and self.edge_features:
-            for inode in self.input_nodes:
-                parts.extend(self._edge_stats(inode))
-        if self.circuit_features:
-            snap = state.info.get("circuit")
-            if snap is not None and len(snap) == 4 * len(self.feature_nodes):
-                parts.extend(
-                    float(v) for v in np.asarray(snap, dtype=float).reshape(-1)
-                )
-            else:
-                parts.extend(
-                    float(v)
-                    for v in self.node_bank.circuit_field.eval_batch(
-                        values[None, :], self.feature_nodes,
-                    )[0]
-                )
-        return np.asarray(parts, dtype=float)
+        return self._node_block_batch(state.as_array()[None], self.snapshot_batch([state]))[0]
 
-    def _node_block_batch(self, states: np.ndarray) -> np.ndarray:
+    def snapshot_batch(self, states):
+        if not self.circuit_features:
+            return None
+        snapshots = [state.info.get("circuit") for state in states]
+        if all(s is None for s in snapshots):
+            return None
+        return np.stack([
+            snap if snap is not None else self.node_bank.circuit_field.eval_batch(
+                state.as_array()[None], self.feature_nodes,
+            )[0]
+            for state, snap in zip(states, snapshots)
+        ])
+
+    def _node_block_batch(self, states: np.ndarray, circuits=None) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         n = len(states)
         region_bank = getattr(self.node_bank, "region_bank", None)
@@ -271,18 +238,19 @@ class NodeFeatureMap:
                     (n, 1),
                 ))
         if self.circuit_features:
-            parts.append(
-                self.node_bank.circuit_field.eval_batch(
-                    states, self.feature_nodes,
-                )
-            )
+            if circuits is None:
+                circuits = self.node_bank.circuit_field.eval_batch(states, self.feature_nodes)
+            circuits = np.asarray(circuits, dtype=float)
+            if circuits.shape != (n, self.circuit_features * len(self.feature_nodes)):
+                raise ValueError("invalid circuit snapshot layout")
+            parts.append(circuits)
         if not parts:
             return np.zeros((n, 0), dtype=float)
         return np.concatenate(parts, axis=1)
 
-    def _raw_batch(self, states: np.ndarray) -> np.ndarray:
+    def _raw_batch(self, states: np.ndarray, circuits=None) -> np.ndarray:
         states = np.asarray(states, dtype=float)
-        block = self._node_block_batch(states)
+        block = self._node_block_batch(states, circuits)
         if self.normalize and self._mean is not None:
             block = (block - self._mean) / self._std
         parts = [block]
@@ -291,14 +259,14 @@ class NodeFeatureMap:
         parts.append(np.ones((len(states), 1), dtype=float))
         return np.concatenate(parts, axis=1)
 
-    def transform_batch(self, states: np.ndarray) -> np.ndarray:
+    def transform_batch(self, states: np.ndarray, *, circuits=None) -> np.ndarray:
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states[None, :]
-        return self._raw_batch(states)
+        return self._raw_batch(states, circuits)
 
     def _raw(self, state: State) -> np.ndarray:
-        return self.transform_batch(state.as_array()[None])[0]
+        return self.transform_batch(state.as_array()[None], circuits=self.snapshot_batch([state]))[0]
 
     def fit(self, transitions: Sequence[StateTransition]) -> None:
         signature = tuple(
@@ -321,7 +289,8 @@ class NodeFeatureMap:
         if self.rbf is not None and self.rbf.centers is None:
             self.rbf.fit(states)
         if self.normalize:
-            blocks = self._node_block_batch(states)
+            snapshots = self.snapshot_batch([r.state for r in rows] + [r.next_state for r in rows])
+            blocks = self._node_block_batch(states, snapshots)
             self._mean = blocks.mean(axis=0)
             self._std = blocks.std(axis=0) + 1e-6
 

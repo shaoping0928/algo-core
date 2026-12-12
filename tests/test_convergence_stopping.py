@@ -1,12 +1,7 @@
-"""Tests for the convergence-aware adaptive stopping protocol.
-
-The dual criterion is opt-in: with ``convergence_validation_worlds == 0`` the
-run keeps the previous residual-only stopping behaviour; with it enabled a
-run stops only when the Bellman residual is below threshold AND the small
-fixed validation set stayed inside a band for ``patience`` rounds.
-"""
+"""Adaptive stopping uses completed training episodes only."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 import sys
 import unittest
 from pathlib import Path
@@ -15,7 +10,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from core.arch import LineWalk, SystemConfig, build_search_system  # noqa: E402
+from core.arch import Signal, LineWalk, SystemConfig, build_search_system  # noqa: E402
 
 
 class _FakeEval:
@@ -52,27 +47,49 @@ def _system(convergence_worlds: int, max_rounds: int = 6, min_rounds: int = 2):
     )
 
 
+def _training_returns(system, values):
+    stream = iter(values)
+    system.collect_round = lambda: [SimpleNamespace(
+        episode=0, step=0, signal=Signal(dopamine=next(stream), done=True))]
+    system.fit = lambda rows: None
+
+
 class ConvergenceStoppingTests(unittest.TestCase):
-    def test_stable_validation_converges_at_patience(self):
+    def test_stable_training_converges_at_patience(self):
         system = _system(convergence_worlds=2)
         system._value_residual = lambda training: 0.01
-        system.evaluate = _FakeEval([20.0, 20.0, 20.0, 20.0])
+        _training_returns(system, [20.] * 6)
+        system.evaluate = _FakeEval([10., 19.] * 3)
         history = system.run()
         # min_rounds=2, patience=2: the first check fills the window, the
         # second check confirms stability and stops.
         self.assertEqual(len(history), 3)
         self.assertEqual(history[-1]["validation_stable"], 1.0)
 
-    def test_oscillating_validation_never_stops_early(self):
+    def test_oscillating_training_never_stops_early(self):
         system = _system(convergence_worlds=2, max_rounds=6)
         system._value_residual = lambda training: 0.01
-        system.evaluate = _FakeEval([10.0, 19.0, 10.0, 19.0, 10.0, 19.0])
+        _training_returns(system, [10., 19.] * 3)
+        system.evaluate = _FakeEval([20.] * 6)
         history = system.run()
         self.assertEqual(len(history), 6)
         self.assertTrue(
             all(h.get("validation_stable", 0.0) == 0.0
                 for h in history[1:]),
         )
+
+    def test_partial_episodes_and_post_validation_cannot_stop_training(self):
+        system = _system(convergence_worlds=2, max_rounds=4)
+        system.config.slot_post_validate = True
+        system._value_residual = lambda rows: 0.
+        system.collect_round = lambda: [SimpleNamespace(episode=0, step=0, signal=Signal())]
+        system.grow_slots = lambda rows: object()
+        system.fit = lambda rows: None
+        system.evaluate = _FakeEval([20., 10., 10., 10.])
+        history = system.run()
+        self.assertEqual(len(history), 4)
+        self.assertEqual(system.evaluate.calls, 4)
+        self.assertIsNone(history[-1]["training_mean_return"])
 
     def test_residual_above_threshold_keeps_running(self):
         system = _system(convergence_worlds=2, max_rounds=5)
@@ -86,7 +103,8 @@ class ConvergenceStoppingTests(unittest.TestCase):
         # the best seen (20), so the quality guard must keep the run going.
         system = _system(convergence_worlds=2, max_rounds=6)
         system._value_residual = lambda training: 0.01
-        system.evaluate = _FakeEval([20.0, 20.0, 5.0, 5.0, 5.0, 5.0])
+        _training_returns(system, [20., 20.] + [5.] * 4)
+        system.evaluate = _FakeEval([20.] * 6)
         history = system.run()
         self.assertEqual(len(history), 6)
         self.assertEqual(history[-1]["validation_stable"], 1.0)
