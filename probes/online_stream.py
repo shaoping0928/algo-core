@@ -44,10 +44,10 @@ def train_stream(args) -> dict:
         args.td_refit_leaves == "on",
         feature_readout="node" if args.feature_map == "node" else "state",
         node_include_edges=args.node_include_edges == "on",
-        node_include_input_edges=getattr(args, "node_include_input_edges", "off") == "on",
-        node_include_circuit=getattr(args, "node_include_circuit", "off") == "on",
-        node_circuit_gpu=getattr(args, "node_circuit_gpu", "off") == "on",
-        node_select_features=getattr(args, "node_select_features", "off") == "on",
+        node_include_input_edges=getattr(args, "node_include_input_edges", "on") == "on",
+        node_include_circuit=getattr(args, "node_include_circuit", "on") == "on",
+        node_circuit_gpu=getattr(args, "node_circuit_gpu", "on") == "on",
+        node_select_features=getattr(args, "node_select_features", "on") == "on",
         node_include_rbf=args.node_include_rbf == "on",
         node_rbf_centers=int(args.node_rbf_centers),
         node_normalize=args.node_normalize == "on",
@@ -289,9 +289,13 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--online-head", default="on", choices=("on", "off"))
-    parser.add_argument("--feature-map", default="none", choices=("none", "node"))
+    parser.add_argument("--feature-map", default="node", choices=("none", "node"))
     parser.add_argument("--node-rbf-centers", type=int, default=64)
-    parser.add_argument("--node-include-edges", default="off", choices=("on", "off"))
+    parser.add_argument("--node-include-edges", default="on", choices=("on", "off"))
+    parser.add_argument("--node-include-input-edges", default="on", choices=("on", "off"))
+    parser.add_argument("--node-include-circuit", default="on", choices=("on", "off"))
+    parser.add_argument("--node-circuit-gpu", default="on", choices=("on", "off"))
+    parser.add_argument("--node-select-features", default="on", choices=("on", "off"))
     parser.add_argument("--node-include-rbf", default="off", choices=("on", "off"))
     parser.add_argument("--node-normalize", default="off", choices=("on", "off"))
     parser.add_argument("--online-lr", type=float, default=1e-3)
