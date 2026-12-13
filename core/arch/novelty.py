@@ -75,8 +75,9 @@ class InputNovelty:
                 "novelty feature dimension mismatch: expected %d, got %d"
                 % (self.feature_dim, x.shape[1])
             )
-        if self._scale is not None:
-            x = (x - self._mean) / self._scale
+        scale = getattr(self, "_scale", None)
+        if scale is not None:
+            x = (x - self._mean) / scale
         masked = getattr(self, "masked_cols", ())
         if masked:
             x = x.copy()

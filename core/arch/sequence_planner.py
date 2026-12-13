@@ -735,7 +735,7 @@ class SequenceSearchPlanner:
             if (
                 self.hop_steps <= 1
                 or (step_idx + 1) % self.hop_steps == 0
-                or (frame + stride) >= self.max_horizon
+                or frame >= self.max_horizon
             ):
                 keep: slice | np.ndarray = self._prune_indices(
                     rank_cost, cand_first_action, actions,
@@ -850,8 +850,16 @@ class SequenceSearchPlanner:
                 best = vetoed
         # A temporary bonus can prune the best local path before expiring.
         # Do not change the action if the winner carries no actual guidance.
-        unsupported = (baseline is not None and first_action[best] != baseline.first_action
-                       and cost[best] >= local_cost[best])
+        entry_supported = (
+            entry_update is not None
+            and int(first_action[best]) != int(first_action[int(np.argmin(rank + entry_update))])
+        )
+        unsupported = (
+            baseline is not None
+            and first_action[best] != baseline.first_action
+            and cost[best] >= local_cost[best]
+            and not entry_supported
+        )
         if unsupported or (scored and int(first_action[best]) not in eligible):
             # Suppressing individual bonus terms would manufacture a new
             # preference. Rebuild the entire local beam, including pruning.
@@ -937,7 +945,7 @@ class SequenceSearchPlanner:
             index = int(best)
             reverse = []
             for survivors, controls, snapshots in reversed(ancestry):
-                child = int(survivors[index])
+                child = index if isinstance(survivors, slice) else int(survivors[index])
                 for predicted, risks in reversed(snapshots):
                     reverse.append((int(controls[child]), predicted[child].copy(), float(risks[child])))
                 index = child // n_actions

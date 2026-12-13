@@ -171,7 +171,7 @@ class EntryAdvisor:
         index = np.arange(len(actions))
         reverse = []
         for kept, _, snapshots in reversed(ancestry):
-            child = kept[index]
+            child = index if isinstance(kept, slice) else kept[index]
             reverse.extend(x[child, :d] for x, _ in reversed(snapshots))
             index = child // n_actions
         path = [np.broadcast_to(root[:d], (len(actions), d)), *reversed(reverse)]
@@ -179,6 +179,7 @@ class EntryAdvisor:
         after = np.stack(path[1:])
         found = False
         delta = np.zeros(len(actions))
+        claimed = np.zeros(len(actions), dtype=bool)
         explore = self.mode == "explore" and self.planner.exploring and not self.system.stage_bridge.read_only
         self._exploration = np.zeros_like(delta) if explore else None
         for src, (model, values) in self.rules.items():
@@ -191,12 +192,13 @@ class EntryAdvisor:
                          for i, (x, y) in enumerate(zip(before, after))]
                 crossing, target = map(np.stack, zip(*masks))
             first = crossing.argmax(axis=0)
-            hit = target[first, np.arange(len(actions))]
+            hit = target[first, np.arange(len(actions))] & ~claimed
             if not hit.any():
                 continue
             found = True
             for t in np.unique(first[hit]):
                 ix = np.flatnonzero(hit & (first == t))
+                claimed[ix] = True
                 segment = before[:t+1, ix]
                 if self.trail:
                     past = np.broadcast_to(np.asarray(self.trail)[:, None], (len(self.trail), len(ix), d))

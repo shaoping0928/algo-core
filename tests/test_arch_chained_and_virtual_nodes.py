@@ -90,6 +90,76 @@ class ChainedSequenceSearchTests(unittest.TestCase):
         )
         self.assertEqual(sys.planner.hop_steps, 3)
 
+    def test_hop_steps_with_selected_path_sink_handles_slice_ancestry(self):
+        world = _TrapWorld()
+        value = _TrapValue()
+        root = State(np.array([0.0, 0.0], dtype=float))
+        captured = []
+        planner = SequenceSearchPlanner(
+            horizon=3,
+            step_stride=1,
+            beam_width=1,
+            value_weight=1.0,
+            risk_weight=0.0,
+            hop_steps=3,
+        )
+        planner.selected_path_sink = captured.append
+        plan = planner.plan(root, world, value, None, (0, 1), np.zeros(4, dtype=float))
+        self.assertEqual(plan.actions[0], 1)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured[0]), 3)
+
+    def test_negative_entry_update_is_not_discarded_as_unsupported(self):
+        from types import SimpleNamespace
+
+        world = _TrapWorld()
+        value = _TrapValue()
+        root = State(np.array([0.0, 0.0], dtype=float))
+
+        class _StubBridge:
+            read_only = True
+            reward_mode = "repeat"
+            demand = SimpleNamespace(stage_signal="s1", factor_id=0, pre_exit=False)
+            _last_cut_step = None
+            returns = None
+            split_credit = False
+            action_contrast = False
+            _pending_nodes = ()
+
+            def stage_bonus(self, states):
+                return np.zeros(len(states), dtype=float)
+
+            def factor_satisfied(self, states):
+                return np.zeros(len(states), dtype=bool)
+
+        class _PenaltyAdvisor:
+            active = True
+
+            def score(self, _root, _ancestry, first_action, _n_actions):
+                # Penalize action 0 (which baseline picks at horizon=1) while leaving action 1 at 0.0
+                return np.where(first_action == 0, -50.0, 0.0)
+
+            def record(self, *args, **kwargs):
+                pass
+
+        planner = SequenceSearchPlanner(
+            horizon=1,
+            beam_width=4,
+            value_weight=1.0,
+            risk_weight=0.0,
+            stage_bridge=_StubBridge(),
+            stage_bonus_weight=0.05,
+        )
+        planner.entry_advisor = _PenaltyAdvisor()
+        plan = planner.plan(root, world, value, None, (0, 1), np.zeros(4, dtype=float))
+        self.assertEqual(plan.actions[0], 1)
+
+    def test_input_novelty_handles_legacy_pickle_without_scale(self):
+        nov = InputNovelty(precision=1, auto_scale=True)
+        del nov._scale
+        score = nov.score(np.array([1.0, 2.0]))
+        self.assertEqual(score, 1.0)
+
 
 class BidirectionalVirtualNodeDAGTests(unittest.TestCase):
     def test_fit_transitions_bridge_intersection_and_difference(self):
