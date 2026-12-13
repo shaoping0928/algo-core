@@ -22,6 +22,7 @@ import numpy as np
 
 from .boundary_rules import BoundaryRuleSet
 from .static_features import StaticStateFeatures
+from .split_thresholds import binary_midpoint
 from .targets import TargetBuilder, TransitionTargets
 from .types import State, StateTransition
 from .value_rules import EnsembleValueRuleSet
@@ -753,6 +754,10 @@ class LocalForestValue:
         n = len(X)
         ones = np.ones(n, dtype=float)
 
+        # Only move cuts on genuinely binary features. A continuous column
+        # can look binary inside a small leaf or a bootstrap sample.
+        binary_cuts = {}
+
         def _build_trees(tgt: np.ndarray) -> tuple:
             trees = []
             for _ in range(self.value_trees):
@@ -762,7 +767,16 @@ class LocalForestValue:
                     self.value_depth, val_min_leaf, val_rng,
                     n_thresh=12, include_positive_quantiles=False,
                 ))
-            return _pack_forest(trees, self.value_depth)
+            packed = _pack_forest(trees, self.value_depth)
+            _, features, thresholds, left, right, _, _ = packed
+            internal = left != right
+            for col in np.unique(features[internal]):
+                if col not in binary_cuts:
+                    binary_cuts[col] = binary_midpoint(X[:, col])
+                cut = binary_cuts[col]
+                if cut is not None:
+                    thresholds[internal & (features == col)] = cut
+            return packed
 
         def _fit_once(tgt: np.ndarray):
             if self.value_model == "rules":

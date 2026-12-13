@@ -8,6 +8,8 @@ from itertools import combinations
 
 import numpy as np
 
+from .split_thresholds import binary_midpoint
+
 
 _OPS = dict(add=np.add, sub=np.subtract, mul=np.multiply, abs=np.abs,
             lt=np.less, gt=np.greater, **{"and": np.logical_and, "or": np.logical_or,
@@ -133,6 +135,7 @@ def _expand(graph, x, actions, seed):
     """Grow a temporary pool before any prediction target selects roots."""
     rng = np.random.default_rng(seed)
     subset = slice(None)
+    full = x
     # Bound the dense candidate matrix. Validation still uses every later row.
     if len(x) > 2048:
         subset = rng.choice(len(x), 2048, replace=False)
@@ -143,9 +146,11 @@ def _expand(graph, x, actions, seed):
     atoms, candidates = [], list(graph.roots)
     for col in cols:
         leaf = graph.add("input", value=col)
-        threshold = float(np.median(x[:, col]))
-        if threshold == x[:, col].max():
-            threshold = float(x[:, col].min())
+        threshold = binary_midpoint(full[:, col])
+        if threshold is None:
+            threshold = float(np.median(x[:, col]))
+            if threshold == x[:, col].max():
+                threshold = float(x[:, col].min())
         pred = graph.add("gt", leaf, graph.add("const", value=threshold))
         atoms.append(pred)
         candidates.extend((pred, graph.add("not", pred)))

@@ -485,6 +485,7 @@ class System:
         if planner is not None and hasattr(planner, "exploring"):
             planner.exploring = True
         tree = self.experience_tree
+        online = getattr(getattr(self.world, 'replay_gate', None), 'online', None)
         schema = self.stage_bridge.cut_schema() if tree is not None and self.stage_bridge else ""
         novelty = self.novelty
         bias = getattr(self.world, "residual_bias", None)
@@ -607,7 +608,7 @@ class System:
                     )
                     if tree is not None:
                         transfer = getattr(self.stage_bridge, "transfer", None)
-                        tree.append(
+                        committed = tree.append(
                             replace(transition, obs=self._predicted_observed(state), next_obs=observed_next),
                             cut=hits[0] if hits else None, schema=schema, prediction=forecast,
                             local_action=int(local) if local is not None else None,
@@ -616,6 +617,8 @@ class System:
                             settlement=self.stage_bridge.last_settlement if self.stage_bridge else None,
                             transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
+                        if committed and online is not None:
+                            online.observe(tree.frames[-1], state, history, self.world)
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
                             tree.truncate()
                     transitions.append(transition)
@@ -932,6 +935,9 @@ class System:
             transitions, observe_edges=not refresh_edges,
             track_candidates=True,
         )
+        gate = getattr(self.world, "replay_gate", None)
+        if gate is not None:
+            gate.review(self.experience_tree, encoded, self.world)
         pools = []
         bank = self.node_bank if getattr(self.node_bank, "concept_capacity", 0) else None
         if getattr(self.world, "concept_growth", False):
@@ -946,7 +952,15 @@ class System:
                 on_pool=pools.append if self.stage_entry_shadow is not None else None)
             if bank is not None:
                 bank.register_concepts(self.world.concepts, self.encoder.dim, "frame")
-        self.world.fit(encoded)
+        if gate is None:
+            self.world.fit(encoded)
+        else:
+            self.world.fit(encoded, replay_gate=gate)
+            rounds = self.experience_tree.concept_rounds
+            if (self.world.retained is not None and rounds
+                    and rounds[-1]["stop"] == len(self.experience_tree.frames)):
+                cols, graph, _ = self.world.retained
+                rounds[-1].update(retained_columns=list(cols), retained_graph=graph.snapshot(graph.roots))
         # Failure-biased sampling belongs to value/risk only.
         value_encoded = encoded if value_rows is None else self.encode_transitions(
             value_rows, observe_regions=False, observe_edges=False,

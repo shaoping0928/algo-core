@@ -144,8 +144,17 @@ class ExperienceTree:
         frame = self.frames[idx]
         if not lag:
             return frame.before
-        previous = self.frames[idx - 1].before if frame.step else [0.] * len(frame.before)
-        return frame.before + previous
+        # Old records use False/True for zero/one previous frame. The
+        # stream is contiguous inside each episode, including archived frames.
+        depth = int(lag)
+        if depth < 0 or depth != lag:
+            raise ValueError("invalid concept history depth")
+        available = min(frame.step, depth)
+        values = frame.before.copy()
+        for offset in range(1, available + 1):
+            values.extend(self.frames[idx - offset].before)
+        values.extend([0.] * ((depth - available) * len(frame.before)))
+        return values
 
     def concept_values(self, frame_index):
         """Reconstruct the inputs active when this frame was predicted."""
@@ -155,6 +164,9 @@ class ExperienceTree:
         for batch in reversed(self.concept_rounds):
             if batch["stop"] <= frame_index:
                 graph = ConceptGraph.restore(batch["graph"])
+                if "retained_graph" in batch:
+                    from .concepts import merge_roots
+                    merge_roots(graph, ConceptGraph.restore(batch["retained_graph"]))
                 values = graph.evaluate([self.concept_input(frame_index, batch["lag"])],
                                         [self.frames[frame_index].action])
                 return {key: float(values[key][0]) for key in graph.roots}

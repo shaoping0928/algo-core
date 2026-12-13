@@ -1,4 +1,5 @@
 """Check entry forecasts against actual survivor paths and committed actions."""
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
@@ -46,6 +47,31 @@ def plan(planner):
 
 
 class AdvisorTests(unittest.TestCase):
+    def test_two_lags_across_short_passages_and_imagined_branches(self):
+        for median in (True, False):
+            _, adv = setup(median)
+            graph = ConceptGraph()
+            graph.roots = [graph.add("input", value=5)]  # Second feature two frames back.
+            adv.trial = replace(adv.trial, lag=2, graph=graph)
+            model, _ = adv.rules["jump_0"]
+            adv.observe(np.zeros(2), np.array([4., 1.]), Signal(), False)
+            adv.observe(np.array([4., 1.]), np.array([8., 0.]), Signal(), False)
+            previous = [[0., 0.], [4., 1.]]
+            np.testing.assert_array_equal(adv.previous, previous)
+            arrival = np.array([[12., 0.]])
+            segment = np.array([[[8., 0.]]])
+            branch = adv.probabilities(model, segment, arrival)[2]
+            np.testing.assert_array_equal(branch, [0 if median else 1])
+
+            # A five-step fork gives the median three branch-specific frames.
+            branches = np.broadcast_to(segment, (5, 2, 2)).copy()
+            branches[:, 1, 1] = 1.
+            pair = np.repeat(arrival, 2, axis=0)
+            np.testing.assert_array_equal(adv.probabilities(model, branches, pair)[2], [0, 1])
+            np.testing.assert_array_equal(adv.previous, previous)
+            adv.begin()
+            np.testing.assert_array_equal(adv.probabilities(model, segment, arrival)[2], [0])
+
     def test_retained_paths_use_actual_order_and_previous_passage(self):
         for median in (True, False):
             planner, adv = setup(median)

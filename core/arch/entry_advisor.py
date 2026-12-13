@@ -83,15 +83,26 @@ class EntryAdvisor:
         x[:, d:2*d] = segment[-1]
         x[:, 2*d:3*d] = np.median(segment, axis=0)
         x[:, 3*d:4*d] = segment[-1]-segment[0]
+        depth = int(trial.lag)
+        if depth:
+            # Prior closed passages are common to all branches. The open
+            # passage already contains both its real prefix and imagined suffix.
+            prior = np.zeros((depth, d)) if self.previous is None else self.previous.reshape(depth, d)
+            past = np.broadcast_to(prior[:, None, :], (depth, len(arrival), d))
         if model.expanded.column < 4*d+k:
-            inp = np.column_stack((arrival, segment[-1])) if trial.lag else arrival
+            inp = arrival
+            if depth:
+                recent = segment[-depth:]
+                if len(recent) < depth:
+                    recent = np.concatenate((past[len(recent):], recent))
+                inp = np.column_stack((arrival, *recent[::-1]))
             x[:, 4*d:4*d+k] = graph.columns(inp)
         else:
             inp = segment
-            if trial.lag:
-                previous = np.zeros(d) if self.previous is None else self.previous
-                old = np.concatenate([np.broadcast_to(previous, segment[:1].shape), segment[:-1]])
-                inp = np.concatenate([segment, old], axis=2)
+            if depth:
+                history = np.concatenate((past, segment))
+                inp = np.concatenate([history[i:i+len(segment)]
+                                      for i in range(depth, -1, -1)], axis=2)
             columns = graph.columns(inp.reshape(-1, inp.shape[2]))
             x[:, 4*d+k:] = np.median(columns.reshape(len(segment), len(arrival), k), axis=0)
         a, h = model.expanded, model.history
@@ -126,7 +137,14 @@ class EntryAdvisor:
                 self.book.issue(outcome, model.labels, a[0], h[0], branch=int(branch[0]))
         if hits:
             b._last_cut_step = b._step_index
-            self.previous = self.trail[-1]
+            depth = int(self.trial.lag)
+            if depth:
+                tail = np.asarray(self.trail[-depth:])
+                if len(tail) < depth:
+                    prior = (np.zeros((depth, tail.shape[1])) if self.previous is None
+                             else self.previous)
+                    tail = np.vstack((prior[len(tail):], tail))
+                self.previous = tail
             self.trail = []
         b._step_index += 1
 

@@ -181,7 +181,7 @@ class EntryTrial:
     stop: int
     detector: object
     graph: ConceptGraph
-    lag: bool
+    lag: int  # previous observations in each concept input
     forecasts: dict
 
     @classmethod

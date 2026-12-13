@@ -15,6 +15,19 @@ def row(step, reward=1., done=False, episode=0):
 
 
 class ExperienceTreeTests(unittest.TestCase):
+    def test_multi_lag_concepts_cross_archive_and_passages_but_not_episodes(self):
+        tree = ExperienceTree(frame_window=1)
+        for i in range(5):
+            tree.append(row(i, done=i == 4), cut="event" if i == 3 else None)
+        tree.append(row(0, episode=1))
+        tree.append(row(1, episode=1))
+        self.assertEqual(tree.concept_input(4, 3), [4., 3., 2., 1.])
+        self.assertEqual(tree.concept_input(4, True), [4., 3.])
+        self.assertEqual(tree.concept_input(5, 3), [0.] * 4)
+        self.assertEqual(tree.concept_input(6, 3), [1., 0., 0., 0.])
+        with self.assertRaises(ValueError):
+            tree.concept_input(5, -1)
+
     def test_archive_keeps_absolute_indices_pending_credit_and_checkpoint(self):
         tree = ExperienceTree(3, frame_window=2)
         for i in range(6):

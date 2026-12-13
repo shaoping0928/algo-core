@@ -384,6 +384,8 @@ def build_search_system(
     concept_growth: bool = False,
     shared_concept_slots: int = 0,
     transition_patches: bool = False,
+    adaptive_replay: bool = False,
+    online_transition: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
@@ -395,7 +397,8 @@ def build_search_system(
             raise ValueError("shared concept slots require concept growth and node readout")
         if (config.stage_search if stage_search is None else stage_search):
             config = replace(config, stage_entry_shadow=True)
-    if concept_growth or config.stage_transfer_shadow:
+    adaptive_replay = adaptive_replay or online_transition
+    if concept_growth or config.stage_transfer_shadow or adaptive_replay:
         config = replace(config, experience_tree=True)
     if int(config.replay_size) <= 0:
         config = replace(
@@ -439,7 +442,7 @@ def build_search_system(
         getattr(memory, "step_batch", None)
         if memory.dim > 0 else None
     )
-    lag = concept_growth and isinstance(memory, WindowMemory) and memory.history >= 2
+    lag = memory.history - 1 if concept_growth and isinstance(memory, WindowMemory) else 0
     if lag:
         memory_step_fn = memory.advance_window
     world = RidgeWorldModel(
@@ -456,6 +459,12 @@ def build_search_system(
     )
     world.concept_growth = concept_growth
     world.concept_lag = lag
+    if concept_growth or adaptive_replay:
+        from .transition_replay import TransitionReplay
+        world.replay_gate = TransitionReplay(adaptive=adaptive_replay)
+        if online_transition:
+            from .online_transition import OnlineTransition
+            world.replay_gate.online = OnlineTransition()
     feature_extractor = StaticStateFeatures(
         drop_drift=True,
         drop_decreasing_drift=bool(drop_decreasing_drift),
