@@ -1,4 +1,4 @@
-"""Append-only experience from real actions. Independent of replay and planning."""
+"""Append-only experience from real actions, with optional windowed replay."""
 from __future__ import annotations
 
 from bisect import bisect_left
@@ -15,6 +15,7 @@ from .passage_growth import close_growth, forecast_growth
 from .passage_feedback import forecast_feedback, settle_feedback
 from .stage_dynamics import forecast_duration
 from .types import Transition
+from .frame_store import FrameStore, TreeReplay
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,12 +87,15 @@ class ExperienceTree:
     passage. Only subsequent real rewards enter its continuation estimate.
     """
 
-    def __init__(self, horizon=16, *, duration_probe=False):
+    def __init__(self, horizon=16, *, duration_probe=False, frame_window=0):
         if not isinstance(horizon, int) or horizon < 1:
             raise ValueError("horizon must be a positive integer")
         self.horizon = horizon
         self.duration_probe = duration_probe
-        self.frames: list[Frame] = []
+        if not isinstance(frame_window, int) or frame_window < 0:
+            raise ValueError("frame_window must be a non-negative integer")
+        self.frame_window = frame_window
+        self.frames = FrameStore(Frame, frame_window) if frame_window else []
         self.passages: list[Passage] = []
         self.episodes: list[Summary] = []
         self.transitions = {}
@@ -113,6 +117,9 @@ class ExperienceTree:
     @property
     def next_episode(self):
         return self.episodes[-1].episode + 1 if self.episodes else 0
+
+    def replay_window(self, limit):
+        return TreeReplay(self, limit)
 
     def frame_range(self, episode: int, start: int, stop: int) -> range:
         """Translate a nonempty episode-local interval into real frame indices.
@@ -402,7 +409,18 @@ class ExperienceTree:
         tmp = Path(f.name)
         try:
             with f:
-                json.dump(state, f, default=asdict, allow_nan=False)
+                # Stream the archive instead of materializing the entire log.
+                frames = state.pop("frames")
+                f.write('{"frames":[')
+                for i, frame in enumerate(frames):
+                    if i:
+                        f.write(",")
+                    json.dump(frame, f, default=asdict, allow_nan=False)
+                f.write("]")
+                for key, value in state.items():
+                    f.write("," + json.dumps(key) + ":")
+                    json.dump(value, f, default=asdict, allow_nan=False)
+                f.write("}")
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -412,8 +430,11 @@ class ExperienceTree:
         state = json.loads(Path(path).read_text(encoding="utf8"))
         if state.pop("version") != 1:
             raise ValueError("unsupported experience checkpoint")
-        tree = cls(state["horizon"], duration_probe=state.get("duration_probe", False))
-        for name, record in (("frames", Frame), ("passages", Passage), ("episodes", Summary)):
+        tree = cls(state["horizon"], duration_probe=state.get("duration_probe", False),
+                   frame_window=state.get("frame_window", 0))
+        for item in state.pop("frames"):
+            tree.frames.append(Frame(**item))
+        for name, record in (("passages", Passage), ("episodes", Summary)):
             setattr(tree, name, [record(**item) for item in state[name]])
         for name in ("progress", "transitions", "outcomes", "action_deltas", "_pending"):
             setattr(tree, name, state[name])

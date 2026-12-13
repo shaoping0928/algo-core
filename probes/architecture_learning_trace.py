@@ -54,11 +54,12 @@ JOINT = dict(stage_prefer_validated_factor=True, stage_guard_return=True,
 
 
 def trace_system(task, seed, *, rule_memory=False, partition_memory=False, joint=False,
-                 entry_mode="off"):
+                 entry_mode="off", shared_concept_slots=0, frame_window=0):
     config = SystemConfig(rounds=12, steps_per_round=500, max_episode_steps=CAPS[task],
                           horizon=12, gamma=.98, epsilon=.25, epsilon_decay=.65,
                           min_epsilon=.05, max_history=4, replay_size=2000, seed=seed,
                           stage_entry_mode=entry_mode,
+                          experience_frame_window=frame_window,
                           stage_transfer_shadow=joint or os.environ.get("STAGE_TRANSFER_SHADOW") == "1")
     factory = _factory(task, CAPS[task])
     options = {}
@@ -69,7 +70,8 @@ def trace_system(task, seed, *, rule_memory=False, partition_memory=False, joint
         factory, config, stage_search=True, use_boundary_rules=True, **options,
         stage_action_contrast=True, stage_rule_memory=rule_memory,
         stage_partition_memory=partition_memory,
-        concept_growth=True, transition_patches=True, stage_bonus_weight=.05,
+        concept_growth=True, shared_concept_slots=shared_concept_slots,
+        transition_patches=True, stage_bonus_weight=.05,
         beam_width=64, step_stride=2, ridge=1e-6, drop_terminal=True, robust_mad=8.,
         pain_horizon=1, pain_gamma=.99, precursor_weight=0., value_weight=.01,
         risk_weight=100., sum_pain_weight=.5, n_trees=24, max_depth=6,

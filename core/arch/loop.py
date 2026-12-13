@@ -175,6 +175,7 @@ class SystemConfig:
     experience_tree: bool = False
     stage_entry_shadow: bool = False
     stage_entry_mode: str = "off"
+    experience_frame_window: int = 0
 
 
 class FailurePreservingReplay:
@@ -261,7 +262,9 @@ class System:
         self.edge_bank = edge_bank
         self.termination = termination
         self.stage_bridge = stage_bridge
-        self.experience_tree = ExperienceTree() if self.config.experience_tree else None
+        window = self.config.experience_frame_window
+        self.experience_tree = (ExperienceTree(frame_window=window)
+                                if self.config.experience_tree or window else None)
         self.entry_advisor = None
         self.stage_entry_shadow = None
         if self.config.stage_entry_mode != "off":
@@ -930,11 +933,19 @@ class System:
             track_candidates=True,
         )
         pools = []
+        bank = self.node_bank if getattr(self.node_bank, "concept_capacity", 0) else None
         if getattr(self.world, "concept_growth", False):
             from .concepts import learn_concepts
+            if bank is not None:
+                if self.stage_entry_shadow is not None:
+                    bank.register_concepts(self.stage_entry_shadow.qualified_observations(),
+                                           self.encoder.dim, "stage")
+                self.world.shared_concepts = bank.derived_graph
             self.world.concepts = learn_concepts(
                 self.experience_tree, encoded, self.world,
                 on_pool=pools.append if self.stage_entry_shadow is not None else None)
+            if bank is not None:
+                bank.register_concepts(self.world.concepts, self.encoder.dim, "frame")
         self.world.fit(encoded)
         # Failure-biased sampling belongs to value/risk only.
         value_encoded = encoded if value_rows is None else self.encode_transitions(
@@ -968,6 +979,9 @@ class System:
             self._install_stage_wiring(transitions)
         if self.stage_bridge is not None:
             concepts = getattr(self.world, "concepts", None)
+            if bank is not None and bank.derived_graph is not None:
+                from .concepts import ConceptGraph, merge_roots
+                concepts = merge_roots(merge_roots(ConceptGraph(), bank.derived_graph), concepts)
             aligned = (concepts is not None or bool(pools)) and all(
                 np.array_equal(r.obs, e.state.as_array()[:len(r.obs)])
                 for r, e in zip(transitions, encoded))
@@ -1221,6 +1235,8 @@ class System:
         self.reset_run_state()
         history: List[Dict[str, float]] = []
         replay: List[Transition] = []
+        tree_replay = (self.experience_tree.replay_window(self.config.replay_size)
+                       if self.config.experience_frame_window and self.config.replay_size > 0 else None)
         fail_frac = float(getattr(self.config, "failure_replay_fraction", 0.0))
         fail_replay = (
             FailurePreservingReplay(
@@ -1264,7 +1280,10 @@ class System:
                 )
             transitions = self.collect_round()
             value_rows = fail_replay.update(transitions) if fail_replay is not None else None
-            if self.config.replay_size > 0:
+            if tree_replay is not None:
+                tree_replay.extend(transitions)
+                training = list(tree_replay)
+            elif self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:
                     first_episode = int(replay[0].episode)

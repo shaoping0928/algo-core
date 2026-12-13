@@ -117,10 +117,23 @@ DEFAULT_INPUT_NODES = (
 )
 
 
+@dataclass(frozen=True)
+class DerivedConceptNode:
+    """A read-only expression slot outside the physical state vector."""
+    slot: int
+    identity: str
+    revision: str
+    origin: str
+    kind: str = "derived"
+
+
 class _InputNodeSupport:
     """Shared registry/annotation logic for NodeBank and SlotNodeBank."""
 
     def _init_input_nodes(self, input_nodes=None) -> None:
+        self.concept_capacity = 0
+        self.derived_nodes = {}
+        self.derived_graph = None
         nodes = list(
             DEFAULT_INPUT_NODES if input_nodes is None else input_nodes
         )
@@ -135,6 +148,34 @@ class _InputNodeSupport:
             ids[node.name] = int(node.id)
         self.input_nodes: List[InputNode] = nodes
         self.input_ids: Dict[str, int] = ids
+
+    def register_concepts(self, graph, width, origin):
+        """Register only observable roots. Never repurpose a fitted column."""
+        from .conditional_transition import observable_concepts
+        from .concepts import ConceptGraph, merge_roots
+
+        remaining = self.concept_capacity - len(self.derived_nodes)
+        if remaining <= 0:
+            return
+        visible = observable_concepts(graph, width)
+        if visible is None:
+            return
+        fresh = [k for k in visible.roots if k not in self.derived_nodes][:remaining]
+        if not fresh:
+            return
+        # Publish a new graph so consumers of earlier versions stay frozen.
+        merged = merge_roots(ConceptGraph(), self.derived_graph)
+        merge_roots(merged, ConceptGraph.restore(visible.snapshot(fresh)))
+        for key in fresh:
+            self.derived_nodes[key] = DerivedConceptNode(
+                len(self.derived_nodes), merged.nodes[key]["identity"], key, origin)
+        self.derived_graph = merged
+
+    def derived_columns(self, states):
+        block = np.zeros((len(states), self.concept_capacity))
+        if self.derived_graph is not None:
+            block[:, :len(self.derived_nodes)] = self.derived_graph.columns(states)
+        return block
 
     def input_node_for(self, name: str) -> InputNode:
         name = str(name)

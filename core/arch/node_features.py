@@ -110,7 +110,7 @@ class NodeFeatureMap:
         total += len(self.feature_nodes) * self.circuit_features
         if self.include_input_edges and self.edge_features:
             total += len(self.input_nodes) * self.edge_features
-        return total
+        return total + getattr(self.node_bank, "concept_capacity", 0)
 
     @property
     def dim(self) -> int:
@@ -244,6 +244,8 @@ class NodeFeatureMap:
             if circuits.shape != (n, self.circuit_features * len(self.feature_nodes)):
                 raise ValueError("invalid circuit snapshot layout")
             parts.append(circuits)
+        if getattr(self.node_bank, "concept_capacity", 0):
+            parts.append(self.node_bank.derived_columns(states))
         if not parts:
             return np.zeros((n, 0), dtype=float)
         return np.concatenate(parts, axis=1)

@@ -15,6 +15,59 @@ def row(step, reward=1., done=False, episode=0):
 
 
 class ExperienceTreeTests(unittest.TestCase):
+    def test_archive_keeps_absolute_indices_pending_credit_and_checkpoint(self):
+        tree = ExperienceTree(3, frame_window=2)
+        for i in range(6):
+            tree.append(row(i), cut="event" if i == 4 else None)
+        self.assertEqual(len(tree.frames.hot), 2)
+        self.assertEqual(tree.frame_range(0, 1, 5), range(1, 5))
+        self.assertEqual([f.step for f in tree.frames[1:6:2]], [1, 3, 5])
+        self.assertEqual(tree.frames[-6].step, 0)
+        with self.assertRaises(IndexError):
+            tree.frames[-7]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "tree.json"
+            tree.save(path)
+            restored = ExperienceTree.load(path)
+        self.assertEqual(list(tree.frames), list(restored.frames))
+        restored.append(row(6, done=True))
+        self.assertEqual(restored.passages[0].tail_net, 2.)
+        self.assertEqual(len(restored.frames.hot), 2)
+        self.assertEqual(len(tree.frames), 6)
+
+    def test_replay_reads_committed_frames_and_keeps_whole_episodes(self):
+        tree = ExperienceTree(frame_window=1)
+        replay = tree.replay_window(3)
+        batch = [row(i, done=i == 3) for i in range(4)]
+        for t in batch:
+            t.info["circuit_values"] = np.array([1.])
+            tree.append(t)
+        replay.extend(batch)
+        self.assertEqual(len(replay), 4)
+        other = replay[0]
+        other.info["circuit_values"][0] = 8.
+        other.obs[:] = 8.
+        self.assertEqual(replay[0].info["circuit_values"][0], 1.)
+        self.assertEqual(replay[0].obs[0], 0.)
+        with self.assertRaises(ValueError):
+            replay.extend(batch)
+        final = row(0, episode=1, done=True)
+        tree.append(final)
+        replay.extend([final])
+        self.assertEqual((replay.start, len(replay), replay[-1].episode), (4, 1, 1))
+        self.assertEqual(tree.frames[0].episode, 0)
+
+    def test_real_run_with_frame_window_matches_list_replay(self):
+        def run(window):
+            cfg = SystemConfig(rounds=3, steps_per_round=20, max_episode_steps=10,
+                               replay_size=30, experience_tree=True, experience_frame_window=window,
+                               horizon=2, convergence_validation_worlds=1)
+            s = build_search_system(PointMass, cfg, stage_search=True, beam_width=4,
+                                    node_circuit_gpu=False)
+            metrics = s.run()
+            return [r["training_rows"] for r in metrics], list(s.experience_tree.frames)
+        self.assertEqual(run(0), run(3))
+
     def test_incremental_summary_and_crossing_ownership(self):
         tree = ExperienceTree(2)
         tree.append(row(0), prediction=[2.])

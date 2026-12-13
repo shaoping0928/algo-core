@@ -118,6 +118,17 @@ class ConceptGraph:
         return graph
 
 
+def merge_roots(graph, extra):
+    """Add exact revisions, preserving the column order of existing roots."""
+    if extra is None:
+        return graph
+    for key, node in extra.nodes.items():
+        if graph.add(node["op"], *node["children"], value=node["value"]) != key:
+            raise ValueError("concept revision changed")
+    graph.roots = list(dict.fromkeys([*graph.roots, *extra.roots]))
+    return graph
+
+
 def _expand(graph, x, actions, seed):
     """Grow a temporary pool before any prediction target selects roots."""
     rng = np.random.default_rng(seed)
@@ -251,6 +262,9 @@ def learn_concepts(tree, transitions, world, *, on_pool=None):
     residual = y - base @ weights
     inputs = np.array([tree.concept_input(idx, world.concept_lag) for idx, _, _ in rows])
     graph = ConceptGraph.restore(previous["graph"]) if previous else ConceptGraph()
+    # Prior validated expressions compete again. They cannot bypass the
+    # held-out dynamics check or change the previous model in-place.
+    merge_roots(graph, getattr(world, "shared_concepts", None))
     roots = _propose(graph, inputs[:cut], actions[:cut], residual[:cut].copy(), start,
                      on_pool=on_pool)
     candidate = ConceptGraph.restore(graph.snapshot(roots))

@@ -645,8 +645,10 @@ class StageBridge:
         if self.partition_memory is not None and self.partition_memory.update(self, grouped):
             # The proposal can differ from the deployed cut and projected column.
             # Rebuild all dependent training views before fitting exit conditions.
-            trajs = self._build_trajectories(grouped, instant_ids)
             E_all = self._extend_obs(E_all[:, :self._obs_dim])
+            self._ext_dim = E_all.shape[1]
+            instant_ids = tuple(range(self._ext_dim))
+            trajs = self._build_trajectories(grouped, instant_ids)
         self.memory = build_passage_memory(
             self._gated_trajectories(trajs), self.admitted, instant_ids,
         )

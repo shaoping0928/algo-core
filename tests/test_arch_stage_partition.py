@@ -23,6 +23,25 @@ def batch(first, column, reverse=False):
 
 
 class StagePartitionTests(unittest.TestCase):
+    def test_single_episode_rounds_finish_one_frozen_trial(self):
+        b = StageBridge(use_regime=False, partition_memory=True)
+        b.fit(batch(0, 0))
+        b.fit(batch(8, 1))
+        pm = b.partition_memory
+        frozen, models = pm.candidate, pm.forecasts
+        first = batch(16, 1)[:11]
+        b.fit(first)
+        self.assertEqual(pm.report["status"], "insufficient")
+        self.assertIs(pm.candidate, frozen)
+        self.assertIs(pm.forecasts, models)
+        b.fit(first)
+        self.assertEqual(pm.report["episodes"], 1)
+        b.fit(first + batch(17, 1)[:11])
+        self.assertEqual((pm.report["episodes"], pm.report["samples"]), (2, 20))
+        self.assertEqual(pm.report["status"], "promoted")
+        self.assertIs(pm.live, frozen)
+        self.assertEqual(pm._samples, 0)
+
     def test_unseen_action_still_advances_the_source(self):
         b = StageBridge(use_regime=False, partition_memory=True)
         b.fit(batch(0, 0))
@@ -102,6 +121,9 @@ class StagePartitionTests(unittest.TestCase):
         original.install(b)
         self.assertEqual(original.schema, b.cut_schema())
         np.testing.assert_array_equal(b._lead_proj[:, 1], [3., 2.])
+        b._lead_proj = None
+        original.install(b)
+        self.assertEqual(original.schema, b.cut_schema())
         self.assertEqual(b._detect_signals(np.zeros(2), np.array([.6, 0.]), Signal()),
                          ("regime_enter",))
 

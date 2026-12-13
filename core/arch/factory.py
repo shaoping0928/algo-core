@@ -382,10 +382,19 @@ def build_search_system(
     virtual_bridge_weight: float = 0.0,
     world_residual: bool = False,
     concept_growth: bool = False,
+    shared_concept_slots: int = 0,
     transition_patches: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
+    if shared_concept_slots:
+        from .conditional_transition import MAX_SHARED
+        if not isinstance(shared_concept_slots, int) or not 1 <= shared_concept_slots <= MAX_SHARED:
+            raise ValueError(f"shared_concept_slots must be in [0, {MAX_SHARED}]")
+        if not concept_growth or feature_readout != "node":
+            raise ValueError("shared concept slots require concept growth and node readout")
+        if (config.stage_search if stage_search is None else stage_search):
+            config = replace(config, stage_entry_shadow=True)
     if concept_growth or config.stage_transfer_shadow:
         config = replace(config, experience_tree=True)
     if int(config.replay_size) <= 0:
@@ -420,6 +429,10 @@ def build_search_system(
         node_bank.circuit_field = NodeCircuitField(
             len(node_bank.feature_nodes), use_gpu=bool(node_circuit_gpu),
         )
+    if shared_concept_slots:
+        if node_bank.concept_capacity not in (0, shared_concept_slots):
+            raise ValueError("cannot resize an existing concept registry")
+        node_bank.concept_capacity = shared_concept_slots
     if edge_bank is None:
         edge_bank = EdgeBank()
     memory_step_fn = (

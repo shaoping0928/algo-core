@@ -38,7 +38,7 @@ class Partition:
                 b._jump_thresholds[i] = self.jumps[i]
         if self.needs_projection():
             j = self.regime[0] - self.width
-            b._lead_proj = b._lead_proj.copy()
+            b._lead_proj = (self.projection if b._lead_proj is None else b._lead_proj).copy()
             b._lead_proj[:, j] = self.projection[:, j]
         if b.cut_schema() != self.schema:
             raise ValueError("stage partition did not restore its original definition")
@@ -95,6 +95,12 @@ class StagePartitionMemory:
         self.last_episode = None
         self.forecasts = None
         self.report = {}
+        self._reset_evidence()
+
+    def _reset_evidence(self):
+        self._episodes = []
+        self._squared = 0.
+        self._samples = 0
 
     def _train(self, bridge, rows):
         if self.candidate is None or len(rows) < bridge.min_support:
@@ -123,14 +129,15 @@ class StagePartitionMemory:
         history = rows
         scored = [i for i, r in enumerate(history) if r.action in means]
         rows = [history[i] for i in scored]
-        if len(rows) < bridge.min_support:
+        if not rows:
             return "insufficient"
         y = (delta(rows) - np.stack([means[r.action] for r in rows])) / scale
         # A nearly constant training coordinate may start moving. Cap its
         # influence using the common action-only error on this batch. This
         # rescales the paired loss only; neither forecast sees these outcomes.
-        weight = 1. / np.maximum(1., np.mean(y * y, axis=0))
-        base = (y * y) @ weight
+        self._squared = self._squared + (y * y).sum(axis=0)
+        self._samples += len(rows)
+        weight = 1. / np.maximum(1., self._squared / self._samples)
         gains = []
         for model, partition in zip(fits, (self.live, self.candidate)):
             labels = partition.labels(bridge, history)
@@ -139,16 +146,20 @@ class StagePartitionMemory:
                 key = labels[j]
                 if key in model:
                     diff[i] -= model[key]
-            gains.append(base - (diff * diff) @ weight)
+            gains.append(y * y - diff * diff)
         # Adjacent steps are correlated. Compare paired mean reductions in
         # standardized squared error per episode, not independent frame votes.
         starts = np.flatnonzero(np.r_[True, np.diff([r.episode for r in rows]) != 0])
         counts = np.diff(np.r_[starts, len(rows)])
-        left, right = np.add.reduceat(np.array(gains), starts, axis=1) / counts
+        # Keep per-coordinate statistics only until this frozen pair can be
+        # judged. A single long episode is still just one paired observation.
+        by_episode = np.add.reduceat(np.stack(gains, axis=1), starts, axis=0)
+        self._episodes.extend(by_episode / counts[:, None, None])
+        left, right = (np.stack(self._episodes) @ weight).T
         gap = right - left
-        self.report.update(samples=len(rows), episodes=len(starts),
+        self.report.update(samples=self._samples, episodes=len(left),
                            live_gain=float(left.mean()), candidate_gain=float(right.mean()))
-        if len(starts) < 2:
+        if len(left) < 2 or self._samples < bridge.min_support:
             return "insufficient"
         se = float(gap.std(ddof=1) / np.sqrt(len(gap)))
         self.report["paired_se"] = se
@@ -163,19 +174,20 @@ class StagePartitionMemory:
                            incumbent=self.live.schema if self.live else None,
                            tested=self.candidate.schema if self.candidate else None)
         if (self.live is None or proposed.width != self.live.width
-                or proposed.gap != self.live.gap
-                or (proposed.projection is None and self.live.needs_projection())):
+                or proposed.gap != self.live.gap):
             self.live = proposed
             status = "initialized"
-        elif (proposed.projection is None and self.candidate is not None
-              and self.candidate.needs_projection()):
-            status = "insufficient"
         else:
             status = self._compare(bridge, samples(grouped, self.last_episode))
         self.last_episode = max(grouped)
-        # Today's proposal has seen today's data. Only next round may promote it.
-        self.candidate = proposed if proposed.schema != self.live.schema else None
+        # Neither the challenger nor its forecasts may be refitted on evidence
+        # that is still being accumulated for the comparison.
+        pending = status == "insufficient" and self.forecasts is not None
+        if not pending:
+            self._reset_evidence()
+            self.candidate = proposed if proposed.schema != self.live.schema else None
         self.live.install(bridge)
-        self.forecasts = self._train(bridge, samples(grouped))
+        if not pending:
+            self.forecasts = self._train(bridge, samples(grouped))
         self.report.update(status=status, selected=self.live.schema)
         return self.live.schema != proposed.schema

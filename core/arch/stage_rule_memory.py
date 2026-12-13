@@ -120,6 +120,18 @@ class StageRuleMemory:
                 event["status"] = "insufficient" if (
                     trial.samples < bridge.min_support or trial.positives in (0, trial.samples)
                 ) else "unconfirmed"
+                # A one-sided batch cannot rank the rules. Keep the incumbent
+                # only while both its source/target and exact inputs survive.
+                if (event["status"] == "insufficient" and event["same_schema"]
+                        and target in bridge.transition_counts.get(source, {})
+                        and compatible(bridge, rules[0], keys[0], blocked)):
+                    selected[edge] = rules[0]
+                    proposal = proposals.get(edge)
+                    if len(rules) > 1 and compatible(bridge, rules[1], keys[1], blocked):
+                        shadows[edge] = rules[1]
+                    elif proposal and proposal.terms != rules[0].terms:
+                        shadows[edge] = proposal
+                    event["held"] = True
                 continue
             i = trial.winner
             winner = rules[i]

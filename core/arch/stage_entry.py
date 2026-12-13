@@ -240,6 +240,19 @@ class StageEntryShadow:
         self.qualified = set()
         self.report = {}
 
+    def qualified_observations(self):
+        """Only current-observation expressions can become frame features."""
+        trial = self.checking
+        if trial is None or not self.qualified:
+            return None
+        roots = []
+        for source in sorted(self.qualified):
+            index = trial.forecasts[source].expanded.column - 4 * trial.detector._obs_dim
+            # The second block is a previous-passage statistic, not a frame.
+            if 0 <= index < len(trial.graph.roots):
+                roots.append(trial.graph.roots[index])
+        return ConceptGraph.restore(trial.graph.snapshot(list(dict.fromkeys(roots)))) if roots else None
+
     def advance(self, bridge, tree, pool, lag):
         stop = len(tree.frames)
         if self.pending is not None and stop <= self.pending.stop:

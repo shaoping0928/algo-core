@@ -48,6 +48,45 @@ class LagStream(NestedStream):
 
 
 class ConceptTests(unittest.TestCase):
+    def test_registry_preserves_versions_and_excludes_actions_and_missing_lags(self):
+        system = build_search_system(NestedStream, concept_growth=True, shared_concept_slots=2)
+        bank = system.node_bank
+        graph = ConceptGraph()
+        current = graph.add("input", value=0)
+        lagged = graph.add("input", value=4)
+        first = graph.add("gt", current, graph.add("const", value=.25))
+        second = graph.add("gt", current, graph.add("const", value=.75))
+        graph.roots = [graph.add("action", value=1), graph.add("mul", current, lagged), first]
+        bank.register_concepts(graph, 4, "stage")
+        previous = bank.derived_graph
+        self.assertEqual(previous.roots, [first])
+        graph.roots = [second, first]
+        bank.register_concepts(graph, 4, "frame")
+        self.assertEqual(previous.roots, [first])
+        self.assertEqual(bank.derived_graph.roots, [first, second])
+        self.assertEqual(bank.derived_nodes[first].identity, bank.derived_nodes[second].identity)
+        self.assertEqual(bank.derived_nodes[first].origin, "stage")
+        np.testing.assert_array_equal(bank.derived_columns(np.array([[.5, 0, 0, 0]])), [[1., 0.]])
+
+    def test_validated_frame_nodes_are_shared_with_value_and_stage(self):
+        cfg = SystemConfig(max_episode_steps=64, experience_frame_window=32)
+        system = build_search_system(NestedStream, cfg, stage_search=True, concept_growth=True,
+                                     shared_concept_slots=6, node_circuit_gpu=False, beam_width=4)
+        provider = system.value.feature_provider
+        dim = provider.dim
+        rows = system.collect_round(512)
+        system.fit(rows)
+        bank = system.node_bank
+        self.assertTrue(bank.derived_nodes)
+        self.assertEqual(list(bank.derived_nodes), system.world.concepts.roots)
+        self.assertEqual(list(bank.derived_nodes), system.stage_bridge._shared.roots)
+        x = np.stack([r.obs for r in rows[:16]])
+        block = provider.transform_batch(x)
+        self.assertEqual(block.shape, (16, dim))
+        np.testing.assert_array_equal(block[:, -7:-1], bank.derived_columns(x))
+        system.fit(rows)
+        self.assertEqual(list(bank.derived_nodes), system.world.concepts.roots)
+
     def test_action_budget_is_equivariant_to_renaming(self):
         from core.arch.concepts import _propose
 

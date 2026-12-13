@@ -7,19 +7,20 @@ import numpy as np
 from core.arch import (ConceptGraph, ExperienceTree, Signal, StageBridge, SystemConfig,
                        Transition, build_search_system)
 from core.arch.concepts import _propose, observation_pool
-from core.arch.stage_entry import EntryTrial, entries
+from core.arch.stage_entry import EntryTrial, StageEntryShadow, entries
 from core.arch.stage_memory import build_passage_memory
 from tests.test_arch_concepts import NestedStream
 
 
-def history(first, tree, reverse=False):
+def history(first, tree, reverse=False, at_entry=False):
     # Exactly one earlier closed segment. Its two signs predict a later
     # destination by parity. The new entry observation is always identical.
     grouped = {}
     for ep in range(first, first+20):
         x, y = ep % 2, ep // 2 % 2
         parity = bool(x ^ y) != reverse
-        obs = np.array([[x, y, 0], [0, 0, 5], [0, 0, 5],
+        entry = [x, y, 5] if at_entry else [0, 0, 5]
+        obs = np.array([[x, y, 0], entry, [0, 0, 5],
                         [5*parity, 5*(not parity), 5], [0, 0, 5]], dtype=float)
         grouped[ep] = []
         for j in range(4):
@@ -37,6 +38,24 @@ def history(first, tree, reverse=False):
 
 
 class EntryTests(unittest.TestCase):
+    def test_only_instantaneous_validated_expressions_return_to_frame_bank(self):
+        for at_entry in (False, True):
+            tree = ExperienceTree()
+            b = history(0, tree, at_entry=at_entry)
+            train = np.asarray([f.before for f in tree.frames])
+            pool = observation_pool(None, train, np.zeros(len(train)), 0)
+            shadow = StageEntryShadow()
+            shadow.advance(b, tree, pool, False)
+            b = history(20, tree, at_entry=at_entry)
+            shadow.advance(b, tree, pool, False)
+            self.assertIn("jump_2", shadow.qualified)
+            graph = shadow.qualified_observations()
+            if not at_entry:
+                self.assertIsNone(graph)
+            else:
+                self.assertTrue(graph.roots)
+                self.assertTrue(set(graph.roots) <= set(pool.roots))
+
     def test_same_pool_when_frame_residual_zero_and_actions_hidden(self):
         rng = np.random.default_rng(11)
         x = rng.normal(size=(2200, 3))

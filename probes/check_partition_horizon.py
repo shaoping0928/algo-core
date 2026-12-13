@@ -69,12 +69,20 @@ def crossings(bridge, partition, rows, sources):
     return dict(counts=counts, destinations=after, patterns=patterns)
 
 
-def audit(path):
+def audit(path, replay_current=False):
     trace = json.loads(path.read_bytes())
     memory = json.loads(path.with_name("memory.json").read_bytes())
-    bridge = StageBridge(reward_mode="first", action_contrast=True,
-                         partition_memory=True, rule_memory="rule_memory" in trace["rounds"][0])
+    options = dict(reward_mode="first", action_contrast=True,
+                   partition_memory=True, rule_memory="rule_memory" in trace["rounds"][0])
+    if replay_current:
+        # Rebuild reference decisions on an older archive without overwriting it.
+        reference_bridge = StageBridge(**options)
+        for i, block in enumerate(trace["rounds"], 1):
+            fit(memory, i*500, 2000, reference_bridge)
+            block["partition_memory"] = reference_bridge.partition_memory.report.copy()
+    bridge = StageBridge(**options)
     decisions = []
+    checks = {}
     for i, current in enumerate(trace["rounds"][:-1], 1):
         stop = i * 500
         _, rows = fit(memory, stop, 2000, bridge)
@@ -91,10 +99,16 @@ def audit(path):
                           for f in memory["frames"][stop:stop+500]], pm.last_episode)
         left, right = (SourceLabels(p, bridge, train, fresh) for p in (pm.live, pm.candidate))
         scores = {}
+        # The one-step trial controls when all horizons start a new comparison.
+        # Reuse the original fits and accumulated episode statistics while pending.
+        if pm.report["status"] != "insufficient":
+            checks.clear()
         for lag in (1, 4, 8, 16, 32):
-            check = StagePartitionMemory()
+            check = checks.setdefault(lag, StagePartitionMemory())
+            check.report = {}
             check.live, check.candidate = left, right
-            check.forecasts = check._train(bridge, targets(train, lag))
+            if pm.report["status"] != "insufficient":
+                check.forecasts = check._train(bridge, targets(train, lag))
             outcome = check._compare(bridge, targets(fresh, lag))
             scores[lag] = dict(status=outcome, **check.report)
             if lag == 1:
@@ -111,9 +125,13 @@ def audit(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--replay-current", action="store_true",
+                        help="Recompute online decisions from archived training frames")
     args = parser.parse_args()
-    cases = [d for path in sorted(args.root.glob("*/*/trace.json")) for d in audit(path)]
+    cases = [d for path in sorted(args.root.glob("*/*/trace.json"))
+             for d in audit(path, args.replay_current)]
     if not cases:
         raise ValueError("No partition trials found")
-    (args.root / "partition_horizon.json").write_text(json.dumps(cases, indent=2), encoding="utf8")
+    filename = "partition_horizon_current.json" if args.replay_current else "partition_horizon.json"
+    (args.root / filename).write_text(json.dumps(cases, indent=2), encoding="utf8")
     print(len(cases), "partition trials verified")

@@ -25,6 +25,20 @@ def batch(first, offset=0., invert=False):
 
 
 class RuleMemoryTests(unittest.TestCase):
+    def test_single_outcome_cannot_displace_a_compatible_incumbent(self):
+        bridge = StageBridge(rule_memory=True, partition_memory=True)
+        rows = batch(0)
+        bridge.fit(rows)
+        rows += batch(20, .02)
+        bridge.fit(rows)
+        live = bridge.exit_conditions.copy()
+        waiting = bridge.rule_memory.shadow.copy()
+        self.assertTrue(waiting)
+        bridge.fit(rows + batch(40, .1)[:8])
+        self.assertEqual(bridge.exit_conditions, live)
+        self.assertEqual(bridge.rule_memory.shadow, waiting)
+        self.assertTrue(all(e["held"] for e in bridge.rule_memory.report["events"]))
+
     def test_competition_uses_only_the_next_batch(self):
         bridge = StageBridge(rule_memory=True)
         edge = "start", "jump_1"
