@@ -469,13 +469,15 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - 结论：自适应停止同时拿到两个任务的峰值，不再需要按任务手选轮次；
 - 默认值暂未切换（`value_target="mc"`、`adaptive_rounds=False`）：切换前应补 Pendulum / DelayedCartPole 的 adaptive 验证。
 
-### 7.1e 训练期探索机制：curiosity + decision noise（2026-12-09，实现待验证）
+### 7.1e 训练期探索机制 curiosity + decision noise
+
+2026-12-13 已修复在线标准化的历史计数错位。下方 12 月 9 日的实验沿用当时的计数实现。详见[修复复核](input-novelty-fix-2026-12-13.md)。
 
 针对"值场盲区 = 行为策略盲区"问题（Pendulum 平场 / lag2 舒适偏置 / Flappy 待定位），从旧版 `substrate_nodes.py` 移植并改造两个 **opt-in、仅训练期生效** 的机制：
 
 | 机制 | 旋钮 | 语义 | 护栏 |
 |---|---|---|---|
-| curiosity（未知区部分价值） | `curiosity_weight`（默认 0.0，factory/kwargs/config 双入口） | PBRS 势差：`cost += w × (Φ(s₀) − Φ(s_H))`，`Φ = 1/√(1+count)`（`core/arch/novelty.py` 计数密度，量化精度 1 位小数）；端点证据越少代价越低 → 采集时主动走向证据稀薄区 | 势差形不改最优策略（防 reward hacking）；Φ ∈ (0,1] 有界，压不过 risk 项（安全否决不被侵蚀） |
+| curiosity（未知区部分价值） | `curiosity_weight`（默认 0.0，factory/kwargs/config 双入口） | PBRS 势差：`cost += w × (Φ(s₀) − Φ(s_H))`，`Φ = 1/√(1+count)`（`core/arch/novelty.py` 计数密度，量化精度 1 位小数）；端点证据越少代价越低 → 采集时主动走向证据稀薄区 | Φ ∈ (0,1]，单条路径的修正绝对值不超过权重。每层剪枝都使用该项，即使最终势差相同，也可能改变保留路径和首动作。 |
 | decision noise（低分决策概率性采纳） | `decision_noise`（默认 0.0） | 最终 argmin 的 rank 加 `N(0, σ)`，σ = noise × IQR(rank)（相对尺度，任务无关）→ 低分候选概率性胜出 | 只作用于最终动作选择，不污染 stage 记账 / beam 剪枝 / 评估 |
 
 **反馈完整性（"不能误伤"）**：
@@ -484,7 +486,7 @@ e9aa522 Fix risk audit bugs: fallback, cold start, diagnostics
 - `System.evaluate` 强制归零两旋钮并恢复（沿用 `read_only` 的 save/restore 模式，`_curiosity_off` 等价物）；密度只在 `collect_round` 观测（评估冻结）；
 - `exploring` 标志只在 collect_round 为 True（try/finally 保证复位）。
 
-**接线**：`SystemConfig.curiosity_weight / decision_noise` + `build_search_system(kwargs, 默认 None→读 config)`；planner 新增 `novelty_model / curiosity_weight / decision_noise / exploring`；测试 `tests/test_exploration_mechanisms.py` 13 条（默认路径回归、PBRS 偏好、噪声概率采纳、评估归零、密度观测）。
+**接线**：`SystemConfig.curiosity_weight / decision_noise` + `build_search_system(kwargs, 默认 None→读 config)`；planner 新增 `novelty_model / curiosity_weight / decision_noise / exploring`；测试 `tests/test_exploration_mechanisms.py` 18 条（默认路径回归、PBRS 偏好、噪声概率采纳、评估归零、密度观测）。
 
 **四任务验证（2026-12-09，默认栈 + `curiosity .5 + noise .3`）**：
 

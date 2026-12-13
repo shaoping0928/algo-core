@@ -6,9 +6,8 @@ trajectories. A label with no change is not a stage. Inside an admitted
 stage, instant readings are stored as one summary. That summary is what a
 later stage transition is predicted from.
 
-The summary is the default memory. A child instant is returned only when a
-demand names its node. This module does not write an edge bank or choose an
-action.
+The summary is the default memory. A refitted passage can also refer back
+to pre-action observations in its original experience tree.
 """
 
 from __future__ import annotations
@@ -62,6 +61,8 @@ class Trajectory:
     """One episode. Transitions do not cross into the next episode."""
 
     steps: tuple[StageStep, ...]
+    # Only contiguous real transitions have a known (episode, first step).
+    origin: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -133,29 +134,54 @@ class TransitionReport:
 
 
 class StageMemory:
-    """Summary stages. Instant children stay stored until a demand names them."""
+    """Compressed columns plus references into the originating real stream."""
 
     def __init__(
         self,
         instant_ids: tuple[int, ...],
         segments: tuple[StageSegment, ...],
         details: tuple[tuple[tuple[int, float], ...], ...],
+        *,
+        origins: tuple[tuple[int, int] | None, ...] = (),
     ):
         self.instant_ids = tuple(int(item) for item in instant_ids)
         self.segments = tuple(segments)
         self._details = tuple(details)
+        self._origins = origins
         if len(self.segments) != len(self._details):
             raise ValueError("each segment needs its own stored details")
         if len(set(self.instant_ids)) != len(self.instant_ids):
             raise ValueError("instant ids must be unique")
 
     def read(self, index: int, demand: tuple[int, ...] = ()) -> StageView:
+        """Select summary columns. Use recall for actual observations."""
         segment = self.segments[int(index)]
         wanted = {int(item) for item in demand}
         expanded = tuple(
             item for item in self._details[int(index)] if item[0] in wanted
         )
         return StageView(segment.key_signal, segment.summary, expanded)
+
+    def frame_indices(self, tree, index: int) -> range:
+        """Resolve against the same stream, without reusing old stage credit."""
+        segment = self.segments[index]
+        origins = getattr(self, "_origins", ())
+        if not isinstance(segment, StagePassage) or not origins:
+            raise ValueError("no recorded trajectory for this summary")
+        origin = origins[segment.trajectory_index]
+        if origin is None or segment.support != segment.stop - segment.start:
+            raise ValueError("passage lacks a contiguous real origin")
+        episode, first = origin
+        return tree.frame_range(episode, first + segment.start, first + segment.stop)
+
+    def recall(self, tree, index: int, columns: tuple[int, ...]) -> np.ndarray:
+        """Only requested raw pre-action channels, in original time order."""
+        indices = self.frame_indices(tree, index)
+        width = len(tree.frames[indices.start].before)
+        if any(not 0 <= col < width for col in columns):
+            raise ValueError("requested column is not a raw observation")
+        return np.asarray([[tree.frames[i].before[col] for col in columns]
+                           for i in indices], dtype=float)
 
 
 def _vector(step: StageStep, instant_ids: tuple[int, ...]) -> np.ndarray:
@@ -360,7 +386,8 @@ def build_passage_memory(
             source = target
             start = index + 1
             bucket = []
-    return StageMemory(instant_ids, tuple(segments), tuple(details))
+    return StageMemory(instant_ids, tuple(segments), tuple(details),
+                       origins=tuple(t.origin for t in trajectories))
 
 
 def build_memory(

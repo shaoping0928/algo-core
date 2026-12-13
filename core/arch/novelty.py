@@ -8,7 +8,7 @@ readouts, so real feedback attribution is unaffected.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 
 import numpy as np
 
@@ -23,7 +23,9 @@ class InputNovelty:
     Quantization ``precision`` (decimal places, as in ``np.round``) trades
     resolution for reuse: coarse grids let familiar regions accumulate
     counts, which is what a curiosity potential needs on continuous
-    observations.
+    observations. Adaptive tables retain the last `max_patterns` real
+    observations so a new scale or mask can re-index exactly that window.
+    The active coordinate system stays fixed between rebuilds.
     """
 
     def __init__(
@@ -52,7 +54,10 @@ class InputNovelty:
         )
         self._count = 0
         self._mean: np.ndarray | None = None
-        self._m2: np.ndarray | None = None
+        self._scale: np.ndarray | None = None
+        self._history = deque(maxlen=self.max_patterns)
+        self._indexed_at = 0
+        self._managed = False
         self.counts: OrderedDict[tuple, int] = OrderedDict()
 
     def _quantized(self, features: np.ndarray) -> np.ndarray:
@@ -70,9 +75,8 @@ class InputNovelty:
                 "novelty feature dimension mismatch: expected %d, got %d"
                 % (self.feature_dim, x.shape[1])
             )
-        if self.auto_scale and self._count >= 2 and self._mean is not None and self._m2 is not None:
-            scale = np.maximum(np.sqrt(self._m2 / float(self._count)), 1e-3)
-            x = (x - self._mean) / scale
+        if self._scale is not None:
+            x = (x - self._mean) / self._scale
         masked = getattr(self, "masked_cols", ())
         if masked:
             x = x.copy()
@@ -81,12 +85,29 @@ class InputNovelty:
                     x[:, col] = 0.0
         return np.round(x, self.precision)
 
+    def _rebuild(self) -> None:
+        if not self._history:
+            self.counts.clear()
+            return
+        rows = np.asarray(self._history)
+        if self.auto_scale and len(rows) >= 2:
+            self._mean = rows.mean(axis=0)
+            self._scale = np.maximum(rows.std(axis=0), 1e-3)
+        self.counts = OrderedDict(Counter(map(tuple, self._quantized(rows))))
+        self._indexed_at = self._count
+
+    def refresh_scale(self) -> None:
+        """Use fit boundaries for calibration instead of standalone doubling."""
+        self._managed = True
+        if self.auto_scale and self._indexed_at != self._count:
+            self._rebuild()
+
     def set_masked_cols(self, cols) -> None:
         new_masked = tuple(sorted({int(c) for c in cols}))
         if new_masked == getattr(self, "masked_cols", ()):
             return
         self.masked_cols = new_masked
-        self.counts.clear()
+        self._rebuild()
 
     def score(self, features) -> float:
         """Count-based information-gain proxy; scoring does not update."""
@@ -108,22 +129,26 @@ class InputNovelty:
 
     def observe(self, features) -> float:
         """Update the density with one vector and return its pre-update score."""
-        arr = self._quantized(features)
-        if self.auto_scale:
-            vec = np.asarray(features, dtype=float).reshape(-1)
-            if self._mean is None or self._m2 is None:
-                self._mean = np.zeros_like(vec)
-                self._m2 = np.zeros_like(vec)
-            self._count += 1
-            delta = vec - self._mean
-            self._mean += delta / float(self._count)
-            delta2 = vec - self._mean
-            self._m2 += delta * delta2
-            arr = self._quantized(features)
-        row = arr[0]
-        key = tuple(row)
+        vec = np.asarray(features, dtype=float)
+        if vec.ndim == 2 and len(vec) == 1:
+            vec = vec[0]
+        if vec.ndim != 1:
+            raise ValueError("observe expects one feature vector")
+        key = tuple(self._quantized(vec)[0])
         score = float(1.0 / np.sqrt(1.0 + self.counts.get(key, 0)))
-        if key not in self.counts and len(self.counts) >= self.max_patterns:
+        self._count += 1
+        if self.auto_scale or self.mask_drift:
+            if len(self._history) == self.max_patterns:
+                old = tuple(self._quantized(self._history[0])[0])
+                self.counts[old] -= 1
+                if not self.counts[old]:
+                    del self.counts[old]
+            self._history.append(vec.copy())
+            # Geometric calibration bounds standalone rebuild work to O(N).
+            if self.auto_scale and not self._managed and self._count >= max(2, 2*self._indexed_at):
+                self._rebuild()
+                return score
+        elif key not in self.counts and len(self.counts) >= self.max_patterns:
             self.counts.popitem(last=False)
         self.counts[key] = self.counts.get(key, 0) + 1
         self.counts.move_to_end(key)

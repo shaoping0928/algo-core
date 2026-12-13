@@ -10,8 +10,9 @@ from pathlib import Path
 
 import numpy as np
 
-from core.arch import StageBridge, Signal, Transition
+from core.arch import StageBridge
 from probes.architecture_cross_task_regression import CAPS, _factory
+from probes.check_exit_conditions import advance_fit
 
 
 def check(trace, memory):
@@ -19,7 +20,9 @@ def check(trace, memory):
     factory = _factory(task, CAPS[task])
     frames = memory["frames"]
     results = []
-    fit_stop = None
+    fit_stop = 0
+    bridge = StageBridge(reward_mode="first", rule_memory="rule_memory" in trace["rounds"][0],
+                         partition_memory="partition_memory" in trace["rounds"][0])
     for p in memory["passages"]:
         s = p["settlement"]
         c = s and s["contrast"]
@@ -29,17 +32,13 @@ def check(trace, memory):
         start = origin + c["step"]
         stop = start // 500 * 500
         if stop != fit_stop:
-            bridge = StageBridge(reward_mode="first")
-            bridge.fit([Transition(
-                np.asarray(f["before"]), f["action"], np.asarray(f["after"]),
-                Signal(dopamine=f["reward"], pain=f["pain"], done=f["done"]),
-                episode=f["episode"], step=f["step"],
-            ) for f in frames[max(0, stop-2000):stop]])
+            advance_fit(bridge, memory, fit_stop, stop, rewards=True)
             fit_stop = stop
         bridge.demand = bridge.plan_stage(p["source"])
         key = bridge._route(p["source"], s["target"], s["factor"], s["above"],
-                            s["magnitude"], s["threshold"], s.get("pre_exit", False))
-        assert all(s.get(k, False) == v for k, v in key._asdict().items())
+                            s["magnitude"], s["threshold"], s.get("pre_exit", False),
+                            bridge.demand.condition)
+        assert all(s.get(k, False if k == "pre_exit" else None) == v for k, v in key._asdict().items())
         assert bridge.demand.threshold == s["threshold"] and bridge.demand.factor_id == s["factor"]
         assert (bridge.demand.above, bridge.demand.magnitude) == (s["above"], s["magnitude"])
         for alternative in c["alternatives"]:

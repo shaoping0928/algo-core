@@ -1371,6 +1371,8 @@ class SearchStackTests(unittest.TestCase):
             demand = bridge.demand
             self.assertIsNotNone(demand)
             self.assertEqual(demand.stage_signal, "regime_enter" if sign > 0 else "regime_exit")
+            bridge.record_decision(np.array([-sign]), 1, {1: np.array([sign])})
+            self.assertEqual([w.factor_id for w in bridge._last_trace.wired], [demand.factor_id])
             self.assertGreater(demand.utility, 0.)
             np.testing.assert_array_equal(
                 bridge.factor_satisfied(np.array([[sign], [-sign]])), [True, False])

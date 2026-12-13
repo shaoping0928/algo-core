@@ -1,6 +1,9 @@
 """Observation-only stage discovery and empirical next-exit distributions."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import replace
+from itertools import combinations
+
+from .conditional_transition import ConditionalTransition
 
 import numpy as np
 
@@ -12,20 +15,39 @@ def exit_counts(segments):
     return {src: dict(row) for src, row in counts.items()}
 
 
-@dataclass(frozen=True)
-class ExitCondition:
-    """One pre-transition predicate for a specific source and destination."""
-    column: int
-    above: bool
-    magnitude: bool
-    threshold: float
-    present_rate: float
-    absent_rate: float
-    validation_gain: float
-    validation_size: int
+# Backwards-compatible import for existing diagnostics.
+ExitCondition = ConditionalTransition
 
 
-def exit_conditions(segments, trajectories, width, excluded, min_support, *, alternatives=None):
+def _conjunction(predicates, masks, gain, y, min_support):
+    """Pick a pair on the prefix only. Both terms must contribute evidence."""
+    best = float(gain.max())
+    pair = None
+    diverse = {}
+    for i in np.argsort(-gain, kind="stable"):
+        diverse.setdefault(predicates[i][0], i)
+        if len(diverse) == 8:
+            break
+    for a, b in combinations(diverse.values(), 2):
+        for up in (True, False):
+            for right in (True, False):
+                on = (masks[a] == up) & (masks[b] == right)
+                n = int(on.sum())
+                if min(n, len(y) - n) < min_support:
+                    continue
+                present, absent = y[on].mean(), y[~on].mean()
+                score = n * (len(y) - n) * (present - absent)**2
+                if present <= absent or score <= best + 1e-10:
+                    continue
+                best = score
+                i, mag, bound = predicates[a]
+                j, mag2, bound2 = predicates[b]
+                pair = ConditionalTransition(i, up, mag, bound, float(present), float(absent),
+                                             0., 0, ((j, right, mag2, bound2),))
+    return pair
+
+
+def exit_conditions(segments, trajectories, width, excluded, min_support, *, alternatives=None, features=None):
     """Read the final *pre-action* state of each passage, never its outcome features.
 
     Compare alternative exits from the same source. Select on earlier episodes,
@@ -47,9 +69,11 @@ def exit_conditions(segments, trajectories, width, excluded, min_support, *, alt
         if train.sum() < 2 * min_support or (~train).sum() < 2:
             continue
         x = np.array([r[2] for r in rows])
+        if features is not None:
+            x = np.column_stack((x, features.columns(x)))
         # Candidate thresholds depend only on observations in the fitting prefix.
         predicates, masks = [], []
-        for col in range(width):
+        for col in range(x.shape[1]):
             if col in excluded:
                 continue
             for magnitude in (False, True):
@@ -90,6 +114,7 @@ def exit_conditions(segments, trajectories, width, excluded, min_support, *, alt
                     if col not in seen:
                         candidates.append(idx)
                         seen.add(col)
+            single_gain = 0.
             for k in candidates:
                 col, magnitude, threshold = predicates[k]
                 # Use exactly the same inclusive comparator as factor_satisfied.
@@ -107,9 +132,20 @@ def exit_conditions(segments, trajectories, width, excluded, min_support, *, alt
                         col, above, magnitude, threshold, float(present), float(absent),
                         float(improvement), len(predicted))
                     if k == winner:
+                        single_gain = improvement
                         result[source, dst] = rule
                     if alternatives is not None:
                         alternatives.setdefault((source, dst), []).append(rule)
+            pair = _conjunction(predicates, left, gain, y[train], min_support)
+            if pair is not None:
+                held = pair.match(x[~train])
+                if not held.any() or held.all():
+                    continue
+                valid = y[~train]
+                improvement = np.mean((valid-prior)**2 - (valid-pair.probability(x[~train]))**2)
+                if improvement > single_gain and valid[held].mean() > valid[~held].mean():
+                    result[source, dst] = replace(pair, validation_gain=float(improvement),
+                                                  validation_size=len(valid))
     return result
 
 

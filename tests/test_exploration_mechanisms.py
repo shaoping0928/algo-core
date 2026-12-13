@@ -29,6 +29,57 @@ from core.arch.types import Plan  # noqa: E402
 
 
 class InputNoveltyTests(unittest.TestCase):
+    def test_autoscale_does_not_move_old_visits_to_unseen_states(self):
+        n = InputNovelty(auto_scale=True)
+        n.observe([0.])
+        n.observe([1.])
+        np.testing.assert_allclose(n.score_batch([[0.], [.5], [1.]]),
+                                   [1/np.sqrt(2), 1., 1/np.sqrt(2)])
+        for x in (2., 3., 4., 100., 7., -45., .5):
+            before = n.score([x])
+            self.assertEqual(n.observe([x]), before)
+            self.assertLess(n.score([0.]), 1.)
+            self.assertEqual(sum(n.counts.values()), n._count)
+
+    def test_reindex_merges_and_restores_masked_history(self):
+        n = InputNovelty(auto_scale=True, mask_drift=True)
+        sample = np.array([1., 3.])
+        n.observe(sample)
+        sample[1] = 4.
+        n.observe(sample)
+        n.observe(sample)
+        sample[:] = 12.
+        n.set_masked_cols([1])
+        self.assertAlmostEqual(n.score([1., 90.]), .5)
+        n.set_masked_cols([])
+        np.testing.assert_allclose(n.score_batch([[1., 3.], [1., 4.], [1., 5.]]),
+                                   [1/np.sqrt(2), 1/np.sqrt(3), 1.])
+        self.assertEqual(n._count, 3)
+
+    def test_bounded_window_expires_one_visit_at_a_time(self):
+        n = InputNovelty(auto_scale=True, max_patterns=3)
+        for v in (1., 1., 2.):
+            n.observe([v])
+        n.refresh_scale()
+        n.observe([3.])
+        self.assertAlmostEqual(n.score([1.]), 1/np.sqrt(2))
+        n.observe([2.])
+        n.refresh_scale()
+        self.assertEqual(n.score([1.]), 1.)
+        self.assertAlmostEqual(n.score([2.]), 1/np.sqrt(3))
+        self.assertEqual(sum(n.counts.values()), 3)
+
+    def test_bad_observation_cannot_displace_retained_history(self):
+        n = InputNovelty(auto_scale=True, max_patterns=2)
+        n.observe([1.])
+        n.observe([2.])
+        for data in ([np.nan], [1., 2.], [[1.], [2.]]):
+            with self.assertRaises(ValueError):
+                n.observe(data)
+        n.refresh_scale()
+        self.assertEqual(n._count, 2)
+        self.assertEqual(n.score([1.]), 1/np.sqrt(2))
+
     def test_repeated_observation_decays_score(self):
         model = InputNovelty(precision=2)
         first = model.observe([0.1, 0.2])
@@ -207,6 +258,27 @@ class SystemWiringTests(unittest.TestCase):
         planner = system.policy.planner
         self.assertEqual(float(planner.curiosity_weight), 0.0)
         self.assertEqual(float(planner.decision_noise), 0.0)
+
+    def test_fit_reindexes_real_visits_once_and_evaluation_cannot_change_them(self):
+        system = self._system(curiosity=.5)
+        n = system.novelty
+        rows = system.collect_round(steps=20)
+        system.fit(rows)
+        first = n._count
+        np.testing.assert_allclose(n._mean, np.mean(n._history, axis=0))
+        scale = n._scale.copy()
+        rows += system.collect_round(steps=40)
+        self.assertGreater(n._count, 2*first)
+        np.testing.assert_array_equal(n._scale, scale)
+        system.fit(rows)
+        before = n.counts.copy()
+        size = n._count
+        self.assertEqual(size, sum(before.values()))
+        system.fit(rows)
+        system.evaluate(worlds=2)
+        self.assertEqual(n.counts, before)
+        self.assertEqual(n._count, size)
+        self.assertTrue(np.all(n.score_batch(np.stack(n._history)) < 1.))
 
     def test_collect_sets_exploring_and_clears_after(self):
         system = self._system(curiosity=0.5, noise=0.2)

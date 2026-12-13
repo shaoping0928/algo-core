@@ -476,17 +476,22 @@ class SequenceSearchPlanner:
         mode = getattr(self.stage_bridge, "reward_mode", "repeat")
         stage_active = self.stage_bridge is not None and not cooldown_active
         demand = getattr(self.stage_bridge, "demand", None)
-        if stage_active and mode in ("first", "consume"):
+        pre_exit = bool(stage_active and getattr(demand, "pre_exit", False))
+        if stage_active and (pre_exit or mode in ("first", "consume")):
             # wire_factor_demand excludes factors already held at the root.
             # Only consume remembers a hit after the factor disappears.
             stage_active = demand is not None and not (
-                (mode == "consume" and self.stage_bridge.demand_met)
+                (mode == "consume" and not pre_exit and self.stage_bridge.demand_met)
                 or self.stage_bridge.factor_satisfied(states)[0]
             )
         returns = getattr(self.stage_bridge, "returns", None)
         # A demand may score an intermediate frame and disappear by the
         # horizon. Credit must follow the selected path even without a veto.
+        pre_exit = pre_exit and stage_active
+        if pre_exit:
+            closed = np.zeros(1, dtype=bool)
         track_hit = (
+            pre_exit or
             returns is not None or getattr(self.stage_bridge, "split_credit", False)
             or (mode in ("first", "consume") and demand is not None)
         ) and not self.stage_bridge.read_only
@@ -561,7 +566,11 @@ class SequenceSearchPlanner:
         step_idx = 0
         # Optional diagnostic. Keep ancestry through pruning, including all
         # physical frames of a stride. Only emit the final selected branch.
-        ancestry = [] if self.selected_path_sink is not None else None
+        advisor = getattr(self, "entry_advisor", None) if self.stage_bridge is not None else None
+        if advisor is not None and (not advisor.active or _local_retry or self.stage_tie_break
+                                    or self.stage_veto or cooldown_active):
+            advisor = None
+        ancestry = [] if self.selected_path_sink is not None or advisor is not None else None
         while frame < self.max_horizon:
             stride = 1 if frame < fine_steps else self.step_stride
             stride = min(stride, self.max_horizon - frame)
@@ -585,6 +594,8 @@ class SequenceSearchPlanner:
             cand_sum_disc = np.repeat(sum_disc, n_actions)
             cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
+            if pre_exit:
+                cand_closed = np.repeat(closed, n_actions)
             if trace_hit:
                 cand_hit = np.repeat(first_hit, n_actions)
             cand_curio = np.repeat(curio, n_actions)
@@ -592,6 +603,8 @@ class SequenceSearchPlanner:
             if ancestry is not None:
                 snapshots = []
             for s_idx in range(stride):
+                if pre_exit:
+                    before = cand_states
                 if use_curiosity:
                     prev_snapshot = cand_states.copy()
                 cand_states = _predict_batch_states(
@@ -636,11 +649,26 @@ class SequenceSearchPlanner:
                     phi_prev = self.novelty_model.score_batch(prev_q)
                     phi_next = self.novelty_model.score_batch(next_q)
                     cand_curio += phi_prev - phi_next
+                if pre_exit:
+                    # Keep one provisional bonus while held. Freeze it on
+                    # the first target crossing, or revoke on any other exit.
+                    crossing, target = self.stage_bridge.predicted_crossings(before, cand_states, frame)
+                    active = ~cand_closed & ~crossing
+                    lost = (active & ~self.stage_bridge.factor_satisfied(cand_states)
+                            | (~cand_closed & crossing & ~target))
+                    cand_stage[lost] = 0.
+                    if trace_hit:
+                        cand_hit[lost] = 0
+                    cand_closed |= crossing
                 if trace_hit and stage_active and frame < self.horizon:
                     reached = self.stage_bridge.factor_satisfied(cand_states)
+                    if pre_exit:
+                        reached &= active
                     cand_hit[(cand_hit == 0) & reached] = frame + 1
                 if score_stage and frame < self.horizon:
                     bonus = disc * self.stage_bridge.stage_bonus(cand_states)
+                    if pre_exit:
+                        bonus[~active] = 0.
                     if action_sink is not None and len(earliest) < n_actions:
                         for a in np.unique(cand_first_action[bonus > 0]):
                             earliest.setdefault(int(a), frame + 1)
@@ -648,7 +676,7 @@ class SequenceSearchPlanner:
                         guided = True
                         scored = delayed_guard
                     # cand_stage follows its own path through expansion and pruning.
-                    if mode == "repeat":
+                    if mode == "repeat" and not pre_exit:
                         cand_stage += bonus
                     else:
                         np.copyto(cand_stage, bonus, where=cand_stage == 0.0)
@@ -732,6 +760,8 @@ class SequenceSearchPlanner:
             last_val = cand_last_val[keep]
             curio = cand_curio[keep]
             stage_bonus = cand_stage[keep]
+            if pre_exit:
+                closed = cand_closed[keep]
             if trace_hit:
                 first_hit = cand_hit[keep]
             cost = cand_cost[keep]
@@ -773,6 +803,13 @@ class SequenceSearchPlanner:
             )
             rank = rank + self.risk_action_weight * risk_term
         local_best = int(np.argmin(local_cost))
+        entry_update = None
+        if advisor is not None:
+            entry_update = advisor.score(state.as_array(), ancestry, first_action, n_actions)
+            if entry_update is not None:
+                entry_update[max_pain >= .99] = 0.
+                rank = rank - entry_update
+                cost = cost - entry_update
         best = int(np.argmin(rank))
         # Re-ranking survivors cannot recover a local path lost to guided
         # pruning or adaptive stopping. Replay only on active interventions.
@@ -788,8 +825,8 @@ class SequenceSearchPlanner:
             )
         saved_noise = None
         if self.exploring and self.decision_noise > 0.0 and len(rank) > 1:
-            if scored:
-                saved_noise = self._noise_rng.bit_generator.state
+            if scored or baseline is not None:
+                saved_noise = deepcopy(self._noise_rng.bit_generator.state)
             spread = float(
                 np.percentile(rank, 75) - np.percentile(rank, 25),
             )
@@ -811,12 +848,22 @@ class SequenceSearchPlanner:
             )
             if vetoed is not None:
                 best = vetoed
-        if scored and int(first_action[best]) not in eligible:
+        # A temporary bonus can prune the best local path before expiring.
+        # Do not change the action if the winner carries no actual guidance.
+        unsupported = (baseline is not None and first_action[best] != baseline.first_action
+                       and cost[best] >= local_cost[best])
+        if unsupported or (scored and int(first_action[best]) not in eligible):
             # Suppressing individual bonus terms would manufacture a new
             # preference. Rebuild the entire local beam, including pruning.
             if saved_noise is not None:
                 self._noise_rng.bit_generator.state = saved_noise
-            return self.plan(state, world, value, objective, actions, history, _local_retry=True)
+            return SequenceSearchPlanner.plan(self, state, world, value, objective, actions, history, _local_retry=True)
+        # A training experiment may explore a retained path. Select it before
+        # recording the decision so credit follows the actually executed path.
+        selector = getattr(self, "training_selector", None)
+        if (selector is not None and self.exploring and self.stage_bridge is not None
+                and not self.stage_bridge.read_only):
+            best = selector(rank, first_action, best)
         if self.stage_tie_break:
             self.tie_break_decisions += 1
             self.tie_break_changes += int(
@@ -884,7 +931,9 @@ class SequenceSearchPlanner:
                     state.as_array(), chosen, horizon_by_action, **extra,
                     **({"hit_steps": hit_steps} if track_hit else {}),
                 )
-        if ancestry is not None:
+        if entry_update is not None:
+            advisor.record(rank, entry_update, first_action, best, blocked=max_pain >= .99)
+        if self.selected_path_sink is not None:
             index = int(best)
             reverse = []
             for survivors, controls, snapshots in reversed(ancestry):

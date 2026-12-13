@@ -173,6 +173,8 @@ class SystemConfig:
     # relative tolerance is 1 - min_ratio, including negative returns.
     convergence_min_ratio: float = 0.9
     experience_tree: bool = False
+    stage_entry_shadow: bool = False
+    stage_entry_mode: str = "off"
 
 
 class FailurePreservingReplay:
@@ -260,6 +262,16 @@ class System:
         self.termination = termination
         self.stage_bridge = stage_bridge
         self.experience_tree = ExperienceTree() if self.config.experience_tree else None
+        self.entry_advisor = None
+        self.stage_entry_shadow = None
+        if self.config.stage_entry_mode != "off":
+            self.enable_stage_entry(self.config.stage_entry_mode)
+        elif self.config.stage_entry_shadow:
+            from .stage_entry import StageEntryShadow
+            if (stage_bridge is None or self.experience_tree is None
+                    or not getattr(world, "concept_growth", False)):
+                raise ValueError("stage_entry_shadow requires stage search and concept growth")
+            self.stage_entry_shadow = StageEntryShadow()
         self.novelty = novelty
         self.virtual_bridge = virtual_bridge
         if node_bank is not None:
@@ -540,6 +552,8 @@ class System:
                                         action, self._predicted_observed(predicted), observed_next)
                     self._advance_stage_demand(next_obs)
                     hits = ()
+                    if self.entry_advisor is not None:
+                        self.entry_advisor.observe(obs, next_obs, signal, done)
                     if self.stage_bridge is not None:
                         hits = self.stage_bridge.observe_step(obs, next_obs, signal, done, action=action)
                     prediction_error = 0.0
@@ -750,9 +764,25 @@ class System:
         self.planner = wired
         self.policy.planner = wired
 
+    def enable_stage_entry(self, mode, *, trace=False):
+        """Install before collection. Planning only reads credit settled by real observations."""
+        from .entry_advisor import EntryAdvisor
+        from .stage_entry import StageEntryShadow
+        if (self.stage_bridge is None or self.experience_tree is None
+                or not getattr(self.world, "concept_growth", False)):
+            raise ValueError("stage entry requires stage search and concept growth")
+        if self.experience_tree.frames:
+            raise ValueError("enable stage entry before collecting experience")
+        self.entry_advisor = EntryAdvisor(self, mode, trace=trace)
+        self.planner.entry_advisor = self.entry_advisor
+        self.stage_entry_shadow = StageEntryShadow()
+        return self.entry_advisor
+
     def _begin_stage_demand(self) -> None:
         if self.stage_bridge is not None:
             self.stage_bridge.begin_episode()
+        if self.entry_advisor is not None:
+            self.entry_advisor.begin()
         begin = getattr(self.planner, "begin_episode", None)
         if callable(begin):
             begin()
@@ -899,9 +929,12 @@ class System:
             transitions, observe_edges=not refresh_edges,
             track_candidates=True,
         )
+        pools = []
         if getattr(self.world, "concept_growth", False):
             from .concepts import learn_concepts
-            self.world.concepts = learn_concepts(self.experience_tree, encoded, self.world)
+            self.world.concepts = learn_concepts(
+                self.experience_tree, encoded, self.world,
+                on_pool=pools.append if self.stage_entry_shadow is not None else None)
         self.world.fit(encoded)
         # Failure-biased sampling belongs to value/risk only.
         value_encoded = encoded if value_rows is None else self.encode_transitions(
@@ -934,7 +967,19 @@ class System:
         if self.config.stage_wiring:
             self._install_stage_wiring(transitions)
         if self.stage_bridge is not None:
-            self.stage_bridge.fit(transitions)
+            concepts = getattr(self.world, "concepts", None)
+            aligned = (concepts is not None or bool(pools)) and all(
+                np.array_equal(r.obs, e.state.as_array()[:len(r.obs)])
+                for r, e in zip(transitions, encoded))
+            if concepts is not None and aligned:
+                self.stage_bridge.fit(transitions, concepts=concepts)
+            else:
+                self.stage_bridge.fit(transitions)
+            if pools and aligned and self.stage_bridge.memory is not None:
+                self.stage_entry_shadow.advance(self.stage_bridge, self.experience_tree,
+                                                pools.pop(), self.world.concept_lag)
+                if self.entry_advisor is not None:
+                    self.entry_advisor.refresh()
             if (self.experience_tree is not None and self.experience_tree.duration_probe
                     and len(transitions) >= 8):
                 memory = self.stage_bridge.memory
@@ -958,6 +1003,9 @@ class System:
             ]
             drift = _detect_monotone_drift(obs_rows, int(obs_rows[0].state.dim), True)
             self.novelty.set_masked_cols(drift)
+        refresh_scale = getattr(self.novelty, "refresh_scale", None)
+        if callable(refresh_scale):
+            refresh_scale()
         mark_fitted = getattr(self.behavior, "mark_fitted", None)
         if callable(mark_fitted):
             mark_fitted()
@@ -1006,6 +1054,8 @@ class System:
                     if self.stage_bridge is not None:
                         bridge = self.stage_bridge
                         demand = bridge.demand
+                        if self.entry_advisor is not None:
+                            self.entry_advisor.observe(obs, next_obs, signal, done)
                         hits = bridge.observe_step(obs, next_obs, signal, done)
                         plan = getattr(self.policy, "last_plan", None) if details else None
                         scores = plan.components if plan is not None else {}
@@ -1104,7 +1154,9 @@ class System:
             self.world.residual_bias = copy.deepcopy(saved_bias)
             self.world.residual_bias.reset()
         try:
-            with bridge.evaluation() if bridge is not None else nullcontext():
+            advisor = self.entry_advisor
+            with (bridge.evaluation() if bridge is not None else nullcontext(),
+                  advisor.evaluation() if advisor is not None else nullcontext()):
                 yield
         finally:
             if saved_bias is not None:

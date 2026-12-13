@@ -44,6 +44,8 @@ def _key(p, target, depth, frame):
         s = p.settlement
         key.extend([s["factor"], s["above"], s["magnitude"], s["threshold"],
                     s["projection"], s["contrast"]["action"]])
+        if s.get("expression"):
+            key.append(s["expression"])
     return json.dumps(key, separators=(",", ":"), allow_nan=False)
 
 

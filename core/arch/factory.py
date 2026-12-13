@@ -336,6 +336,8 @@ def build_search_system(
     stage_return_horizon: int = 0,
     stage_split_credit: bool = False,
     stage_action_contrast: bool = False,
+    stage_rule_memory: bool = False,
+    stage_partition_memory: bool = False,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
     stage_tie_margin: float = 0.05,
@@ -561,6 +563,8 @@ def build_search_system(
             return_horizon=stage_return_horizon,
             split_credit=stage_split_credit,
             action_contrast=stage_action_contrast,
+            rule_memory=stage_rule_memory,
+            partition_memory=stage_partition_memory,
         )
         if use_stage else None
     )

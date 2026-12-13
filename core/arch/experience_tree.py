@@ -1,6 +1,7 @@
 """Append-only experience from real actions. Independent of replay and planning."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -112,6 +113,25 @@ class ExperienceTree:
     @property
     def next_episode(self):
         return self.episodes[-1].episode + 1 if self.episodes else 0
+
+    def frame_range(self, episode: int, start: int, stop: int) -> range:
+        """Translate a nonempty episode-local interval into real frame indices.
+
+        Episode IDs may skip values. A refitted boundary need not coincide
+        with any historical passage, so do not look it up by its stage name.
+        """
+        pos = bisect_left(self.episodes, episode, key=lambda e: e.episode)
+        if pos == len(self.episodes) or self.episodes[pos].episode != episode:
+            raise KeyError(episode)
+        record = self.episodes[pos]
+        if not 0 <= start < stop <= record.count:
+            raise ValueError("frame range outside recorded episode")
+        origin = self.passages[record.first].first
+        for step in (start, stop - 1):
+            f = self.frames[origin + step]
+            if (f.episode, f.step) != (episode, step):
+                raise ValueError("experience index disagrees with recorded frames")
+        return range(origin + start, origin + stop)
 
     def concept_input(self, idx, lag):
         frame = self.frames[idx]

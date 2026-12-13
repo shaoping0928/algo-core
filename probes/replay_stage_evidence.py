@@ -13,14 +13,20 @@ from core.arch import StageBridge, SystemConfig
 from core.arch.types import Signal, Transition
 
 
-def replay(trace, memory):
+def replay(trace, memory, bridge=None):
     rows = [Transition(
         np.asarray(f["before"]), f["action"], np.asarray(f["after"]),
         Signal(dopamine=f["reward"], pain=f["pain"], done=f["done"]),
         episode=f["episode"], step=f["step"],
     ) for f in memory["frames"]]
-    bridge = StageBridge(min_cut_gap=SystemConfig().stage_min_cut_gap, reward_mode="first")
-    bridge.fit(rows[-2000:])
+    if bridge is None:
+        from probes.check_exit_conditions import advance_fit
+        config = trace["rounds"][0]
+        bridge = StageBridge(min_cut_gap=SystemConfig().stage_min_cut_gap, reward_mode="first",
+                             partition_memory="partition_memory" in config,
+                             rule_memory="rule_memory" in config)
+        advance_fit(bridge, memory, 0, trace.get("held_stage_fit", len(trace["rounds"])) * 500,
+                    rewards=True)
     schema = bridge.cut_schema()
     if schema != trace["rounds"][-1]["schema"]:
         raise ValueError("could not reproduce final cut definitions")

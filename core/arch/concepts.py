@@ -118,13 +118,14 @@ class ConceptGraph:
         return graph
 
 
-def _propose(graph, x, actions, residual, seed):
-    """One layer of predicates, then compositions with a diverse second layer."""
+def _expand(graph, x, actions, seed):
+    """Grow a temporary pool before any prediction target selects roots."""
     rng = np.random.default_rng(seed)
+    subset = slice(None)
     # Bound the dense candidate matrix. Validation still uses every later row.
     if len(x) > 2048:
         subset = rng.choice(len(x), 2048, replace=False)
-        x, actions, residual = x[subset], actions[subset], residual[subset]
+        x, actions = x[subset], actions[subset]
     cols = np.flatnonzero(np.ptp(x, axis=0) > 0)
     if len(cols) > 12:
         cols = np.sort(rng.choice(cols, 12, replace=False))
@@ -152,7 +153,7 @@ def _propose(graph, x, actions, residual, seed):
         pairs.extend(graph.add(op, a, b) for op in ("and", "or", "xor"))
     candidates.extend(pairs)
     if not candidates:
-        return []
+        return [], {}, subset
     cache = graph.evaluate(x, actions)
     # Keep some purely exploratory intermediates even at zero marginal gain.
     branches = list(pairs)
@@ -168,7 +169,36 @@ def _propose(graph, x, actions, residual, seed):
                 rev = graph.add(op, branch, atom)
                 cache[rev] = _OPS[op](cache[branch], cache[atom])
                 candidates.append(rev)
-    candidates = list(dict.fromkeys(candidates))
+    return list(dict.fromkeys(candidates)), cache, subset
+
+
+def observation_pool(previous, x, actions, seed):
+    """Recreate the same round's proposals without the one-frame residual filter.
+
+    Actions reproduce the proposal draw but cannot be inputs at stage entry.
+    No frame score, reward or future observation participates in filtering.
+    """
+    graph = ConceptGraph.restore(previous) if previous else ConceptGraph()
+    candidates, _, _ = _expand(graph, x, actions, seed)
+    return _observations(graph, candidates)
+
+
+def _observations(graph, candidates):
+    visible = set()
+    for key, node in graph.nodes.items():
+        if node["op"] != "action" and all(c in visible for c in node["children"]):
+            visible.add(key)
+    return ConceptGraph.restore(graph.snapshot([r for r in candidates if r in visible]))
+
+
+def _propose(graph, x, actions, residual, seed, *, on_pool=None):
+    """Select the frame predictor's shortlist from the shared expansion."""
+    candidates, cache, subset = _expand(graph, x, actions, seed)
+    if on_pool is not None:
+        on_pool(_observations(graph, candidates))
+    if not candidates:
+        return []
+    residual = residual[subset]
     features = np.column_stack([cache[c] for c in candidates]).astype(float)
     features -= features.mean(axis=0)
     norms = np.linalg.norm(features, axis=0)
@@ -188,7 +218,7 @@ def _propose(graph, x, actions, residual, seed):
     return roots
 
 
-def learn_concepts(tree, transitions, world):
+def learn_concepts(tree, transitions, world, *, on_pool=None):
     """Use only new, real positions in the supplied fit. Never consume evaluation."""
     previous = tree.concept_rounds[-1] if tree.concept_rounds else None
     if previous and previous["lag"] != world.concept_lag:
@@ -221,7 +251,8 @@ def learn_concepts(tree, transitions, world):
     residual = y - base @ weights
     inputs = np.array([tree.concept_input(idx, world.concept_lag) for idx, _, _ in rows])
     graph = ConceptGraph.restore(previous["graph"]) if previous else ConceptGraph()
-    roots = _propose(graph, inputs[:cut], actions[:cut], residual[:cut].copy(), start)
+    roots = _propose(graph, inputs[:cut], actions[:cut], residual[:cut].copy(), start,
+                     on_pool=on_pool)
     candidate = ConceptGraph.restore(graph.snapshot(roots))
     real = [lookup[f.episode, f.step] for _, f, _ in rows]
     states = np.stack([r.state.as_array() for r in real])
