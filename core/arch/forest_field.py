@@ -597,6 +597,8 @@ class LocalForestValue:
 
     def __setstate__(self, state) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault("use_boundary_rules", self.__dict__.get("_boundary_rules") is not None)
+        self.__dict__.setdefault("_rules_keep_cols", None)
         if "features" not in self.__dict__:
             features = StaticStateFeatures(
                 drop_drift=bool(self.__dict__.get("drop_drift", True)),
@@ -855,11 +857,12 @@ class LocalForestValue:
             self.action_space = (0,)
         discounted_pain = self.risk_target == "discounted_pain"
         td_risk = self.risk_target == "td"
-        if discounted_pain or td_risk:
+        if not self.use_boundary_rules or discounted_pain or td_risk:
             # A self-supervised terminal-pain target must not inherit
             # hand-authored boundary rules or a fixed pain horizon.
             self._boundary_rules = None
             self._doom_rules = None
+            self._rules_keep_cols = None
         elif self._boundary_rules is None:
             self._boundary_rules = BoundaryRuleSet()
             self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
@@ -984,23 +987,22 @@ class LocalForestValue:
             self._prune_gpu_cache()
             return
         if self._boundary_rules is not None:
-            cur_cols = tuple(self.keep_cols) if self.keep_cols is not None else None
-            if self._rules_keep_cols is not None and cur_cols != self._rules_keep_cols:
-                self._boundary_rules.rules_ = []
-                if self._doom_rules is not None:
-                    self._doom_rules.rules_ = []
+            cur_cols = (tuple(self.keep_cols) if self.keep_cols is not None
+                        else tuple(range(X_raw.shape[1])))
+            prev_cols = self._rules_keep_cols
+            if prev_cols is None:
+                # Older unfiltered checkpoints used identity coordinates.
+                prev_cols = tuple(range(X_raw.shape[1]))
+            if prev_cols != cur_cols:
+                for bank in (self._boundary_rules, self._doom_rules):
+                    if bank is not None:
+                        bank.remap(prev_cols, cur_cols)
             self._rules_keep_cols = cur_cols
             self._boundary_rules.fit(Z_raw, y_p)
             if self._doom_rules is not None:
                 doom_fit_mask = (y_p <= 0.5) & (~doom_ignore)
-                if (
-                    doom_fit_mask.any()
-                    and (y_doom[doom_fit_mask] > 0.5).any()
-                    and (y_doom[doom_fit_mask] <= 0.5).any()
-                ):
+                if doom_fit_mask.any():
                     self._doom_rules.fit(Z_raw[doom_fit_mask], y_doom[doom_fit_mask])
-                else:
-                    self._doom_rules.rules_ = []
         n = len(X)
         pos_idx = np.flatnonzero(y_p > 0.5)
         pm_hi_idx = np.flatnonzero(y_pm > 0.1)
@@ -1061,11 +1063,13 @@ class LocalForestValue:
         return scale * self._value_rules.predict(states)
 
     def _rule_pain_prediction(self, states: np.ndarray, n: int):
+        if not self.use_boundary_rules:
+            return None
         has_pain_rules = bool(
-            self._boundary_rules is not None and self._boundary_rules.rules_
+            self._boundary_rules is not None and self._boundary_rules.has_evidence
         )
         has_doom_rules = bool(
-            self._doom_rules is not None and self._doom_rules.rules_
+            self._doom_rules is not None and self._doom_rules.has_evidence
         )
         if not (has_pain_rules or has_doom_rules):
             return None

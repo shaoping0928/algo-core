@@ -335,6 +335,7 @@ def build_search_system(
     stage_reward_mode: str = "first",
     stage_return_horizon: int = 0,
     stage_split_credit: bool = False,
+    stage_action_contrast: bool = False,
     stage_bonus_weight: float = 0.05,
     stage_tie_break: bool = False,
     stage_tie_margin: float = 0.05,
@@ -383,7 +384,7 @@ def build_search_system(
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
-    if concept_growth:
+    if concept_growth or config.stage_transfer_shadow:
         config = replace(config, experience_tree=True)
     if int(config.replay_size) <= 0:
         config = replace(
@@ -552,12 +553,14 @@ def build_search_system(
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
         StageBridge(
+            shadow_transfer=config.stage_transfer_shadow,
             min_cut_gap=int(getattr(config, "stage_min_cut_gap", 1)),
             prefer_validated_factor=stage_prefer_validated_factor,
             guard_stage_return=stage_guard_return,
             reward_mode=stage_reward_mode,
             return_horizon=stage_return_horizon,
             split_credit=stage_split_credit,
+            action_contrast=stage_action_contrast,
         )
         if use_stage else None
     )

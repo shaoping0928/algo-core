@@ -50,6 +50,12 @@ env collector (collect_round)
 | `probes/architecture_cartpole_risk_*` | risk 根因、校准、消融 |
 | `probes/architecture_cross_task_regression.py` | Flappy/Pendulum/DelayedCartPole 回归 |
 
+### 失败边界的开关与特征身份
+
+- `build_search_system(..., use_boundary_rules=False)` 默认关闭失败和预期失败规则。需要使用时显式传入 `True`。直接创建 `LocalForestValue` 的默认值仍为 `True`。TD 和折扣痛苦目标不启用这两组规则。旧检查点若保存了关闭标志，载入后遵守该标志。
+- 规则通过筛选前的特征列编号绑定操作数。列扩展、重排时保留条件、支持量、信用和使用记录。缺列时暂停整条合取规则，每个规则集最多暂存 `max_rules` 条。恢复时在新布局中检验反例。这要求上游特征列含义稳定，不支持在同一列编号下静默替换特征定义。
+- 未命中不会清空已有知识。真实反例可降低信用，收紧阈值后至少需要一个真实正例才能派生新规则。评估期间不增加使用次数。
+
 ---
 
 ## 2. 库默认配置（`build_search_system`）

@@ -3,7 +3,7 @@
 The growth policy can see that an inactive slot varies and is not a copy of an
 active slot.  That is not enough: the slot may be noise.  This gate builds a
 small action-conditioned ridge probe on the current active state and asks
-whether adding the candidate slot reduces held-out reward error.  It never
+whether adding the candidate slot reduces held-out prediction error.  It never
 changes the node bank; the caller activates only when the gain clears the
 threshold.
 """
@@ -69,7 +69,7 @@ class SlotUtilityGate:
 
     def _matrix(
         self, bank, candidates, rows: Sequence[StateTransition],
-        target: str = "reward", action_space=None,
+        target: str = "next_state", action_space=None,
     ):
         candidates = [int(item) for item in candidates]
         actions = (
@@ -84,10 +84,15 @@ class SlotUtilityGate:
         base_rows = []
         candidate_rows = []
         targets = []
+        if target == "history":
+            mask = bank.observed_mask
+            past = {(r.episode, r.step): r.state.as_array()[mask] for r in rows}
+            blank = np.zeros(int(mask.sum()))
+            lags = range(min(bank.max_nodes - 1, 1 + max(r.step for r in rows)))
         for row in rows:
             # A value head also reads the arrival representation. A slot
             # silent before the action can carry information at arrival.
-            view = row.next_state if target == "arrival_reward" else row.state
+            view = row.next_state if target in ("arrival_reward", "history") else row.state
             state = view.as_array()
             raw = bank.raw_vector(view)
             onehot = np.zeros(len(actions), dtype=float)
@@ -103,7 +108,14 @@ class SlotUtilityGate:
                 parts.extend([values, interaction])
             base_rows.append(base)
             candidate_rows.append(np.concatenate(parts))
-            if target == "next_state":
+            if target == "history":
+                # Decode pre-action observations at arrival. Use only
+                # earlier positions in this episode, never the candidate itself.
+                targets.append(np.concatenate([
+                    past.get((row.episode, row.step - lag), blank)
+                    for lag in lags
+                ]))
+            elif target == "next_state":
                 targets.append(row.next_state.as_array())
             else:
                 targets.append(self._reward(row))
@@ -130,16 +142,20 @@ class SlotUtilityGate:
 
     def evaluate(
         self, bank, candidate: int,
-        transitions: Sequence[StateTransition],
+        transitions: Sequence[StateTransition], *, target="next_state",
     ) -> Dict[str, object]:
-        return self.evaluate_group(bank, [candidate], transitions)
+        return self.evaluate_group(bank, [candidate], transitions, target=target)
 
     def evaluate_group(
         self, bank, candidates,
         transitions: Sequence[StateTransition],
-        target: str = "reward",
+        target: str = "next_state",
     ) -> Dict[str, object]:
         candidates = [int(item) for item in candidates]
+        if target not in ("next_state", "history", "reward", "arrival_reward"):
+            raise ValueError(f"unknown slot probe target: {target}")
+        if target == "history" and (bank.max_nodes <= 1 or not bank.observed_mask.any()):
+            return dict(accepted=False, reason="no observed history", gain=0.)
         train, valid = self._split_episodes(transitions)
         if (
             train is None
@@ -190,11 +206,11 @@ class SlotUtilityGate:
 
     def select(
         self, bank, candidates: Iterable[int],
-        transitions: Sequence[StateTransition],
+        transitions: Sequence[StateTransition], *, target="next_state",
     ):
         results = []
         for candidate in candidates:
-            result = self.evaluate(bank, int(candidate), transitions)
+            result = self.evaluate_group(bank, [int(candidate)], transitions, target=target)
             result["slot"] = int(candidate)
             results.append(result)
         results.sort(key=lambda item: item["gain"], reverse=True)

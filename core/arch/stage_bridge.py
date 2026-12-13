@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import numpy as np
 
@@ -40,12 +40,26 @@ from .stage_memory import (
     admit_signals,
     build_passage_memory,
 )
+from .stage_dynamics import exit_conditions, exit_counts, motion_split
+from .passage_transfer import PassageTransfer
 from .stage_returns import StageReturns
 from .stage_values import ArrivalValue, arrival_values
 from .stage_rank import TransitionCase, factor_lift
 from .types import Signal, Transition
 
-_TERMINAL_SIGNALS = ("done", "pain")
+_TERMINAL_SIGNALS = ("done",)
+
+
+class EvidenceKey(NamedTuple):
+    source: str
+    target: str
+    factor: int
+    above: bool
+    magnitude: bool
+    threshold: float
+    schema: str
+    projection: str | None
+    pre_exit: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,7 @@ class ActiveStageDemand:
     # Fitted demands use a separate utility. Belief then tracks arrival only.
     utility: float | None = None
     source_stage: str | None = None
+    pre_exit: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,7 +112,7 @@ class StageMacroEdge:
 
     src_stage: str
     dst_stage: str
-    factor_id: int
+    factor_id: int | None
     threshold: float
     above: bool
     mean_return: float
@@ -106,6 +121,8 @@ class StageMacroEdge:
     source_support: int = 0
     safe_support: int = 0
     arrival: ArrivalValue | None = None
+    magnitude: bool = False
+    pre_exit: bool = False
 
     @property
     def advantage(self) -> float:
@@ -134,12 +151,15 @@ class StageBridge:
         reward_mode: str = "repeat",
         return_horizon: int = 0,
         split_credit: bool = False,
+        action_contrast: bool = False,
         stage_horizon: int = 4,
         stage_beam_width: int = 8,
         stage_chunk_size: int = 2,
         stage_gamma: float = 0.95,
         lead_steps: float = 8.0,
+        shadow_transfer: bool = False,
     ):
+        self.transfer = PassageTransfer() if shadow_transfer else None
         self.min_separation = float(min_separation)
         # Minimum distance between accepted cuts.  1 preserves the historical
         # behaviour (consecutive cuts are allowed); 2 suppresses the
@@ -169,14 +189,29 @@ class StageBridge:
         self.ledger: StageLedger | None = None
         self.demand: ActiveStageDemand | None = None
         self._default_demand: ActiveStageDemand | None = None
+        self.transition_counts: dict[str, dict[str, int]] = {}
         self._stage_edges: dict[str, list[StageMacroEdge]] = {}
+        self._continuations: dict[str, list[StageMacroEdge]] = {}
+        self.exit_conditions = {}
         self._stage_ids: dict[str, int] = {}
         self._medians: np.ndarray | None = None
         self._current_stage: str = "start"
         self.belief = WiringBelief()
         self.split_credit = bool(split_credit)
+        self.action_contrast = bool(action_contrast)
+        self._planned_contrast = None
+        self._pending_contrasts = []
+        self._action_evidence = None
+        # Separate from arrival belief. A matched forecast is not a return estimate.
+        self.action_evidence = {}
         self.passage_credit: dict[tuple, PassageCredit] = {}
-        self._credit_signature = None
+        # The public belief remains a latest-value diagnostic view. Planning
+        # and learning look up the exact route, including its predicate.
+        self._route_beliefs: dict[tuple, WiringBelief] = {}
+        self._witness_step = None
+        self._witness_route = self._planned_route = None
+        self._observed_step = None
+        self.last_settlement = None
         # A column alone cannot distinguish x >= median from x < median.
         self.guard_stage_return = bool(guard_stage_return)
         if reward_mode not in ("repeat", "first", "consume"):
@@ -209,13 +244,21 @@ class StageBridge:
         """Keep online stage counts apart when the meaning of a cut changes."""
         from hashlib import sha256
         sig = sha256(repr((self.min_cut_gap, sorted(self.admitted))).encode())
-        if any(name.startswith("jump_") for name in self.admitted):
-            sig.update(self._jump_thresholds.tobytes())
+        if self._jump_thresholds is not None and any(name.startswith("jump_") for name in self.admitted):
+            for i, threshold in enumerate(self._jump_thresholds):
+                if f"jump_{i}" in self.admitted:
+                    sig.update(float(threshold).hex().encode())
         if any(name.startswith("regime_") for name in self.admitted):
             sig.update(repr(self._regime_pred).encode())
             if self._regime_pred and self._regime_pred[0] >= self._obs_dim:
-                sig.update(self._lead_proj.tobytes())
+                sig.update(self._lead_proj[:, self._regime_pred[0] - self._obs_dim].tobytes())
         return sig.hexdigest()
+
+    def exit_distribution(self, source: str) -> dict[str, float]:
+        """All observed exits, including unsafe and non-actionable ones."""
+        counts = self.transition_counts.get(source, {})
+        total = sum(counts.values())
+        return {target: count / total for target, count in counts.items()}
 
     def _extend_obs(self, obs_mat: np.ndarray) -> np.ndarray:
         base = obs_mat[:, :self._obs_dim]
@@ -245,8 +288,6 @@ class StageBridge:
         signal: Signal,
     ) -> tuple[str, ...]:
         tags: list[str] = []
-        if float(signal.pain) > 0.5:
-            tags.append("pain")
         if bool(signal.done):
             tags.append("done")
         if self._jump_thresholds is not None:
@@ -436,18 +477,24 @@ class StageBridge:
                 uncontrollable.add(col)
         excluded = drift | uncontrollable if len(drift | uncontrollable) < self._obs_dim else drift
 
-        # Parallel coupled-dynamics lead projection Z_lead = Z + lead_steps * (Z_next - Z)
+        # Keep the projection and threshold search on the earlier partition.
+        ordered = [r for ep in sorted(grouped) for r in sorted(grouped[ep], key=lambda r: r.step)
+                   if not r.signal.done]
+        fit_episodes = set(sorted(grouped)[:max(1, int(.7 * len(grouped)))])
+        split = sum(r.episode in fit_episodes for r in ordered)
+        if len(grouped) == 1:
+            split = int(.7 * len(ordered))
         non_term_obs = [
             np.asarray(row.obs, dtype=float).reshape(-1)[:self._obs_dim]
-            for row in rows if not bool(row.signal.done)
+            for row in ordered
         ]
         non_term_nxt = [
             np.asarray(row.next_obs, dtype=float).reshape(-1)[:self._obs_dim]
-            for row in rows if not bool(row.signal.done)
+            for row in ordered
         ]
-        if len(non_term_obs) >= 16:
-            X_obs = np.vstack(non_term_obs)
-            X_nxt = np.vstack(non_term_nxt)
+        if split >= 16:
+            X_obs = np.vstack(non_term_obs[:split])
+            X_nxt = np.vstack(non_term_nxt[:split])
             dX = X_nxt - X_obs
             reg = 1e-4 * np.eye(self._obs_dim)
             W_vel = np.linalg.solve(X_obs.T @ X_obs + reg, X_obs.T @ dX)
@@ -455,7 +502,7 @@ class StageBridge:
         else:
             self._lead_proj = None
 
-        # Parallel return-shift regime predicate discovery over [Z, Z_lead]
+        # Returns are labels for the planning view only.
         ext_list: list[np.ndarray] = []
         ret_list: list[np.ndarray] = []
         for ep in sorted(grouped):
@@ -474,48 +521,6 @@ class StageBridge:
         self._ext_dim = int(E_all.shape[1])
         instant_ids = tuple(range(self._ext_dim))
 
-        # Fit the return split before the chronological admission holdout.
-        fit_count = max(1, int(.7 * len(ret_list)))
-        fit_returns = np.concatenate(ret_list[:fit_count])
-        fit_features = np.vstack(ext_list[:fit_count])
-        q25 = float(np.quantile(fit_returns, 0.25))
-        q60 = float(np.quantile(fit_returns, 0.60))
-        lo_mask = fit_returns <= q25
-        hi_mask = fit_returns >= q60
-        best_pred = None
-        best_sep = 0.25
-        base_best_sep = 0.0
-        if lo_mask.any() and hi_mask.any():
-            # Evaluate base key features first; only accept Z_lead extrapolation if it
-            # substantially beats every base feature (>= max(0.35, base_best_sep + 0.10)).
-            for col in range(self._obs_dim):
-                if col in drift:
-                    continue
-                for mag in (True, False):
-                    vals = np.abs(fit_features[:, col]) if mag else fit_features[:, col]
-                    for q in np.linspace(0.10, 0.90, 17):
-                        thr = float(np.quantile(vals, q))
-                        sep = abs(float((vals[lo_mask] > thr).mean()) - float((vals[hi_mask] > thr).mean()))
-                        if sep > base_best_sep:
-                            base_best_sep = sep
-                        if sep > best_sep:
-                            best_sep = sep
-                            best_pred = (col, mag, thr)
-            lead_min_sep = max(0.35, base_best_sep + 0.10, best_sep)
-            for col in range(self._obs_dim, self._ext_dim):
-                if (col % self._obs_dim) in drift:
-                    continue
-                for mag in (True, False):
-                    vals = np.abs(fit_features[:, col]) if mag else fit_features[:, col]
-                    for q in np.linspace(0.10, 0.90, 17):
-                        thr = float(np.quantile(vals, q))
-                        sep = abs(float((vals[lo_mask] > thr).mean()) - float((vals[hi_mask] > thr).mean()))
-                        if sep > lead_min_sep:
-                            lead_min_sep = sep
-                            best_sep = sep
-                            best_pred = (col, mag, thr)
-        self._regime_pred = best_pred
-
         diffs = np.asarray(
             [
                 np.abs(nobs - obs)
@@ -531,7 +536,6 @@ class StageBridge:
 
         # First evaluate discrete jump/event cuts cleanly without regime cuts mixing into macro edges;
         # only if no jump_ signal is admitted on holdout, activate the continuous coupled regime view.
-        saved_regime = self._regime_pred if self.use_regime else None
         self._regime_pred = None
         trajs_jump = self._build_trajectories(grouped, instant_ids)
         if len(trajs_jump) >= 2:
@@ -548,7 +552,12 @@ class StageBridge:
             self.cuts = cuts_jump
             self.admitted = admitted_jump
         else:
-            self._regime_pred = saved_regime
+            if self.use_regime and 0 < split < len(ordered):
+                x, z = np.vstack(non_term_obs), np.vstack(non_term_nxt)
+                self._regime_pred = motion_split(
+                    self._extend_obs(x), self._extend_obs(z), z - x,
+                    np.asarray([r.action for r in ordered]), split, drift, self.min_support,
+                )
             trajs = self._build_trajectories(grouped, instant_ids)
             if len(trajs) >= 2:
                 cut = max(1, int(0.7 * len(trajs)))
@@ -562,6 +571,12 @@ class StageBridge:
         self.memory = build_passage_memory(
             self._gated_trajectories(trajs), self.admitted, instant_ids,
         )
+        self.transition_counts = exit_counts(self.memory.segments)
+        if self.transfer is not None:
+            partial = {idx for idx, ep in enumerate(sorted(grouped))
+                       if sorted(r.step for r in grouped[ep]) != list(range(len(grouped[ep])))}
+            self.transfer.censor()
+            self.transfer.fit(self.cut_schema(), self.memory.segments, self._obs_dim, partial)
         self._measure_arrivals(ret_list, trajs)
         medians = np.median(E_all, axis=0)
         cases: list[TransitionCase] = []
@@ -569,21 +584,12 @@ class StageBridge:
         # A cached plan embeds the previous graph's thresholds and payoffs.
         # Retain learned credit, but never reapply that plan after a refit.
         self._validated_demand = None
-        # Identical refits preserve calibration. A changed cut or feature
-        # defines a new experiment, even if its integer index is unchanged.
-        signature = (
-            self.min_cut_gap, tuple(sorted(self.admitted)), self._regime_pred,
-            self._jump_thresholds.tobytes(), medians.tobytes(),
-            self._lead_proj.tobytes() if self._lead_proj is not None else None,
-        )
-        if signature != self._credit_signature:
-            self.passage_credit.clear()
-            self._credit_signature = signature
         raw_macro: list[tuple[str, str, tuple[int, ...], bool, float]] = []
         for passage in self.memory.segments:
+            before = dict(trajs[passage.trajectory_index].steps[passage.stop - 1].readings)
             factors = tuple(
                 col if value >= medians[col] else col + self._ext_dim
-                for col, value in enumerate(passage.summary)
+                for col, value in before.items()
                 if col % self._obs_dim not in drift
             )
             raw_macro.append((
@@ -594,7 +600,24 @@ class StageBridge:
 
         search_dim = self._obs_dim if any(sig.startswith("jump_") for sig in self.admitted) else self._ext_dim
         self._medians = medians.copy()
-        self._build_stage_edges(raw_macro, medians, excluded, search_dim=search_dim, arrivals=arrivals)
+        # A coordinate that only advances by a fixed increment between
+        # discontinuities can locate a boundary but cannot steer toward it.
+        fixed, clocks = set(), set()
+        for col in range(self._obs_dim):
+            steps = [float(z[col] - x[col]) for x, z in zip(non_term_obs, non_term_nxt)
+                     if abs(z[col] - x[col]) <= self._jump_thresholds[col]]
+            if steps and np.ptp(steps) < 1e-6:
+                fixed.add(col)
+                if abs(np.mean(steps)) > 1e-6:
+                    clocks.add(col)
+        blocked = {i for i in range(search_dim) if i % self._obs_dim in (excluded | fixed)}
+        alternatives = {} if self.prefer_validated_factor else None
+        self.exit_conditions = exit_conditions(
+            self.memory.segments, trajs, search_dim, blocked, self.min_support,
+            alternatives=alternatives)
+        self._build_stage_edges(raw_macro, medians, excluded, search_dim=search_dim,
+                                arrivals=arrivals, conditions=self.exit_conditions,
+                                alternatives=alternatives)
 
         if len(cases) < 2 * self.min_support:
             self.demand = None
@@ -609,7 +632,7 @@ class StageBridge:
         # only the raw observation columns are eligible for a jump demand.
         for fid in range(2 * self._ext_dim):
             col = fid % self._ext_dim
-            if col >= search_dim or col % self._obs_dim in excluded:
+            if col >= search_dim or col % self._obs_dim in (excluded | clocks):
                 continue
             lift = factor_lift(case_tuple, fid, self.min_support)
             if not lift.lifts:
@@ -631,7 +654,7 @@ class StageBridge:
             self.use_regime
             and self._regime_pred is not None
             and not any(sig.startswith("jump_") for sig in self.admitted)
-            and self._regime_factor_allowed(regime_col, excluded)
+            and self._regime_factor_allowed(regime_col, excluded | clocks)
         )
         # Neither crossing direction implies success. Require actual positive
         # continuation advantage and abstain on equal evidence.
@@ -652,9 +675,12 @@ class StageBridge:
                 ScopedNode(stage_id, name, "stage", key_signal=name),
             )
             support = estimate.support
+            # Confidence in a proposed goal belongs to the planning view.
+            attempts = sum(p.key_signal == name for p in self.memory.segments)
+            confidence = min(1., support / max(1, attempts))
             ledger = StageLedger(
                 nodes=nodes,
-                compositions=(Composition(stage_id, (col,), support, best_sep),),
+                compositions=(Composition(stage_id, (col,), support, confidence),),
                 links=(),
             )
             self.ledger = ledger
@@ -665,7 +691,7 @@ class StageBridge:
                 threshold=thr,
                 above=above,
                 stage_value=estimate.value,
-                confidence=best_sep,
+                confidence=confidence,
                 ledger=ledger,
                 magnitude=mag,
                 utility=stage_val,
@@ -674,8 +700,8 @@ class StageBridge:
             return
 
         if best_fid is None:
-            self.demand = None
             self._default_demand = None
+            self.demand = self.plan_stage("start")
             return
 
         col = best_fid % self._ext_dim
@@ -758,9 +784,11 @@ class StageBridge:
         drift: set[int],
         search_dim: int | None = None,
         arrivals: dict[tuple[str, str], ArrivalValue] | None = None,
+        conditions=None, alternatives=None,
     ) -> None:
         """Build abstract macro-transition graph ``src_stage -> dst_stage``."""
         self._stage_edges = {}
+        self._continuations = {}
         # IDs also key learned beliefs. New cuts must not renumber old stages.
         for s_name in sorted({s for s, _d, *_ in raw_macro} | {d for _s, d, *_ in raw_macro}):
             self._stage_id_for(s_name)
@@ -777,61 +805,58 @@ class StageBridge:
             prob = safe / len(by_src[src])
             if not safe:
                 continue
-            # Compare passages from `src` that safely reached `dst` vs all other outcomes from `src`
-            src_cases = tuple(
-                TransitionCase(fids, (d == dst and r))
-                for d, fids, r, _ in by_src[src]
-            )
-            ext_dim = self._ext_dim or self._obs_dim
-            lim = search_dim if search_dim is not None else ext_dim
-            best_fid = None
-            best_gap = 0.0
-            verified_gap = 0.0
-            verified_fid = None
-            for fid in range(2 * ext_dim):
-                col_i = fid % ext_dim
-                if col_i >= lim or (col_i % self._obs_dim) in drift:
-                    continue
-                lift = factor_lift(src_cases, fid, max(1, min(self.min_support, len(items))))
-                gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
-                if gap > best_gap:
-                    best_gap = gap
-                    best_fid = fid
-                # A previously learned direction must still improve arrival
-                # at this particular destination from this particular source.
-                if (self.prefer_validated_factor and gap > verified_gap
-                        and self._edge_verified(src, dst, col_i, fid < ext_dim, prob)):
-                    verified_gap = gap
-                    verified_fid = fid
-            if verified_fid is not None:
-                best_fid = verified_fid
-            if best_fid is None:
-                # No local lift within `src`: check global factor lift across all passages
-                all_cases = tuple(
-                    TransitionCase(fids, r)
-                    for s_items in by_src.values()
-                    for _d, fids, r, _ret in s_items
+            condition = conditions.get((src, dst)) if conditions is not None else None
+            for rule in (alternatives or {}).get((src, dst), ()):
+                if self._edge_verified(src, dst, rule.column, rule.above, prob,
+                                       rule.threshold, rule.magnitude, True):
+                    condition = rule
+                    break
+            col, above, threshold, magnitude = None, False, 0., False
+            if condition is not None:
+                col, above = condition.column, condition.above
+                threshold, magnitude = condition.threshold, condition.magnitude
+            elif conditions is None:
+                # Explicit feature cases supplied without raw trajectories.
+                src_cases = tuple(
+                    TransitionCase(fids, d == dst)
+                    for d, fids, r, _ in by_src[src]
                 )
+                ext_dim = self._ext_dim or self._obs_dim
+                lim = search_dim if search_dim is not None else ext_dim
+                best_fid = None
+                best_gap = 0.0
+                verified_gap = 0.0
+                verified_fid = None
                 for fid in range(2 * ext_dim):
                     col_i = fid % ext_dim
                     if col_i >= lim or (col_i % self._obs_dim) in drift:
                         continue
-                    lift = factor_lift(all_cases, fid, self.min_support)
+                    lift = factor_lift(src_cases, fid, max(1, min(self.min_support, len(items))))
                     gap = float(lift.with_rate - lift.without_rate) if lift.lifts else 0.0
                     if gap > best_gap:
                         best_gap = gap
                         best_fid = fid
-            if best_fid is None:
-                continue
-            col = best_fid % ext_dim
-            above = best_fid < ext_dim
+                    # A previously learned direction must still improve arrival
+                    # at this particular destination from this particular source.
+                    if (self.prefer_validated_factor and gap > verified_gap
+                            and self._edge_verified(src, dst, col_i, fid < ext_dim, prob, medians[col_i])):
+                        verified_gap = gap
+                        verified_fid = fid
+                if verified_fid is not None:
+                    best_fid = verified_fid
+                if best_fid is not None:
+                    col = best_fid % ext_dim
+                    above = best_fid < ext_dim
+                    threshold = float(medians[col])
             mean_ret = float(np.mean([ret for _, _, ret in items]))
             edge = StageMacroEdge(
                 src_stage=src,
                 dst_stage=dst,
                 factor_id=col,
-                threshold=float(medians[col]),
+                threshold=threshold,
                 above=above,
+                magnitude=magnitude,
+                pre_exit=condition is not None,
                 mean_return=mean_ret,
                 success_prob=prob,
                 support=len(items),
@@ -839,7 +864,11 @@ class StageBridge:
                 safe_support=safe,
                 arrival=(arrivals or {}).get((src, dst)),
             )
-            self._stage_edges.setdefault(src, []).append(edge)
+            # Only the first hop must supply a local demand. A later
+            # observed transition can carry downstream utility without
+            # inventing a prerequisite from another route.
+            graph = self._continuations if col is None else self._stage_edges
+            graph.setdefault(src, []).append(edge)
 
     def plan_stage(self, current_stage: str) -> ActiveStageDemand | None:
         """Multi-step pruned beam search on the stage graph; return 1st-step demand."""
@@ -856,7 +885,10 @@ class StageBridge:
         for hop in range(self.stage_horizon):
             cands: list[Path] = []
             for st_key, first_e, sc, prob, disc, used in beam:
-                out_edges = [e for e in self._stage_edges.get(st_key, ())
+                successors = list(self._stage_edges.get(st_key, ()))
+                if first_e is not None:
+                    successors.extend(self._continuations.get(st_key, ()))
+                out_edges = [e for e in successors
                              if (st_key, e.dst_stage) not in used]
                 if not out_edges:
                     cands.append((st_key, first_e, sc, prob, disc, used))
@@ -935,6 +967,8 @@ class StageBridge:
             factor_id=col,
             threshold=first_edge.threshold,
             above=first_edge.above,
+            magnitude=first_edge.magnitude,
+            pre_exit=first_edge.pre_exit,
             stage_value=stage_val,
             confidence=conf,
             ledger=ledger,
@@ -946,51 +980,77 @@ class StageBridge:
         """Return boolean mask of states satisfying the active demanded factor."""
         if self.demand is None or len(states) == 0:
             return np.zeros(len(states), dtype=bool)
-        ext = self._extend_obs(states) if self._obs_dim > 0 else states
-        col = self.demand.factor_id
-        if col >= ext.shape[1]:
+        vals = self.factor_values(states)
+        if vals is None:
             return np.zeros(len(states), dtype=bool)
-        vals = np.abs(ext[:, col]) if self.demand.magnitude else ext[:, col]
         if self.demand.above:
             return vals >= self.demand.threshold
         return vals <= self.demand.threshold
 
-    def _verified(self, stage_id: int, col: int, above: bool, magnitude: bool = False) -> bool:
-        direction = self._predicates.get((stage_id, col))
-        if direction is not None and direction != (above, magnitude):
-            return False
-        factor = self.belief.factor_of(stage_id, col)
+    def factor_values(self, states):
+        ext = self._extend_obs(states) if self._obs_dim > 0 else states
+        col = self.demand.factor_id
+        if col >= ext.shape[1]:
+            return None
+        return np.abs(ext[:, col]) if self.demand.magnitude else ext[:, col]
+
+    def _route(self, src, dst, col, above, magnitude, threshold, pre_exit=False):
+        projection = None
+        if self._lead_proj is not None and col >= self._obs_dim:
+            from hashlib import sha256
+            projection = sha256(self._lead_proj[:, col - self._obs_dim].tobytes()).hexdigest()
+        return EvidenceKey(src, dst, int(col), bool(above), bool(magnitude), float(threshold),
+                           self.cut_schema(), projection, pre_exit)
+
+    def _prior(self, route, stage_id):
+        if route in self._route_beliefs:
+            return self._route_beliefs[route]
+        # Explicit initial priors on manually constructed (unfitted) graphs.
+        # Never import a previously settled factor from the diagnostic view.
+        if self._medians is None and (stage_id, route.factor) not in self._predicates:
+            return self.belief
+        return WiringBelief()
+
+    def factor_evidence(self, demand):
+        route = self.return_key(demand)
+        return self._prior(route, demand.stage_id).factor_of(demand.stage_id, demand.factor_id)
+
+    def _verified(self, stage_id, route):
+        factor = self._prior(route, stage_id).factor_of(stage_id, route.factor)
         return (factor is not None and factor.support >= self.min_factor_support
                 and factor.credit > 0.0)
 
-    def _edge_verified(self, src, dst, col, above, probability):
+    def _edge_verified(self, src, dst, col, above, probability, threshold, magnitude=False, pre_exit=False):
+        route = self._route(src, dst, col, above, magnitude, threshold, pre_exit)
         if not self.split_credit:
-            return self._verified(self._stage_ids[dst], col, above)
-        item = self.passage_credit.get((src, dst, col, above, False))
+            return self._verified(self._stage_ids[dst], route)
+        item = self.passage_credit.get(route)
         return bool(item and item.weight(probability, self.min_factor_support) > 0.)
 
     def _credit_weight(self, demand):
+        if demand.source_stage is not None and demand.source_stage != self._current_stage:
+            return 0.
+        key = self.return_key(demand)
         if not self.split_credit:
-            return float(self._verified(demand.stage_id, demand.factor_id,
-                                        demand.above, demand.magnitude))
+            return float(self._verified(demand.stage_id, key))
         # Synthetic defaults carry a heuristic confidence, not P(dst | src).
         if demand.source_stage != self._current_stage:
             return 0.
-        key = (demand.source_stage, demand.stage_signal, demand.factor_id,
-               demand.above, demand.magnitude)
         item = self.passage_credit.get(key)
         return item.weight(demand.confidence, self.min_factor_support) if item else 0.
 
-    def return_key(self):
-        d = self.demand
+    def return_key(self, demand=None):
+        d = demand or self.demand
         if d is None:
             return None
-        return (self._current_stage, d.stage_signal, d.factor_id, d.above, d.magnitude)
+        return self._route(self._current_stage, d.stage_signal, d.factor_id,
+                           d.above, d.magnitude, d.threshold, d.pre_exit)
 
     def _demand_value(self) -> float:
         if self.demand.utility is not None:
             return self.demand.utility
-        return float(self.belief.value_of(self.demand.stage_id, self.demand.stage_value))
+        prior = self._prior(self.return_key(), self.demand.stage_id)
+        return float(prior.value_of(self.demand.stage_id, self.demand.stage_value))
 
     def stage_bonus(self, states: np.ndarray) -> np.ndarray:
         """Apply either legacy credit or observed realization times arrival lift.
@@ -1017,15 +1077,17 @@ class StageBridge:
         for src, items in sorted(self._stage_edges.items()):
             for edge in items:
                 evidence = self.passage_credit.get(
-                    (src, edge.dst_stage, edge.factor_id, edge.above, False), PassageCredit(),
+                    self._route(src, edge.dst_stage, edge.factor_id, edge.above, edge.magnitude,
+                                edge.threshold, edge.pre_exit), PassageCredit(),
                 )
                 edges.append({
                     "src": str(src),
                     "dst": str(edge.dst_stage),
                     "factor": int(edge.factor_id),
                     "above": edge.above,
+                    "magnitude": edge.magnitude,
                     "verified": self._edge_verified(src, edge.dst_stage, edge.factor_id,
-                                                    edge.above, edge.success_prob),
+                                                    edge.above, edge.success_prob, edge.threshold, edge.magnitude, edge.pre_exit),
                     "attempts": evidence.attempts,
                     "realized": evidence.realized,
                     "arrivals": evidence.arrivals,
@@ -1091,7 +1153,12 @@ class StageBridge:
                 for name, (n, gain) in self._arrival_stats.items()
             },
             "n_stage_names": len(self._stage_ids),
+            "transition_counts": {src: dict(row) for src, row in self.transition_counts.items()},
             "n_stage_edges": len(edges),
+            "continuations": [(src, e.dst_stage) for src, links in self._continuations.items()
+                              for e in links],
+            "exit_conditions": [dict(src=src, dst=dst, **vars(rule))
+                                for (src, dst), rule in self.exit_conditions.items()],
             "stage_edges": edges,
             "split_credit": self.split_credit,
             "n_verified_edges": sum(int(edge["verified"]) for edge in edges),
@@ -1158,6 +1225,9 @@ class StageBridge:
             self.read_only, self._current_stage, self.demand, self._step_index,
             self._last_cut_step, self._last_trace, self._passage_decision,
             self._pending_return, self._pending_nodes, self._stage_ids, self.demand_met, self._hit_step,
+            self._witness_step, self._observed_step, self.last_settlement,
+            self._witness_route, self._planned_route,
+            self._planned_contrast, self._pending_contrasts, self._action_evidence,
         )
         self.read_only = True
         self._stage_ids = self._stage_ids.copy()
@@ -1168,9 +1238,16 @@ class StageBridge:
                 self.read_only, self._current_stage, self.demand, self._step_index,
                 self._last_cut_step, self._last_trace, self._passage_decision,
                 self._pending_return, self._pending_nodes, self._stage_ids, self.demand_met, self._hit_step,
+                self._witness_step, self._observed_step, self.last_settlement,
+                self._witness_route, self._planned_route,
+                self._planned_contrast, self._pending_contrasts, self._action_evidence,
             ) = saved
 
     def _clear_passage(self) -> None:
+        self._planned_contrast = self._action_evidence = None
+        self._pending_contrasts = []
+        self._witness_route = self._planned_route = None
+        self._witness_step = self._observed_step = None
         self._hit_step = None
         self.demand_met = False
         self._last_trace = None
@@ -1179,6 +1256,9 @@ class StageBridge:
         self._pending_nodes = []
 
     def begin_episode(self) -> None:
+        self.last_settlement = None
+        if self.transfer is not None and not self.read_only:
+            self.transfer.censor()
         if self.returns and not self.read_only:
             self.returns.reset_episode()
         self._clear_passage()
@@ -1194,10 +1274,12 @@ class StageBridge:
         action: int,
         next_states_by_action: dict[int, np.ndarray],
         hit_steps: dict[int, int] | None = None,
+        contrast=None,
     ) -> None:
         """Record a ``DemandTrace`` for the current decision using ``wire_factor_demand``."""
         if self.read_only:
             return
+        self._planned_contrast = contrast
         if self.demand is None or (self.reward_mode == "consume" and self.demand_met):
             self._last_trace = None
             self._hit_step = None
@@ -1222,6 +1304,7 @@ class StageBridge:
             tuple(successors),
         )
         self._last_action = int(action)
+        self._planned_route = self.return_key()
 
     def observe_step(
         self,
@@ -1233,7 +1316,13 @@ class StageBridge:
         action: int | None = None,
     ) -> tuple[str, ...]:
         """Advance on every real transition. Only training settles credit."""
+        self.last_settlement = None
         step_index = self._step_index
+        if not self.read_only and (self._last_trace is not None or self._passage_decision is not None):
+            key = self.return_key()
+            if ((self._last_trace is not None and self._planned_route != key)
+                    or (self._passage_decision is not None and self._witness_route != key)):
+                raise ValueError("demand definition changed during a committed passage")
         self._step_index += 1
         done = bool(done or signal.done)
         admitted_hits = self._gate_cut_signals(
@@ -1247,12 +1336,24 @@ class StageBridge:
             )
             self._hit_step = None
         if not self.read_only and self.demand is not None:
-            self._observe_commit(next_obs, signal, action)
+            # A condition learned on the last pre-crossing state must
+            # still hold there. Never credit the state created by the cut.
+            closing = bool(admitted_hits or done)
+            self._observe_commit(next_obs, signal, action, closing)
+            if (closing and self.demand.pre_exit and self._pending_nodes
+                    and not self.factor_satisfied(obs[None])[0]):
+                self._release_condition()
             if (admitted_hits or done) and self._passage_decision is not None:
                 self._settle_passage(signal, admitted_hits)
         # Only actual observations consume the request. The crossing state
         # also becomes the initial condition for the following passage.
         if admitted_hits or done:
+            if self.transfer is not None and not self.read_only:
+                if self._last_cut_step is not None:
+                    self.transfer.settle(admitted_hits[0] if admitted_hits else "terminal",
+                                         step_index - self._last_cut_step)
+                if not done and self.transfer.schema is not None:
+                    self.transfer.predict(self._current_stage, admitted_hits[0], obs, next_obs)
             self._clear_passage()
         elif self.reward_mode == "consume" and not self.demand_met and self.demand:
             self.demand_met = bool(self.factor_satisfied(np.stack((obs, next_obs))).any())
@@ -1263,9 +1364,32 @@ class StageBridge:
             self._restore_validated_demand()
         return admitted_hits
 
-    def _observe_commit(self, next_obs: np.ndarray, signal: Signal, action: int | None) -> None:
+    def _release_condition(self):
+        # Keep the prediction open for a missing-factor correction. A
+        # later wired decision may now take over as the passage witness.
+        self._pending_nodes = []
+        self._observed_step = None
+        self._pending_contrasts = []
+        self._action_evidence = None
+
+    def _observe_commit(self, next_obs: np.ndarray, signal: Signal, action: int | None,
+                        closing: bool = False) -> None:
         self._pending_return += float(signal.dopamine)
         trace, self._last_trace = self._last_trace, None
+        pre_exit = self.demand.pre_exit
+        if closing and pre_exit:
+            # The closing action cannot change its own pre-action state.
+            return
+        if pre_exit and not closing and self._pending_nodes and not self.factor_satisfied(next_obs[None])[0]:
+            self._release_condition()
+        if self.action_contrast and not self._pending_nodes:
+            planned, self._planned_contrast = self._planned_contrast, None
+            if (trace is not None and planned is not None and action == self._last_action
+                    and any(w.action == action for w in trace.wired)):
+                self._pending_contrasts.append((self._step_index - 1, planned, None))
+            if self._pending_contrasts:
+                self._check_contrasts(action, bool(self.factor_satisfied(next_obs[None])[0]),
+                                      float(self.factor_values(next_obs[None])[0]))
         # A new plan (or a random action) must not erase a prior committed
         # prediction. Keep one witness per passage, never one reward per frame.
         if trace is not None and (action is None or action == self._last_action):
@@ -1274,12 +1398,51 @@ class StageBridge:
                 wired and not self._pending_nodes
             ):
                 self._passage_decision = (trace, self._last_action)
+                self._witness_step = self._step_index - 1
+                self._witness_route = self._planned_route
         if self._passage_decision is None or self._pending_nodes:
             return
         witness, committed = self._passage_decision
         if (any(w.action == committed for w in witness.wired)
                 and self.factor_satisfied(next_obs[None])[0]):
             self._pending_nodes.append(self.demand.factor_id)
+            self._observed_step = self._step_index - 1
+
+    def _check_contrasts(self, action, reached, actual):
+        """Retain older forecasts through replanning, at most one vote per passage."""
+        pending = []
+        for start, forecast, onset in self._pending_contrasts:
+            age = self._step_index - start
+            # A model difference below its own factual error is weak evidence.
+            # This is a consistency check, not an observed counterfactual.
+            resolved = False
+            if forecast.estimates and action == forecast.controls[age - 1]:
+                predicted, separation = forecast.estimates[age - 1]
+                resolved = separation > max(2 * abs(predicted - actual),
+                                            1e-7 + 1e-6 * abs(predicted))
+                if onset is None and resolved:
+                    onset = age
+            if action != forecast.controls[age - 1]:
+                reason = "changed_suffix"
+            elif reached and age < len(forecast.controls):
+                reason = "early"
+            elif not reached and age < len(forecast.controls):
+                pending.append((start, forecast, onset))
+                continue
+            elif not reached:
+                reason = "miss"
+            elif not forecast.distinguished:
+                reason = "shared"
+            else:
+                reason = "matched"
+            # A confirmed earlier prediction wins over an incidental later hit.
+            if self._action_evidence is None or self._action_evidence["status"] != "matched":
+                self._action_evidence = dict(
+                    step=start, action=forecast.controls[0], controls=list(forecast.controls),
+                    first_difference=forecast.first_difference,
+                    supported_onset=onset, resolved_at_hit=bool(resolved and reason == "matched"),
+                    alternatives=list(forecast.distinguished), status=reason, elapsed=age)
+        self._pending_contrasts = pending
 
     def _settle_passage(self, signal: Signal, admitted_hits: tuple[str, ...]) -> None:
         settled_demand = self.demand
@@ -1314,24 +1477,39 @@ class StageBridge:
         )
         # A different observed exit closes a next-exit prediction as a miss.
         # The legacy stage belief separately treats it as a withdrawn goal.
+        route = self._witness_route
         if (settled_demand.source_stage == self._current_stage
                 and settled_demand.factor_id in goal.factor_ids):
-            route = self.return_key()
             evidence = self.passage_credit.get(route, PassageCredit())
             self.passage_credit[route] = evidence.observe(
                 settled_demand.factor_id in goal.observed_nodes,
                 observed_stage == goal.stage_id,
             )
-        prior = self.belief
+        prior = self._prior(route, goal.stage_id)
         key = (goal.stage_id, settled_demand.factor_id)
         predicate = (settled_demand.above, settled_demand.magnitude)
-        if self._predicates.get(key, predicate) != predicate:
-            prior = WiringBelief(prior.stages, tuple(
-                f for f in prior.factors if (f.stage_id, f.factor_id) != key
-            ))
         posterior, update = settle(prior, goal, rate=0.25, clip=1.0)
+        contrast = self._action_evidence
+        if (contrast is not None and update.applied
+                and contrast["status"] in ("matched", "miss", "early")):
+            for peer in contrast["alternatives"]:
+                pair = (route, contrast["action"], peer)
+                self.action_evidence[pair] = self.action_evidence.get(pair, PassageCredit()).observe(
+                    contrast["status"] == "matched", observed_stage == goal.stage_id)
+        self.last_settlement = dict(
+            **route._asdict(),
+            witness_step=self._witness_step, action=int(committed),
+            observed_step=self._observed_step, applied=update.applied, reason=update.reason,
+            predicted=update.predicted, delta=update.value_delta,
+            contrast=contrast,
+        )
         if update.applied:
-            self.belief = posterior
+            factor = posterior.factor_of(*key)
+            stages = tuple(s for s in posterior.stages if s.stage_id == goal.stage_id)
+            self._route_beliefs[route] = WiringBelief(stages, (factor,))
+            self.belief = self.belief.replace_factors((factor,))
+            for stage in stages:
+                self.belief = self.belief.replace_stage(stage)
             self._predicates[key] = predicate
             self.settlements += 1
             if update.reason == "factor_missing":

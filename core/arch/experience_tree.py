@@ -11,6 +11,8 @@ import numpy as np
 
 from .passage_detail import close_trials, forecast_trial, predict_detail
 from .passage_growth import close_growth, forecast_growth
+from .passage_feedback import forecast_feedback, settle_feedback
+from .stage_dynamics import forecast_duration
 from .types import Transition
 
 
@@ -69,6 +71,11 @@ class Passage(Summary):
     detail: dict | None = None
     trial: dict | None = None
     growth: dict | None = None
+    # Episode-relative witness and immutable-at-close demand definition.
+    settlement: dict | None = None
+    feedback: list[dict] | None = None
+    duration_forecast: dict | None = None
+    transfer_forecast: dict | None = None
 
 
 class ExperienceTree:
@@ -78,10 +85,11 @@ class ExperienceTree:
     passage. Only subsequent real rewards enter its continuation estimate.
     """
 
-    def __init__(self, horizon=16):
+    def __init__(self, horizon=16, *, duration_probe=False):
         if not isinstance(horizon, int) or horizon < 1:
             raise ValueError("horizon must be a positive integer")
         self.horizon = horizon
+        self.duration_probe = duration_probe
         self.frames: list[Frame] = []
         self.passages: list[Passage] = []
         self.episodes: list[Summary] = []
@@ -90,7 +98,11 @@ class ExperienceTree:
         self.action_deltas = {}
         self.progress = {}
         self.detail_routes = {}
+        self.duration_schema = None
+        self.duration_spans = {}
         self.detail_credit = {}
+        self.continuation_credit = {}
+        self.conditional_tails = {}
         self.trial_routes = {}
         self.trials = []
         self.growth = []
@@ -152,7 +164,7 @@ class ExperienceTree:
         episode.stop += 1
 
     def append(self, row: Transition, *, cut=None, schema="", prediction=None,
-               local_action=None, demand=None, factor=None):
+               local_action=None, demand=None, factor=None, settlement=None, transfer_forecast=None):
         """Return False for an already processed position. Reject gaps."""
         ep, step = int(row.episode), int(row.step)
         if ep < 0 or step < 0:
@@ -167,6 +179,21 @@ class ExperienceTree:
             raise ValueError("non-contiguous step or closed episode")
         if not new and self.passages[-1].schema != schema:
             raise ValueError("stage definitions changed within an episode")
+        if settlement is not None:
+            w = settlement["witness_step"]
+            observed = settlement["observed_step"]
+            prior = None if new else self.passages[-1]
+            first = step if prior is None or prior.end else step - prior.count
+            source = "start" if prior is None else (prior.target if prior.end else prior.source)
+            if (not (cut is not None or row.signal.done) or settlement["schema"] != schema
+                    or settlement["source"] != source or w is None
+                    or not first <= w <= step or (observed is not None and not w <= observed <= step)):
+                raise ValueError("settlement outside its closing passage")
+            witness = self.frames[w - step] if w < step else None
+            actual = ((witness.action, witness.demand, witness.factor) if witness else
+                      (row.action, demand, factor))
+            if actual != (settlement["action"], settlement["target"], settlement["factor"]):
+                raise ValueError("settlement does not match committed demand")
         before, after = (np.asarray(v, dtype=float).reshape(-1) for v in (row.obs, row.next_obs))
         if before.shape != after.shape or (self.frames and before.size != len(self.frames[0].before)):
             raise ValueError("observation width changed")
@@ -200,7 +227,10 @@ class ExperienceTree:
         stat[1] = (stat[1] + (delta - stat[1]) / stat[0]).tolist()
         settled = self._advance_tails(net, frame.done)
         if cut is not None or frame.done:
+            p.settlement = dict(settlement) if settlement is not None else None
             p.end = "terminal" if frame.done else "cut"
+            if p.end == "cut" and transfer_forecast is not None:
+                p.transfer_forecast = dict(transfer_forecast)
             p.target = cut if cut is not None else "terminal"
             counts = self.transitions.setdefault(schema, {}).setdefault(p.source, {})
             counts[p.target] = counts.get(p.target, 0) + 1
@@ -213,17 +243,71 @@ class ExperienceTree:
         if settled or p.end:
             self.learn_details()
         if p.end == "cut":
+            forecast_feedback(self, len(self.passages) - 1)
             forecast_trial(self, p)
             forecast_growth(self, p)
         return True
 
+    def index_duration_spans(self, schema, segments, rows):
+        """Index adjacent passages re-cut by the current bridge, without
+        rewriting historical predictions, exit counts or decision credit.
+        Only frame offsets are cached, never returns or planning labels.
+        """
+        self.duration_schema = schema
+        self.duration_spans = {}
+        by_episode = {}
+        for row in rows:
+            by_episode.setdefault(row.episode, []).append(row.step)
+        ids = sorted(by_episode)
+        starts = {}
+        for ep in reversed(self.episodes):
+            if not ids or ep.episode < ids[0]:
+                break
+            steps = by_episode.get(ep.episode)
+            if steps and sorted(steps) == list(range(len(steps))) and len(steps) <= ep.count:
+                starts[ep.episode] = self.passages[ep.first].first
+        for p, nxt in zip(segments, segments[1:]):
+            if p.trajectory_index != nxt.trajectory_index or p.stop != nxt.start:
+                continue
+            ep = ids[p.trajectory_index]
+            if ep not in starts or nxt.stop > len(by_episode[ep]):
+                continue
+            offset = starts[ep]
+            route = self.duration_spans.setdefault(p.source, {}).setdefault(p.key_signal, [])
+            route.append((offset + p.start, offset + p.stop, offset + nxt.stop))
+            del route[:-64]
+
+    def _duration_examples(self, current):
+        if current.schema != self.duration_schema:
+            return
+        spans = self.duration_spans.get(current.source, {}).get(current.target, ())
+        for start, stop, end in spans:
+            if end > current.first:
+                continue
+            frames = self.frames[start:stop]
+            before = np.array([f.before for f in frames])
+            motion = np.abs(np.array([f.after for f in frames]) - before)
+            summary = Summary(frames[0].episode, start, stop, stop - start,
+                              before.mean(axis=0).tolist(), motion.mean(axis=0).tolist())
+            yield summary, end - stop, end
+
     def learn_details(self):
         """Consume each closed boundary once, including old checkpoints."""
         def on_boundary(idx, p):
+            if idx and p.end in ("cut", "terminal"):
+                previous = self.passages[idx - 1]
+                forecast = previous.duration_forecast
+                if previous.episode == p.episode and forecast is not None:
+                    forecast.update(observed=p.count, error=p.count - forecast["prediction"])
+                if previous.episode == p.episode and previous.transfer_forecast is not None:
+                    previous.transfer_forecast.update(observed=p.target, duration=p.count)
             if p.end != "cut":
                 return
             routes = self.detail_routes.setdefault(p.schema, {}).setdefault(p.source, {})
             history = routes.setdefault(p.target, [])
+            if self.duration_probe:
+                p.duration_forecast = forecast_duration(
+                    self.passages, history, p, self._duration_examples(p))
             p.detail = predict_detail(self, p, history)
             history.append(idx)
             del history[:-64]
@@ -251,6 +335,7 @@ class ExperienceTree:
 
         added = self.consume("_detail_v1", "boundary", on_boundary)
         self.consume("_detail_v1", "passage", on_outcome)
+        self.consume("_continuation_v1", "passage", lambda i, p: settle_feedback(self, i, p))
         self.consume("_trial_v1", "episode", lambda i, ep: close_trials(self, i, ep))
         self.consume("_growth_v3", "episode", lambda _, ep: close_growth(self, ep))
         return added
@@ -307,13 +392,17 @@ class ExperienceTree:
         state = json.loads(Path(path).read_text(encoding="utf8"))
         if state.pop("version") != 1:
             raise ValueError("unsupported experience checkpoint")
-        tree = cls(state["horizon"])
+        tree = cls(state["horizon"], duration_probe=state.get("duration_probe", False))
         for name, record in (("frames", Frame), ("passages", Passage), ("episodes", Summary)):
             setattr(tree, name, [record(**item) for item in state[name]])
         for name in ("progress", "transitions", "outcomes", "action_deltas", "_pending"):
             setattr(tree, name, state[name])
         tree.detail_routes = state.get("detail_routes", {})
+        tree.duration_schema = state.get("duration_schema")
+        tree.duration_spans = state.get("duration_spans", {})
         tree.detail_credit = state.get("detail_credit", {})
+        tree.continuation_credit = state.get("continuation_credit", {})
+        tree.conditional_tails = state.get("conditional_tails", {})
         tree.concept_rounds = state.get("concept_rounds", [])
         tree.trial_routes = state.get("trial_routes", {})
         tree.trials = state.get("trials", [])

@@ -776,6 +776,7 @@ class SearchStackTests(unittest.TestCase):
                 2, 2, 2, 1.0,
             ),
         ))
+        bridge._route_beliefs[bridge.return_key()] = bridge.belief
         bonus = bridge.stage_bonus(np.asarray([[0.0, 1.5], [0.0, -1.5]]))
         self.assertGreater(float(bonus[0]), float(bonus[1]))
 
@@ -824,6 +825,7 @@ class SearchStackTests(unittest.TestCase):
         bridge.admitted = {"jump_0": 1.0, "jump_1": 1.0}
         bridge._jump_thresholds = np.asarray([0.5, 0.5])
         bridge.demand = demand
+        bridge._planned_route = bridge.return_key()
         bridge._last_trace = DemandTrace(
             stage_id=stage_id, stage_value=1.0, required_factors=(),
             successors=(PredictedSuccessor(0, (0,), 1.0),),
@@ -848,6 +850,7 @@ class SearchStackTests(unittest.TestCase):
 
         # A fresh decision is required after a cut. Never reuse the old action.
         self.assertIsNone(bridge._last_trace)
+        bridge._planned_route = bridge.return_key()
         bridge._last_trace = first_trace
         bridge._pending_return = 1.0
         bridge._pending_nodes = []
@@ -1145,6 +1148,7 @@ class SearchStackTests(unittest.TestCase):
             (StageBelief(10, 2.0, 1),),
             (FactorBelief(10, 0, 1, 1, 1, 0.5),),
         )
+        bridge._planned_route = bridge.return_key()
         bridge._last_trace = DemandTrace(
             stage_id=10, stage_value=2.0, required_factors=(),
             successors=(PredictedSuccessor(0, (0,), 1.0),),
@@ -1416,7 +1420,8 @@ class SearchStackTests(unittest.TestCase):
             # stage; it is not pinned to the old hard floor of 20.
             self.assertLess(bridge.demand.stage_value, 20.0)
             bonus = bridge.stage_bonus(np.asarray([[0.1, 0.0], [0.75, 0.0]]))
-            self.assertGreater(float(bonus[0]), float(bonus[1]))
+            # A discovered motion boundary alone cannot authorize a bonus.
+            np.testing.assert_array_equal(bonus, [0., 0.])
 
             no_regime = StageBridge(
                 min_separation=0.1, min_support=2, use_regime=False,
@@ -1491,6 +1496,7 @@ class SearchStackTests(unittest.TestCase):
 
         def fire():
             bridge.demand = demand
+            bridge._planned_route = bridge.return_key()
             bridge._last_trace = trace
             bridge._pending_return = 1.0
             bridge._pending_nodes = []

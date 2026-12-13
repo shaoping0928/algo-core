@@ -298,8 +298,8 @@ class NodeRegions:
 
     def _observe_inputs(
         self, state: State, terminal: bool,
-    ) -> tuple[float, float]:
-        """Update built-in input-node statistics and return (pain, risk)."""
+    ) -> None:
+        """Keep internal annotations for diagnostics only."""
         self._init_input_stats()
         values = dict(getattr(state, "node_values", {}))
         for node in self._input_nodes():
@@ -311,10 +311,6 @@ class NodeRegions:
             item["recent"] = 0.95 * float(item["recent"]) + value
             if terminal:
                 item["terminal_hits"] = int(item["terminal_hits"]) + 1
-        ids = getattr(self.bank, "input_ids", {})
-        pain = float(values.get(ids.get("pain"), 0.0))
-        risk = float(values.get(ids.get("risk"), pain))
-        return pain, risk
 
     def input_summary(self) -> Dict[str, object]:
         self._init_input_stats()
@@ -661,7 +657,7 @@ class NodeRegions:
 
     def _should_birth(
         self, node_id: int, nearest: NodeRegion, distance: float,
-        error: float, t: int, pressure: float = 0.0,
+        error: float, t: int,
     ) -> bool:
         if nearest.count < self.min_count:
             return False
@@ -669,8 +665,6 @@ class NodeRegions:
             self.birth_cooldown
         ):
             return False
-        if pressure >= 0.75:
-            return True
         novelty = float(distance) / self.birth_distance
         error_score = float(error) / self.birth_error
         return bool(
@@ -685,7 +679,6 @@ class NodeRegions:
     def _maybe_grow(
         self, node_id: int, local: np.ndarray, error: float,
         terminal: bool, t: int, nearest: NodeRegion, distance: float,
-        pressure: float = 0.0,
     ) -> None:
         regions = self.regions[int(node_id)]
         if len(regions) < self.max_per_node:
@@ -695,7 +688,7 @@ class NodeRegions:
             ):
                 return
             if self._should_birth(
-                node_id, nearest, distance, error, t, pressure,
+                node_id, nearest, distance, error, t,
             ):
                 self._spawn_region(
                     node_id, local, error, terminal, t,
@@ -714,7 +707,7 @@ class NodeRegions:
                     return
 
         if not self._should_birth(
-            node_id, nearest, distance, error, t, pressure,
+            node_id, nearest, distance, error, t,
         ):
             return
         victim = self._victim(node_id, t, exclude=nearest)
@@ -728,7 +721,6 @@ class NodeRegions:
 
     def _observe_adaptive(
         self, values: np.ndarray, errors: np.ndarray, terminal: bool,
-        pressure: float = 0.0,
     ) -> None:
         for node, error in zip(self.bank.nodes, errors):
             self._observations[node.id] += 1
@@ -763,7 +755,7 @@ class NodeRegions:
             distance = float(np.linalg.norm(nearest.center - local))
             self._maybe_grow(
                 node.id, local, float(error), terminal, t,
-                nearest, distance, pressure,
+                nearest, distance,
             )
 
     def _terminal_count(self, node_id: int) -> int:
@@ -809,14 +801,13 @@ class NodeRegions:
         return True
 
     def _birth_score(
-        self, distance: float, error: float, pressure: float = 0.0,
+        self, distance: float, error: float,
     ) -> float:
         distance_score = distance / max(self.birth_distance, 1e-6)
         error_score = error / max(self.birth_error, 1e-6)
         return (
             0.5 * distance_score
             + 0.5 * error_score
-            + max(float(pressure), 0.0)
         )
 
     def observe(self, state: State, node_error: np.ndarray,
@@ -833,18 +824,13 @@ class NodeRegions:
         if errors.size != len(self.bank.nodes):
             raise ValueError("node_error must have one entry per node")
         values = state.as_array()
-        terminal = bool(
-            signal is not None
-            and (
-                float(signal.pain) > 0.5
-                or (bool(signal.done) and float(signal.dopamine) > 0.5)
-            )
-        )
-        pain, risk = self._observe_inputs(state, terminal)
-        pressure = max(pain, risk)
+        # A real episode boundary is structural. Internal risk and the
+        # sign of its reward must not create or protect observation regions.
+        terminal = bool(signal is not None and signal.done)
+        self._observe_inputs(state, terminal)
         if self.adaptive:
             self._observe_adaptive(
-                values, errors, terminal, pressure,
+                values, errors, terminal,
             )
             return
         for node, error in zip(self.bank.nodes, errors):
@@ -887,7 +873,7 @@ class NodeRegions:
                 nearest.count < self.min_count
                 or since_birth < self.birth_cooldown
                 or self._birth_score(
-                    distance, float(error), pressure,
+                    distance, float(error),
                 ) < 1.0
             ):
                 continue

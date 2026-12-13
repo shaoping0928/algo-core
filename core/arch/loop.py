@@ -153,6 +153,7 @@ class SystemConfig:
     stage_wiring: bool = False
     stage_search: bool = False
     stage_min_cut_gap: int = 1
+    stage_transfer_shadow: bool = False
     adaptive_rounds: bool = False
     min_rounds: int = 4
     max_rounds: int = 8
@@ -588,12 +589,15 @@ class System:
                         info=info,
                     )
                     if tree is not None:
+                        transfer = getattr(self.stage_bridge, "transfer", None)
                         tree.append(
                             replace(transition, obs=self._predicted_observed(state), next_obs=observed_next),
                             cut=hits[0] if hits else None, schema=schema, prediction=forecast,
                             local_action=int(local) if local is not None else None,
                             demand=demand.stage_signal if demand else None,
                             factor=int(demand.factor_id) if demand else None,
+                            settlement=self.stage_bridge.last_settlement if self.stage_bridge else None,
+                            transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
                             tree.truncate()
@@ -779,11 +783,6 @@ class System:
             min_gain=float(
                 self.config.slot_control_min_prediction_gain
             ),
-            risk_weight=float(getattr(
-                self.value, "risk_weight",
-                getattr(self.objective, "risk_weight", 1.0),
-            )),
-            goal_bonus=float(getattr(self.value, "goal_bonus", 0.0)),
         )
         slots = [int(item["slot"]) for item in candidates]
         max_group = max(
@@ -795,27 +794,19 @@ class System:
         prepared = []
         prediction_rejected = 0
         for group in groups:
-            reward_prediction = prediction_gate.evaluate_group(
-                self.node_bank, group, base_encoded, target="reward",
-            )
             state_prediction = prediction_gate.evaluate_group(
-                self.node_bank, group, base_encoded,
-                target="next_state",
+                self.node_bank, group, base_encoded, target="next_state",
             )
-            arrival = prediction_gate.evaluate_group(
-                self.node_bank, group, base_encoded, target="arrival_reward",
+            reconstruction = prediction_gate.evaluate_group(
+                self.node_bank, group, base_encoded, target="history",
             )
-            if (
-                not arrival["accepted"]
-                and not reward_prediction["accepted"]
-                and not state_prediction["accepted"]
-            ):
+            if not reconstruction["accepted"] and not state_prediction["accepted"]:
                 prediction_rejected += 1
                 continue
             gain = sum(float(result["gain"]) for result in
-                       (reward_prediction, state_prediction, arrival) if result["accepted"])
+                       (reconstruction, state_prediction) if result["accepted"])
             prepared.append(dict(slots=list(group), gain=gain,
-                                 reward=reward_prediction, arrival_reward=arrival, next_state=state_prediction))
+                                 history=reconstruction, next_state=state_prediction))
         prepared.sort(key=lambda item: (-item["gain"], len(item["slots"])))
         chosen = prepared[0]["slots"] if prepared else None
         self.last_growth = dict(selection="heldout_episodes", control_worlds=0,
@@ -878,16 +869,11 @@ class System:
         gate = SlotUtilityGate(
             ridge=float(self.config.slot_gate_ridge),
             min_gain=float(self.config.slot_gate_min_gain),
-            risk_weight=float(getattr(
-                self.value, "risk_weight",
-                getattr(self.objective, "risk_weight", 1.0),
-            )),
-            goal_bonus=float(getattr(self.value, "goal_bonus", 0.0)),
         )
         accepted, results = gate.select(
             self.node_bank,
             [int(item["slot"]) for item in candidates],
-            encoded,
+            encoded, target="next_state",
         )
         self.last_growth = {
             "candidates": results,
@@ -902,7 +888,7 @@ class System:
         return activated
 
     # ---- learning ----------------------------------------------------------
-    def fit(self, transitions: Sequence[Transition]) -> List[StateTransition]:
+    def fit(self, transitions: Sequence[Transition], *, value_rows=None) -> List[StateTransition]:
         refresh_edges = bool(
             self.config.edge_refresh
             and self.local_learner is None
@@ -917,7 +903,11 @@ class System:
             from .concepts import learn_concepts
             self.world.concepts = learn_concepts(self.experience_tree, encoded, self.world)
         self.world.fit(encoded)
-        self.value.fit(encoded)
+        # Failure-biased sampling belongs to value/risk only.
+        value_encoded = encoded if value_rows is None else self.encode_transitions(
+            value_rows, observe_regions=False, observe_edges=False,
+        )
+        self.value.fit(value_encoded)
         if self.termination is not None:
             self.termination.fit(encoded)
         if refresh_edges:
@@ -945,6 +935,12 @@ class System:
             self._install_stage_wiring(transitions)
         if self.stage_bridge is not None:
             self.stage_bridge.fit(transitions)
+            if (self.experience_tree is not None and self.experience_tree.duration_probe
+                    and len(transitions) >= 8):
+                memory = self.stage_bridge.memory
+                if memory is not None:
+                    self.experience_tree.index_duration_spans(
+                        self.stage_bridge.cut_schema(), memory.segments, transitions)
         if getattr(self, "virtual_bridge", None) is not None:
             self.virtual_bridge.fit(transitions)
         if self.novelty is not None and getattr(self.novelty, "mask_drift", False) and transitions:
@@ -1215,9 +1211,8 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
-            if fail_replay is not None:
-                training = fail_replay.update(transitions)
-            elif self.config.replay_size > 0:
+            value_rows = fail_replay.update(transitions) if fail_replay is not None else None
+            if self.config.replay_size > 0:
                 replay.extend(transitions)
                 while len(replay) > self.config.replay_size:
                     first_episode = int(replay[0].episode)
@@ -1233,7 +1228,10 @@ class System:
                 training = transitions
             if round_index >= self.config.slot_growth_start_round:
                 self.grow_slots(training)
-            self.fit(training)
+            if value_rows is None:
+                self.fit(training)
+            else:
+                self.fit(training, value_rows=value_rows)
             if convergence_worlds > 0:
                 metrics = self.evaluate(
                     worlds=convergence_worlds,

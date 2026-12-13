@@ -1582,10 +1582,13 @@ class ArchitectureNodeTests(unittest.TestCase):
             kinds=["observed", "latent"],
         )
         gate = SlotUtilityGate(min_gain=0.1)
-        predictive = gate.evaluate(bank, 1, rows(True))
+        # Reward-only evidence is available to explicit diagnostics, never
+        # the default structural slot probe.
+        self.assertFalse(gate.evaluate(bank, 1, rows(True))["accepted"])
+        predictive = gate.evaluate(bank, 1, rows(True), target="reward")
         self.assertTrue(predictive["accepted"])
         self.assertGreater(float(predictive["gain"]), 0.1)
-        noise = gate.evaluate(bank, 1, rows(False))
+        noise = gate.evaluate(bank, 1, rows(False), target="reward")
         self.assertFalse(noise["accepted"])
 
     def test_slot_gate_fits_on_train_episodes_and_scores_heldout_episodes(self):
@@ -1613,7 +1616,7 @@ class ArchitectureNodeTests(unittest.TestCase):
                 ))
         result = SlotUtilityGate(
             min_gain=0.1, validation_fraction=0.25,
-        ).evaluate(bank, 1, rows)
+        ).evaluate(bank, 1, rows, target="reward")
         self.assertFalse(result["accepted"])
         self.assertAlmostEqual(
             float(result["candidate_mse"]), float(result["base_mse"]),
@@ -2064,7 +2067,7 @@ class ArchitectureNodeTests(unittest.TestCase):
         bank = make_bank()
         bank.observe_regions(
             State(np.asarray([0.0])), np.asarray([0.1]),
-            Signal(pain=1.0),
+            Signal(done=True),
         )
         for _ in range(10):
             bank.observe_regions(
@@ -2078,7 +2081,7 @@ class ArchitectureNodeTests(unittest.TestCase):
         for _ in range(2):
             bank.observe_regions(
                 State(np.asarray([0.0])), np.asarray([0.1]),
-                Signal(pain=1.0),
+                Signal(done=True),
             )
         summary = bank.summary()["regions"]
         self.assertEqual(summary["terminal_hits"], 2)
@@ -2131,11 +2134,11 @@ class ArchitectureNodeTests(unittest.TestCase):
         )
         bank.observe_regions(
             State(np.asarray([0.0])), np.asarray([1.0]),
-            Signal(pain=1.0),
+            Signal(done=True),
         )
         bank.observe_regions(
             State(np.asarray([1.0])), np.asarray([1.0]),
-            Signal(pain=1.0),
+            Signal(done=True),
         )
         summary = bank.summary()["regions"]
         self.assertGreaterEqual(summary["region_births"], 2)

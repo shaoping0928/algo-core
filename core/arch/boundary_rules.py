@@ -8,7 +8,7 @@ discarded, and uncovered positives trigger new minimal rule growth.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -85,6 +85,8 @@ class BoundaryRuleSet:
         self.rules_: List[BoundaryRule] = []
         self._decayed_rules: List[BoundaryRule] = []
         self._rule_uses: dict[tuple, int] = {}
+        # Dormant rules use original feature IDs, never selected-matrix offsets.
+        self._dormant: list[tuple[BoundaryRule, bool]] = []
         self._coord_margins: Optional[np.ndarray] = None
 
     @staticmethod
@@ -92,6 +94,44 @@ class BoundaryRuleSet:
         return tuple(
             sorted((lit.dim, lit.magnitude, lit.op, round(lit.threshold, 9)) for lit in literals)
         )
+
+    @property
+    def has_evidence(self) -> bool:
+        return bool(self.rules_ or self._decayed_rules)
+
+    def remap(self, previous: Sequence[int], current: Sequence[int]) -> None:
+        """Move complete predicates between layouts before validating new rows.
+
+        A missing operand suspends the entire conjunction. Reappearing rules
+        are rechecked by fit before use, with their original credit and uses.
+        """
+        positions = {col: i for i, col in enumerate(current)}
+        if len(positions) != len(current) or len(set(previous)) != len(previous):
+            raise ValueError("rule coordinates must have unique feature IDs")
+
+        def translate(rule, mapping):
+            return replace(rule, literals=tuple(
+                replace(lit, dim=mapping[lit.dim]) for lit in rule.literals
+            ))
+
+        portable = []
+        for rules, decayed in ((self.rules_, False), (self._decayed_rules, True)):
+            for rule in rules:
+                uses = self._rule_uses.get(self._rule_sig(rule.literals), 0)
+                saved = replace(rule, uses=max(uses, rule.uses))
+                portable.append((translate(saved, previous), decayed))
+        portable.extend(getattr(self, "_dormant", ()))
+        active, fading, dormant = [], [], []
+        for rule, decayed in portable:
+            if all(lit.dim in positions for lit in rule.literals):
+                (fading if decayed else active).append(translate(rule, positions))
+            else:
+                dormant.append((rule, decayed))
+        self.rules_, self._decayed_rules = active, fading
+        self._dormant = dormant[:self.max_rules]
+        self._rule_uses.clear()
+        # Margins belong to the previous selected columns. Refit from data.
+        self._coord_margins = None
 
     def _derive_refined_rule(
         self,
@@ -125,7 +165,7 @@ class BoundaryRuleSet:
             m = cand.mask(states)
             neg = int((m & ~target).sum())
             pos = int((m & target).sum())
-            if neg == 0 and (pos >= 1 or not target.any()):
+            if neg == 0 and pos >= 1:
                 shift = abs(new_thr - lit.threshold)
                 score = (pos, -shift)
                 if best_score is None or score > best_score:
@@ -312,19 +352,20 @@ class BoundaryRuleSet:
 
     def fit(self, states: np.ndarray, labels: np.ndarray) -> "BoundaryRuleSet":
         states = np.asarray(states, dtype=float)
-        if states.ndim != 2 or len(states) == 0:
-            self.rules_ = []
+        if not states.size:
             return self
+        if states.ndim != 2:
+            raise ValueError("expected a matrix of states")
         target = np.asarray(labels, dtype=float) > 0.5
-        if (~target).sum() == 0:
-            self.rules_ = []
-            self._decayed_rules = []
-            return self
+        # A single class can validate old rules, but cannot define a new split.
         q_hi = np.quantile(states, 0.95, axis=0)
         q_lo = np.quantile(states, 0.05, axis=0)
         self._coord_margins = np.maximum(q_hi - q_lo, 1e-3) * self.margin_fraction
 
-        cand_literals = self._candidate_literals(states, target.astype(float)) if target.any() else []
+        cand_literals = (
+            self._candidate_literals(states, target.astype(float))
+            if target.any() and not target.all() else []
+        )
         cand_masks = (
             np.asarray([lit.mask(states) for lit in cand_literals], dtype=bool)
             if cand_literals else None

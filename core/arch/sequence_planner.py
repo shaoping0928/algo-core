@@ -11,7 +11,7 @@ close or risk is elevated.
 from __future__ import annotations
 
 from copy import copy, deepcopy
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import numpy as np
 
@@ -64,6 +64,46 @@ def _predict_batch_states(
         hist = np.zeros(0, dtype=float) if histories is None else histories[idx]
         out[idx] = world.predict(st, int(actions[idx]), hist).as_array()
     return out
+
+
+class ActionContrast(NamedTuple):
+    controls: tuple[int, ...]
+    first_difference: int | None
+    distinguished: tuple[int, ...]
+    # Per frame: issued estimate and the nearest distinguished peer.
+    estimates: tuple[tuple[float, float], ...] = ()
+
+
+def _contrast_first_action(world, bridge, state, root_history, actions, controls):
+    """Predict only through the selected hit. All peers share the suffix."""
+    choices = np.asarray(actions, dtype=int)
+    chosen = int(np.flatnonzero(choices == controls[0])[0])
+    states = np.repeat(state.as_array()[None], len(choices), axis=0)
+    history = np.repeat(root_history, len(choices), axis=0)
+    ever = np.zeros(len(choices), dtype=bool)
+    first = None
+    predictions = []
+    for step, control in enumerate(controls, 1):
+        inputs = choices if step == 1 else np.full_like(choices, control)
+        states = _predict_batch_states(world, states, inputs, history if history.size else None, state)
+        if history.size:
+            history[:, 1:] = history[:, :-1]
+            history[:, 0] = inputs
+        values = bridge.factor_values(states)
+        if values is None or not np.isfinite(values).all():
+            return None
+        differs = ~np.isclose(values, values[chosen], atol=1e-7, rtol=1e-6)
+        predictions.append(values.copy())
+        if first is None and differs.any():
+            first = step
+        ever |= bridge.factor_satisfied(states)
+        if ever[chosen] != (step == len(controls)):
+            return None  # replay disagrees with the beam
+    mask = ~ever & differs
+    peers = tuple(int(a) for a in choices[mask])
+    estimates = tuple((float(v[chosen]), float(np.min(np.abs(v[mask] - v[chosen]))))
+                      for v in predictions) if peers else ()
+    return ActionContrast(controls, first, peers, estimates)
 
 
 class SequenceSearchPlanner:
@@ -452,6 +492,12 @@ class SequenceSearchPlanner:
         ) and not self.stage_bridge.read_only
         action_sink = getattr(self, "stage_action_sink", None) if stage_active else None
         trace_hit = track_hit or action_sink is not None
+        compare = (track_hit and stage_active and demand is not None and n_actions > 1
+                   and getattr(self.stage_bridge, "action_contrast", False)
+                   and not self.stage_bridge._pending_nodes)
+        if compare:
+            root_history = beam_hist.copy()
+            parents = []
         if action_sink is not None:
             earliest = {}
         if trace_hit:
@@ -670,6 +716,8 @@ class SequenceSearchPlanner:
                 keep = slice(None)
             if ancestry is not None:
                 ancestry.append((np.arange(len(cand_actions))[keep], cand_actions, snapshots))
+            if compare:
+                parents.append((keep, stride))
             states = cand_states[keep]
             beam_hist = cand_hist[keep]
             first_action = cand_first_action[keep]
@@ -820,8 +868,20 @@ class SequenceSearchPlanner:
                     if track_hit and first_hit[pick]:
                         hit_steps[int(act)] = int(first_hit[pick])
             if horizon_by_action:
+                extra = {}
+                chosen = int(first_action[best])
+                if compare and chosen in hit_steps:
+                    index = int(best)
+                    reverse = []
+                    for kept, stride in reversed(parents):
+                        child = index if isinstance(kept, slice) else int(kept[index])
+                        index, which = divmod(child, n_actions)
+                        reverse.extend([int(actions[which])] * stride)
+                    controls = tuple(reversed(reverse))[:hit_steps[chosen]]
+                    extra["contrast"] = _contrast_first_action(
+                        world, self.stage_bridge, state, root_history, actions, controls)
                 self.stage_bridge.record_decision(
-                    state.as_array(), int(first_action[best]), horizon_by_action,
+                    state.as_array(), chosen, horizon_by_action, **extra,
                     **({"hit_steps": hit_steps} if track_hit else {}),
                 )
         if ancestry is not None:

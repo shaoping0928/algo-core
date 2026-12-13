@@ -116,18 +116,15 @@ class EdgeBank:
             edge.uncertainty = 1.0 / (1.0 + float(edge.support))
             edge.weight = float(edge.support) / (1.0 + float(edge.support))
 
-    def _evict_one(self) -> bool:
+    def _evict_one(self, feedback_only=False) -> bool:
         if not self.edges:
             return False
-        nonterminal = [
-            edge for edge in self.edges.values()
-            if not (
-                float(edge.outcome.get("pain", 0.0)) > 0.5
-                or float(edge.outcome.get("dopamine", 0.0)) > 0.5
-            )
-        ]
-        pool = nonterminal or list(self.edges.values())
-        victim = min(pool, key=lambda edge: edge.support)
+        # Feedback annotations may use spare capacity, never displace
+        # observational relationships or trigger their bulk pruning.
+        victim = min(self.edges.values(), key=lambda e: (
+            e.source >= 0 and e.target >= 0, e.support))
+        if feedback_only and victim.source >= 0 and victim.target >= 0:
+            return False
         key = self._key(
             victim.source, victim.target, victim.kind,
             victim.action, victim.lag, victim.region,
@@ -138,6 +135,8 @@ class EdgeBank:
             group.remove(edge)
         if group is not None and not group:
             self._groups.pop(self._group_key(edge), None)
+        elif group:
+            self._refresh(group[0])
         return True
 
     def observe(
@@ -159,18 +158,14 @@ class EdgeBank:
         edge = self.edges.get(key)
         if edge is None:
             if len(self.edges) >= self.max_edges:
-                self.prune(min_support=2)
-            while len(self.edges) >= self.max_edges:
-                if not self._evict_one():
-                    break
+                self._evict_one(feedback_only=source < 0 or target < 0)
             edge = Edge(
                 source=int(source), target=int(target), kind=str(kind),
                 action=action, lag=int(lag), region=region, sign=int(sign),
             )
-            self.edges[key] = edge
-            self._groups.setdefault(
-                self._group_key(edge), []
-            ).append(edge)
+            if len(self.edges) < self.max_edges:
+                self.edges[key] = edge
+                self._groups.setdefault(self._group_key(edge), []).append(edge)
         edge.support += max(int(amount), 0)
         edge.sign = int(sign)
         if outcome:
@@ -187,7 +182,8 @@ class EdgeBank:
                 edge.mean_delta += (
                     vector - edge.mean_delta
                 ) / float(max(edge.support, 1))
-        self._refresh(edge)
+        if key in self.edges:
+            self._refresh(edge)
         return edge
 
     def observe_association(self, first: int, second: int,
@@ -426,17 +422,11 @@ class EdgeBank:
         return len(victims)
 
     def prune(self, min_support: int = 2) -> int:
-        """Remove weak edges, but keep edges with a terminal outcome."""
+        """Retain relationships by support, independent of outcome labels."""
         victims = []
         affected = set()
         for key, edge in self.edges.items():
             if edge.support >= int(min_support):
-                continue
-            outcome = edge.outcome
-            if (
-                float(outcome.get("pain", 0.0)) > 0.5
-                or float(outcome.get("dopamine", 0.0)) > 0.5
-            ):
                 continue
             victims.append(key)
             affected.add(self._group_key(edge))

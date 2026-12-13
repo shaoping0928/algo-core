@@ -166,7 +166,7 @@ class InputGraphTests(unittest.TestCase):
         self.assertEqual(summary["pain"]["terminal_hits"], 1)
         self.assertAlmostEqual(summary["risk"]["mean"], 0.75)
 
-    def test_risk_pressure_can_trigger_region_birth(self) -> None:
+    def test_risk_pressure_cannot_trigger_region_birth(self) -> None:
         def build() -> NodeBank:
             return NodeBank(
                 [Node(
@@ -199,7 +199,7 @@ class InputGraphTests(unittest.TestCase):
             {"pain": 0.0, "value": 0.0, "risk": 1.0},
         )
         pressured.observe_regions(risky, np.zeros(1), Signal())
-        self.assertEqual(len(pressured.region_bank.regions[0]), 2)
+        self.assertEqual(len(pressured.region_bank.regions[0]), 1)
 
 
 class ReadoutInputTests(unittest.TestCase):
