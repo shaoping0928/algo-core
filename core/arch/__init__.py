@@ -2,7 +2,7 @@
 from .boundary_rules import BoundaryLiteral, BoundaryRule, BoundaryRuleSet
 from .edges import Edge, EdgeBank
 from .score_policy import ScorePolicy
-from .symbol_world import SymbolCircuitState, SymbolWorldModel
+from .symbol_world import SymbolEncoder, SymbolWorldModel, build_symbol_world
 from .virtual_nodes import (
     BidirectionalVirtualNodeDAG,
     VirtualBridgeAdvisor,
@@ -312,8 +312,9 @@ __all__ = [
     "StageLink",
     "State",
     "StateTransition",
-    "SymbolCircuitState",
+    "SymbolEncoder",
     "SymbolWorldModel",
+    "build_symbol_world",
     "System",
     "SystemConfig",
     "TerminationModel",

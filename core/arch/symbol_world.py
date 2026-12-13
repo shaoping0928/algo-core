@@ -1,25 +1,29 @@
-"""Native discrete-symbol world model for ``core/arch`` text and sequence learning.
+"""Discrete-symbol / text learning natively integrated into ``core/arch``.
 
-Solves the three architectural mismatches between continuous-control search and
-discrete symbolic/text streams while preserving ``core/arch`` principles:
-  1. **Discrete symbol embeddings** (no scalar ``id / V`` normalization).
-  2. **Multi-timescale in-place state evolution**: coupled fast/slow RC-gated
-     hidden states (``h_fast`` for local syntax, ``h_slow`` for macro topic)
-     plus an optional in-context fast-weight associative matrix ``M``.
-  3. **Direct world-model next-symbol distribution readout** ``P(next | state)``
-     trained by truncated BPTT on real observed streams, with read-only state
-     forking for lookahead/evaluation and zero pollution of live state.
+Every character in the configured charset is represented as a dedicated
+``Node`` inside ``NodeBank``:
+  - ``SymbolEncoder`` (implements ``Encoder``): maps a symbol/character ID to
+    its dedicated node activation vector in ``NodeBank``.
+  - ``NodeBank.circuit_field`` (``NodeCircuitField``): provides all in-place
+    multi-timescale temporal memory (``v_cap``, ``v_int``, ``v_diff``,
+    ``v_out``, per-node ``R``/``C``) with ``EdgeBank`` inter-node conduction.
+  - ``EdgeBank``: stores real observed symbol-to-symbol transition edges.
+  - ``ExperienceTree`` (optional): records real committed symbol transitions.
+  - ``SymbolWorldModel``: reads next-symbol probabilities directly from the
+    live ``NodeCircuitField`` potentials via a bottleneck readout head, with
+    read-only snapshot forking for evaluation and open-loop continuation.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -16.0, 16.0)))
+from .edges import EdgeBank
+from .experience_tree import ExperienceTree
+from .nodes import Node, NodeBank
+from .types import Signal, State, Transition
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -28,58 +32,133 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     return exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
 
 
-@dataclass
-class SymbolCircuitState:
-    """In-place multi-timescale state for a single discrete stream."""
+class SymbolEncoder:
+    """``Encoder`` assigning one dedicated ``Node`` in ``NodeBank`` per character."""
 
-    h_fast: np.ndarray
-    h_slow: np.ndarray
-    fw_mem: Optional[np.ndarray] = None
-    step: int = 0
+    def __init__(self, charset: Sequence[str]) -> None:
+        itos: List[str] = []
+        seen: set[str] = set()
+        for ch in charset:
+            if ch not in seen:
+                seen.add(ch)
+                itos.append(str(ch))
+        if len(itos) < 2:
+            raise ValueError("charset must contain at least 2 distinct symbols")
+        self.itos: List[str] = itos
+        self.vocab: Dict[str, int] = {ch: i for i, ch in enumerate(itos)}
+        self._node_ids = np.arange(len(itos), dtype=int)
 
-    def copy(self) -> "SymbolCircuitState":
-        return SymbolCircuitState(
-            h_fast=self.h_fast.copy(),
-            h_slow=self.h_slow.copy(),
-            fw_mem=None if self.fw_mem is None else self.fw_mem.copy(),
-            step=int(self.step),
+    @property
+    def dim(self) -> int:
+        return len(self.itos)
+
+    def reset(self) -> None:
+        pass
+
+    def symbol_id(self, symbol: str | int) -> int:
+        if isinstance(symbol, (int, np.integer)):
+            idx = int(symbol)
+            return idx if 0 <= idx < self.dim else 0
+        return int(self.vocab.get(str(symbol), 0))
+
+    def encode_text(self, text: str) -> np.ndarray:
+        vget = self.vocab.get
+        return np.fromiter((vget(ch, 0) for ch in text), dtype=np.int32, count=len(text))
+
+    def decode_tokens(self, tokens: Sequence[int]) -> str:
+        n = len(self.itos)
+        return "".join(self.itos[int(t)] if 0 <= int(t) < n else "?" for t in tokens)
+
+    def one_hot(self, symbol: str | int) -> np.ndarray:
+        vec = np.zeros(self.dim, dtype=float)
+        vec[self.symbol_id(symbol)] = 1.0
+        return vec
+
+    def encode(self, obs: np.ndarray, history: np.ndarray | None = None) -> State:
+        del history
+        arr = np.asarray(obs, dtype=float).reshape(-1)
+        if arr.size == 1:
+            vec = self.one_hot(int(round(float(arr[0]))))
+        elif arr.size == self.dim:
+            vec = arr.copy()
+        else:
+            vec = self.one_hot(int(round(float(arr[-1]))))
+        return State(
+            vec,
+            node_ids=self._node_ids.copy(),
+            observed_mask=np.ones(self.dim, dtype=bool),
         )
+
+    def observe(self, transition: Transition) -> None:
+        del transition
+
+    def fit(self, transitions: Sequence[Transition]) -> None:
+        del transitions
+
+    def build_node_bank(self, *, circuit_gpu: bool = False) -> NodeBank:
+        """Create a ``NodeBank`` with one dedicated observed ``Node`` per character."""
+        nodes = [
+            Node(
+                id=i,
+                name=f"sym_{i}",
+                kind="observed",
+                start=i,
+                stop=i + 1,
+                observed=True,
+            )
+            for i in range(self.dim)
+        ]
+        bank = NodeBank(nodes, circuit_field=True, circuit_gpu=bool(circuit_gpu))
+        # Discrete symbol streams advance 1 full step per token.
+        bank.circuit_field.dt = 1.0
+        bank.circuit_field.r_min = 1.1
+        bank.circuit_field.r_max = 6.0
+        bank.circuit_field.c_min = 1.1
+        bank.circuit_field.c_max = 4.0
+        return bank
 
 
 class SymbolWorldModel:
-    """Two-timescale gated RC/SSM world model over discrete symbol streams.
+    """Discrete-symbol world model running directly on ``NodeBank`` + ``NodeCircuitField`` + ``EdgeBank``.
 
-    - ``h_fast`` (fast RC time constant) tracks immediate local syntax/transitions.
-    - ``h_slow`` (slow RC time constant) integrates macro topic & clause structure.
-    - Optional ``fw_dim > 0`` maintains a gated Hebbian fast-weight matrix for
-      in-context entity/phrase recall across long windows.
+    All temporal memory is held inside ``node_bank.circuit_field`` (one RC +
+    integrator + differentiator circuit per character node, coupled through
+    ``edge_bank``). A compact bottleneck readout maps the ``4 * V`` circuit
+    potentials to next-symbol logits ``P(next | circuit_snapshot)``.
     """
 
     def __init__(
         self,
-        vocab_size: int,
+        encoder: SymbolEncoder,
+        node_bank: NodeBank,
+        edge_bank: EdgeBank,
         *,
-        embed_dim: int = 48,
         hidden_dim: int = 128,
-        fw_dim: int = 24,
-        bptt_len: int = 32,
-        batch_streams: int = 32,
-        lr: float = 0.004,
+        batch_size: int = 64,
+        lr: float = 0.008,
         min_lr_ratio: float = 0.15,
         weight_decay: float = 1e-5,
         grad_clip: float = 2.0,
+        max_edges_per_node: int = 12,
+        experience_tree: Optional[ExperienceTree] = None,
         seed: int = 0,
     ) -> None:
-        self.vocab_size = max(int(vocab_size), 2)
-        self.embed_dim = max(int(embed_dim), 8)
+        if node_bank.circuit_field is None:
+            raise ValueError("SymbolWorldModel requires node_bank with circuit_field enabled")
+        if int(node_bank.dim) != int(encoder.dim):
+            raise ValueError("node_bank.dim must match encoder.dim (one Node per character)")
+        self.encoder = encoder
+        self.node_bank = node_bank
+        self.edge_bank = edge_bank
+        self.experience_tree = experience_tree
+        self.vocab_size = int(encoder.dim)
         self.hidden_dim = max(int(hidden_dim), 16)
-        self.fw_dim = max(int(fw_dim), 0)
-        self.bptt_len = max(int(bptt_len), 4)
-        self.batch_streams = max(int(batch_streams), 1)
+        self.batch_size = max(int(batch_size), 1)
         self.lr = float(lr)
         self.min_lr_ratio = float(min_lr_ratio)
         self.weight_decay = float(weight_decay)
         self.grad_clip = float(grad_clip)
+        self.max_edges_per_node = max(int(max_edges_per_node), 1)
         self.seed = int(seed)
 
         self.total_tokens_trained: int = 0
@@ -87,180 +166,157 @@ class SymbolWorldModel:
         self._opt_step: int = 0
         self._adam_m: Dict[str, np.ndarray] = {}
         self._adam_v: Dict[str, np.ndarray] = {}
-        self._init_params()
-        self.state = self.zero_state()
+        self._last_sym: Optional[int] = None
+        self._coupling_cache: Optional[np.ndarray] = None
+        self._init_readout()
 
-    def _init_params(self) -> None:
+    def _init_readout(self) -> None:
         rng = np.random.default_rng(self.seed)
-        V, D, H = self.vocab_size, self.embed_dim, self.hidden_dim
-        s_e = 0.15
-        s_x = float(1.0 / np.sqrt(D))
-        s_h = float(1.0 / np.sqrt(H))
-
-        # Embeddings
-        self.E = (rng.normal(0.0, s_e, (V, D))).astype(np.float32)
-        self.E[0] = 0.0
-
-        # Layer 1 (Fast RC/GRU-style state: gate z1, reset r1, candidate c1)
-        self.W_x1 = rng.normal(0.0, s_x, (D, 3 * H)).astype(np.float32)
-        self.U_h1 = rng.normal(0.0, s_h, (H, 3 * H)).astype(np.float32)
-        self.b_1 = np.zeros(3 * H, dtype=np.float32)
-        # Fast-ish update gate bias (~0.45 initial update rate)
-        self.b_1[:H] = -0.2
-
-        # Layer 2 (Slow RC/GRU-style macro state: initialized with longer tau)
-        self.W_x2 = rng.normal(0.0, s_h, (H, 3 * H)).astype(np.float32)
-        self.U_h2 = rng.normal(0.0, s_h, (H, 3 * H)).astype(np.float32)
-        self.b_2 = np.zeros(3 * H, dtype=np.float32)
-        # Slow update gate bias (sigmoid(-2.2) ~= 0.10 -> tau ~= 10..40 steps)
-        self.b_2[:H] = np.linspace(-1.2, -3.2, H, dtype=np.float32)
-
-        # Readout head: combines h_fast + h_slow (+ optional fast-weight recall) -> logits
-        readout_in = 2 * H + self.fw_dim
-        self.W_out = rng.normal(0.0, float(1.0 / np.sqrt(readout_in)), (readout_in, V)).astype(np.float32)
-        self.b_out = np.zeros(V, dtype=np.float32)
-
-        # Optional in-context fast-weight projections (key/value/query from h_fast)
-        if self.fw_dim > 0:
-            F = self.fw_dim
-            self.W_fw = rng.normal(0.0, s_h, (H, 3 * F)).astype(np.float32)
-            self.b_fw = np.zeros(3 * F, dtype=np.float32)
-            self.fw_decay = 0.96
-            self.fw_eta = 0.15
-
-    def _param_names(self) -> Tuple[str, ...]:
-        names = ["E", "W_x1", "U_h1", "b_1", "W_x2", "U_h2", "b_2", "W_out", "b_out"]
-        if self.fw_dim > 0:
-            names.extend(["W_fw", "b_fw"])
-        return tuple(names)
-
-    def zero_state(self) -> SymbolCircuitState:
-        fw = np.zeros((self.fw_dim, self.fw_dim), dtype=np.float32) if self.fw_dim > 0 else None
-        return SymbolCircuitState(
-            h_fast=np.zeros(self.hidden_dim, dtype=np.float32),
-            h_slow=np.zeros(self.hidden_dim, dtype=np.float32),
-            fw_mem=fw,
-            step=0,
-        )
-
-    def reset_state(self) -> SymbolCircuitState:
-        self.state = self.zero_state()
-        return self.state
-
-    def _step_batch(
-        self,
-        syms: np.ndarray,
-        h1: np.ndarray,
-        h2: np.ndarray,
-        fw_mem: Optional[np.ndarray],
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray, dict]:
-        """Vectorized forward step for a batch of B streams."""
+        V = self.vocab_size
+        # [current_node_value] + [v_cap, v_int, v_diff, v_out] per character node
+        F = 5 * V
         H = self.hidden_dim
-        x = self.E[syms]  # (B, D)
+        self.W1 = rng.normal(0.0, float(1.0 / np.sqrt(F)), (F, H)).astype(np.float32)
+        self.b1 = np.zeros(H, dtype=np.float32)
+        self.W2 = rng.normal(0.0, float(1.0 / np.sqrt(H)), (H, V)).astype(np.float32)
+        self.b2 = np.zeros(V, dtype=np.float32)
 
-        # Fast layer (GRU-style RC cell)
-        gx1 = x @ self.W_x1 + self.b_1
-        gh1 = h1 @ self.U_h1
-        z1 = _sigmoid(gx1[:, :H] + gh1[:, :H])
-        r1 = _sigmoid(gx1[:, H : 2 * H] + gh1[:, H : 2 * H])
-        c1 = np.tanh(gx1[:, 2 * H :] + r1 * gh1[:, 2 * H :])
-        h1_next = (1.0 - z1) * h1 + z1 * c1
+    @property
+    def circuit(self):
+        return self.node_bank.circuit_field
 
-        # Slow layer (macro RC cell driven by h1_next)
-        gx2 = h1_next @ self.W_x2 + self.b_2
-        gh2 = h2 @ self.U_h2
-        z2 = _sigmoid(gx2[:, :H] + gh2[:, :H])
-        r2 = _sigmoid(gx2[:, H : 2 * H] + gh2[:, H : 2 * H])
-        c2 = np.tanh(gx2[:, 2 * H :] + r2 * gh2[:, 2 * H :])
-        h2_next = (1.0 - z2) * h2 + z2 * c2
+    def reset_state(self) -> np.ndarray:
+        """Reset live ``NodeCircuitField`` potentials and return initial snapshot."""
+        self.circuit.reset()
+        self._last_sym = None
+        return self.circuit.snapshot()
 
-        fw_next = fw_mem
-        fw_read = None
-        fw_cache = None
-        if self.fw_dim > 0 and fw_mem is not None:
-            F = self.fw_dim
-            kvq = np.tanh(h1_next @ self.W_fw + self.b_fw)  # (B, 3F)
-            k = kvq[:, :F]
-            v = kvq[:, F : 2 * F]
-            q = kvq[:, 2 * F :]
-            # Normalize key for stable associative recall
-            k_norm = k / np.maximum(np.linalg.norm(k, axis=1, keepdims=True), 1.0)
-            # Read before write
-            fw_read = np.einsum("bij,bj->bi", fw_mem, q)  # (B, F)
-            # Gated Hebbian update
-            fw_next = self.fw_decay * fw_mem + self.fw_eta * np.einsum("bi,bj->bij", v, k_norm)
-            fw_cache = (kvq, q, fw_mem)
-            readout = np.concatenate([h1_next, h2_next, fw_read], axis=1)
-        else:
-            readout = np.concatenate([h1_next, h2_next], axis=1)
+    def _get_coupling(self) -> Optional[np.ndarray]:
+        if self._coupling_cache is None:
+            self._coupling_cache = self.circuit.coupling_matrix(
+                self.node_bank.nodes, self.edge_bank,
+            )
+        return self._coupling_cache
 
-        logits = readout @ self.W_out + self.b_out
-        cache = {
-            "syms": syms,
-            "x": x,
-            "h1": h1,
-            "h2": h2,
-            "gh1": gh1,
-            "gh2": gh2,
-            "z1": z1,
-            "r1": r1,
-            "c1": c1,
-            "h1_next": h1_next,
-            "z2": z2,
-            "r2": r2,
-            "c2": c2,
-            "h2_next": h2_next,
-            "readout": readout,
-            "fw_cache": fw_cache,
-        }
-        return h1_next, h2_next, fw_next, logits, cache
+    def _refresh_edges_from_stream(self, arr: np.ndarray) -> None:
+        """Populate ``EdgeBank`` with directed symbol transition edges from real stream."""
+        counts: Dict[int, Counter] = {}
+        for i in range(len(arr) - 1):
+            s = int(arr[i])
+            d = int(arr[i + 1])
+            if s > 0 and d > 0 and s != d:
+                c = counts.get(s)
+                if c is None:
+                    c = Counter()
+                    counts[s] = c
+                c[d] += 1
+        for src, cmap in counts.items():
+            tot = float(sum(cmap.values()))
+            if tot <= 0.0:
+                continue
+            for dst, cnt in cmap.most_common(self.max_edges_per_node):
+                self.edge_bank.observe(
+                    source=src, target=dst, kind="transition", amount=int(cnt),
+                )
+        # Invalidate cached coupling matrix so NodeCircuitField picks up new edges
+        self._coupling_cache = None
 
-    def observe(
-        self,
-        symbol: int,
-        *,
-        state: Optional[SymbolCircuitState] = None,
-    ) -> SymbolCircuitState:
-        """Advance state in-place on one observed symbol."""
-        st = self.state if state is None else state
-        sym = min(max(int(symbol), 0), self.vocab_size - 1)
-        h1 = st.h_fast[None, :]
-        h2 = st.h_slow[None, :]
-        fw = None if st.fw_mem is None else st.fw_mem[None, :, :]
-        h1_n, h2_n, fw_n, _logits, _cache = self._step_batch(
-            np.array([sym], dtype=np.int32), h1, h2, fw,
+    def _adapt_node_time_constants(self, arr: np.ndarray) -> None:
+        """Set per-character-node R/C in ``NodeCircuitField`` from empirical symbol rarity.
+
+        Frequent function characters get lower capacitance (faster RC decay),
+        while rarer content characters get higher capacitance (slower decay so
+        their topic activation persists across longer contexts).
+        """
+        counts = np.bincount(arr, minlength=self.vocab_size).astype(float)
+        total = max(float(counts.sum()), 1.0)
+        cf = self.circuit
+        for i in range(self.vocab_size):
+            if counts[i] <= 0.0:
+                continue
+            # Rarity score in [0, 1]
+            idf = float(np.log(total / counts[i]))
+            rarity = float(np.clip(idf / max(np.log(total), 1.0), 0.0, 1.0))
+            cf.C[i] = float(cf.c_min + (cf.c_max - cf.c_min) * rarity)
+            cf.R[i] = float(cf.r_min + (cf.r_max - cf.r_min) * rarity)
+
+    def _rollout_circuit_batch(self, sym_streams: np.ndarray) -> np.ndarray:
+        """Run ``NodeCircuitField.advance_batch`` across ``(B, L)`` symbol streams.
+
+        Returns ``[current_node_value, circuit_potentials]`` of shape ``(B, L, 5 * V)``
+        matching ``NodeFeatureMap`` (raw node value + ``NodeCircuitField`` potentials).
+        """
+        B, L = sym_streams.shape
+        V = self.vocab_size
+        cf = self.circuit
+        coupling = self._get_coupling()
+        nodes = self.node_bank.nodes
+        out = np.empty((B, L, 5 * V), dtype=np.float32)
+        prev = None
+        for t in range(L):
+            one_hot = np.zeros((B, V), dtype=float)
+            one_hot[np.arange(B), sym_streams[:, t]] = 1.0
+            snap = cf.advance_batch(one_hot, nodes, prev, coupling=coupling)
+            out[:, t, :V] = one_hot.astype(np.float32)
+            out[:, t, V:] = snap.astype(np.float32)
+            prev = snap
+        return out
+
+    def _step_snapshot(self, symbol: int, prev_snapshot: Optional[np.ndarray]) -> np.ndarray:
+        """Advance a detached ``[node_value, circuit]`` snapshot by one symbol (read-only)."""
+        sym = self.encoder.symbol_id(symbol)
+        one_hot = self.encoder.one_hot(sym)[None, :]
+        prev_circ = None if prev_snapshot is None else prev_snapshot[self.vocab_size :][None, :]
+        circ = self.circuit.advance_batch(
+            one_hot, self.node_bank.nodes, prev_circ, coupling=self._get_coupling(),
+        )[0]
+        return np.concatenate([one_hot[0], circ]).astype(np.float32)
+
+    def _live_feature(self) -> np.ndarray:
+        one_hot = (
+            self.encoder.one_hot(self._last_sym)
+            if self._last_sym is not None
+            else np.zeros(self.vocab_size, dtype=float)
         )
-        st.h_fast[:] = h1_n[0]
-        st.h_slow[:] = h2_n[0]
-        if fw_n is not None and st.fw_mem is not None:
-            st.fw_mem[:] = fw_n[0]
-        st.step += 1
-        return st
+        return np.concatenate([one_hot, self.circuit.snapshot()]).astype(np.float32)
 
-    def predict_logits(self, *, state: Optional[SymbolCircuitState] = None) -> np.ndarray:
-        """Read next-symbol logits directly from current state (read-only)."""
-        st = self.state if state is None else state
-        if self.fw_dim > 0 and st.fw_mem is not None:
-            F = self.fw_dim
-            kvq = np.tanh(st.h_fast @ self.W_fw + self.b_fw)
-            q = kvq[2 * F :]
-            fw_read = st.fw_mem @ q
-            readout = np.concatenate([st.h_fast, st.h_slow, fw_read])
-        else:
-            readout = np.concatenate([st.h_fast, st.h_slow])
-        return (readout @ self.W_out + self.b_out).astype(np.float32)
+    def observe(self, symbol: str | int, *, record_experience: bool = False) -> np.ndarray:
+        """Advance live ``NodeBank.circuit_field`` in-place on one real symbol."""
+        sym = self.encoder.symbol_id(symbol)
+        prev_sym = self._last_sym
+        one_hot = self.encoder.one_hot(sym)
+        self.circuit.step(one_hot, self.node_bank.nodes, self.edge_bank)
+        if record_experience and prev_sym is not None and self.experience_tree is not None:
+            tr = Transition(
+                obs=np.array([float(prev_sym)], dtype=float),
+                action=sym,
+                next_obs=np.array([float(sym)], dtype=float),
+                signal=Signal(dopamine=0.0, pain=0.0),
+                episode=0,
+                step=len(self.experience_tree.frames),
+            )
+            self.experience_tree.append(tr)
+        self._last_sym = sym
+        return self.circuit.snapshot()
 
-    def predict_probs(self, *, state: Optional[SymbolCircuitState] = None) -> np.ndarray:
-        return _softmax(self.predict_logits(state=state))
+    def predict_logits(self, snapshot: Optional[np.ndarray] = None) -> np.ndarray:
+        """Read next-symbol logits directly from ``NodeBank`` + ``NodeCircuitField``."""
+        snap = self._live_feature() if snapshot is None else np.asarray(snapshot, dtype=np.float32)
+        x = snap.astype(np.float32, copy=False)
+        h = np.tanh(x @ self.W1 + self.b1)
+        return (h @ self.W2 + self.b2).astype(np.float32)
+
+    def predict_probs(self, snapshot: Optional[np.ndarray] = None) -> np.ndarray:
+        return _softmax(self.predict_logits(snapshot))
 
     def propose_top_k(
         self,
         *,
         k: int = 8,
-        state: Optional[SymbolCircuitState] = None,
+        snapshot: Optional[np.ndarray] = None,
         exclude_unk: bool = False,
     ) -> List[Tuple[int, float]]:
-        probs = self.predict_probs(state=state)
+        probs = self.predict_probs(snapshot)
         if exclude_unk and len(probs) > 1:
             probs = probs.copy()
             probs[0] = 0.0
@@ -276,10 +332,8 @@ class SymbolWorldModel:
         self._opt_step += 1
         t = self._opt_step
         b1, b2, eps = 0.9, 0.999, 1e-8
-        # Global gradient norm clip
         total_sq = sum(float(np.sum(g * g)) for g in grads.values())
-        norm = float(np.sqrt(total_sq))
-        scale = min(1.0, self.grad_clip / max(norm, 1e-8))
+        scale = min(1.0, self.grad_clip / max(float(np.sqrt(total_sq)), 1e-8))
         bc1 = 1.0 - b1 ** t
         bc2 = 1.0 - b2 ** t
         for name, g in grads.items():
@@ -298,155 +352,82 @@ class SymbolWorldModel:
             m += (1.0 - b1) * gg
             v *= b2
             v += (1.0 - b2) * (gg * gg)
-            step_val = (m / bc1) / (np.sqrt(v / bc2) + eps)
-            param -= np.float32(lr_cur) * step_val.astype(np.float32)
-        # Keep UNK embedding anchored at 0
-        self.E[0] = 0.0
-
-    def _bptt_step(
-        self,
-        inp_seq: np.ndarray,
-        tgt_seq: np.ndarray,
-        h1: np.ndarray,
-        h2: np.ndarray,
-        fw_mem: Optional[np.ndarray],
-        lr_cur: float,
-    ) -> Tuple[float, np.ndarray, np.ndarray, Optional[np.ndarray]]:
-        """Run one truncated BPTT window of shape (B, T)."""
-        B, T = inp_seq.shape
-        H = self.hidden_dim
-        caches = []
-        probs_list = []
-        loss_sum = 0.0
-        valid_count = 0
-
-        for t in range(T):
-            h1, h2, fw_mem, logits, cache = self._step_batch(inp_seq[:, t], h1, h2, fw_mem)
-            probs = _softmax(logits)
-            tgts = tgt_seq[:, t]
-            mask = tgts > 0
-            if np.any(mask):
-                p_true = np.maximum(probs[mask, tgts[mask]], 1e-12)
-                loss_sum += float(-np.sum(np.log(p_true)))
-                valid_count += int(np.sum(mask))
-            caches.append(cache)
-            probs_list.append(probs)
-
-        if valid_count == 0:
-            return 0.0, h1, h2, fw_mem
-
-        inv_n = np.float32(1.0 / float(valid_count))
-        grads = {name: np.zeros_like(getattr(self, name)) for name in self._param_names()}
-        dh1_next = np.zeros((B, H), dtype=np.float32)
-        dh2_next = np.zeros((B, H), dtype=np.float32)
-
-        for t in reversed(range(T)):
-            c = caches[t]
-            probs = probs_list[t]
-            tgts = tgt_seq[:, t]
-            mask = (tgts > 0).astype(np.float32)
-
-            dlogits = probs.copy()
-            dlogits[np.arange(B), tgts] -= 1.0
-            dlogits *= (mask[:, None] * inv_n)
-
-            grads["W_out"] += c["readout"].T @ dlogits
-            grads["b_out"] += dlogits.sum(axis=0)
-            dread = dlogits @ self.W_out.T
-
-            dh1 = dread[:, :H] + dh1_next
-            dh2 = dread[:, H : 2 * H] + dh2_next
-
-            if self.fw_dim > 0 and c["fw_cache"] is not None:
-                F = self.fw_dim
-                kvq, _q, fw_prev = c["fw_cache"]
-                dfw_read = dread[:, 2 * H :]
-                dq = np.einsum("bij,bi->bj", fw_prev, dfw_read)
-                dkvq = np.zeros_like(kvq)
-                dkvq[:, 2 * F :] = dq * (1.0 - kvq[:, 2 * F :] ** 2)
-                grads["W_fw"] += c["h1_next"].T @ dkvq
-                grads["b_fw"] += dkvq.sum(axis=0)
-                dh1 = dh1 + dkvq @ self.W_fw.T
-
-            # Backprop through slow layer (Layer 2)
-            z2, r2, c2, h2_prev, gh2 = c["z2"], c["r2"], c["c2"], c["h2"], c["gh2"]
-            dz2 = dh2 * (c2 - h2_prev) * z2 * (1.0 - z2)
-            dc2 = dh2 * z2 * (1.0 - c2 * c2)
-            dr2 = (dc2 * gh2[:, 2 * H :]) * r2 * (1.0 - r2)
-            dg2 = np.concatenate([dz2, dr2, dc2], axis=1)
-            dgh2 = np.concatenate([dz2, dr2, dc2 * r2], axis=1)
-
-            grads["W_x2"] += c["h1_next"].T @ dg2
-            grads["b_2"] += dg2.sum(axis=0)
-            grads["U_h2"] += h2_prev.T @ dgh2
-            dh2_next = dh2 * (1.0 - z2) + dgh2 @ self.U_h2.T
-            dh1 = dh1 + dg2 @ self.W_x2.T
-
-            # Backprop through fast layer (Layer 1)
-            z1, r1, c1, h1_prev, gh1 = c["z1"], c["r1"], c["c1"], c["h1"], c["gh1"]
-            dz1 = dh1 * (c1 - h1_prev) * z1 * (1.0 - z1)
-            dc1 = dh1 * z1 * (1.0 - c1 * c1)
-            dr1 = (dc1 * gh1[:, 2 * H :]) * r1 * (1.0 - r1)
-            dg1 = np.concatenate([dz1, dr1, dc1], axis=1)
-            dgh1 = np.concatenate([dz1, dr1, dc1 * r1], axis=1)
-
-            grads["W_x1"] += c["x"].T @ dg1
-            grads["b_1"] += dg1.sum(axis=0)
-            grads["U_h1"] += h1_prev.T @ dgh1
-            dh1_next = dh1 * (1.0 - z1) + dgh1 @ self.U_h1.T
-            dx = dg1 @ self.W_x1.T
-            np.add.at(grads["E"], c["syms"], dx)
-
-        self._adam_update(grads, lr_cur)
-        self.total_tokens_trained += valid_count
-        mean_loss = loss_sum / float(valid_count)
-        self.last_loss = mean_loss
-        return mean_loss, h1, h2, fw_mem
+            param -= np.float32(lr_cur) * ((m / bc1) / (np.sqrt(v / bc2) + eps)).astype(np.float32)
 
     def fit_stream(
         self,
         tokens: Sequence[int],
         *,
-        epochs: int = 1,
+        epochs: int = 3,
+        stream_chunks: int = 32,
         log_every: int = 0,
     ) -> "SymbolWorldModel":
-        """Train on a discrete token stream via multi-stream truncated BPTT."""
+        """Fit ``EdgeBank``, ``NodeCircuitField`` R/C, and circuit readout on a real stream."""
         arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
         n = len(arr)
-        T = min(self.bptt_len, max(n // 8, 4))
-        B = min(self.batch_streams, max(n // (T * 2), 1))
-        usable = (n - 1) // B
-        if usable <= T:
+        if n < 4:
             return self
-        streams = arr[: B * usable + 1]
-        inp_all = streams[:-1].reshape(B, usable)
-        tgt_all = streams[1:].reshape(B, usable)
-        n_windows = usable // T
-        total_steps = max(int(epochs) * n_windows, 1)
+
+        # 1. Populate EdgeBank transitions & per-character-node R/C time constants
+        self._refresh_edges_from_stream(arr)
+        self._adapt_node_time_constants(arr)
+
+        # 2. Roll out NodeCircuitField across parallel chunks of the stream
+        B = min(max(int(stream_chunks), 1), max((n - 1) // 8, 1))
+        L = (n - 1) // B
+        if L < 2:
+            return self
+        inp_streams = arr[: B * L].reshape(B, L)
+        tgt_streams = arr[1 : B * L + 1].reshape(B, L)
+
+        # Compute exact [node_value, NodeCircuitField potentials] once (B, L, 5*V)
+        X_all = self._rollout_circuit_batch(inp_streams).reshape(B * L, 5 * self.vocab_size)
+        y_all = tgt_streams.reshape(B * L)
+        valid_idx = np.flatnonzero(y_all > 0)
+        if len(valid_idx) == 0:
+            return self
+
+        rng = np.random.default_rng(self.seed)
+        bs = min(self.batch_size, len(valid_idx))
+        steps_per_ep = max(len(valid_idx) // bs, 1)
+        total_steps = max(int(epochs) * steps_per_ep, 1)
         step_idx = 0
 
         for ep in range(int(epochs)):
-            h1 = np.zeros((B, self.hidden_dim), dtype=np.float32)
-            h2 = np.zeros((B, self.hidden_dim), dtype=np.float32)
-            fw = (
-                np.zeros((B, self.fw_dim, self.fw_dim), dtype=np.float32)
-                if self.fw_dim > 0 else None
-            )
+            perm = rng.permutation(valid_idx)
             ep_losses = []
-            for w in range(n_windows):
-                s = w * T
-                e = s + T
-                frac = float(step_idx) / float(total_steps)
-                lr_cur = self.lr * (self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac)))
-                loss, h1, h2, fw = self._bptt_step(
-                    inp_all[:, s:e], tgt_all[:, s:e], h1, h2, fw, float(lr_cur),
-                )
+            for s in range(0, len(perm) - bs + 1, bs):
+                idx = perm[s : s + bs]
+                xb = X_all[idx]
+                yb = y_all[idx]
+                h = np.tanh(xb @ self.W1 + self.b1)
+                logits = h @ self.W2 + self.b2
+                probs = _softmax(logits)
+                p_true = np.maximum(probs[np.arange(bs), yb], 1e-12)
+                loss = float(-np.mean(np.log(p_true)))
                 ep_losses.append(loss)
+
+                dlogits = probs
+                dlogits[np.arange(bs), yb] -= 1.0
+                dlogits *= np.float32(1.0 / float(bs))
+                gW2 = h.T @ dlogits
+                gb2 = dlogits.sum(axis=0)
+                dh = (dlogits @ self.W2.T) * (1.0 - h * h)
+                gW1 = xb.T @ dh
+                gb1 = dh.sum(axis=0)
+
+                frac = float(step_idx) / float(total_steps)
+                lr_cur = self.lr * (
+                    self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac))
+                )
+                self._adam_update({"W1": gW1, "b1": gb1, "W2": gW2, "b2": gb2}, float(lr_cur))
+                self.total_tokens_trained += bs
+                self.last_loss = loss
                 step_idx += 1
                 if log_every > 0 and step_idx % log_every == 0:
                     print(
-                        f"  [SymbolWorldModel] ep={ep+1}/{epochs} step={step_idx}/{total_steps} "
-                        f"loss={float(np.mean(ep_losses[-log_every:])):.4f} lr={lr_cur:.5f}",
+                        f"  [SymbolWorldModel/NodeCircuit] ep={ep+1}/{epochs} "
+                        f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
                         flush=True,
                     )
         return self
@@ -457,35 +438,39 @@ class SymbolWorldModel:
         *,
         warmup: int = 16,
     ) -> Dict[str, float]:
-        """Teacher-forced evaluation on an unseen token stream (read-only)."""
+        """Teacher-forced read-only evaluation using detached ``NodeCircuitField`` rollouts."""
         arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
-        st = self.zero_state()
+        if len(arr) <= warmup + 1:
+            return {"tokens": 0.0, "nll": float("nan"), "ppl": float("nan"), "top1": 0.0, "top5": 0.0}
+        snaps = self._rollout_circuit_batch(arr[:-1].reshape(1, -1))[0]  # (N-1, 4*V)
+        tgts = arr[1:]
         nlls = []
         top1 = 0
         top5 = 0
-        for i in range(len(arr) - 1):
-            self.observe(int(arr[i]), state=st)
-            if i + 1 < warmup:
-                continue
-            tgt = int(arr[i + 1])
-            if tgt <= 0:
-                continue
-            probs = self.predict_probs(state=st)
-            nlls.append(-float(np.log(max(float(probs[tgt]), 1e-12))))
-            top5_ids = np.argpartition(-probs, min(5, len(probs) - 1))[:5]
-            top5_ids = top5_ids[np.argsort(-probs[top5_ids])]
-            if int(top5_ids[0]) == tgt:
-                top1 += 1
-            if tgt in top5_ids:
-                top5 += 1
-        n = max(len(nlls), 1)
-        mean_nll = float(np.mean(nlls)) if nlls else float("nan")
+        # Batch logits for speed
+        X = snaps[warmup:]
+        Y = tgts[warmup:]
+        mask = Y > 0
+        if not np.any(mask):
+            return {"tokens": 0.0, "nll": float("nan"), "ppl": float("nan"), "top1": 0.0, "top5": 0.0}
+        X = X[mask]
+        Y = Y[mask]
+        logits = np.tanh(X @ self.W1 + self.b1) @ self.W2 + self.b2
+        probs = _softmax(logits)
+        p_true = np.maximum(probs[np.arange(len(Y)), Y], 1e-12)
+        nlls = -np.log(p_true)
+        k5 = min(5, self.vocab_size)
+        top5_idx = np.argpartition(-probs, k5 - 1, axis=1)[:, :k5]
+        top1_idx = np.argmax(probs, axis=1)
+        top1 = int(np.sum(top1_idx == Y))
+        top5 = int(np.sum(np.any(top5_idx == Y[:, None], axis=1)))
+        mean_nll = float(np.mean(nlls))
         return {
-            "tokens": float(len(nlls)),
+            "tokens": float(len(Y)),
             "nll": mean_nll,
-            "ppl": float(np.exp(mean_nll)) if np.isfinite(mean_nll) else float("nan"),
-            "top1": float(top1) / float(n),
-            "top5": float(top5) / float(n),
+            "ppl": float(np.exp(mean_nll)),
+            "top1": float(top1) / float(len(Y)),
+            "top5": float(top5) / float(len(Y)),
         }
 
     def generate(
@@ -498,15 +483,15 @@ class SymbolWorldModel:
         rep_penalty: float = 1.25,
         seed: int = 0,
     ) -> List[int]:
-        """Open-loop continuation from a prompt using a forked read-only state."""
+        """Open-loop continuation using detached ``NodeCircuitField`` snapshots."""
         rng = np.random.default_rng(seed)
-        st = self.zero_state()
-        seq = [min(max(int(t), 0), self.vocab_size - 1) for t in prompt_tokens]
+        seq = [self.encoder.symbol_id(t) for t in prompt_tokens]
+        snap = None
         for tok in seq:
-            self.observe(tok, state=st)
+            snap = self._step_snapshot(tok, snap)
         out: List[int] = []
         for _ in range(int(length)):
-            cands = self.propose_top_k(k=top_k, state=st, exclude_unk=True)
+            cands = self.propose_top_k(k=top_k, snapshot=snap, exclude_unk=True)
             if not cands:
                 break
             recent12 = set(seq[-12:])
@@ -526,5 +511,32 @@ class SymbolWorldModel:
             nxt = int(rng.choice(toks, p=vp))
             out.append(nxt)
             seq.append(nxt)
-            self.observe(nxt, state=st)
+            snap = self._step_snapshot(nxt, snap)
         return out
+
+
+def build_symbol_world(
+    charset: Sequence[str],
+    *,
+    hidden_dim: int = 128,
+    batch_size: int = 64,
+    lr: float = 0.008,
+    circuit_gpu: bool = False,
+    experience_tree: bool = False,
+    seed: int = 0,
+) -> SymbolWorldModel:
+    """Build a ``SymbolWorldModel`` wired onto ``SymbolEncoder``, ``NodeBank``, ``NodeCircuitField``, and ``EdgeBank``."""
+    encoder = SymbolEncoder(charset)
+    node_bank = encoder.build_node_bank(circuit_gpu=circuit_gpu)
+    edge_bank = EdgeBank()
+    tree = ExperienceTree() if experience_tree else None
+    return SymbolWorldModel(
+        encoder,
+        node_bank,
+        edge_bank,
+        hidden_dim=hidden_dim,
+        batch_size=batch_size,
+        lr=lr,
+        experience_tree=tree,
+        seed=seed,
+    )
