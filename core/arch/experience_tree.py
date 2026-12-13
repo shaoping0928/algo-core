@@ -14,6 +14,7 @@ from .passage_detail import close_trials, forecast_trial, predict_detail
 from .passage_growth import close_growth, forecast_growth
 from .passage_feedback import forecast_feedback, settle_feedback
 from .stage_dynamics import forecast_duration
+from . import trajectory_feedback
 from .types import Transition
 from .frame_store import FrameStore, TreeReplay
 
@@ -87,7 +88,7 @@ class ExperienceTree:
     passage. Only subsequent real rewards enter its continuation estimate.
     """
 
-    def __init__(self, horizon=16, *, duration_probe=False, frame_window=0):
+    def __init__(self, horizon=16, *, duration_probe=False, frame_window=0, trajectory=False):
         if not isinstance(horizon, int) or horizon < 1:
             raise ValueError("horizon must be a positive integer")
         self.horizon = horizon
@@ -113,6 +114,7 @@ class ExperienceTree:
         self.growth = []
         self.concept_rounds = []
         self._pending = []
+        self.trajectory = {} if trajectory else None
 
     @property
     def next_episode(self):
@@ -254,6 +256,9 @@ class ExperienceTree:
             self._new_passage(episode, schema)
         p = self.passages[-1]
         self.frames.append(frame)
+        if self.trajectory is not None:
+            trajectory_feedback.observe(self.trajectory, before, after, cut=cut is not None,
+                                        done=frame.done, schema=schema, horizon=self.horizon)
         net = frame.reward - frame.pain
         delta = after - before
         movement = np.abs(delta)
@@ -384,6 +389,8 @@ class ExperienceTree:
         if not self.episodes or self.episodes[-1].end:
             return
         self.episodes[-1].end = "truncated"
+        if self.trajectory is not None:
+            trajectory_feedback.censor(self.trajectory)
         if not self.passages[-1].end:
             self.passages[-1].end = "truncated"
         for idx in self._pending:
@@ -455,6 +462,7 @@ class ExperienceTree:
         tree.duration_spans = state.get("duration_spans", {})
         tree.detail_credit = state.get("detail_credit", {})
         tree.continuation_credit = state.get("continuation_credit", {})
+        tree.trajectory = state.get("trajectory")
         tree.conditional_tails = state.get("conditional_tails", {})
         tree.concept_rounds = state.get("concept_rounds", [])
         tree.trial_routes = state.get("trial_routes", {})

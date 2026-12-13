@@ -73,10 +73,12 @@ class BoundaryRuleSet:
         margin_fraction: float = 0.12,
         min_credit: float = 0.15,
         min_uses_to_keep: int = 2,
+        provisional: bool = False,
     ):
         self.max_rules = max(int(max_rules), 1)
         self.max_literals = max(int(max_literals), 1)
         self.min_support = max(int(min_support), 1)
+        self.provisional = provisional
         self.max_thresholds = max(int(max_thresholds), 8)
         self.pure_support_fraction = float(pure_support_fraction)
         self.margin_fraction = max(float(margin_fraction), 0.0)
@@ -310,6 +312,8 @@ class BoundaryRuleSet:
         remaining: np.ndarray,
         literals: Sequence[BoundaryLiteral],
         masks: np.ndarray,
+        *,
+        minimum: int | None = None,
     ) -> Optional[Tuple[Tuple[BoundaryLiteral, ...], np.ndarray]]:
         total = len(target)
         current = np.ones(total, dtype=bool)
@@ -322,7 +326,7 @@ class BoundaryRuleSet:
             return None
         cand_masks = masks[candidates]
         selected: List[BoundaryLiteral] = []
-        min_sup = self.min_support
+        min_sup = self.min_support if minimum is None else minimum
         for _ in range(self.max_literals):
             pos_cols = np.flatnonzero(current & remaining)
             neg_cols = np.flatnonzero(current & not_target)
@@ -393,7 +397,13 @@ class BoundaryRuleSet:
             pos = int((m & target).sum())
             if neg == 0:
                 seen_sigs.add(sig)
-                new_credit = min(1.0, float(rule.credit) + 0.1 * (1.0 - float(rule.credit))) if pos > 0 else float(rule.credit)
+                new_credit = float(rule.credit)
+                if getattr(self, "provisional", False) and rule.positives < self.min_support:
+                    # Replaying the same witness or seeing no match is not a vote.
+                    if pos > rule.positives:
+                        new_credit = min(1., pos / self.min_support)
+                elif pos > 0:
+                    new_credit += 0.1 * (1.0 - new_credit)
                 retained.append(
                     BoundaryRule(
                         rule.literals,
@@ -416,6 +426,8 @@ class BoundaryRuleSet:
                         seen_sigs.add(d_sig)
                         retained.append(derived)
                         covered |= derived.mask(states)
+                if getattr(self, "provisional", False) and rule.positives < self.min_support:
+                    continue  # A contradicted hypothesis has no fading vote.
                 decayed_credit = float(rule.credit) * (0.5 ** min(neg, 4))
                 if not (decayed_credit < self.min_credit and uses < self.min_uses_to_keep):
                     if decayed_credit >= 0.05:
@@ -442,13 +454,14 @@ class BoundaryRuleSet:
             return self
         literals = cand_literals
         masks = cand_masks
+        minimum = self.min_support
 
         while remaining.any() and len(retained) < self.max_rules:
             best_rule = None
             best_mask = None
             best_score = None
             for seed in np.flatnonzero(remaining):
-                grown = self._grow_rule(target, int(seed), remaining, literals, masks)
+                grown = self._grow_rule(target, int(seed), remaining, literals, masks, minimum=minimum)
                 if grown is None:
                     continue
                 lits, _ = grown
@@ -467,6 +480,11 @@ class BoundaryRuleSet:
                     best_rule = (lits, sig, m)
                     best_mask = m
             if best_rule is None:
+                # Several unrelated singletons may remain. Try them only
+                # after exhausting the broad, fully supported cover.
+                if getattr(self, "provisional", False) and minimum > 1:
+                    minimum = 1
+                    continue
                 break
             lits, sig, m = best_rule
             seen_sigs.add(sig)
@@ -475,6 +493,7 @@ class BoundaryRuleSet:
                 support=int(m.sum()),
                 positives=int((m & target).sum()),
                 negatives=0,
+                credit=min(1., int(m.sum()) / self.min_support),
             ))
             remaining &= ~best_mask
 
@@ -485,7 +504,10 @@ class BoundaryRuleSet:
         self, rule: BoundaryRule, states: np.ndarray,
         margins: Optional[np.ndarray], track_uses: bool,
     ) -> np.ndarray:
-        if margins is None or len(margins) != states.shape[1] or self.margin_fraction <= 0.0:
+        # One observation does not establish a surrounding generalization
+        # margin. It may vote on exact matches only.
+        tentative = getattr(self, "provisional", False) and rule.positives < self.min_support
+        if tentative or margins is None or len(margins) != states.shape[1] or self.margin_fraction <= 0.0:
             raw = rule.mask(states).astype(float)
         else:
             raw = np.ones(len(states), dtype=float)

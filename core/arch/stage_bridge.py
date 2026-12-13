@@ -109,6 +109,9 @@ class ActiveStageDemand:
     source_stage: str | None = None
     pre_exit: bool = False
     condition: ConditionalTransition | None = None
+    # Compare realized arrivals to P(exit | source), not to the prediction
+    # already conditioned on the requested factors being present.
+    source_rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1076,6 +1079,7 @@ class StageBridge:
             ledger=ledger,
             utility=utility,
             source_stage=first_edge.src_stage,
+            source_rate=first_edge.success_prob,
         )
 
     def factor_satisfied(self, states: np.ndarray) -> np.ndarray:
@@ -1160,7 +1164,8 @@ class StageBridge:
         if demand.source_stage != self._current_stage:
             return 0.
         item = self.passage_credit.get(key)
-        return item.weight(demand.confidence, self.min_factor_support) if item else 0.
+        prior = demand.source_rate if demand.source_rate is not None else demand.confidence
+        return item.weight(prior, self.min_factor_support) if item else 0.
 
     def return_key(self, demand=None):
         d = demand or self.demand
@@ -1248,6 +1253,7 @@ class StageBridge:
                 "stage_signal": str(self.demand.stage_signal),
                 "factor_id": int(self.demand.factor_id),
                 "confidence": float(self.demand.confidence),
+                "source_rate": self.demand.source_rate,
                 "stage_value": float(self.demand.stage_value),
                 "utility": self.demand.utility,
                 "source_stage": self.demand.source_stage,

@@ -176,6 +176,7 @@ class SystemConfig:
     stage_entry_shadow: bool = False
     stage_entry_mode: str = "off"
     experience_frame_window: int = 0
+    hierarchical_feedback: bool = True
 
 
 class FailurePreservingReplay:
@@ -263,8 +264,13 @@ class System:
         self.termination = termination
         self.stage_bridge = stage_bridge
         window = self.config.experience_frame_window
-        self.experience_tree = (ExperienceTree(frame_window=window)
+        hierarchical = self.config.hierarchical_feedback and stage_bridge is not None
+        self.experience_tree = (ExperienceTree(frame_window=window, trajectory=hierarchical)
                                 if self.config.experience_tree or window else None)
+        if hierarchical and self.experience_tree is not None:
+            rules = getattr(getattr(value, "field", None), "_boundary_rules", None)
+            if rules is not None:
+                rules.provisional = True
         self.entry_advisor = None
         self.stage_entry_shadow = None
         if self.config.stage_entry_mode != "off":
@@ -1016,6 +1022,11 @@ class System:
                         self.stage_bridge.cut_schema(), memory.segments, transitions)
         if getattr(self, "virtual_bridge", None) is not None:
             self.virtual_bridge.fit(transitions)
+        if (self.stage_bridge is not None and self.experience_tree is not None
+                and self.experience_tree.trajectory is not None):
+            from .continuation_demand import compile_demands
+            self.planner.continuation_demands = compile_demands(
+                self.experience_tree.trajectory, self.stage_bridge.cut_schema(), self.value)
         if self.novelty is not None and getattr(self.novelty, "mask_drift", False) and transitions:
             from .static_features import _detect_monotone_drift
             obs_rows = [

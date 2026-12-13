@@ -190,6 +190,7 @@ class SequenceSearchPlanner:
         self.fine_steps = None if fine_steps is None else max(int(fine_steps), 1)
         self.audit_sink = None
         self.selected_path_sink = None
+        self.continuation_demands = ()
         self.stage_action_sink = None
         self.novelty_model = novelty_model
         if curiosity_weight < 0.0:
@@ -475,6 +476,9 @@ class SequenceSearchPlanner:
             self._stage_cooldown_left -= 1
         mode = getattr(self.stage_bridge, "reward_mode", "repeat")
         stage_active = self.stage_bridge is not None and not cooldown_active
+        directions = (getattr(self, "continuation_demands", ())
+                      if stage_active and not _local_retry and self.stage_bonus_weight > 0
+                      and not self.stage_tie_break and not self.stage_veto else ())
         demand = getattr(self.stage_bridge, "demand", None)
         pre_exit = bool(stage_active and getattr(demand, "pre_exit", False))
         if stage_active and (pre_exit or mode in ("first", "consume")):
@@ -607,6 +611,8 @@ class SequenceSearchPlanner:
                     before = cand_states
                 if use_curiosity:
                     prev_snapshot = cand_states.copy()
+                if directions:
+                    frontier_parent = cand_states
                 cand_states = _predict_batch_states(
                     world,
                     cand_states,
@@ -836,6 +842,23 @@ class SequenceSearchPlanner:
             )
             best = int(np.argmin(noisy))
         before_override = best
+        # A separate, read-only parent forecast. Re-rank the actual survivors
+        # once, keeping the unmodified local winner for attribution. Never
+        # bypass a delayed veto or combine with another active intervention.
+        exposure = stage_exposure = None
+        if (directions and not guided and not delayed_guard and entry_update is None
+                and not (self.exploring and self.decision_noise > 0.)
+                and max_pain[best] < .99):
+            from .continuation_demand import continuation_cost
+            exposure, stage_exposure = continuation_cost(directions, states, frontier_parent[keep])
+            if exposure[best] > 0.:
+                adjustment = self.stage_bonus_weight * exposure
+                # No extra immediate risk may be traded for a distant estimate.
+                eligible_path = ((max_pain <= max_pain[best]) & (sum_pain <= sum_pain[best]))
+                rank = rank + adjustment
+                cost = cost + adjustment
+                best = int(np.argmin(np.where(eligible_path, rank, np.inf)))
+        continuation_change = (exposure is not None and first_action[best] != first_action[before_override])
         if guided and self.stage_tie_break:
             tied = self._tie_break_choice(
                 local_cost, stage_bonus, first_action, actions,
@@ -980,6 +1003,9 @@ class SequenceSearchPlanner:
             "retained_local_action": int(first_action[local_best]),
             "local_cost_gap": float(local_cost[best] - local_reference),
             "stage_bonus": float(stage_bonus[best]),
+            "continuation_exposure": float(exposure[before_override]) if exposure is not None else 0.,
+            "stage_exposure": float(stage_exposure[before_override]) if stage_exposure is not None else 0.,
+            "continuation_change": int(continuation_change),
             "all_doomed": 1.0 if all_doomed else 0.0,
         }
         for name in ("pain", "value", "risk"):
