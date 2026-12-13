@@ -37,6 +37,32 @@ def _load_opencl_accelerator():
     return _SHARED_OCL
 
 
+class ParallelRC:
+    """Independent per-node trace driven by raw inputs, without edge feedback.
+
+    Multiplying C by scale slows the discharge and reduces the pulse by the
+    same factor, preserving the steady response to a constant drive. Scale 1
+    duplicates an uncoupled capacitor, including its first-step convention.
+    """
+
+    def __init__(self, n_nodes: int, scale: float):
+        if not np.isfinite(scale) or scale < 1.:
+            raise ValueError("trace_scale must be finite and at least 1")
+        self.scale = float(scale)
+        self.value = np.zeros(n_nodes, dtype=np.float32)
+
+    def coefficients(self, field):
+        c = np.maximum(field.C.astype(np.float32), 1e-4) * self.scale
+        r = np.maximum(field.R.astype(np.float32), 1e-4)
+        return np.maximum(1. - field.dt / (r * c), 0.), field.dt / c
+
+    def advance(self, drive, previous, coefficients):
+        if previous is None:
+            return drive / self.scale
+        decay, gain = coefficients
+        return decay * previous + gain * drive
+
+
 class NodeCircuitField:
     """Per-node RC + Integrator + Differentiator field over ``NodeBank``."""
 

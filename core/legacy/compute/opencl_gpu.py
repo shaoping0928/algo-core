@@ -370,6 +370,7 @@ __kernel void softmax_ce_grad_kernel(
     const int B,
     const int V,
     const float inv_B,
+    const int mask_zero,
     __global const float* b_out,
     __global const int* targets,
     __global float* logits_and_dL,
@@ -389,10 +390,10 @@ __kernel void softmax_ce_grad_kernel(
     }
 
     __local float smem[256];
-    // 1. Add bias & mask col 0, find row max
+    // 1. Add bias and optionally mask col 0, find row max
     float local_max = -1e30f;
     for (int c = lid; c < V; c += 256) {
-        float v = (c == 0) ? -1e4f : (logits_and_dL[base + c] + b_out[c]);
+        float v = (mask_zero && c == 0) ? -1e4f : (logits_and_dL[base + c] + b_out[c]);
         logits_and_dL[base + c] = v;
         if (v > local_max) local_max = v;
     }
@@ -403,6 +404,7 @@ __kernel void softmax_ce_grad_kernel(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float rmax = smem[0];
+    barrier(CLK_LOCAL_MEM_FENCE);  // All lanes must read rmax before reusing smem.
 
     // 2. Exp & row sum
     float local_sum = 0.0f;
@@ -423,7 +425,7 @@ __kernel void softmax_ce_grad_kernel(
     for (int c = lid; c < V; c += 256) {
         float p = logits_and_dL[base + c] * inv_sum;
         if (c == tgt) {
-            row_losses[row] = -log(fmax(p, 1e-9f));
+            row_losses[row] = -log(fmax(p, mask_zero ? 1e-9f : 1e-12f));
             p -= 1.0f;
         }
         logits_and_dL[base + c] = p * inv_B;
@@ -1803,12 +1805,15 @@ class OpenCLAccelerator:
         b_targets: ctypes.c_void_p,
         b_logits_dL: ctypes.c_void_p,
         b_row_losses: ctypes.c_void_p,
+        *,
+        mask_zero: bool = True,
     ) -> None:
         vp = ctypes.sizeof(ctypes.c_void_p)
         self._set_args(self._k_softmax_ce, [
             (ctypes.c_int32(B), 4),
             (ctypes.c_int32(V), 4),
             (ctypes.c_float(1.0 / max(float(B), 1.0)), 4),
+            (ctypes.c_int32(int(mask_zero)), 4),
             (ctypes.c_void_p(b_bout), vp),
             (ctypes.c_void_p(b_targets), vp),
             (ctypes.c_void_p(b_logits_dL), vp),

@@ -21,8 +21,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .edges import EdgeBank
+from .edge_readout import EdgeReadout
 from .experience_tree import ExperienceTree
-from .node_circuit import _load_opencl_accelerator
+from .node_circuit import ParallelRC, _load_opencl_accelerator
 from .nodes import Node, NodeBank
 from .types import Signal, State, Transition
 
@@ -31,6 +32,40 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits - np.max(logits, axis=-1, keepdims=True)
     exps = np.exp(np.clip(shifted, -30.0, 0.0))
     return exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+
+
+class _WindowBatches:
+    """Shuffle inside each window and carry at most one partial batch per epoch."""
+
+    def __init__(self, size, width, rng):
+        self.size = size
+        self.rng = rng
+        self.x = np.empty((size, width), dtype=np.float32)
+        self.y = np.empty(size, dtype=np.int32)
+        self.used = 0
+
+    def add(self, features, targets, *, final):
+        x = features.reshape(-1, features.shape[-1])
+        y = targets.reshape(-1)
+        order = self.rng.permutation(np.flatnonzero(y > 0))
+        pos = 0
+        while pos < len(order):
+            count = min(self.size - self.used, len(order) - pos)
+            idx = order[pos:pos + count]
+            pos += count
+            if count == self.size:
+                yield x[idx], y[idx]
+                continue
+            end = self.used + count
+            self.x[self.used:end] = x[idx]
+            self.y[self.used:end] = y[idx]
+            self.used = end
+            if self.used == self.size:
+                self.used = 0
+                yield self.x, self.y
+        if final and self.used:
+            yield self.x[:self.used], self.y[:self.used]
+            self.used = 0
 
 
 class SymbolEncoder:
@@ -122,10 +157,9 @@ class SymbolEncoder:
 class SymbolWorldModel:
     """Discrete-symbol world model running directly on ``NodeBank`` + ``NodeCircuitField`` + ``EdgeBank``.
 
-    All temporal memory is held inside ``node_bank.circuit_field`` (one RC +
-    integrator + differentiator circuit per character node, coupled through
-    ``edge_bank``). A compact bottleneck readout maps the ``4 * V`` circuit
-    potentials to next-symbol logits ``P(next | circuit_snapshot)``.
+    Snapshots contain V node activations and the 4V interleaved potentials
+    of the primary circuit. An optional parallel RC adds V potentials at the
+    end. Its readout is gated by the primary preactivation at the current step.
     """
 
     def __init__(
@@ -141,6 +175,10 @@ class SymbolWorldModel:
         weight_decay: float = 1e-5,
         grad_clip: float = 2.0,
         max_edges_per_node: int = 12,
+        propagation: str = "circuit",
+        edge_lr: float = 0.5,
+        rc_mode: str = "legacy",
+        trace_scale: Optional[float] = None,
         experience_tree: Optional[ExperienceTree] = None,
         use_gpu: bool = False,
         seed: int = 0,
@@ -161,6 +199,22 @@ class SymbolWorldModel:
         self.weight_decay = float(weight_decay)
         self.grad_clip = float(grad_clip)
         self.max_edges_per_node = max(int(max_edges_per_node), 1)
+        if propagation not in ("circuit", "off", "edge", "conditional"):
+            raise ValueError("unknown propagation mode")
+        if not np.isfinite(edge_lr) or edge_lr < 0:
+            raise ValueError("edge_lr must be finite and nonnegative")
+        self.propagation = propagation
+        if rc_mode not in ("legacy", "relative", "uniform", "entropy"):
+            raise ValueError("rc_mode must be 'legacy', 'relative', 'uniform' or 'entropy'")
+        self.rc_mode = rc_mode
+        self.trace = None if trace_scale is None else ParallelRC(self.vocab_size, trace_scale)
+        self._rc_counts = np.zeros(self.vocab_size, dtype=np.int64) if rc_mode != "legacy" else None
+        self.edge_readout = None
+        if propagation in ("edge", "conditional"):
+            self.edge_readout = EdgeReadout(self.vocab_size, self.max_edges_per_node,
+                                            self.hidden_dim if propagation == "conditional" else 0,
+                                            float(edge_lr))
+            self.edge_readout.bind(edge_bank)
         self.use_gpu = bool(use_gpu)
         self.seed = int(seed)
 
@@ -188,6 +242,11 @@ class SymbolWorldModel:
         return state
 
     def __setstate__(self, state: dict) -> None:
+        self.propagation = "circuit"
+        self.rc_mode = "legacy"
+        self.trace = None
+        self._rc_counts = None
+        self.edge_readout = None
         self.__dict__.update(state)
         self.gpu = _load_opencl_accelerator() if getattr(self, "use_gpu", False) else None
         self.backend = (
@@ -206,6 +265,35 @@ class SymbolWorldModel:
         self.b1 = np.zeros(H, dtype=np.float32)
         self.W2 = rng.normal(0.0, float(1.0 / np.sqrt(H)), (H, V)).astype(np.float32)
         self.b2 = np.zeros(V, dtype=np.float32)
+        if self.trace is not None:
+            # Zero residual preserves the initial prediction and RNG sequence.
+            self.W_trace = np.zeros((V, H), dtype=np.float32)
+            self.W_gate = np.zeros((H, H), dtype=np.float32)
+            self.b_gate = np.zeros(H, dtype=np.float32)
+
+    @property
+    def snapshot_dim(self):
+        return (5 if self.trace is None else 6) * self.vocab_size
+
+    def _hidden(self, x, fast=None):
+        """Use the same gated residual in training, live and detached reads."""
+        if fast is None:
+            fast = x[:, :len(self.W1)] @ self.W1 + self.b1
+        if self.trace is None:
+            return np.tanh(fast), None
+        trace = x[:, len(self.W1):]
+        projected = trace @ self.W_trace
+        gate = .5 + .5 * np.tanh(.5 * (fast @ self.W_gate + self.b_gate))
+        return np.tanh(fast + gate * projected), (fast, trace, projected, gate)
+
+    def _hidden_backward(self, tape, h, dh):
+        d = dh * (1. - h * h)
+        if tape is None:
+            return d, {}
+        fast, trace, projected, gate = tape
+        dg = d * projected * gate * (1. - gate)
+        grads = dict(W_trace=trace.T @ (d * gate), W_gate=fast.T @ dg, b_gate=dg.sum(axis=0))
+        return d + dg @ self.W_gate.T, grads
 
     @property
     def circuit(self):
@@ -214,10 +302,14 @@ class SymbolWorldModel:
     def reset_state(self) -> np.ndarray:
         """Reset live ``NodeCircuitField`` potentials and return initial snapshot."""
         self.circuit.reset()
+        if self.trace is not None:
+            self.trace.value.fill(0.)
         self._last_sym = None
-        return self.circuit.snapshot()
+        return self._live_feature()
 
     def _get_coupling(self) -> Optional[np.ndarray]:
+        if self.propagation != "circuit":
+            return None
         if self._coupling_cache is None:
             self._coupling_cache = self.circuit.coupling_matrix(
                 self.node_bank.nodes, self.edge_bank,
@@ -235,7 +327,7 @@ class SymbolWorldModel:
         if self._coupling_csr_cache is not None:
             return self._coupling_csr_cache
         V = self.vocab_size
-        gain = float(self.circuit.coupling_gain)
+        gain = float(self.circuit.coupling_gain) if self.propagation == "circuit" else 0.
         row_ptr = np.zeros(V + 1, dtype=np.int32)
         cols: List[int] = []
         dsts: List[int] = []
@@ -284,32 +376,45 @@ class SymbolWorldModel:
         # Invalidate cached coupling matrices so NodeCircuitField picks up new edges
         self._coupling_cache = None
         self._coupling_csr_cache = None
+        if self.edge_readout is not None:
+            self.edge_readout.bind(self.edge_bank)
 
     def _adapt_node_time_constants(self, arr: np.ndarray) -> None:
-        """Set per-character-node R/C in ``NodeCircuitField`` from empirical symbol rarity.
+        """Set node R/C from observed input frequencies, once per fit call.
 
-        Frequent function characters get lower capacitance (faster RC decay),
-        while rarer content characters get higher capacitance (slower decay so
-        their topic activation persists across longer contexts).
+        Non-legacy modes accumulate inputs across calls, independent of
+        optimizer epochs. Relative mode maps probability 1/V to the midpoint,
+        entropy mode maps the mean self-information to the midpoint. Uniform
+        uses the input-weighted mean of the relative mode for every node.
         """
-        counts = np.bincount(arr, minlength=self.vocab_size).astype(float)
-        total = max(float(counts.sum()), 1.0)
+        counts = np.bincount(arr, minlength=self.vocab_size)
+        if self._rc_counts is not None:
+            self._rc_counts += counts
+            counts = self._rc_counts
+        seen = counts > 0
+        total = max(float(counts.sum()), 1.)
+        info = np.log(total / counts[seen])
+        if self.rc_mode == "entropy" and info.size:
+            entropy = np.average(info, weights=counts[seen])
+            rarity = np.minimum(info / (2. * entropy), 1.) if entropy > 0 else np.zeros_like(info)
+        elif self.rc_mode != "legacy":
+            rarity = info / (info + np.log(self.vocab_size))
+            if self.rc_mode == "uniform" and info.size:
+                # Control with the same input-weighted mean R and C.
+                rarity = np.average(rarity, weights=counts[seen])
+                seen = slice(None)
+        else:
+            rarity = np.clip(info / max(np.log(total), 1.), 0., 1.)
         cf = self.circuit
-        for i in range(self.vocab_size):
-            if counts[i] <= 0.0:
-                continue
-            # Rarity score in [0, 1]
-            idf = float(np.log(total / counts[i]))
-            rarity = float(np.clip(idf / max(np.log(total), 1.0), 0.0, 1.0))
-            cf.C[i] = float(cf.c_min + (cf.c_max - cf.c_min) * rarity)
-            cf.R[i] = float(cf.r_min + (cf.r_max - cf.r_min) * rarity)
+        cf.C[seen] = cf.c_min + (cf.c_max - cf.c_min) * rarity
+        cf.R[seen] = cf.r_min + (cf.r_max - cf.r_min) * rarity
 
     def _rollout_circuit_window_cpu(
         self,
         sym_window: np.ndarray,
-        state: Optional[Tuple[np.ndarray, np.ndarray]] = None,
-    ) -> Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
-        """Run ``NodeCircuitField`` across a ``(B, W)`` symbol window on CPU, carrying ``(vc, vi)``."""
+        state: Optional[Tuple[np.ndarray, ...]] = None,
+    ) -> Tuple[np.ndarray, Tuple[np.ndarray, ...]]:
+        """Carry capacitor, integrator and optional parallel trace across windows."""
         B, W = sym_window.shape
         V = self.vocab_size
         cf = self.circuit
@@ -329,7 +434,10 @@ class SymbolWorldModel:
         wi = np.float32(cf.w_int)
         wd = np.float32(cf.w_diff)
 
-        out = np.empty((B, W, 5 * V), dtype=np.float32)
+        out = np.empty((B, W, self.snapshot_dim), dtype=np.float32)
+        if self.trace is not None:
+            coeff = self.trace.coefficients(cf)
+            extra = None if state is None else state[2]
         rows = np.arange(B)
         vc: Optional[np.ndarray] = None if state is None else state[0]
         vi: Optional[np.ndarray] = None if state is None else state[1]
@@ -356,11 +464,16 @@ class SymbolWorldModel:
             vd = vc - vi
             vo = np.tanh(wc * vc + wi * vi + wd * vd)
             out[:, t, :V] = one_hot
-            out[:, t, V + 0 :: 4] = vc
-            out[:, t, V + 1 :: 4] = vi
-            out[:, t, V + 2 :: 4] = vd
-            out[:, t, V + 3 :: 4] = vo
+            out[:, t, V : 5*V : 4] = vc
+            out[:, t, V + 1 : 5*V : 4] = vi
+            out[:, t, V + 2 : 5*V : 4] = vd
+            out[:, t, V + 3 : 5*V : 4] = vo
+            if self.trace is not None:
+                extra = self.trace.advance(one_hot, extra, coeff)
+                out[:, t, 5*V:] = extra
         assert vc is not None and vi is not None
+        if self.trace is not None:
+            return out, (vc, vi, extra)
         return out, (vc, vi)
 
     def _rollout_circuit_batch(self, sym_streams: np.ndarray) -> np.ndarray:
@@ -368,17 +481,28 @@ class SymbolWorldModel:
         out, _ = self._rollout_circuit_window_cpu(sym_streams, state=None)
         return out
 
+    def _model_snapshot(self, snapshot: np.ndarray) -> np.ndarray:
+        x = np.asarray(snapshot, dtype=np.float32)
+        if x.shape != (self.snapshot_dim,):
+            raise ValueError("expected a model snapshot from observe() or reset_state() "
+                             f"with {self.snapshot_dim} values")
+        return x
+
     def _step_snapshot(self, symbol: int, prev_snapshot: Optional[np.ndarray]) -> np.ndarray:
         """Advance a detached ``[node_value, circuit]`` snapshot by one symbol (read-only)."""
         sym = self.encoder.symbol_id(symbol)
         V = self.vocab_size
-        if prev_snapshot is None:
+        prev = None if prev_snapshot is None else self._model_snapshot(prev_snapshot)
+        # Only a reset snapshot has no active node. Even UNK activates node 0.
+        if prev is None or not np.any(prev[:V]):
             state = None
         else:
-            circ_prev = prev_snapshot[V:]
+            circ_prev = prev[V:5*V]
             vc_prev = np.ascontiguousarray(circ_prev[0::4], dtype=np.float32)[None, :]
             vi_prev = np.ascontiguousarray(circ_prev[1::4], dtype=np.float32)[None, :]
             state = (vc_prev, vi_prev)
+            if self.trace is not None:
+                state += (prev[None, 5*V:],)
         out, _ = self._rollout_circuit_window_cpu(np.array([[sym]], dtype=np.int32), state=state)
         return out[0, 0]
 
@@ -388,14 +512,22 @@ class SymbolWorldModel:
             if self._last_sym is not None
             else np.zeros(self.vocab_size, dtype=float)
         )
-        return np.concatenate([one_hot, self.circuit.snapshot()]).astype(np.float32)
+        parts = [one_hot, self.circuit.snapshot()]
+        if self.trace is not None:
+            parts.append(self.trace.value)
+        return np.concatenate(parts).astype(np.float32)
 
     def observe(self, symbol: str | int, *, record_experience: bool = False) -> np.ndarray:
-        """Advance live ``NodeBank.circuit_field`` in-place on one real symbol."""
+        """Commit a real symbol and return its detached model snapshot."""
         sym = self.encoder.symbol_id(symbol)
         prev_sym = self._last_sym
         one_hot = self.encoder.one_hot(sym)
-        self.circuit.step(one_hot, self.node_bank.nodes, self.edge_bank)
+        self.circuit.step(one_hot, self.node_bank.nodes,
+                          self.edge_bank if self.propagation == "circuit" else None)
+        if self.trace is not None:
+            previous = None if prev_sym is None else self.trace.value
+            self.trace.value[:] = self.trace.advance(
+                one_hot.astype(np.float32), previous, self.trace.coefficients(self.circuit))
         if record_experience and prev_sym is not None and self.experience_tree is not None:
             tr = Transition(
                 obs=np.array([float(prev_sym)], dtype=float),
@@ -407,14 +539,12 @@ class SymbolWorldModel:
             )
             self.experience_tree.append(tr)
         self._last_sym = sym
-        return self.circuit.snapshot()
+        return self._live_feature()
 
     def predict_logits(self, snapshot: Optional[np.ndarray] = None) -> np.ndarray:
         """Read next-symbol logits directly from ``NodeBank`` + ``NodeCircuitField``."""
-        snap = self._live_feature() if snapshot is None else np.asarray(snapshot, dtype=np.float32)
-        x = snap.astype(np.float32, copy=False)
-        h = np.tanh(x @ self.W1 + self.b1)
-        return (h @ self.W2 + self.b2).astype(np.float32)
+        x = self._live_feature() if snapshot is None else self._model_snapshot(snapshot)
+        return self._batch_logits(x[None])[0]
 
     def predict_probs(self, snapshot: Optional[np.ndarray] = None) -> np.ndarray:
         return _softmax(self.predict_logits(snapshot))
@@ -469,6 +599,7 @@ class SymbolWorldModel:
         inp_streams: np.ndarray,
         tgt_streams: np.ndarray,
         *,
+        n_valid_total: int,
         epochs: int,
         window_steps: int,
         log_every: int,
@@ -480,7 +611,7 @@ class SymbolWorldModel:
         V = self.vocab_size
         F = 5 * V
         H = self.hidden_dim
-        bs = self.batch_size
+        bs = min(self.batch_size, n_valid_total)
         cf = self.circuit
 
         row_ptr, col_idx, val_arr, _ = self._get_coupling_csr()
@@ -559,6 +690,7 @@ class SymbolWorldModel:
             h_pre = np.empty((bs, H), dtype=np.float32)
             dh_raw = np.empty((bs, H), dtype=np.float32)
             row_losses = np.empty(bs, dtype=np.float32)
+            edge_buffer = np.empty((bs, V), dtype=np.float32) if self.edge_readout is not None else None
             b1_host = self.b1.astype(np.float32).copy()
 
             iin_host = np.empty((B, V), dtype=np.float32)
@@ -568,16 +700,19 @@ class SymbolWorldModel:
             vo_host = np.empty((B, V), dtype=np.float32)
             rows_b = np.arange(B)
 
-            # Estimate total mini-batches across all epochs for cosine LR schedule
-            n_valid_total = int(np.sum(tgt_streams > 0))
-            steps_per_ep = max(n_valid_total // bs, 1)
+            # The final partial batch also performs one optimizer update.
+            steps_per_ep = (n_valid_total + bs - 1) // bs
             total_steps = max(int(epochs) * steps_per_ep, 1)
             step_idx = 0
             rng = np.random.default_rng(self.seed)
 
             for ep in range(int(epochs)):
                 ep_losses: List[float] = []
+                batches = _WindowBatches(bs, self.snapshot_dim, rng)
                 initialized = False
+                extra = None
+                if self.trace is not None:
+                    coeff = self.trace.coefficients(cf)
                 for w0 in range(0, L, window_steps):
                     w1 = min(w0 + window_steps, L)
                     W = w1 - w0
@@ -585,7 +720,7 @@ class SymbolWorldModel:
                     tgt_win = tgt_streams[:, w0:w1]
 
                     # 1. Roll out NodeCircuitField across (B, W) on GPU (continuous across windows!)
-                    X_win = np.empty((B, W, F), dtype=np.float32)
+                    X_win = np.empty((B, W, self.snapshot_dim), dtype=np.float32)
                     for t in range(W):
                         syms = sym_win[:, t]
                         one_hot = np.zeros((B, V), dtype=np.float32)
@@ -621,43 +756,48 @@ class SymbolWorldModel:
                             gpu.read_buffer(b_vdiff, vd_host)
                             gpu.read_buffer(b_vout, vo_host)
                         X_win[:, t, :V] = one_hot
-                        X_win[:, t, V + 0 :: 4] = vc_host
-                        X_win[:, t, V + 1 :: 4] = vi_host
-                        X_win[:, t, V + 2 :: 4] = vd_host
-                        X_win[:, t, V + 3 :: 4] = vo_host
+                        X_win[:, t, V : F : 4] = vc_host
+                        X_win[:, t, V + 1 : F : 4] = vi_host
+                        X_win[:, t, V + 2 : F : 4] = vd_host
+                        X_win[:, t, V + 3 : F : 4] = vo_host
+                        if self.trace is not None:
+                            extra = self.trace.advance(one_hot, extra, coeff)
+                            X_win[:, t, F:] = extra
 
                     # 2. Shuffle valid samples inside this window and train mini-batches on GPU
-                    X_flat = X_win.reshape(B * W, F)
-                    y_flat = tgt_win.reshape(B * W)
-                    valid = np.flatnonzero(y_flat > 0)
-                    if len(valid) < bs:
-                        continue
-                    perm = rng.permutation(valid)
-                    for s in range(0, len(perm) - bs + 1, bs):
-                        idx = perm[s : s + bs]
-                        xb = np.ascontiguousarray(X_flat[idx], dtype=np.float32)
-                        yb = np.ascontiguousarray(y_flat[idx], dtype=np.int32)
-                        gpu.write_buffer(b_xb, xb)
+                    for xb, yb in batches.add(X_win, tgt_win, final=w1 == L):
+                        m = len(yb)
+                        gpu.write_buffer(b_xb, np.ascontiguousarray(xb[:, :F]))
                         gpu.write_buffer(b_yb, yb)
 
-                        # Forward: h = tanh(xb @ W1 + b1); logits = h @ W2 + b2
-                        gpu.launch_sgemm(bs, H, F, b_xb, b_W1, b_hpre)
-                        gpu.read_buffer(b_hpre, h_pre)
-                        h = np.tanh(h_pre + b1_host).astype(np.float32, copy=False)
+                        # The optional trace and gate share the CPU host path.
+                        gpu.launch_sgemm(m, H, F, b_xb, b_W1, b_hpre)
+                        gpu.read_buffer(b_hpre, h_pre[:m])
+                        h, hidden_tape = self._hidden(xb, h_pre[:m] + b1_host)
                         gpu.write_buffer(b_h, h)
 
-                        gpu.launch_sgemm(bs, V, H, b_h, b_W2, b_logits)
-                        gpu.launch_softmax_ce_grad(bs, V, b_b2, b_yb, b_logits, b_losses)
+                        gpu.launch_sgemm(m, V, H, b_h, b_W2, b_logits)
+                        if self.edge_readout is not None:
+                            gpu.read_buffer(b_logits, edge_buffer[:m])
+                            tape = self.edge_readout.forward(xb, h, edge_buffer[:m])
+                            gpu.write_buffer(b_logits, edge_buffer[:m])
+                        # Match CPU and evaluation: skip unknown targets but
+                        # retain the unknown class in the softmax denominator.
+                        gpu.launch_softmax_ce_grad(m, V, b_b2, b_yb, b_logits, b_losses,
+                                                   mask_zero=False)
 
                         # Backward on GPU
-                        gpu.launch_sgemm(H, V, bs, b_h, b_logits, b_gW2, transA=True)
-                        gpu.launch_col_sum(bs, V, b_logits, b_gb2)
-                        gpu.launch_sgemm(bs, H, V, b_logits, b_W2, b_dh, transB=True)
-                        gpu.read_buffer(b_dh, dh_raw)
-                        dh = (dh_raw * (np.float32(1.0) - h * h)).astype(np.float32, copy=False)
+                        gpu.launch_sgemm(H, V, m, b_h, b_logits, b_gW2, transA=True)
+                        gpu.launch_col_sum(m, V, b_logits, b_gb2)
+                        gpu.launch_sgemm(m, H, V, b_logits, b_W2, b_dh, transB=True)
+                        gpu.read_buffer(b_dh, dh_raw[:m])
+                        if self.edge_readout is not None:
+                            gpu.read_buffer(b_logits, edge_buffer[:m])
+                            self.edge_readout.update(tape, h, edge_buffer[:m], dh_raw[:m])
+                        dh, trace_grads = self._hidden_backward(hidden_tape, h, dh_raw[:m])
                         gpu.write_buffer(b_dh, dh)
-                        gpu.launch_sgemm(F, H, bs, b_xb, b_dh, b_gW1, transA=True)
-                        gpu.launch_col_sum(bs, H, b_dh, b_gb1)
+                        gpu.launch_sgemm(F, H, m, b_xb, b_dh, b_gW1, transA=True)
+                        gpu.launch_col_sum(m, H, b_dh, b_gb1)
 
                         # Clip gradients & AdamW update on GPU
                         gpu.launch_clip_grad(F * H, self.grad_clip, b_gW1)
@@ -665,12 +805,16 @@ class SymbolWorldModel:
                         gpu.launch_clip_grad(H * V, self.grad_clip, b_gW2)
                         gpu.launch_clip_grad(V, self.grad_clip, b_gb2)
 
-                        self._opt_step += 1
                         frac = min(float(step_idx) / float(total_steps), 1.0)
                         lr_cur = self.lr * (
                             self.min_lr_ratio
                             + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac))
                         )
+                        # Advance the shared optimizer clock exactly once per batch.
+                        if trace_grads:
+                            self._adam_update(trace_grads, float(lr_cur))
+                        else:
+                            self._opt_step += 1
                         bc1 = 1.0 - 0.9 ** self._opt_step
                         bc2 = 1.0 - 0.999 ** self._opt_step
                         lr_step = float(lr_cur * np.sqrt(bc2) / bc1)
@@ -681,11 +825,11 @@ class SymbolWorldModel:
                         gpu.launch_adamw_update(H * V, lr_step, wd_scale, b_W2, b_gW2, b_mW2, b_vW2)
                         gpu.launch_adamw_update(V, lr_step, 1.0, b_b2, b_gb2, b_mb2, b_vb2)
 
-                        gpu.read_buffer(b_losses, row_losses)
+                        gpu.read_buffer(b_losses, row_losses[:m])
                         gpu.read_buffer(b_b1, b1_host)
-                        loss = float(np.mean(row_losses))
+                        loss = float(np.mean(row_losses[:m]))
                         ep_losses.append(loss)
-                        self.total_tokens_trained += bs
+                        self.total_tokens_trained += m
                         self.last_loss = loss
                         step_idx += 1
                         if log_every > 0 and step_idx % log_every == 0:
@@ -730,62 +874,64 @@ class SymbolWorldModel:
         log_every: int = 0,
     ) -> "SymbolWorldModel":
         """Fit ``EdgeBank``, ``NodeCircuitField`` R/C, and circuit readout on a real stream."""
-        arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
-        n = len(arr)
-        if n < 4:
+        raw = np.asarray(tokens, dtype=np.int32).reshape(-1)
+        n = len(raw)
+        if n < 2:
             return self
 
-        # 1. Populate EdgeBank transitions & per-character-node R/C time constants
-        self._refresh_edges_from_stream(arr)
-        self._adapt_node_time_constants(arr)
-
-        # 2. Partition stream into B parallel continuous segments
+        # Pad only the final tail with masked targets. Neither the edge counts
+        # nor the time constants may see padding as a real observation.
         B = min(max(int(stream_chunks), 1), max((n - 1) // 8, 1))
-        L = (n - 1) // B
-        if L < 2:
+        L = (n - 1 + B - 1) // B
+        arr = np.empty(B * L + 1, dtype=np.int32)
+        np.clip(raw, 0, self.vocab_size - 1, out=arr[:n])
+        del raw
+        arr[n:] = 0
+        self._refresh_edges_from_stream(arr[:n])
+        self._adapt_node_time_constants(arr[:n])
+        inp_streams = arr[:-1].reshape(B, L)
+        tgt_streams = arr[1:].reshape(B, L)
+        n_valid_total = int(np.count_nonzero(tgt_streams))
+        if n_valid_total == 0:
             return self
-        inp_streams = arr[: B * L].reshape(B, L)
-        tgt_streams = arr[1 : B * L + 1].reshape(B, L)
 
-        F = 5 * self.vocab_size
+        F = self.snapshot_dim
         # Bound per-window feature buffer to ~192 MB so V=4096 never OOMs
         max_rows = max(self.batch_size * 4, int((192 * 1024 * 1024) // max(F * 4, 1)))
         auto_w = max(1, min(L, max_rows // B))
         W = min(L, int(window_steps)) if int(window_steps) > 0 else auto_w
 
-        if self.gpu is not None and int(np.sum(tgt_streams > 0)) >= self.batch_size:
+        if self.gpu is not None:
             self._fit_stream_gpu(
-                inp_streams, tgt_streams,
+                inp_streams, tgt_streams, n_valid_total=n_valid_total,
                 epochs=int(epochs), window_steps=W, log_every=int(log_every),
             )
             return self
 
         # CPU streaming (fits in one window automatically for small V)
-        n_valid_total = int(np.sum(tgt_streams > 0))
-        if n_valid_total == 0:
-            return self
         rng = np.random.default_rng(self.seed)
         bs = min(self.batch_size, n_valid_total)
-        steps_per_ep = max(n_valid_total // bs, 1)
+        steps_per_ep = (n_valid_total + bs - 1) // bs
         total_steps = max(int(epochs) * steps_per_ep, 1)
         step_idx = 0
 
         # If entire rollout fits comfortably in memory (<= 64 MB), compute once across epochs
-        cache_all = (B * L * F * 4) <= (64 * 1024 * 1024)
+        cache_all = W == L and (B * L * F * 4) <= (64 * 1024 * 1024)
         X_cached: Optional[np.ndarray] = None
         if cache_all:
-            X_cached = self._rollout_circuit_batch(inp_streams).reshape(B * L, F)
+            X_cached = self._rollout_circuit_batch(inp_streams)
 
         for ep in range(int(epochs)):
             ep_losses = []
-            if X_cached is not None:
-                y_all = tgt_streams.reshape(B * L)
-                valid_idx = np.flatnonzero(y_all > 0)
-                perm = rng.permutation(valid_idx)
-                for s in range(0, len(perm) - bs + 1, bs):
-                    idx = perm[s : s + bs]
-                    xb = X_cached[idx]
-                    yb = y_all[idx]
+            batches = _WindowBatches(bs, F, rng)
+            state = None
+            for w0 in range(0, L, W):
+                w1 = min(w0 + W, L)
+                if X_cached is None:
+                    X_win, state = self._rollout_circuit_window_cpu(inp_streams[:, w0:w1], state)
+                else:
+                    X_win = X_cached
+                for xb, yb in batches.add(X_win, tgt_streams[:, w0:w1], final=w1 == L):
                     loss = self._cpu_train_step(xb, yb, step_idx, total_steps)
                     ep_losses.append(loss)
                     step_idx += 1
@@ -795,36 +941,16 @@ class SymbolWorldModel:
                             f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
                             flush=True,
                         )
-            else:
-                state = None
-                for w0 in range(0, L, W):
-                    w1 = min(w0 + W, L)
-                    X_win, state = self._rollout_circuit_window_cpu(inp_streams[:, w0:w1], state)
-                    X_flat = X_win.reshape(B * (w1 - w0), F)
-                    y_flat = tgt_streams[:, w0:w1].reshape(B * (w1 - w0))
-                    valid_idx = np.flatnonzero(y_flat > 0)
-                    if len(valid_idx) < bs:
-                        continue
-                    perm = rng.permutation(valid_idx)
-                    for s in range(0, len(perm) - bs + 1, bs):
-                        idx = perm[s : s + bs]
-                        loss = self._cpu_train_step(X_flat[idx], y_flat[idx], step_idx, total_steps)
-                        ep_losses.append(loss)
-                        step_idx += 1
-                        if log_every > 0 and step_idx % log_every == 0:
-                            print(
-                                f"  [SymbolWorldModel/NodeCircuit] ep={ep+1}/{epochs} "
-                                f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
-                                flush=True,
-                            )
         return self
 
     def _cpu_train_step(
         self, xb: np.ndarray, yb: np.ndarray, step_idx: int, total_steps: int,
     ) -> float:
         bs = len(yb)
-        h = np.tanh(xb @ self.W1 + self.b1)
+        h, hidden_tape = self._hidden(xb)
         logits = h @ self.W2 + self.b2
+        if self.edge_readout is not None:
+            tape = self.edge_readout.forward(xb, h, logits)
         probs = _softmax(logits)
         p_true = np.maximum(probs[np.arange(bs), yb], 1e-12)
         loss = float(-np.mean(np.log(p_true)))
@@ -834,24 +960,34 @@ class SymbolWorldModel:
         dlogits *= np.float32(1.0 / float(bs))
         gW2 = h.T @ dlogits
         gb2 = dlogits.sum(axis=0)
-        dh = (dlogits @ self.W2.T) * (1.0 - h * h)
-        gW1 = xb.T @ dh
+        dh = dlogits @ self.W2.T
+        if self.edge_readout is not None:
+            self.edge_readout.update(tape, h, dlogits, dh)
+        dh, grads = self._hidden_backward(hidden_tape, h, dh)
+        gW1 = xb[:, :len(self.W1)].T @ dh
         gb1 = dh.sum(axis=0)
 
         frac = min(float(step_idx) / float(total_steps), 1.0)
         lr_cur = self.lr * (
             self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac))
         )
-        self._adam_update({"W1": gW1, "b1": gb1, "W2": gW2, "b2": gb2}, float(lr_cur))
+        grads.update(W1=gW1, b1=gb1, W2=gW2, b2=gb2)
+        self._adam_update(grads, float(lr_cur))
         self.total_tokens_trained += bs
         self.last_loss = loss
         return loss
 
     def _batch_logits(self, X: np.ndarray) -> np.ndarray:
-        """Compute next-symbol logits for a batch ``(N, 5*V)`` using GPU when available."""
+        """Compute next-symbol logits for a batch of model snapshots."""
+        if X.ndim != 2 or X.shape[1] != self.snapshot_dim:
+            raise ValueError(f"expected a batch of snapshots with width {self.snapshot_dim}")
         N = len(X)
         if self.gpu is None or N < 32:
-            return (np.tanh(X @ self.W1 + self.b1) @ self.W2 + self.b2).astype(np.float32)
+            h, _ = self._hidden(X)
+            logits = (h @ self.W2 + self.b2).astype(np.float32)
+            if self.edge_readout is not None:
+                self.edge_readout.forward(X, h, logits)
+            return logits
         gpu = self.gpu
         F = 5 * self.vocab_size
         H = self.hidden_dim
@@ -870,16 +1006,18 @@ class SymbolWorldModel:
                 e = min(s + chunk, N)
                 m = e - s
                 xb = np.ascontiguousarray(X[s:e], dtype=np.float32)
-                gpu.write_buffer(b_X, xb)
+                gpu.write_buffer(b_X, np.ascontiguousarray(xb[:, :F]))
                 gpu.launch_sgemm(m, H, F, b_X, b_W1, b_h)
                 h_buf = np.empty((m, H), dtype=np.float32)
                 gpu.read_buffer(b_h, h_buf)
-                h = np.tanh(h_buf + self.b1).astype(np.float32, copy=False)
+                h, _ = self._hidden(xb, h_buf + self.b1)
                 gpu.write_buffer(b_h, h)
                 gpu.launch_sgemm(m, V, H, b_h, b_W2, b_L)
                 l_buf = np.empty((m, V), dtype=np.float32)
                 gpu.read_buffer(b_L, l_buf)
                 out[s:e] = l_buf + self.b2
+                if self.edge_readout is not None:
+                    self.edge_readout.forward(xb, h, out[s:e])
             return out
         finally:
             for b in bufs:
@@ -901,7 +1039,7 @@ class SymbolWorldModel:
         inp = arr[:-1]
         tgts = arr[1:]
         N = len(inp)
-        F = 5 * self.vocab_size
+        F = self.snapshot_dim
         chunk_len = max(64, int((128 * 1024 * 1024) // max(F * 4, 1)))
 
         nll_sum = 0.0
@@ -999,6 +1137,10 @@ def build_symbol_world(
     weight_decay: float = 1e-5,
     grad_clip: float = 2.0,
     max_edges_per_node: int = 12,
+    propagation: str = "circuit",
+    edge_lr: float = 0.5,
+    rc_mode: str = "legacy",
+    trace_scale: Optional[float] = None,
     use_gpu: bool = False,
     circuit_gpu: bool = False,
     experience_tree: bool = False,
@@ -1019,6 +1161,10 @@ def build_symbol_world(
         weight_decay=weight_decay,
         grad_clip=grad_clip,
         max_edges_per_node=max_edges_per_node,
+        propagation=propagation,
+        edge_lr=edge_lr,
+        rc_mode=rc_mode,
+        trace_scale=trace_scale,
         experience_tree=tree,
         use_gpu=use_gpu,
         seed=seed,
