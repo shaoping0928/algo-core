@@ -43,7 +43,24 @@ class MemoryRegisterBankTests(unittest.TestCase):
         result = bank.query([1.0, 0.0], space="focus", k=1)
         self.assertEqual(result[0][0].id, red.id)
         self.assertIn(red, bank.read())
+        self.assertIs(bank.get(red.id), red)
         self.assertIs(bank.read(loaded[0].id), red)
+        with self.assertRaises(KeyError):
+            bank.get(999)
+
+    def test_load_returns_final_active_slots(self) -> None:
+        graph = MemoryGraph()
+        for _ in range(3):
+            graph.add(
+                "preference",
+                keys=MemoryKeys(extra={"focus": [1.0, 0.0]}),
+                value={"net": 1.0},
+            )
+        bank = MemoryRegisterBank(slots=2)
+        loaded = bank.load(graph, [1.0, 0.0], space="focus", k=3)
+        self.assertEqual(len(loaded), 2)
+        self.assertEqual(len(bank), 2)
+        self.assertEqual(bank.summary()["evictions"], 1)
 
     def test_lru_evicts_oldest(self) -> None:
         graph = MemoryGraph()

@@ -21,7 +21,9 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-from .memory_nodes import MemoryGraph, MemoryNode
+from .memory_nodes import (
+    MemoryGraph, MemoryNode, is_before, matches_context,
+)
 
 
 @dataclass
@@ -156,13 +158,23 @@ class MemoryRegisterBank:
             key, space=space, k=k, context=context, before=before,
             min_support=min_support,
         )
-        loaded = []
+        loaded_ids = set()
         for node, _ in hits:
-            slot = self._place(node, pinned=pinned)
-            if slot is not None:
-                loaded.append(slot)
+            if self._place(node, pinned=pinned) is not None:
+                loaded_ids.add(node.id)
+        loaded = [
+            slot for slot in self.active_slots
+            if slot.node is not None and slot.node.id in loaded_ids
+        ]
         self.loads += len(loaded)
         return loaded
+
+    def get(self, node_id: int) -> MemoryNode:
+        """Return the active node with ``node_id``, or raise ``KeyError``."""
+        slot = self._find(int(node_id))
+        if slot is None or slot.node is None:
+            raise KeyError(node_id)
+        return slot.node
 
     def read(self, slot_id: Optional[int] = None):
         """Return one slot/node, or all active nodes."""
@@ -254,13 +266,9 @@ class MemoryRegisterBank:
                 continue
             if node.stats.support < float(min_support):
                 continue
-            if context and not MemoryGraph._matches_context(
-                node.context, context,
-            ):
+            if context and not matches_context(node.context, context):
                 continue
-            if before is not None and not MemoryGraph._before(
-                node.context, before,
-            ):
+            if before is not None and not is_before(node.context, before):
                 continue
             candidate = node.keys.get(space)
             if candidate is None or candidate.size != query.size:

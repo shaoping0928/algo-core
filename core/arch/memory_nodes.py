@@ -165,6 +165,28 @@ class MemoryContext:
             self.nodes = NodeContext(**dict(self.nodes))
 
 
+def matches_context(
+    context: MemoryContext, filters: Mapping[str, Any],
+) -> bool:
+    """Exact-match a memory context against a filter mapping."""
+    for name, expected in filters.items():
+        if getattr(context, str(name), None) != expected:
+            return False
+    return True
+
+
+def is_before(context: MemoryContext, before) -> bool:
+    """Return whether a record is strictly older than ``(episode, step)``."""
+    episode, step = int(before[0]), int(before[1])
+    if context.episode is None:
+        return False
+    if context.episode != episode:
+        return context.episode < episode
+    if context.step is None:
+        return False
+    return int(context.step) < step
+
+
 @dataclass
 class MemoryStats:
     """Support/recency/uncertainty of one memory record."""
@@ -367,21 +389,11 @@ class MemoryGraph:
     def _matches_context(
         context: MemoryContext, filters: Mapping[str, Any],
     ) -> bool:
-        for name, expected in filters.items():
-            if getattr(context, str(name), None) != expected:
-                return False
-        return True
+        return matches_context(context, filters)
 
     @staticmethod
     def _before(context: MemoryContext, before) -> bool:
-        episode, step = int(before[0]), int(before[1])
-        if context.episode is None:
-            return False
-        if context.episode != episode:
-            return context.episode < episode
-        if context.step is None:
-            return False
-        return int(context.step) < step
+        return is_before(context, before)
 
     def _rank(
         self,

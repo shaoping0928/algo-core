@@ -1453,8 +1453,8 @@ register 2 slots, load red/blue/green:
 测试：
 
 ```text
-tests/test_memory_registers.py：6 条
-全量：1533 tests OK (1 skipped)
+tests/test_memory_registers.py：7 条
+全量：1534 tests OK (1 skipped)
 ```
 
 当前状态：
@@ -1464,6 +1464,57 @@ MemoryRegisterBank 已有
 MemoryReadout 可读寄存器
 System/planner 未接入
 ```
+
+### 9.19 Graph vs register readout：长轮次对话（2026-12-14）
+
+正式 probe：`probes/memory_register_dialogue.py`。
+
+设置：
+
+- 模型训练同 `dialogue_long_turns`；
+- 240 条 preference memory；
+- 条件：turns4 / turns8 / turns16 / facts8_turns16；
+- seeds 7 / 17；
+- 20 次查询，每次重复 100 次读出；
+- graph readout：每次都查 `MemoryGraph`；
+- register readout：先 `load` top-4 到 4 槽，再重复读寄存器。
+
+结果：
+
+| 条件 | seed | baseline | graph | register |
+|---|---:|---:|---:|---:|
+| turns4 | 7 | 50.0% | 100% | 100% |
+| turns8 | 7 | 35.0% | 100% | 100% |
+| turns16 | 7 | 35.0% | 100% | 100% |
+| facts8_turns16 | 7 | 30.0% | 100% | 100% |
+| turns4 | 17 | 35.0% | 85.0% | 85.0% |
+| turns8 | 17 | 35.0% | 60.0% | 60.0% |
+| turns16 | 17 | 35.0% | 60.0% | 60.0% |
+| facts8_turns16 | 17 | 25.0% | 55.0% | 55.0% |
+
+latency（每 100 次读出平均）：
+
+```text
+graph read:     0.95–1.02 ms
+register read:  0.060–0.068 ms
+register load:  0.88–1.01 ms
+amortised speedup: 12.5–14.0x
+```
+
+结论：
+
+- register 完全保持 graph 的读出准确率；
+- register read 约快 14–16 倍；
+- load 成本约等于一次 graph read；
+- 100 次读出时，load 被完全摊销，总速度约 13x；
+- seed17 的 55–85% 是 9.14 的固定 alpha under-injection，不是寄存器问题；
+- 图只有 240 节点，真实大图寄存器优势会更大。
+
+限制：
+
+- 仍是单 episode 查询；
+- register 生命周期仍由 probe 手动管理；
+- 没有接 System/planner。
 
 ## 10. 复现脚本（临时）
 
@@ -1511,6 +1562,7 @@ probes/memory_text_knn.py
 probes/dialogue_long_turns.py
 probes/dialogue_adaptive_readout.py
 probes/memory_register_demo.py
+probes/memory_register_dialogue.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
