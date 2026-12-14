@@ -1379,6 +1379,19 @@ content -> 只做召回/候选
 entity  -> 只做召回/候选
 ```
 
+### 9.17 审查修复：构造器兼容与重复检索（2026-12-14）
+
+- `MemoryNode.from_key(id, kind, key, value, ...)`：
+  兼容旧的 `key` 构造形状；
+- `MemoryReadout.margin_bias(..., result=...)`：
+  可以复用已完成的 `read`，避免同一 key 检索两次；
+- `ReadoutBank` 集成测试增加：
+  `input_batch(memory_keys=...)` 不修改输入 `states`；
+- 新增 `test_from_key_preserves_legacy_shape`；
+- `tests/test_memory_readout.py`：15 条；
+- `tests/test_readout.py`：4 条 memory 集成；
+- 全量：`1527 tests OK (1 skipped)`。
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：

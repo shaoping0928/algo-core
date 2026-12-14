@@ -85,6 +85,7 @@ class ReadoutTests(unittest.TestCase):
     def test_memory_readout_residual_is_opt_in(self) -> None:
         bank = ReadoutBank(_FakeField())
         states = np.asarray([[0.1, 1.0]])
+        states_before = states.copy()
         baseline = bank.input_batch(states)
         graph = MemoryGraph()
         graph.add(
@@ -118,6 +119,7 @@ class ReadoutTests(unittest.TestCase):
         )
         np.testing.assert_allclose(value, with_memory["value"])
         np.testing.assert_allclose(risk, with_memory["risk"])
+        np.testing.assert_allclose(states, states_before)
 
     def test_memory_readout_space_policy(self) -> None:
         graph = MemoryGraph()

@@ -11,6 +11,7 @@ from core.arch.memory_nodes import (
     MemoryContext,
     MemoryGraph,
     MemoryKeys,
+    MemoryNode,
     MemoryStats,
     from_experience_tree,
 )
@@ -74,6 +75,13 @@ class MemoryGraphTests(unittest.TestCase):
         node = graph.add("frame", [1.0, 0.0])
         result = graph.query([1.0, 0.0], k=5, exclude=[node.id])
         self.assertNotIn(node.id, [item[0].id for item in result])
+
+    def test_from_key_preserves_legacy_shape(self) -> None:
+        node = MemoryNode.from_key(
+            0, "frame", [1.0, 0.0], {"action": 0},
+        )
+        np.testing.assert_allclose(node.key, [1.0, 0.0])
+        self.assertEqual(node.value["action"], 0)
 
     def test_zero_key_is_safe(self) -> None:
         graph = MemoryGraph()

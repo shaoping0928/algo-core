@@ -136,6 +136,11 @@ class MemoryReadoutTests(unittest.TestCase):
         )
         self.assertGreater(bias[2], 0.0)
         self.assertEqual(int(np.argmax(base + bias)), 2)
+        cached = readout.margin_bias(
+            base, [1.0, 0.0], label_to_index={"blue": 2}, delta=1.0,
+            result=readout.read([1.0, 0.0]),
+        )
+        np.testing.assert_allclose(cached, bias)
 
     def test_margin_bias_respects_gate_and_unknown_label(self) -> None:
         graph = MemoryGraph()

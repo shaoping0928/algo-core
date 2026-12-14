@@ -237,6 +237,35 @@ class MemoryNode:
         elif not isinstance(self.stats, MemoryStats):
             raise TypeError("stats must be MemoryStats or a mapping")
 
+    @classmethod
+    def from_key(
+        cls,
+        id: int,
+        kind: str,
+        key,
+        value: Optional[Dict[str, Any]] = None,
+        *,
+        parent: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        context: Optional[MemoryContext] = None,
+        stats: Optional[MemoryStats] = None,
+        links: Optional[Iterable[Tuple[str, int]]] = None,
+        active: bool = True,
+    ) -> "MemoryNode":
+        """Build a node from the pre-multi-key ``key`` constructor shape."""
+        return cls(
+            id=id,
+            kind=kind,
+            keys=MemoryKeys(hidden=key),
+            value={} if value is None else value,
+            parent=parent,
+            metadata={} if metadata is None else metadata,
+            context=MemoryContext() if context is None else context,
+            stats=MemoryStats() if stats is None else stats,
+            links=[] if links is None else list(links),
+            active=bool(active),
+        )
+
     @property
     def key(self) -> np.ndarray:
         """Primary retrieval address, kept as a read-only compatibility view."""

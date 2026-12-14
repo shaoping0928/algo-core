@@ -103,15 +103,16 @@ def run_condition(model, graph, condition, seed, space="focus", count=40):
             "fixed12": logits + 12.0 * result.gate * dist,
             "adapt0.5": logits + readout.margin_bias(
                 logits, key, label_to_index=LABEL_INDEX,
-                delta=0.5,
+                delta=0.5, result=result,
             ),
             "adapt1": logits + readout.margin_bias(
                 logits, key, label_to_index=LABEL_INDEX,
-                delta=1.0,
+                delta=1.0, result=result,
             ),
             "adapt1_gated": logits + readout.margin_bias(
                 logits, key, label_to_index=LABEL_INDEX,
                 delta=1.0, min_gate=0.05, min_consensus=0.8,
+                result=result,
             ),
         }
         for method, modified in variants.items():

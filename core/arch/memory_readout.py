@@ -292,6 +292,7 @@ class MemoryReadout:
         exclude: Iterable[int] = (),
         min_gate: float = 0.0,
         min_consensus: float = 0.0,
+        result: Optional[MemoryReadoutResult] = None,
     ) -> np.ndarray:
         """Return a score-vector bias that lifts the memory label by ``delta``.
 
@@ -300,16 +301,18 @@ class MemoryReadout:
         keep the scalar residual, while categorical/logit users can ask for a
         margin-matching bias.  ``label_to_index`` maps the memory label to the
         corresponding score coordinate.  Low gate/consensus or an abstained
-        read returns a zero bias.
+        read returns a zero bias.  Pass an existing ``result`` to avoid a
+        second retrieval for the same key.
         """
         base = np.asarray(base_scores, dtype=float).reshape(-1)
         bias = np.zeros_like(base)
         if base.size == 0:
             return bias
-        result = self.read(
-            key, context=context, before=before,
-            min_support=min_support, exclude=exclude,
-        )
+        if result is None:
+            result = self.read(
+                key, context=context, before=before,
+                min_support=min_support, exclude=exclude,
+            )
         if (
             not result.labels
             or result.abstained
