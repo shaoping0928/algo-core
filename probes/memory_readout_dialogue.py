@@ -66,16 +66,17 @@ def colour_distribution(graph, result):
 
 def run_space(
     model, graph, condition, question, seed, space,
-    count=40, alpha=6.0,
+    count=40, alpha=6.0, min_gate=0.0, min_consensus=0.0,
 ):
     rng = np.random.default_rng(seed)
     readout = MemoryReadout(
         graph, space=space, k=5, temperature=0.1,
         support_prior=1.0, score_floor=0.0,
         score_scale=1.0, margin_scale=2.0,
+        min_gate=min_gate, min_consensus=min_consensus,
         label_field="target",
     )
-    hits = baseline = gated = fixed = 0
+    hits = baseline = gated = fixed = abstained = 0
     gate_sum = confidence_sum = consensus_sum = 0.0
     hit_gate, miss_gate = [], []
     for _ in range(count):
@@ -96,6 +97,7 @@ def run_space(
         predicted = COLORS[int(np.argmax(dist))] if dist.any() else None
         hit = int(predicted == target)
         hits += hit
+        abstained += int(result.abstained)
         gate_sum += result.gate
         confidence_sum += result.confidence
         consensus_sum += result.consensus
@@ -119,6 +121,7 @@ def run_space(
         "gate": gate_sum / count,
         "confidence": confidence_sum / count,
         "consensus": consensus_sum / count,
+        "abstain": abstained / count,
         "hit_gate": float(np.mean(hit_gate)) if hit_gate else 0.0,
         "miss_gate": float(np.mean(miss_gate)) if miss_gate else 0.0,
     }
@@ -130,6 +133,8 @@ def main() -> None:
     parser.add_argument("--memory", type=int, default=40)
     parser.add_argument("--queries", type=int, default=40)
     parser.add_argument("--alpha", type=float, default=6.0)
+    parser.add_argument("--min-gate", type=float, default=0.0)
+    parser.add_argument("--min-consensus", type=float, default=0.0)
     args = parser.parse_args()
 
     for seed in args.seeds:
@@ -145,9 +150,9 @@ def main() -> None:
         graph = build_memory(model, seed + 100, per_condition=args.memory)
         print("\nseed", seed, "memory nodes", len(graph))
         print(
-            "%-8s %-4s %-6s %-6s %-6s %-6s %-6s %-6s %-6s %-6s" % (
+            "%-8s %-4s %-6s %-6s %-6s %-6s %-6s %-6s %-6s %-6s %-6s" % (
                 "space", "cond", "hit", "base", "gated", "fixed",
-                "gate", "conf", "cons", "miss",
+                "gate", "conf", "cons", "abst", "miss",
             )
         )
         for space in ("focus", "content", "entity"):
@@ -155,15 +160,16 @@ def main() -> None:
                 stats = run_space(
                     model, graph, condition, "canonical",
                     seed + 200, space, count=args.queries,
-                    alpha=args.alpha,
+                    alpha=args.alpha, min_gate=args.min_gate,
+                    min_consensus=args.min_consensus,
                 )
                 print(
                     "%-8s %-4s %-6.3f %-6.3f %-6.3f %-6.3f "
-                    "%-6.3f %-6.3f %-6.3f %-6.3f" % (
+                    "%-6.3f %-6.3f %-6.3f %-6.3f %-6.3f" % (
                         space, name, stats["hit"], stats["baseline"],
                         stats["gated"], stats["fixed"], stats["gate"],
                         stats["confidence"], stats["consensus"],
-                        stats["miss_gate"],
+                        stats["abstain"], stats["miss_gate"],
                     )
                 )
 

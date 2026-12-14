@@ -712,9 +712,9 @@ bank.input_batch(
 
 测试：
 
-- `tests/test_memory_readout.py`：8 条；
+- `tests/test_memory_readout.py`：11 条；
 - `tests/test_readout.py`：2 条集成测试；
-- 全量：`1505 tests OK (1 skipped)`。
+- 全量：`1508 tests OK (1 skipped)`。
 
 ### 9.6 Held-out focus/content readout 与 gate 校准（2026-12-14）
 
@@ -755,6 +755,44 @@ baseline f16 为 27.5%，focus readout 后为 100%。
 - 在 focus key 稳定之前，不要把 memory readout 接入默认决策路径；
 - retrieval margin 对“很多同 key 记忆”不敏感；consensus 更有效，但仍不足；
 - 下一步应做 abstain / fallback：gate 或 consensus 低于阈值时退回原读出，而不是强行注入。
+
+### 9.7 Abstain / fallback 与 key 选择（2026-12-14）
+
+`MemoryReadout` 增加：
+
+```python
+MemoryReadout(..., min_gate=0.2, min_consensus=0.8)
+```
+
+规则：
+
+- `gate < min_gate` 或 `consensus < min_consensus` 时；
+- 返回 `abstained=True`、`abstain_reason="gate" / "consensus"`；
+- `gate=0`，残差为零；
+- 仍保留 `value/pain/nodes/weights` 供诊断。
+
+在 `probes/memory_readout_dialogue.py` 上做阈值对照：
+
+| 配置 | focus | content d1 (s7/s17) | entity d2 (s7/s17) |
+|---|---:|---:|---:|
+| baseline | 27.5–85.0% | 72.5 / 75.0% | 80.0 / 85.0% |
+| no abstain | **100%** | 70.0 / 70.0% | 72.5 / 92.5% |
+| gate .2 + cons .8 | **100%** | 80.0 / 70.0% | 75.0 / 85.0% |
+| gate .24 + cons .95 | **100%** | 80.0 / 70.0% | 75.0 / 85.0% |
+
+结论：
+
+- abstain 能减少错误注入，但不能消除：content d1 seed17 仍低于 baseline，entity d2 seed7 仍低于 baseline；
+- 原因是 **gate 不能区分 key 的好坏**：focus 和 content/entity 的 gate 都在 0.25 附近；
+- 真正可靠的分界不是阈值，而是 **key space 本身**：
+  - `focus`：当前指代对象，distractor 下仍 100% 命中，适合直接读出；
+  - `content/entity`：适合做候选召回、过滤和诊断，不适合直接注入 value/pain；
+- 因此策略应该是：
+  - 只用 `focus` 作为 value/pain 注入 key；
+  - content/entity 只做粗召回或 context prior；
+  - 阈值只作为二次保险，不承担主要判断。
+
+当前默认路径仍未接入 memory readout。
 
 
 ## 10. 复现脚本（临时）

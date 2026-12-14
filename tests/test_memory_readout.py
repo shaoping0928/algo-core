@@ -114,6 +114,43 @@ class MemoryReadoutTests(unittest.TestCase):
         self.assertAlmostEqual(result.consensus, 1.0)
         self.assertGreater(result.gate, 0.0)
 
+    def test_min_gate_abstains(self) -> None:
+        graph = MemoryGraph()
+        graph.add("frame", [1.0, 0.0], {"net": 1.0})
+        readout = MemoryReadout(graph, min_gate=0.75)
+        result = readout.read([1.0, 0.0])
+        self.assertTrue(result.abstained)
+        self.assertEqual(result.abstain_reason, "gate")
+        self.assertEqual(result.gate, 0.0)
+        self.assertEqual(result.residual(), (0.0, 0.0))
+        self.assertGreater(result.value, 0.0)
+
+    def test_min_consensus_abstains(self) -> None:
+        graph = MemoryGraph()
+        graph.add("preference", [1.0, 0.0], {"net": 1.0, "target": "red"})
+        graph.add("preference", [1.0, 0.0], {"net": 1.0, "target": "blue"})
+        readout = MemoryReadout(
+            graph, space="hidden", k=2, temperature=1.0,
+            label_field="target", min_consensus=0.5,
+        )
+        result = readout.read([1.0, 0.0])
+        self.assertTrue(result.abstained)
+        self.assertEqual(result.abstain_reason, "consensus")
+        self.assertEqual(result.gate, 0.0)
+
+    def test_thresholds_can_pass(self) -> None:
+        graph = MemoryGraph()
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 1.0, "target": "red"},
+        )
+        readout = MemoryReadout(
+            graph, min_gate=0.5, min_consensus=1.0,
+            label_field="target",
+        )
+        result = readout.read([1.0, 0.0])
+        self.assertFalse(result.abstained)
+        self.assertAlmostEqual(result.gate, 0.5)
+
     def test_caps_bound_the_residual(self) -> None:
         graph = MemoryGraph()
         graph.add(

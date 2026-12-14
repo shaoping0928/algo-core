@@ -10,8 +10,9 @@ The gate is
 Confidence comes from the top retrieval score and the score margin.  Consensus
 is one minus the normalised entropy of an optional payload label (for example
 a retrieved category), so records that disagree contribute less even when
-their numeric values are identical.  An empty retrieval returns an all-zero
-result.
+their numeric values are identical.  ``min_gate`` / ``min_consensus`` turn a
+low-confidence read into an abstain (gate zero) instead of a weak residual.
+An empty retrieval returns an all-zero result.
 """
 from __future__ import annotations
 
@@ -34,6 +35,8 @@ class MemoryReadoutResult:
     confidence: float = 0.0
     consensus: float = 1.0
     gate: float = 0.0
+    abstained: bool = False
+    abstain_reason: str = ""
     nodes: List[int] = field(default_factory=list)
     scores: List[float] = field(default_factory=list)
     weights: List[float] = field(default_factory=list)
@@ -63,6 +66,8 @@ class MemoryReadout:
         score_floor: float = 0.0,
         score_scale: float = 1.0,
         margin_scale: float = 2.0,
+        min_gate: float = 0.0,
+        min_consensus: float = 0.0,
         value_field: str = "net",
         pain_field: str = "pain",
         max_value: Optional[float] = 1.0,
@@ -80,6 +85,8 @@ class MemoryReadout:
         self.score_floor = float(score_floor)
         self.score_scale = max(float(score_scale), 1e-6)
         self.margin_scale = max(float(margin_scale), 1e-6)
+        self.min_gate = float(np.clip(min_gate, 0.0, 1.0))
+        self.min_consensus = float(np.clip(min_consensus, 0.0, 1.0))
         self.value_field = str(value_field)
         self.pain_field = str(pain_field)
         self.max_value = (
@@ -227,6 +234,15 @@ class MemoryReadout:
         )
         gate = float(np.clip(gate, 0.0, 1.0))
 
+        reasons = []
+        if self.min_gate > 0.0 and gate < self.min_gate:
+            reasons.append("gate")
+        if self.min_consensus > 0.0 and consensus < self.min_consensus:
+            reasons.append("consensus")
+        abstained = bool(reasons)
+        if abstained:
+            gate = 0.0
+
         if self.max_value is not None:
             value = float(np.clip(
                 value, -self.max_value, self.max_value,
@@ -242,6 +258,8 @@ class MemoryReadout:
             confidence=confidence,
             consensus=consensus,
             gate=gate,
+            abstained=abstained,
+            abstain_reason="+".join(reasons),
             nodes=[int(item[0].id) for item in selected],
             scores=[float(item[1]) for item in selected],
             weights=[float(item[2]) for item in selected],
