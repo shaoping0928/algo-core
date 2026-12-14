@@ -1392,6 +1392,79 @@ entity  -> 只做召回/候选
 - `tests/test_readout.py`：4 条 memory 集成；
 - 全量：`1527 tests OK (1 skipped)`。
 
+### 9.18 MemoryRegisterBank：上下文寄存器（2026-12-14）
+
+新增：
+
+```text
+core/arch/memory_registers.py
+  RegisterSlot
+  MemoryRegisterBank
+```
+
+定位：
+
+```text
+State.vector          = 状态寄存器
+MemoryRegisterBank    = 上下文寄存器 / 工作集
+MemoryGraph           = 长期记忆存储
+RecallController      = 何时 load
+MemoryReadout         = 从寄存器读出
+```
+
+接口：
+
+```python
+bank = MemoryRegisterBank(slots=8, policy="lru")
+bank.load(graph, key, space="focus", k=4)
+bank.write(node, pinned=True)
+bank.read(slot_id)
+bank.query(key, space="focus", k=4)
+bank.tick()
+bank.invalidate(node_id=...)
+bank.clear()
+bank.summary()
+```
+
+特性：
+
+- 固定容量；
+- O(1) slot 访问；
+- `query` 与 `MemoryGraph.query` 同接口，`MemoryReadout` 可以直接读；
+- 只保存 `MemoryNode` 引用，不复制长期存储；
+- LRU 用 `last_used`，不是只看 `age`；
+- pinned 槽位不参与淘汰。
+
+Demo：`probes/memory_register_demo.py`。
+
+结果：
+
+```text
+graph 12 nodes, register 4:
+  labels=red, gate=0.250
+  register labels=red, gate=0.250
+
+register 2 slots, load red/blue/green:
+  green 保留
+  red 查询 gate=0（无效果）
+  evictions=4
+```
+
+测试：
+
+```text
+tests/test_memory_registers.py：6 条
+全量：1533 tests OK (1 skipped)
+```
+
+当前状态：
+
+```text
+MemoryRegisterBank 已有
+MemoryReadout 可读寄存器
+System/planner 未接入
+```
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：
@@ -1437,6 +1510,7 @@ probes/memory_code_completion.py
 probes/memory_text_knn.py
 probes/dialogue_long_turns.py
 probes/dialogue_adaptive_readout.py
+probes/memory_register_demo.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：

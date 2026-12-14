@@ -121,6 +121,7 @@ from .memory_nodes import (
     from_experience_tree,
 )
 from .memory_readout import MemoryReadout, MemoryReadoutResult
+from .memory_registers import MemoryRegisterBank, RegisterSlot
 from .recall import (
     RecallController,
     RecallDecision,
@@ -285,10 +286,12 @@ __all__ = [
     "MemoryNode",
     "MemoryReadout",
     "MemoryReadoutResult",
+    "MemoryRegisterBank",
     "MemoryStats",
     "RecallController",
     "RecallDecision",
     "RecallSignal",
+    "RegisterSlot",
     "RunningScale",
     "NodeContext",
     "from_experience_tree",
