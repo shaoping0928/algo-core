@@ -1516,6 +1516,60 @@ amortised speedup: 12.5–14.0x
 - register 生命周期仍由 probe 手动管理；
 - 没有接 System/planner。
 
+### 9.20 当日收束：记忆链路与证据（2026-12-14）
+
+今天的最终记忆链路：
+
+```text
+ExperienceTree
+  -> MemoryGraph
+     -> MemoryRegisterBank
+        -> MemoryReadout
+           -> ReadoutBank
+              -> planner
+
+RecallController
+  -> 决定是否启动 MemoryGraph / RegisterBank
+```
+
+已验证的效果：
+
+| 实验 | 结果 |
+|---|---|
+| focus 检索 f0–f64 | 100% |
+| 长 filler 对话 | baseline 27.5–35% → focus memory 100% |
+| 加长对话轮次 + adaptive | focus 100% / 2 seeds |
+| 真实代码 next-token | NLL 2.54 → 1.84，约 -27.7% |
+| 真实 Markdown next-char | NLL 4.04 → 3.69，约 -8.6% |
+| graph vs register 读出 | 准确率一致，100 次读约 13x 加速 |
+| 代码行补全 | 序列级不稳定，固定 λ 不够 |
+| content/entity 直接注入 | 不安全，只适合召回 |
+
+当前状态：
+
+```text
+MemoryNode / MemoryGraph       已有
+MemoryRegisterBank             已有
+MemoryReadout                  已有
+RecallController               已有
+ReadoutBank opt-in 注入        已有
+margin_bias / abstain          已有
+System / planner 自动接入       未接
+在线 MemoryGraph 更新           未接
+持久化                          未接
+focus key 学习/适配             未接
+```
+
+测试：
+
+```text
+全量：1534 tests OK (1 skipped)
+```
+
+一句话：
+
+> **记忆已经是一条可检索、可读出、可门控、可触发、可寄存的 opt-in 侧路；它还不是默认决策路径的一部分。下一步是 focus adapter、在线更新和 planner 闭环。**
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：
