@@ -217,6 +217,8 @@ def build_memory(model, seed: int, per_condition: int = 40) -> MemoryGraph:
                     "target": target,
                     "colours": [token for token in prefix if token in COLORS],
                     "condition": condition_name,
+                    "net": 1.0,
+                    "pain": 0.0,
                 },
                 keys=MemoryKeys(
                     content=bag_of_words(prefix),

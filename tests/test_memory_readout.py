@@ -28,6 +28,7 @@ class MemoryReadoutTests(unittest.TestCase):
         self.assertAlmostEqual(result.pain, 0.2)
         self.assertAlmostEqual(result.support, 2.0)
         self.assertAlmostEqual(result.uncertainty, 0.0)
+        self.assertAlmostEqual(result.confidence, 1.0)
         self.assertAlmostEqual(result.gate, 2.0 / 3.0)
         self.assertEqual(result.nodes, [node.id])
         self.assertAlmostEqual(result.scores[0], 1.0)
@@ -37,6 +38,7 @@ class MemoryReadoutTests(unittest.TestCase):
         readout = MemoryReadout(MemoryGraph())
         result = readout.read([1.0, 0.0])
         self.assertEqual(result.nodes, [])
+        self.assertEqual(result.confidence, 0.0)
         self.assertEqual(result.gate, 0.0)
         self.assertEqual(result.residual(), (0.0, 0.0))
 
@@ -72,6 +74,45 @@ class MemoryReadoutTests(unittest.TestCase):
         self.assertGreater(two.uncertainty, 0.0)
         self.assertLess(two.gate, one.gate)
         self.assertAlmostEqual(two.value, 0.0)
+
+    def test_retrieval_confidence_lowers_gate(self) -> None:
+        graph = MemoryGraph()
+        graph.add("frame", [1.0, 0.0], {"net": 1.0})
+        graph.add("frame", [0.6, 0.8], {"net": 1.0})
+        readout = MemoryReadout(
+            graph, space="hidden", k=2, temperature=1.0,
+        )
+        result = readout.read([1.0, 0.0])
+        # top=1.0, second=0.6 -> margin=0.4 -> confidence=0.6.
+        self.assertAlmostEqual(result.confidence, 0.6)
+        self.assertAlmostEqual(result.gate, 0.3)
+
+    def test_label_disagreement_suppresses_gate(self) -> None:
+        graph = MemoryGraph()
+        graph.add("preference", [1.0, 0.0], {"net": 1.0, "target": "red"})
+        graph.add("preference", [1.0, 0.0], {"net": 1.0, "target": "blue"})
+        readout = MemoryReadout(
+            graph, space="hidden", k=2, temperature=1.0,
+            label_field="target",
+        )
+        result = readout.read([1.0, 0.0])
+        self.assertAlmostEqual(result.consensus, 0.0)
+        self.assertAlmostEqual(result.gate, 0.0)
+
+        agreeing = MemoryGraph()
+        agreeing.add(
+            "preference", [1.0, 0.0], {"net": 1.0, "target": "red"},
+        )
+        agreeing.add(
+            "preference", [1.0, 0.0], {"net": 1.0, "target": "red"},
+        )
+        readout = MemoryReadout(
+            agreeing, space="hidden", k=2, temperature=1.0,
+            label_field="target",
+        )
+        result = readout.read([1.0, 0.0])
+        self.assertAlmostEqual(result.consensus, 1.0)
+        self.assertGreater(result.gate, 0.0)
 
     def test_caps_bound_the_residual(self) -> None:
         graph = MemoryGraph()

@@ -5,9 +5,13 @@ into a bounded residual that a caller may add to a value/pain field.  It is
 deliberately not a state encoder: it does not add coordinates to ``phi`` and it
 does not change the graph.
 
-The gate is ``support / (support + prior) * exp(-uncertainty)``.  A record with
-no support or high uncertainty therefore contributes little, and an empty
-retrieval returns an all-zero result.
+The gate is
+``support / (support + prior) * exp(-uncertainty) * confidence * consensus``.
+Confidence comes from the top retrieval score and the score margin.  Consensus
+is one minus the normalised entropy of an optional payload label (for example
+a retrieved category), so records that disagree contribute less even when
+their numeric values are identical.  An empty retrieval returns an all-zero
+result.
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ class MemoryReadoutResult:
     pain: float = 0.0
     support: float = 0.0
     uncertainty: float = 0.0
+    confidence: float = 0.0
+    consensus: float = 1.0
     gate: float = 0.0
     nodes: List[int] = field(default_factory=list)
     scores: List[float] = field(default_factory=list)
@@ -54,18 +60,26 @@ class MemoryReadout:
         k: int = 5,
         temperature: float = 0.1,
         support_prior: float = 1.0,
+        score_floor: float = 0.0,
+        score_scale: float = 1.0,
+        margin_scale: float = 2.0,
         value_field: str = "net",
         pain_field: str = "pain",
         max_value: Optional[float] = 1.0,
         max_pain: Optional[float] = 1.0,
         value_fn: Optional[Callable[[MemoryNode], Optional[float]]] = None,
         pain_fn: Optional[Callable[[MemoryNode], Optional[float]]] = None,
+        label_field: Optional[str] = None,
+        label_fn: Optional[Callable[[MemoryNode], Any]] = None,
     ) -> None:
         self.graph = graph
         self.space = str(space)
         self.k = max(int(k), 0)
         self.temperature = max(float(temperature), 1e-6)
         self.support_prior = max(float(support_prior), 1e-9)
+        self.score_floor = float(score_floor)
+        self.score_scale = max(float(score_scale), 1e-6)
+        self.margin_scale = max(float(margin_scale), 1e-6)
         self.value_field = str(value_field)
         self.pain_field = str(pain_field)
         self.max_value = (
@@ -76,6 +90,10 @@ class MemoryReadout:
         )
         self.value_fn = value_fn
         self.pain_fn = pain_fn
+        self.label_field = (
+            None if label_field is None else str(label_field)
+        )
+        self.label_fn = label_fn
 
     def _number(
         self, node: MemoryNode, field: str,
@@ -159,9 +177,53 @@ class MemoryReadout:
         )
         uncertainty = spread + float(selected_weights @ node_uncertainty)
 
+        selected_scores = np.asarray(
+            [item[1] for item in selected], dtype=float,
+        )
+        top_score = float(selected_scores.max())
+        second_score = (
+            float(np.sort(selected_scores)[-2])
+            if selected_scores.size > 1 else -1.0
+        )
+        margin = top_score - second_score
+        top_confidence = float(np.clip(
+            (top_score - self.score_floor) / self.score_scale, 0.0, 1.0,
+        ))
+        margin_confidence = float(np.clip(
+            margin / self.margin_scale, 0.0, 1.0,
+        ))
+        confidence = top_confidence * (0.5 + 0.5 * margin_confidence)
+
+        consensus = 1.0
+        if self.label_field is not None or self.label_fn is not None:
+            counts: Dict[Any, float] = {}
+            for item, weight in zip(selected, selected_weights):
+                node = item[0]
+                label = (
+                    self.label_fn(node) if self.label_fn is not None
+                    else node.value.get(self.label_field)
+                )
+                try:
+                    key = label if label is not None else ("node", node.id)
+                    hash(key)
+                except TypeError:
+                    key = ("repr", repr(label))
+                counts[key] = counts.get(key, 0.0) + float(weight)
+            if len(counts) <= 1:
+                consensus = 1.0
+            else:
+                probs = np.asarray(list(counts.values()), dtype=float)
+                entropy = float(
+                    -np.sum(probs * np.log(probs + 1e-12))
+                    / np.log(len(probs))
+                )
+                consensus = float(np.clip(1.0 - entropy, 0.0, 1.0))
+
         gate = (
             support / (support + self.support_prior)
             * float(np.exp(-uncertainty))
+            * confidence
+            * consensus
         )
         gate = float(np.clip(gate, 0.0, 1.0))
 
@@ -177,6 +239,8 @@ class MemoryReadout:
             pain=pain,
             support=support,
             uncertainty=uncertainty,
+            confidence=confidence,
+            consensus=consensus,
             gate=gate,
             nodes=[int(item[0].id) for item in selected],
             scores=[float(item[1]) for item in selected],

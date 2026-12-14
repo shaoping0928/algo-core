@@ -712,9 +712,49 @@ bank.input_batch(
 
 测试：
 
-- `tests/test_memory_readout.py`：7 条；
+- `tests/test_memory_readout.py`：8 条；
 - `tests/test_readout.py`：2 条集成测试；
-- 全量：`1503 tests OK (1 skipped)`。
+- 全量：`1505 tests OK (1 skipped)`。
+
+### 9.6 Held-out focus/content readout 与 gate 校准（2026-12-14）
+
+正式 probe：`probes/memory_readout_dialogue.py`。
+
+记忆只从 seen conditions 写入；查询覆盖 f8/f16/d1/d2。gate 现在包含：
+
+```text
+gate = support/(support+prior)
+     * exp(-uncertainty)
+     * confidence(top score, margin)
+     * consensus(label entropy)
+```
+
+`consensus` 从检索节点的 `target` 标签计算：top-k 记忆指向不同颜色时降低。
+
+结果（seed 7/17，已有记忆，canonical）：
+
+| key | filler f0–f16 hit | distractor hit | consensus d1/d2 | gated answer |
+|---|---:|---:|---:|---:|
+| focus | 100% | 100% | 1.000 | 100% |
+| content | 100% | 70.0–95.0% | 0.637–0.914 | 70.0–97.5% |
+| entity | 100% | 57.5–82.5% | 0.040–0.675 | 70.0–92.5% |
+
+baseline f16 为 27.5%，focus readout 后为 100%。
+
+关键观察：
+
+- focus key 是唯一在 distractor 下仍 100% 命中的 key；
+- content/entity 在 distractor 下 hit 下降，consensus 随之下降，gate 从 0.25 降到 0.01–0.23；
+- 但 gate 校准还不够：content d1 的 gated answer 70.0%，baseline 72.5%；entity d1 seed17 gated 75.0%，fixed 82.5%；
+- miss 查询的 gate 通常低于 hit（例如 entity d2 seed7：0.077 vs 0.086），但分布仍有重叠；
+- 所以“有 gate”不等于“该信”；检索错误时，门控只能减少伤害，不能保证收益。
+
+结论：
+
+- focus/role key + consensus 是目前最有希望的方向；
+- 在 focus key 稳定之前，不要把 memory readout 接入默认决策路径；
+- retrieval margin 对“很多同 key 记忆”不敏感；consensus 更有效，但仍不足；
+- 下一步应做 abstain / fallback：gate 或 consensus 低于阈值时退回原读出，而不是强行注入。
 
 
 ## 10. 复现脚本（临时）
@@ -738,6 +778,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
   dialogue_new_intent.py
   dialogue_paraphrase.py
   dialogue_memory_readout_probe.py
+  dialogue_focus_readout_probe.py
 
   # scene / retrieval
   scene_binding_probe.py
@@ -752,6 +793,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
 
 ```text
 probes/memory_node_retrieval.py
+probes/memory_readout_dialogue.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
