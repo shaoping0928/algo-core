@@ -829,6 +829,77 @@ baseline 颜色答案：
 - distractor 下只有 focus 可靠（见 9.6 / 9.7）；
 - 仍是 open-loop probe，不是 planner 闭环，但证明记忆读出可以补偿模型窗口限制。
 
+### 9.9 Recall trigger：从机制 1 切到机制 2（2026-12-14）
+
+新增 `core/arch/recall.py`：
+
+```text
+RecallSignal:
+  uncertainty / prediction_error / conflict / novelty / risk / horizon / margin
+
+RecallController:
+  mode = "any" | "score"
+  每个信号有独立阈值
+  返回 RecallDecision(triggered, score, reasons)
+```
+
+定位：
+
+```text
+机制 1 = 编译先验（field / logits / region / edge / rule）
+机制 2 = MemoryGraph + MemoryReadout
+RecallController = 决定要不要启动机制 2
+```
+
+正式 probe：`probes/recall_trigger_dialogue.py`。
+
+fast signal：
+
+```text
+uncertainty = 1 - max_prob
+margin      = top1_prob - top2_prob
+horizon     = prompt_tokens / window
+```
+
+触发设置：
+
+```text
+uncertainty > 1.0
+margin < 0.0
+horizon > 1.0
+```
+
+也就是只由窗口溢出触发。
+
+结果（seed 7 / 17，40 次查询）：
+
+| 条件 | baseline | always memory | triggered | trigger rate |
+|---|---:|---:|---:|---:|
+| f0 | 52.5 / 100% | 100% | 52.5 / 100% | 0.0 |
+| f4 | 27.5% | 100% | 27.5% | 0.0 |
+| f16 | 27.5% | 100% | **100%** | **1.0** |
+| f64 | 27.5% | 100% | **100%** | **1.0** |
+| d2 | 80.0 / 85.0% | 100% | 80.0 / 85.0% | 0.0 |
+
+结论：
+
+- horizon trigger 能干净地区分“窗口内”和“窗口外”；
+- 窗口内保持机制 1，不做无谓回想；
+- 窗口外启动机制 2，f16/f64 从 27.5% 恢复到 100%；
+- 这是两种机制分工的第一个可运行版本。
+
+限制：
+
+- f4 的 baseline 只有 27.5%，但仍在窗口内，horizon 不会触发；
+- 也就是说 horizon 只能处理“上下文超出容量”，不能处理“窗口内但先验不准”；
+- uncertainty / margin 单独使用时校准很差：之前阈值下触发率 100%，无法区分 f0 和 f16；
+- 需要更好的机制 1 置信度信号，例如 prediction error、ensemble disagreement、novelty，而不是单纯的 logit margin。
+
+测试：
+
+- `tests/test_recall.py`：8 条；
+- 全量：`1516 tests OK (1 skipped)`。
+
 
 ## 10. 复现脚本（临时）
 
@@ -869,6 +940,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
 probes/memory_node_retrieval.py
 probes/memory_readout_dialogue.py
 probes/memory_readout_long_filler.py
+probes/recall_trigger_dialogue.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
