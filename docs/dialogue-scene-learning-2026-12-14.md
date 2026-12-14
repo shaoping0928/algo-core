@@ -1082,6 +1082,76 @@ ast         prompt + generated 的 ast.parse 是否成功
 - 再看 exact / token_acc / tokenize 是否稳定；
 - 不能只用 NLL 证明记忆有效。
 
+### 9.13 真实 Markdown 文本：kNN 记忆的 next-char 效果（2026-12-14）
+
+正式 probe：`probes/memory_text_knn.py`。
+
+数据：
+
+- `docs/**/*.md` 清洗后的中文正文；
+- 439,404 chars；
+- train 120k，vocab 512，hidden 128，2 epochs；
+- dev：train 后 3 个 1024-char 窗口，共 3069 个预测位置；
+- memory：15k 节点（stride 8），hidden/content key，value = next char。
+
+参数：
+
+```text
+k = 16
+T = 0.1
+λ grid = 0.02 / 0.05 / 0.1 / 0.2 / 0.4
+```
+
+结果（seeds 7 / 17 / 27）：
+
+| key | λ | NLL | top1 |
+|---|---:|---:|---:|
+| baseline | — | 4.039–4.042 | 0.257–0.262 |
+| hidden | 0.2 | **3.687–3.699** | 0.265–0.267 |
+| hidden | 0.4 | 3.739–3.753 | **0.277** |
+| content | 0.1 | 3.796–3.800 | 0.258–0.264 |
+
+单独 memory 的 top1：
+
+```text
+hidden  0.256–0.265
+content 0.094
+```
+
+结论：
+
+- Markdown 中文正文上记忆也有效，但弱于代码；
+- hidden λ=0.2：NLL 降低约 **8.6–8.7%**，top1 提升约 0.3–1.0 点；
+- hidden λ=0.4：top1 到 0.277，但 NLL 略差于 0.2；
+- content key 降 NLL 约 6.0%，top1 基本中性；
+- hidden 仍然强于 content；
+- 3 seeds 稳定。
+
+与代码对比：
+
+| 语料 | baseline NLL | hidden λ | NLL 降幅 | top1 提升 |
+|---|---:|---:|---:|---:|
+| 代码 | 2.53–2.55 | 0.4 | 约 27.7% | +3.6–3.8 点 |
+| Markdown | 4.04 | 0.2 | 约 8.6% | +0.3–1.0 点 |
+
+解释：
+
+- 代码局部可预测性更高，记忆更容易命中；
+- 中文正文的长程依赖、同义表达和低频字更多，hidden key 的收益较弱；
+- 这不是“记忆无效”，而是“记忆收益依赖语料的局部可预测性”。
+
+限制：
+
+- 仍是 next-char LM，不是段落续写质量；
+- 仍是 kNN 读出，不是 gate/consensus；
+- 向量化检索，不是 `MemoryGraph.query`；
+- 没有 planner 闭环。
+
+下一步：
+
+- 用 gate/consensus 重新评估 Markdown；
+- 看段落续写的 NLL / top-k / 重复率；
+- 再考虑真实任务。
 
 ## 10. 复现脚本（临时）
 
@@ -1125,6 +1195,7 @@ probes/memory_readout_long_filler.py
 probes/recall_trigger_dialogue.py
 probes/memory_code_knn.py
 probes/memory_code_completion.py
+probes/memory_text_knn.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
