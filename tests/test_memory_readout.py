@@ -39,6 +39,7 @@ class MemoryReadoutTests(unittest.TestCase):
         result = readout.read([1.0, 0.0])
         self.assertEqual(result.nodes, [])
         self.assertEqual(result.confidence, 0.0)
+        self.assertEqual(result.consensus, 0.0)
         self.assertEqual(result.gate, 0.0)
         self.assertEqual(result.residual(), (0.0, 0.0))
 
@@ -189,6 +190,16 @@ class MemoryReadoutTests(unittest.TestCase):
         result = readout.read([1.0, 0.0])
         self.assertFalse(result.abstained)
         self.assertAlmostEqual(result.gate, 0.5)
+
+    def test_weights_are_renormalised_after_filtering(self) -> None:
+        graph = MemoryGraph()
+        graph.add("frame", [1.0, 0.0], {"net": 1.0})
+        graph.add("event", [1.0, 0.0], {"label": "x"})
+        readout = MemoryReadout(graph, space="hidden", k=2)
+        result = readout.read([1.0, 0.0])
+        self.assertEqual(result.nodes, [0])
+        self.assertAlmostEqual(sum(result.weights), 1.0)
+        self.assertAlmostEqual(result.weights[0], 1.0)
 
     def test_caps_bound_the_residual(self) -> None:
         graph = MemoryGraph()

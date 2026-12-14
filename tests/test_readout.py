@@ -138,6 +138,18 @@ class ReadoutTests(unittest.TestCase):
                 content, allowed_spaces=("focus",),
             )
 
+    def test_memory_keys_must_be_vectors(self) -> None:
+        graph = MemoryGraph()
+        graph.add("frame", [1.0, 0.0], {"net": 1.0})
+        bank = ReadoutBank(_FakeField())
+        bank.enable_memory_readout(
+            MemoryReadout(graph, space="hidden", k=1),
+        )
+        with self.assertRaises(ValueError):
+            bank.input_batch(
+                np.asarray([[0.0, 0.0]]), memory_keys=[1.0],
+            )
+
     def test_memory_readout_honours_before(self) -> None:
         bank = ReadoutBank(_FakeField())
         graph = MemoryGraph()

@@ -33,7 +33,7 @@ class MemoryReadoutResult:
     support: float = 0.0
     uncertainty: float = 0.0
     confidence: float = 0.0
-    consensus: float = 1.0
+    consensus: float = 0.0
     gate: float = 0.0
     abstained: bool = False
     abstain_reason: str = ""
@@ -166,7 +166,10 @@ class MemoryReadout:
         selected_weights = np.asarray(
             [item[2] for item in selected], dtype=float,
         )
-        selected_weights = selected_weights / selected_weights.sum()
+        total_selected = float(selected_weights.sum())
+        if total_selected <= 1e-12:
+            return MemoryReadoutResult()
+        selected_weights = selected_weights / total_selected
         values = np.asarray([item[3] for item in selected], dtype=float)
         pains = np.asarray([item[4] for item in selected], dtype=float)
         value = float(selected_weights @ values)
@@ -268,7 +271,7 @@ class MemoryReadout:
             abstain_reason="+".join(reasons),
             nodes=[int(item[0].id) for item in selected],
             scores=[float(item[1]) for item in selected],
-            weights=[float(item[2]) for item in selected],
+            weights=[float(weight) for weight in selected_weights],
             labels=labels,
         )
 

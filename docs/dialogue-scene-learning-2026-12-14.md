@@ -1366,9 +1366,9 @@ gated 也不能恢复
 测试：
 
 ```text
-tests/test_memory_readout.py：14 条
-tests/test_readout.py：3 条 memory 集成
-全量：1523 tests OK (1 skipped)
+tests/test_memory_readout.py：15 条
+tests/test_readout.py：4 条 memory 集成
+全量：1526 tests OK (1 skipped)
 ```
 
 当前注入策略：

@@ -544,6 +544,8 @@ def from_experience_tree(
     dialogue adapter adds content/entity keys without teaching the core any
     task vocabulary.
     """
+    if frame_limit is not None and int(frame_limit) < 0:
+        raise ValueError("frame_limit must be non-negative")
     graph = MemoryGraph()
     episode_nodes: Dict[int, int] = {}
     passage_nodes: Dict[int, int] = {}

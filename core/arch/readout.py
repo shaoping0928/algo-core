@@ -201,7 +201,7 @@ class ReadoutBank:
         else:
             self.memory_allowed_spaces = None
         self.memory_readout = readout
-        self.memory_scale = float(scale)
+        self.memory_scale = max(float(scale), 0.0)
 
     def _memory_residual(
         self,
@@ -218,6 +218,8 @@ class ReadoutBank:
         keys = list(keys)
         if len(keys) != len(states):
             raise ValueError("memory_keys must have one entry per state")
+        if any(np.isscalar(key) for key in keys):
+            raise ValueError("memory_keys must contain vectors, not scalars")
         for index, key in enumerate(keys):
             if key is None:
                 continue

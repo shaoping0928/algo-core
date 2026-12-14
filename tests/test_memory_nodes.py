@@ -204,6 +204,10 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertEqual(episode_node.context.level, 2)
         self.assertEqual(episode_node.context.step, 2)
 
+    def test_negative_frame_limit_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            from_experience_tree(sample_tree(), frame_limit=-1)
+
     def test_key_builder_adds_content_space(self) -> None:
         def builder(kind, record):
             if kind == "frame":
