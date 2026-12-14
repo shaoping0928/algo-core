@@ -1153,6 +1153,86 @@ content 0.094
 - 看段落续写的 NLL / top-k / 重复率；
 - 再考虑真实任务。
 
+### 9.14 加长对话轮次：检索 100%，读出强度成为瓶颈（2026-12-14）
+
+正式 probe：`probes/dialogue_long_turns.py`。
+
+训练：
+
+- 3000 条短混合对话（name / feeling / preference）；
+- 2 epochs；
+- 256+ 条 preference memory。
+
+条件：
+
+```text
+short             无 profile，无 distractor，无 filler
+profile0          name/feeling，无 filler
+facts4 / facts8   4 / 8 个 distractor colour facts
+turns4 / 8 / 16   4 / 8 / 16 个 filler exchanges
+facts8_profile0   facts + profile
+facts4_turns8
+facts8_turns16
+```
+
+baseline（seed 7 / 17，40 次查询）：
+
+| 条件 | seed7 | seed17 |
+|---|---:|---:|
+| short | 100% | 100% |
+| profile0 | 100% | 100% |
+| facts4 | 100% | 100% |
+| facts8 | 100% | 100% |
+| turns4 | 67.5% | 32.5% |
+| turns8 | 42.5% | 32.5% |
+| turns16 | 42.5% | 32.5% |
+| facts8_profile0 | 100% | 100% |
+| facts4_turns8 | 35.0% | 40.0% |
+| facts8_turns16 | 25.0% | 27.5% |
+
+检索：
+
+```text
+focus hit = 100% 所有条件
+gate      = 0.250
+consensus = 1.000
+```
+
+记忆答案（alpha=6）：
+
+| 条件 | seed7 | seed17 |
+|---|---:|---:|
+| turns4 | 100% | 82.5% |
+| turns8 | 100% | 60.0% |
+| turns16 | 100% | 60.0% |
+| facts4_turns8 | 100% | 75.0% |
+| facts8_turns16 | 100% | 55.0% |
+
+alpha=12：
+
+```text
+两个 seed 的所有条件都 100%
+```
+
+结论：
+
+- 单纯增加 fact 数量（facts4 / facts8）不伤 baseline；
+- 增加 filler 轮次（turns4+）会让 baseline 掉到接近 chance；
+- focus 检索在所有长轮次下仍然 100%；
+- 真正的瓶颈是 **读出注入强度**，不是记忆检索：
+  - alpha=6 在 seed17 上不够；
+  - alpha=12 足够；
+  - gate 仍是常数 0.25，没有自适应。
+- 这与前面的结论一致：
+  - 检索 key 对了；
+  - 读出尺度和 gate 还没校准。
+
+下一步：
+
+- 用 logit margin / memory gate 自适应决定注入强度；
+- 而不是任务级固定 alpha；
+- 再看长轮次下是否稳定 100%。
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：
@@ -1196,6 +1276,7 @@ probes/recall_trigger_dialogue.py
 probes/memory_code_knn.py
 probes/memory_code_completion.py
 probes/memory_text_knn.py
+probes/dialogue_long_turns.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
