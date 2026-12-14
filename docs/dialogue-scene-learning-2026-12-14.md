@@ -1,7 +1,120 @@
-# 简单对话课程与场景学习诊断（2026-12-14）
+# 文本/代码与简单对话场景学习诊断（2026-12-14）
 
-> 约束：本阶段不改核心结构，只从数据组织、训练顺序、replay 和读出探针诊断。
-> 目标：从婴幼儿式短句/简单对话出发，观察系统是否形成可用的简单对话能力，并定位失败模式。
+> 约束：本阶段不改核心结构，只从数据组织、训练顺序、replay、tokenizer 和读出探针诊断。
+> 目标：先用文本/代码这类结构化材料验证符号模型，再从婴幼儿式短句/简单对话出发，观察系统是否形成可用的简单对话能力，并定位失败模式。
+
+## 0. 文本/代码探索（前置实验）
+
+### 0.1 Markdown smoke
+
+原始 Markdown：
+
+```text
+70 个文件，1,148,717 字符
+vocab 512，train 200k 字符
+```
+
+去掉代码块、表格、链接后得到约 434k 字符的中文正文。
+
+| 语料 | NLL（三窗平均） | Top-1 | Top-8 |
+|---|---:|---:|---:|
+| 原始 Markdown | 3.00 | 35.1% | 约 68% |
+| 清洗后的 Markdown 正文 | 3.53 | 29.1% | 59.6% |
+
+原始 Markdown 的续写会退化成：
+
+```text
+| 119 |
+| **008 | | 0.90 | 0.60.011 |
+| 18 | 0.7 | *12 |
+```
+
+清洗后仍然会出现数字、日期、术语碎片，不能形成连贯段落。
+
+结论：
+
+- Markdown 表格/代码会主导生成；
+- 技术文档不是自然语言质量评估语料；
+- 只能作为流程 smoke。
+
+### 0.2 代码字符级
+
+语料：仓库 `.py` 文件，约 8.7M 字符。
+
+| 训练量 | 语料 | NLL | Top-1 | Top-8 |
+|---:|---|---:|---:|---:|
+| 200k 字符 | 全部 `.py` | 1.93 | 50.1% | 81.6% |
+| 1M 字符 | `core/arch` | 1.35 | 64.3% | 90.6% |
+
+代码的下一字符指标明显好于自然语言/Markdown。
+
+但自由续写仍然不是可执行代码：
+
+```python
+               combel = False,
+                                                   for (lase V * position o - node episodes.in regions.
+```
+
+主要问题：
+
+- 标识符拼错；
+- 缩进/空格长串；
+- 括号不闭合；
+- 局部语法像代码，整体不可执行。
+
+结论：
+
+- 代码局部可预测性高，适合验证架构；
+- 字符级生成仍缺少语法级结构。
+
+### 0.3 代码 token 级（Plan A）
+
+用一个保留空白/缩进、注释、字符串、标识符和运算符的 tokenizer：
+
+```text
+core/arch/*.py
+290,250 tokens
+train 200,000 tokens
+vocab 512
+hidden 128
+epochs 2
+conditional
+```
+
+指标：
+
+| 表示 | NLL | Top-1 | Top-8 |
+|---|---:|---:|---:|
+| 字符级 200k 字符 | 1.93 | 50.1% | 81.6% |
+| **token 级 200k tokens** | **1.66** | **60.0%** | **87.2%** |
+
+注意：两者不是完全公平对比，token 级 200k 覆盖的源字符更多。
+
+生成明显更像代码：
+
+```python
+gpu = np.asarray(
+)
+if config.ndim > 2 or 0:
+    n = 0
+config: = np.array(len(states), dtype=float)
+if histories is not None:
+        gpu.ndarray = np.asarray(states, dtype=np.float32),
+    )
+```
+
+但有效性仍然很低：
+
+```text
+ast.parse 成功：0 / 8
+tokenize 成功： 1 / 8
+```
+
+结论：
+
+- tokenizer 是必要的输入表示改造；
+- 它改善了局部代码结构，但没有解决长程语法；
+- 代码实验的价值是验证“同一模型可以吃 token 序列”，而不是宣称代码生成能力。
 
 ## 1. 课程设计
 
@@ -503,14 +616,34 @@ from_experience_tree: episode -> passage -> frame 的可检索节点视图
 
 ```text
 C:\Users\HX370\AppData\Local\Temp\opencode\
+  # text / code
+  clean_md.py
+  symbol_continue.py
+  symbol_continue_one.py
+  code_token_smoke.py
+  code_continue.py
+  code_token_diag.py
+
+  # dialogue / curriculum
   dialogue_curriculum.py
   dialogue_training_experiments.py
   dialogue_mixed_sweep.py
   dialogue_new_intent.py
   dialogue_paraphrase.py
+
+  # scene / retrieval
   scene_binding_probe.py
   scene_binding_extended.py
+  scene_augmentation.py
   readout_probe.py
+  gating_prototype.py
+```
+
+`MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
+
+```text
+core/arch/memory_nodes.py
+tests/test_memory_nodes.py
 ```
 
 尚未迁入仓库。工作区除本文件外没有修改核心代码。
