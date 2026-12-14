@@ -8,6 +8,7 @@ import numpy as np
 from core.arch.memory_nodes import (
     MemoryContext,
     MemoryGraph,
+    MemoryKeys,
     MemoryStats,
 )
 from core.arch.memory_readout import MemoryReadout
@@ -117,6 +118,25 @@ class ReadoutTests(unittest.TestCase):
         )
         np.testing.assert_allclose(value, with_memory["value"])
         np.testing.assert_allclose(risk, with_memory["risk"])
+
+    def test_memory_readout_space_policy(self) -> None:
+        graph = MemoryGraph()
+        graph.add(
+            "preference",
+            keys=MemoryKeys(extra={"focus": [1.0, 0.0]}),
+            value={"net": 1.0},
+        )
+        focus = MemoryReadout(graph, space="focus")
+        bank = ReadoutBank(_FakeField())
+        bank.enable_memory_readout(focus, allowed_spaces=("focus",))
+        self.assertIs(bank.memory_readout, focus)
+        self.assertEqual(bank.memory_allowed_spaces, ("focus",))
+
+        content = MemoryReadout(graph, space="hidden")
+        with self.assertRaises(ValueError):
+            bank.enable_memory_readout(
+                content, allowed_spaces=("focus",),
+            )
 
     def test_memory_readout_honours_before(self) -> None:
         bank = ReadoutBank(_FakeField())

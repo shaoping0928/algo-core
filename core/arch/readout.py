@@ -120,6 +120,7 @@ class ReadoutBank:
         self.risk_head = _FieldRiskHead(self)
         self.memory_readout = None
         self.memory_scale = 1.0
+        self.memory_allowed_spaces = None
 
     def enable_fast_risk(
         self,
@@ -177,14 +178,28 @@ class ReadoutBank:
         self.fast_gate_warmup = max(int(gate_warmup), 0)
         self.fast_gate_cap_scale = max(float(gate_cap_scale), 1.0)
 
-    def enable_memory_readout(self, readout, *, scale: float = 1.0) -> None:
+    def enable_memory_readout(
+        self, readout, *, scale: float = 1.0, allowed_spaces=None,
+    ) -> None:
         """Attach an opt-in support-gated memory residual.
 
         ``readout`` must expose ``read(key, *, context, before)`` and return
         an object with ``gate``, ``value`` and ``pain``.  Keys are supplied per
         call to ``input_batch`` / ``decision_batch``; without keys the readout
-        is not used.
+        is not used.  ``allowed_spaces`` can restrict direct injection to
+        selected key spaces (for example ``("focus",)``).
         """
+        if allowed_spaces is not None:
+            allowed = tuple(str(space) for space in allowed_spaces)
+            space = getattr(readout, "space", None)
+            if space not in allowed:
+                raise ValueError(
+                    "memory readout space %r is not allowed: %r"
+                    % (space, allowed)
+                )
+            self.memory_allowed_spaces = allowed
+        else:
+            self.memory_allowed_spaces = None
         self.memory_readout = readout
         self.memory_scale = float(scale)
 
@@ -657,7 +672,7 @@ class ReadoutBank:
             "fast_risk_steps", "fast_risk_last_error",
             "fast_risk_clipped", "fast_risk_residuals",
             "value_head", "risk_head",
-            "memory_readout", "memory_scale",
+            "memory_readout", "memory_scale", "memory_allowed_spaces",
         }
         if name in internal or "field" not in self.__dict__:
             object.__setattr__(self, name, value)
@@ -717,6 +732,7 @@ class ReadoutBank:
             "fast_risk_residuals": 0,
             "memory_readout": None,
             "memory_scale": 1.0,
+            "memory_allowed_spaces": None,
         }
         for name, value in defaults.items():
             if name not in self.__dict__:

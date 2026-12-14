@@ -1309,6 +1309,76 @@ content + adaptive -> 仍会被错误记忆带偏
 - content/entity 只做召回/候选，不做直接注入；
 - 再做决策闭环。
 
+### 9.16 核心读出接口：label distribution + margin bias + focus-only 策略（2026-12-14）
+
+`MemoryReadout` 新增：
+
+```text
+read(...).labels                 归一化后的检索标签分布
+label_distribution(key, ...)     只取标签分布
+margin_bias(
+    base_scores, key,
+    label_to_index=...,
+    delta=1.0,
+    min_gate=...,
+    min_consensus=...,
+)                                让记忆标签至少超过 base_top + delta
+```
+
+`margin_bias` 的语义：
+
+```text
+need = max(0, base_top - base[label] + delta)
+bias = need / (gate * mass) * gate * label_distribution
+```
+
+安全条件：
+
+- `abstained=True` → 零 bias；
+- `gate < min_gate` → 零 bias；
+- `consensus < min_consensus` → 零 bias；
+- label 不在 `label_to_index` → 零 bias。
+
+另外：
+
+- label-only 节点也会进入读出（不要求有 `net`/`pain`）；
+- `MemoryReadoutResult.labels` 暴露标签分布；
+- `ReadoutBank.enable_memory_readout(..., allowed_spaces=("focus",))`
+  可以限制直接注入的 key space；
+- 默认 `allowed_spaces=None`，旧路径不变。
+
+Probe 已改用核心 `margin_bias`，结果与 9.15 一致：
+
+```text
+focus + adapt1：
+  short / facts2 / turns4 / turns8 / turns16
+  facts2_turns8 / facts4_turns8 / facts8_turns16
+  seeds 7 / 17 全部 100%
+```
+
+content 仍然不安全：
+
+```text
+facts2 baseline 100% -> content memory 65–80%
+gated 也不能恢复
+```
+
+测试：
+
+```text
+tests/test_memory_readout.py：14 条
+tests/test_readout.py：3 条 memory 集成
+全量：1523 tests OK (1 skipped)
+```
+
+当前注入策略：
+
+```text
+focus   -> 允许直接注入
+content -> 只做召回/候选
+entity  -> 只做召回/候选
+```
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：

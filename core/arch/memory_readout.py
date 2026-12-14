@@ -40,6 +40,7 @@ class MemoryReadoutResult:
     nodes: List[int] = field(default_factory=list)
     scores: List[float] = field(default_factory=list)
     weights: List[float] = field(default_factory=list)
+    labels: Dict[Any, float] = field(default_factory=dict)
 
     def residual(self) -> Tuple[float, float]:
         """Return the gated ``(value, pain)`` residual."""
@@ -147,7 +148,10 @@ class MemoryReadout:
         for (node, score), weight in zip(hits, weights):
             value = self._number(node, self.value_field, self.value_fn)
             pain = self._number(node, self.pain_field, self.pain_fn)
-            if value is None and pain is None:
+            has_label = (
+                self.label_field is not None or self.label_fn is not None
+            )
+            if value is None and pain is None and not has_label:
                 continue
             selected.append((
                 node,
@@ -202,6 +206,7 @@ class MemoryReadout:
         confidence = top_confidence * (0.5 + 0.5 * margin_confidence)
 
         consensus = 1.0
+        labels: Dict[Any, float] = {}
         if self.label_field is not None or self.label_fn is not None:
             counts: Dict[Any, float] = {}
             for item, weight in zip(selected, selected_weights):
@@ -216,6 +221,7 @@ class MemoryReadout:
                 except TypeError:
                     key = ("repr", repr(label))
                 counts[key] = counts.get(key, 0.0) + float(weight)
+            labels = dict(counts)
             if len(counts) <= 1:
                 consensus = 1.0
             else:
@@ -263,4 +269,73 @@ class MemoryReadout:
             nodes=[int(item[0].id) for item in selected],
             scores=[float(item[1]) for item in selected],
             weights=[float(item[2]) for item in selected],
+            labels=labels,
         )
+
+    def label_distribution(self, key, **kwargs) -> Dict[Any, float]:
+        """Return the retrieved label distribution as a normalised mapping."""
+        return dict(self.read(key, **kwargs).labels)
+
+    def margin_bias(
+        self,
+        base_scores,
+        key,
+        *,
+        label_to_index: Mapping[Any, int],
+        delta: float = 1.0,
+        context: Optional[Mapping[str, Any]] = None,
+        before: Optional[Tuple[int, int]] = None,
+        min_support: float = 0.0,
+        exclude: Iterable[int] = (),
+        min_gate: float = 0.0,
+        min_consensus: float = 0.0,
+    ) -> np.ndarray:
+        """Return a score-vector bias that lifts the memory label by ``delta``.
+
+        This is the generic form of the adaptive readout used by the dialogue
+        probe.  It is deliberately separate from ``read``: value/pain users
+        keep the scalar residual, while categorical/logit users can ask for a
+        margin-matching bias.  ``label_to_index`` maps the memory label to the
+        corresponding score coordinate.  Low gate/consensus or an abstained
+        read returns a zero bias.
+        """
+        base = np.asarray(base_scores, dtype=float).reshape(-1)
+        bias = np.zeros_like(base)
+        if base.size == 0:
+            return bias
+        result = self.read(
+            key, context=context, before=before,
+            min_support=min_support, exclude=exclude,
+        )
+        if (
+            not result.labels
+            or result.abstained
+            or result.gate <= 0.0
+            or result.gate < float(min_gate)
+            or result.consensus < float(min_consensus)
+        ):
+            return bias
+        label, mass = max(
+            result.labels.items(), key=lambda item: float(item[1]),
+        )
+        if label not in label_to_index:
+            return bias
+        index = int(label_to_index[label])
+        if index < 0 or index >= base.size:
+            raise ValueError("memory label index out of range")
+        need = max(
+            0.0, float(base.max()) - float(base[index]) + float(delta),
+        )
+        scale = need / max(
+            float(result.gate) * float(mass), 1e-6,
+        )
+        for label, weight in result.labels.items():
+            target = label_to_index.get(label)
+            if target is None:
+                continue
+            target = int(target)
+            if 0 <= target < base.size:
+                bias[target] += (
+                    scale * float(result.gate) * float(weight)
+                )
+        return bias

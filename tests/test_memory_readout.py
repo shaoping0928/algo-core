@@ -114,6 +114,45 @@ class MemoryReadoutTests(unittest.TestCase):
         self.assertAlmostEqual(result.consensus, 1.0)
         self.assertGreater(result.gate, 0.0)
 
+    def test_label_only_nodes_are_counted(self) -> None:
+        graph = MemoryGraph()
+        graph.add("preference", [1.0, 0.0], {"target": "red"})
+        readout = MemoryReadout(graph, label_field="target")
+        result = readout.read([1.0, 0.0])
+        self.assertEqual(result.labels, {"red": 1.0})
+        self.assertAlmostEqual(result.value, 0.0)
+        self.assertAlmostEqual(result.consensus, 1.0)
+
+    def test_margin_bias_lifts_memory_label(self) -> None:
+        graph = MemoryGraph()
+        graph.add("preference", [1.0, 0.0], {"target": "blue"})
+        readout = MemoryReadout(
+            graph, space="hidden", k=1, label_field="target",
+        )
+        base = np.asarray([2.0, 1.0, 0.0])
+        bias = readout.margin_bias(
+            base, [1.0, 0.0], label_to_index={"blue": 2}, delta=1.0,
+        )
+        self.assertGreater(bias[2], 0.0)
+        self.assertEqual(int(np.argmax(base + bias)), 2)
+
+    def test_margin_bias_respects_gate_and_unknown_label(self) -> None:
+        graph = MemoryGraph()
+        graph.add("preference", [1.0, 0.0], {"target": "blue"})
+        readout = MemoryReadout(
+            graph, space="hidden", k=1, label_field="target",
+        )
+        base = np.asarray([2.0, 1.0, 0.0])
+        blocked = readout.margin_bias(
+            base, [1.0, 0.0], label_to_index={"blue": 2},
+            min_gate=0.9,
+        )
+        np.testing.assert_allclose(blocked, np.zeros(3))
+        unknown = readout.margin_bias(
+            base, [1.0, 0.0], label_to_index={"red": 0},
+        )
+        np.testing.assert_allclose(unknown, np.zeros(3))
+
     def test_min_gate_abstains(self) -> None:
         graph = MemoryGraph()
         graph.add("frame", [1.0, 0.0], {"net": 1.0})

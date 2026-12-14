@@ -52,23 +52,7 @@ CONDITIONS = {
 }
 
 
-def adaptive_bias(
-    logits, dist, gate, delta, *, min_gate=0.0, min_consensus=0.0,
-    consensus=1.0,
-):
-    if (
-        not dist.any()
-        or gate < float(min_gate)
-        or consensus < float(min_consensus)
-    ):
-        return np.zeros_like(logits)
-    memory_colour = int(np.argmax(dist))
-    top = float(np.max(logits))
-    need = max(
-        0.0, top - float(logits[memory_colour]) + float(delta),
-    )
-    scale = need / max(float(gate) * float(dist[memory_colour]), 1e-6)
-    return scale * float(gate) * dist
+LABEL_INDEX = {colour: index for index, colour in enumerate(COLORS)}
 
 
 def run_condition(model, graph, condition, seed, space="focus", count=40):
@@ -117,18 +101,17 @@ def run_condition(model, graph, condition, seed, space="focus", count=40):
             "baseline": logits,
             "fixed6": logits + 6.0 * result.gate * dist,
             "fixed12": logits + 12.0 * result.gate * dist,
-            "adapt0.5": logits + adaptive_bias(
-                logits, dist, result.gate, 0.5,
-                consensus=result.consensus,
+            "adapt0.5": logits + readout.margin_bias(
+                logits, key, label_to_index=LABEL_INDEX,
+                delta=0.5,
             ),
-            "adapt1": logits + adaptive_bias(
-                logits, dist, result.gate, 1.0,
-                consensus=result.consensus,
+            "adapt1": logits + readout.margin_bias(
+                logits, key, label_to_index=LABEL_INDEX,
+                delta=1.0,
             ),
-            "adapt1_gated": logits + adaptive_bias(
-                logits, dist, result.gate, 1.0,
-                min_gate=0.05, min_consensus=0.8,
-                consensus=result.consensus,
+            "adapt1_gated": logits + readout.margin_bias(
+                logits, key, label_to_index=LABEL_INDEX,
+                delta=1.0, min_gate=0.05, min_consensus=0.8,
             ),
         }
         for method, modified in variants.items():
