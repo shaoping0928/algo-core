@@ -1028,6 +1028,60 @@ content 0.272
 - 在 Markdown 或真实文本上重复；
 - 再考虑 planner 闭环。
 
+### 9.12 真实代码行补全：NLL 提升没有稳定转化为序列收益（2026-12-14）
+
+正式 probe：`probes/memory_code_completion.py`。
+
+任务：
+
+- held-out 代码行，长度 5–24 tokens；
+- prompt = 前 32 tokens；
+- greedy 生成整行；
+- memory = hidden-key kNN，λ = 0.2，k = 16，T = 0.1；
+- 每个 seed 可用 52 行；
+- seeds 7 / 17 / 27。
+
+指标：
+
+```text
+exact       整行完全匹配
+token_acc   生成 token 与 target 的对齐率
+top1/top5   teacher-forced 下一 token
+tokenize    prompt + generated 的 tokenize 是否成功
+ast         prompt + generated 的 ast.parse 是否成功
+```
+
+结果：
+
+| seed | method | exact | token_acc | top1 | top5 | tokenize | ast |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 7 | baseline | 0.038 | 0.233 | 0.597 | 0.816 | 0.404 | 0.000 |
+| 7 | memory | 0.038 | **0.245** | 0.600 | 0.817 | **0.519** | 0.019 |
+| 17 | baseline | 0.038 | 0.229 | 0.602 | 0.818 | 0.481 | 0.000 |
+| 17 | memory | 0.019 | 0.224 | 0.601 | 0.819 | 0.404 | 0.000 |
+| 27 | baseline | 0.019 | 0.227 | 0.605 | 0.823 | 0.385 | 0.000 |
+| 27 | memory | 0.019 | 0.225 | 0.601 | 0.817 | 0.404 | 0.000 |
+
+结论：
+
+- 9.11 的 NLL 提升没有稳定转化为 greedy 行补全收益；
+- seed 7 的 token_acc 和 tokenize 改善，seed 17 反而下降，seed 27 基本中性；
+- exact 本来就极低，memory 没有提升；
+- AST 成功接近 0，主要因为 prompt 是函数中段，短续写无法形成完整模块；
+- 原因：
+  - NLL 是平均概率改善，不等于 argmax 序列改善；
+  - kNN 的 token 投票会引入噪声，改变 greedy 选择；
+  - 固定 λ 不知道当前 token 是否该信记忆。
+
+这正说明需要 **token/context 级 gate / consensus / abstain**，而不是固定混合系数。
+
+下一步：
+
+- 用 top-k 一致性作为 token 级 gate；
+- 只在记忆投票一致时覆盖 argmax；
+- 再看 exact / token_acc / tokenize 是否稳定；
+- 不能只用 NLL 证明记忆有效。
+
 
 ## 10. 复现脚本（临时）
 
@@ -1070,6 +1124,7 @@ probes/memory_readout_dialogue.py
 probes/memory_readout_long_filler.py
 probes/recall_trigger_dialogue.py
 probes/memory_code_knn.py
+probes/memory_code_completion.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
