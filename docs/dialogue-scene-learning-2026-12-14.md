@@ -973,6 +973,61 @@ horizon > 1.0 or nll_z > 2.0
 - d2 的无谓回想说明 trigger 仍偏保守；
 - 这是答案层 probe，不是 planner 闭环。
 
+### 9.11 真实代码数据：kNN 记忆对 next-token 的效果（2026-12-14）
+
+正式 probe：`probes/memory_code_knn.py`。
+
+数据：
+
+- `core/arch/*.py`，300,775 tokens；
+- train 120k，vocab 512，hidden 128，2 epochs；
+- dev：train 后 3 个 1024-token 窗口，共 3069 个预测位置；
+- memory：15k 节点（stride 8），hidden/content key，value = next token。
+
+读出：
+
+```text
+p = (1 - λ) * p_model + λ * p_memory
+p_memory = softmax(cos / T) 的 top-k next-token 投票
+k = 16, T = 0.1
+```
+
+结果（3 seeds：7 / 17 / 27）：
+
+| key | λ | NLL | top1 |
+|---|---:|---:|---:|
+| baseline | — | 2.531–2.548 | 0.526–0.529 |
+| hidden | 0.4 | **1.835–1.849** | **0.565–0.567** |
+| content | 0.1 | 2.065–2.073 | 0.527–0.529 |
+
+单独 memory 的 top1：
+
+```text
+hidden  0.552–0.558
+content 0.272
+```
+
+结论：
+
+- 真实代码、真实 held-out 窗口上，hidden-key memory 把 NLL 降低约 **27.7%**；
+- top1 从 0.526–0.529 提升到 0.565–0.567；
+- content key 也能降 NLL，但明显弱于 hidden key；
+- 这是记忆组件第一次在真实数据上给出稳定正效果（3 seeds）。
+
+限制：
+
+- retrieval 用向量化矩阵乘，不是 `MemoryGraph.query` 的 Python top-k，但使用的是同一批 `MemoryNode` 的 keys/values；
+- 这是 kNN-LM 读出，不是 `MemoryReadout` 的 gate/consensus；
+- 语料是代码，不是自然语言；
+- 记忆只存 next token，不是完整 transition；
+- 没有 planner / decision 闭环。
+
+下一步：
+
+- 给 kNN 读出加 gate / consensus / abstain；
+- 在 Markdown 或真实文本上重复；
+- 再考虑 planner 闭环。
+
 
 ## 10. 复现脚本（临时）
 
@@ -1014,6 +1069,7 @@ probes/memory_node_retrieval.py
 probes/memory_readout_dialogue.py
 probes/memory_readout_long_filler.py
 probes/recall_trigger_dialogue.py
+probes/memory_code_knn.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
