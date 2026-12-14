@@ -118,6 +118,8 @@ class ReadoutBank:
         self.fast_risk_residuals = 0
         self.value_head = _FieldValueHead(self)
         self.risk_head = _FieldRiskHead(self)
+        self.memory_readout = None
+        self.memory_scale = 1.0
 
     def enable_fast_risk(
         self,
@@ -174,6 +176,42 @@ class ReadoutBank:
         self.fast_gate_deadzone = max(float(gate_deadzone), 0.0)
         self.fast_gate_warmup = max(int(gate_warmup), 0)
         self.fast_gate_cap_scale = max(float(gate_cap_scale), 1.0)
+
+    def enable_memory_readout(self, readout, *, scale: float = 1.0) -> None:
+        """Attach an opt-in support-gated memory residual.
+
+        ``readout`` must expose ``read(key, *, context, before)`` and return
+        an object with ``gate``, ``value`` and ``pain``.  Keys are supplied per
+        call to ``input_batch`` / ``decision_batch``; without keys the readout
+        is not used.
+        """
+        self.memory_readout = readout
+        self.memory_scale = float(scale)
+
+    def _memory_residual(
+        self,
+        states: np.ndarray,
+        keys,
+        *,
+        context=None,
+        before=None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        values = np.zeros(len(states), dtype=float)
+        pains = np.zeros(len(states), dtype=float)
+        if self.memory_readout is None or keys is None:
+            return values, pains
+        keys = list(keys)
+        if len(keys) != len(states):
+            raise ValueError("memory_keys must have one entry per state")
+        for index, key in enumerate(keys):
+            if key is None:
+                continue
+            result = self.memory_readout.read(
+                key, context=context, before=before,
+            )
+            values[index] = float(result.gate) * float(result.value)
+            pains[index] = float(result.gate) * float(result.pain)
+        return self.memory_scale * values, self.memory_scale * pains
 
     def _fast_residual(
         self, features: np.ndarray,
@@ -279,8 +317,15 @@ class ReadoutBank:
 
     def input_batch(
         self, states: np.ndarray, pain=None, *, circuits=None,
+        memory_keys=None, memory_context=None, memory_before=None,
     ) -> dict:
-        """Return the three built-in input-node values for a state batch."""
+        """Return the three built-in input-node values for a state batch.
+
+        ``memory_keys`` is an optional per-state sequence of query keys.  When
+        a memory readout is attached, its gated value/pain residual is added
+        before the risk input is composed.  Without keys the readout is not
+        used.
+        """
         states = np.asarray(states, dtype=float)
         if states.ndim == 1:
             states = states[None, :]
@@ -301,6 +346,13 @@ class ReadoutBank:
         )
         if pain_arr.size != len(states):
             raise ValueError("pain override must have one entry per state")
+        if self.memory_readout is not None and memory_keys is not None:
+            memory_value, memory_pain = self._memory_residual(
+                states, memory_keys,
+                context=memory_context, before=memory_before,
+            )
+            value = value + memory_value
+            pain_arr = pain_arr + memory_pain
         return {
             "pain": pain_arr,
             "value": value,
@@ -317,9 +369,15 @@ class ReadoutBank:
             view.field.read_only = True
         return view
 
-    def decision_batch(self, states: np.ndarray, *, circuits=None):
+    def decision_batch(
+        self, states: np.ndarray, *, circuits=None,
+        memory_keys=None, memory_context=None, memory_before=None,
+    ):
         """Planner-facing ``(risk, value)`` from the built-in input nodes."""
-        inputs = self.input_batch(states, circuits=circuits)
+        inputs = self.input_batch(
+            states, circuits=circuits, memory_keys=memory_keys,
+            memory_context=memory_context, memory_before=memory_before,
+        )
         return inputs["risk"], inputs["value"]
 
     def input_values(self, state) -> dict:
@@ -599,6 +657,7 @@ class ReadoutBank:
             "fast_risk_steps", "fast_risk_last_error",
             "fast_risk_clipped", "fast_risk_residuals",
             "value_head", "risk_head",
+            "memory_readout", "memory_scale",
         }
         if name in internal or "field" not in self.__dict__:
             object.__setattr__(self, name, value)
@@ -656,6 +715,8 @@ class ReadoutBank:
             "fast_risk_last_error": 0.0,
             "fast_risk_clipped": 0,
             "fast_risk_residuals": 0,
+            "memory_readout": None,
+            "memory_scale": 1.0,
         }
         for name, value in defaults.items():
             if name not in self.__dict__:

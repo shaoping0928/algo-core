@@ -1,0 +1,114 @@
+"""Tests for support-gated memory readout."""
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from core.arch.memory_nodes import (
+    MemoryContext,
+    MemoryGraph,
+    MemoryKeys,
+    MemoryStats,
+)
+from core.arch.memory_readout import MemoryReadout
+
+
+class MemoryReadoutTests(unittest.TestCase):
+    def test_single_node_aggregation_and_gate(self) -> None:
+        graph = MemoryGraph()
+        node = graph.add(
+            "frame", [1.0, 0.0],
+            {"net": 0.8, "pain": 0.2},
+            stats=MemoryStats(count=2, support=2.0),
+        )
+        readout = MemoryReadout(graph, space="hidden", k=3)
+        result = readout.read([1.0, 0.0])
+        self.assertAlmostEqual(result.value, 0.8)
+        self.assertAlmostEqual(result.pain, 0.2)
+        self.assertAlmostEqual(result.support, 2.0)
+        self.assertAlmostEqual(result.uncertainty, 0.0)
+        self.assertAlmostEqual(result.gate, 2.0 / 3.0)
+        self.assertEqual(result.nodes, [node.id])
+        self.assertAlmostEqual(result.scores[0], 1.0)
+        self.assertAlmostEqual(result.weights[0], 1.0)
+
+    def test_empty_retrieval_is_zero(self) -> None:
+        readout = MemoryReadout(MemoryGraph())
+        result = readout.read([1.0, 0.0])
+        self.assertEqual(result.nodes, [])
+        self.assertEqual(result.gate, 0.0)
+        self.assertEqual(result.residual(), (0.0, 0.0))
+
+    def test_before_filter_prevents_future_readout(self) -> None:
+        graph = MemoryGraph()
+        old = graph.add(
+            "frame", [1.0, 0.0], {"net": 1.0},
+            context=MemoryContext(episode=0, step=5),
+        )
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 2.0},
+            context=MemoryContext(episode=1, step=0),
+        )
+        readout = MemoryReadout(graph, space="hidden", k=5)
+        result = readout.read([1.0, 0.0], before=(0, 6))
+        self.assertEqual(result.nodes, [old.id])
+        self.assertAlmostEqual(result.value, 1.0)
+
+    def test_uncertainty_lowers_gate(self) -> None:
+        graph = MemoryGraph()
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 1.0},
+            stats=MemoryStats(count=1, support=1.0),
+        )
+        single = MemoryReadout(graph, space="hidden", k=1)
+        one = single.read([1.0, 0.0])
+        graph.add(
+            "frame", [1.0, 0.0], {"net": -1.0},
+            stats=MemoryStats(count=1, support=1.0),
+        )
+        pair = MemoryReadout(graph, space="hidden", k=2, temperature=1.0)
+        two = pair.read([1.0, 0.0])
+        self.assertGreater(two.uncertainty, 0.0)
+        self.assertLess(two.gate, one.gate)
+        self.assertAlmostEqual(two.value, 0.0)
+
+    def test_caps_bound_the_residual(self) -> None:
+        graph = MemoryGraph()
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 10.0, "pain": 10.0},
+        )
+        readout = MemoryReadout(
+            graph, space="hidden", max_value=1.0, max_pain=0.5,
+        )
+        result = readout.read([1.0, 0.0])
+        self.assertAlmostEqual(result.value, 1.0)
+        self.assertAlmostEqual(result.pain, 0.5)
+        self.assertAlmostEqual(result.residual()[0], result.gate)
+
+    def test_extra_space_and_custom_value(self) -> None:
+        graph = MemoryGraph()
+        node = graph.add(
+            "preference",
+            keys=MemoryKeys(extra={"focus": [0.0, 1.0, 0.0]}),
+            value={"target": "red"},
+        )
+        readout = MemoryReadout(
+            graph, space="focus", k=1,
+            value_fn=lambda item: 1.0 if item.value["target"] == "red" else 0.0,
+            pain_fn=lambda item: 0.0,
+        )
+        result = readout.read([0.0, 1.0, 0.0])
+        self.assertEqual(result.nodes, [node.id])
+        self.assertAlmostEqual(result.value, 1.0)
+
+    def test_missing_numeric_payload_is_skipped(self) -> None:
+        graph = MemoryGraph()
+        graph.add("event", [1.0, 0.0], {"label": "x"})
+        result = MemoryReadout(graph).read([1.0, 0.0])
+        self.assertEqual(result.nodes, [])
+        self.assertEqual(result.gate, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

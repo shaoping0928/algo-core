@@ -5,6 +5,12 @@ import unittest
 
 import numpy as np
 
+from core.arch.memory_nodes import (
+    MemoryContext,
+    MemoryGraph,
+    MemoryStats,
+)
+from core.arch.memory_readout import MemoryReadout
 from core.arch.online_value import OnlineResidualValue, OnlineValueHead
 from core.arch.readout import (
     FeatureReadoutBank,
@@ -74,6 +80,67 @@ class ReadoutTests(unittest.TestCase):
         bank = FieldReadoutBank(_FakeField())
         self.assertIsInstance(bank.value_head, ValueHead)
         self.assertIsInstance(bank.risk_head, RiskHead)
+
+    def test_memory_readout_residual_is_opt_in(self) -> None:
+        bank = ReadoutBank(_FakeField())
+        states = np.asarray([[0.1, 1.0]])
+        baseline = bank.input_batch(states)
+        graph = MemoryGraph()
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 0.5, "pain": 0.1},
+            stats=MemoryStats(count=2, support=2.0),
+        )
+        bank.enable_memory_readout(
+            MemoryReadout(graph, space="hidden", k=1),
+        )
+        with_memory = bank.input_batch(
+            states, memory_keys=[[1.0, 0.0]],
+        )
+        gate = 2.0 / 3.0
+        self.assertAlmostEqual(
+            float(with_memory["value"][0]),
+            float(baseline["value"][0]) + gate * 0.5,
+        )
+        self.assertAlmostEqual(
+            float(with_memory["pain"][0]),
+            float(baseline["pain"][0]) + gate * 0.1,
+        )
+        self.assertAlmostEqual(
+            float(with_memory["risk"][0]),
+            float(with_memory["pain"][0]),
+        )
+        np.testing.assert_allclose(
+            bank.input_batch(states)["value"], baseline["value"],
+        )
+        risk, value = bank.decision_batch(
+            states, memory_keys=[[1.0, 0.0]],
+        )
+        np.testing.assert_allclose(value, with_memory["value"])
+        np.testing.assert_allclose(risk, with_memory["risk"])
+
+    def test_memory_readout_honours_before(self) -> None:
+        bank = ReadoutBank(_FakeField())
+        graph = MemoryGraph()
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 1.0},
+            context=MemoryContext(episode=0, step=5),
+        )
+        graph.add(
+            "frame", [1.0, 0.0], {"net": 9.0},
+            context=MemoryContext(episode=1, step=0),
+        )
+        bank.enable_memory_readout(
+            MemoryReadout(graph, space="hidden", k=1),
+        )
+        result = bank.input_batch(
+            np.asarray([[0.0, 0.0]]), memory_keys=[[1.0, 0.0]],
+            memory_before=(0, 6),
+        )
+        self.assertAlmostEqual(float(result["value"][0]), 0.5)
+        with self.assertRaises(ValueError):
+            bank.input_batch(
+                np.asarray([[0.0, 0.0]]), memory_keys=[],
+            )
 
 
 class FastReadoutTests(unittest.TestCase):

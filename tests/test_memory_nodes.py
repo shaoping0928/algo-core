@@ -186,6 +186,9 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertEqual(
             graph.get(frame_node.id).value["action"], 0,
         )
+        self.assertAlmostEqual(
+            graph.get(frame_node.id).value["net"], 1.0,
+        )
         self.assertEqual(frame_node.context.episode, 0)
         self.assertEqual(frame_node.context.step, 0)
         self.assertEqual(frame_node.context.passage, 0)

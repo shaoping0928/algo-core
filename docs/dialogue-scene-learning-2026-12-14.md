@@ -649,6 +649,72 @@ top-5 与 top-1 的关系：
   - 或者由上层 query 显式提供。
   然后才做 gated memory readout。
 
+### 9.5 MemoryReadout：门控残差与 ReadoutBank 接入（2026-12-14）
+
+新增 `core/arch/memory_readout.py`：
+
+```text
+MemoryReadout(graph, space=..., k=..., temperature=..., support_prior=...)
+  .read(key, context=..., before=..., min_support=...)
+  -> value / pain / support / uncertainty / gate / nodes / weights
+```
+
+门控：
+
+```text
+gate = support / (support + prior) * exp(-uncertainty)
+residual = gate * (value, pain)
+```
+
+设计：
+
+- 不进入 `φ`，不改变 memory graph；
+- 空检索返回全零；
+- 低 support / 高 uncertainty 自动压低；
+- value/pain 有上限；
+- `before` 用于在线读取防泄漏；
+- 自定义 `value_fn` / `pain_fn` 支持非标准 payload。
+
+`ReadoutBank` 增加 opt-in 接口：
+
+```python
+bank.enable_memory_readout(readout, scale=1.0)
+bank.input_batch(
+    states,
+    memory_keys=keys,
+    memory_before=(episode, step),
+)
+```
+
+- 默认 `memory_readout=None`；
+- 不传 `memory_keys` 时完全走旧路径；
+- 残差在 risk 组合之前加入。
+
+#### 机制 smoke（不是能力结论）
+
+临时脚本：`dialogue_memory_readout_probe.py`。
+
+- 每个对话用唯一 context key 写一个 preference 节点；
+- 回答位置用同一 context key 读回；
+- 把 `gate * target` 加到颜色 logits；
+- baseline vs memory：
+
+| seed | baseline f16 | memory f16 | gate |
+|---|---:|---:|---:|
+| 7 | 27.5% | 100% | 0.500 |
+| 17 | 42.5% | 100% | 0.500 |
+
+解释：
+
+- 这证明“写入 → 检索 → 门控残差 → 影响输出”的链路是通的；
+- 但 context key 是完美 episode handle，memory payload 直接是答案，所以这不是学习到的记忆收益；
+- 下一步必须把 perfect context key 换成 focus/content key，并在 held-out episode 上评估 gate 校准。
+
+测试：
+
+- `tests/test_memory_readout.py`：7 条；
+- `tests/test_readout.py`：2 条集成测试；
+- 全量：`1503 tests OK (1 skipped)`。
 
 
 ## 10. 复现脚本（临时）
@@ -671,6 +737,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
   dialogue_mixed_sweep.py
   dialogue_new_intent.py
   dialogue_paraphrase.py
+  dialogue_memory_readout_probe.py
 
   # scene / retrieval
   scene_binding_probe.py

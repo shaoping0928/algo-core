@@ -291,7 +291,10 @@ class MemoryGraph:
             parent=parent,
             metadata={} if metadata is None else dict(metadata),
             context=MemoryContext() if context is None else context,
-            stats=MemoryStats() if stats is None else stats,
+            stats=(
+                MemoryStats(count=1, support=1.0)
+                if stats is None else stats
+            ),
             links=[] if links is None else list(links),
         )
         if parent is not None:
@@ -652,6 +655,7 @@ def from_experience_tree(
                     "after": list(frame.after),
                     "reward": float(frame.reward),
                     "pain": float(frame.pain),
+                    "net": float(frame.reward) - float(frame.pain),
                     "error": frame.error,
                     "done": bool(frame.done),
                 },
