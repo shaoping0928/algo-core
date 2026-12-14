@@ -1233,6 +1233,82 @@ alpha=12：
 - 而不是任务级固定 alpha；
 - 再看长轮次下是否稳定 100%。
 
+### 9.15 自适应读出强度：修复 under-injection，但不修复错误检索（2026-12-14）
+
+正式 probe：`probes/dialogue_adaptive_readout.py`。
+
+自适应规则：
+
+```text
+memory_color = argmax(dist)
+need = max(0, top_logit - logit[memory_color] + delta)
+bias = need / (gate * dist[memory_color]) * gate * dist
+if gate < min_gate or consensus < min_consensus:
+    bias = 0
+```
+
+对比：
+
+```text
+baseline
+fixed6
+fixed12
+adapt0.5
+adapt1
+adapt1_gated（min_gate=0.05, min_consensus=0.8）
+```
+
+#### focus
+
+| 条件 | baseline s7/s17 | fixed6 s7/s17 | fixed12 | adapt1 | gated |
+|---|---:|---:|---:|---:|---:|
+| short | 100 / 100 | 100 / 100 | 100 | 100 | 100 |
+| facts2 | 100 / 100 | 100 / 100 | 100 | 100 | 100 |
+| turns4 | 67.5 / 32.5 | 100 / 82.5 | 100 | 100 | 100 |
+| turns8 | 42.5 / 32.5 | 100 / 60.0 | 100 | 100 | 100 |
+| turns16 | 42.5 / 32.5 | 100 / 60.0 | 100 | 100 | 100 |
+| facts2_turns8 | 32.5 / 20.0 | 100 / 52.5 | 100 | 100 | 100 |
+| facts4_turns8 | 35.0 / 40.0 | 100 / 75.0 | 100 | 100 | 100 |
+| facts8_turns16 | 25.0 / 27.5 | 100 / 55.0 | 100 | 100 | 100 |
+
+focus 结论：
+
+- adaptive 0.5 / 1.0 / gated 在两个 seed 上全部 100%；
+- fixed6 的 seed17 under-injection 被修复；
+- 不需要任务级固定 alpha。
+
+#### content
+
+| 条件 | baseline s7/s17 | fixed6 | fixed12 | adapt1 | gated |
+|---|---:|---:|---:|---:|---:|
+| facts2 | 100 / 100 | 92.5 / 90.0 | 80.0 / 80.0 | 80.0 / 65.0 | 80.0 / 77.5 |
+| turns4 | 67.5 / 32.5 | 100 / 60.0 | 100 / 100 | 100 / 100 | 100 / 100 |
+| turns8 | 42.5 / 32.5 | 100 / 60.0 | 100 / 100 | 100 / 100 | 100 / 100 |
+| facts8_turns16 | 25.0 / 27.5 | 62.5 / 27.5 | 62.5 / 57.5 | 62.5 / 57.5 | 62.5 / 55.0 |
+
+content 结论：
+
+- content 在长 filler 下能帮，但不能稳定到 100%；
+- 在只有 facts/distractor 的干净 baseline 上，content 反而把 100% 拉到 65–80%；
+- gated 也没有救回来，因为错误的 content 记忆可能“全体一致”，consensus 很高；
+- 这说明：
+  - 自适应强度能修复 under-injection；
+  - 不能修复 wrong retrieval；
+  - key 选择仍然比 gate 更重要。
+
+总体结论：
+
+```text
+focus + adaptive -> 稳定 100%
+content + adaptive -> 仍会被错误记忆带偏
+```
+
+下一步：
+
+- focus-only adaptive readout；
+- content/entity 只做召回/候选，不做直接注入；
+- 再做决策闭环。
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：
@@ -1277,6 +1353,7 @@ probes/memory_code_knn.py
 probes/memory_code_completion.py
 probes/memory_text_knn.py
 probes/dialogue_long_turns.py
+probes/dialogue_adaptive_readout.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
