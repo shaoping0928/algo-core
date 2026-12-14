@@ -111,7 +111,15 @@ from .loop import System, SystemConfig
 from .local_error import EligibilityTrace, LocalPrediction, LocalTransitionLearner
 from .node_circuit import NodeCircuitField
 from .node_features import NodeFeatureMap
-from .memory_nodes import MemoryGraph, MemoryNode, from_experience_tree
+from .memory_nodes import (
+    MemoryContext,
+    MemoryGraph,
+    MemoryKeys,
+    MemoryNode,
+    MemoryStats,
+    NodeContext,
+    from_experience_tree,
+)
 from .nodes import (
     DEFAULT_INPUT_NODES,
     InputNode,
@@ -264,8 +272,12 @@ __all__ = [
     "DEFAULT_INPUT_NODES",
     "SlotNodeBank",
     "StaticStateFeatures",
+    "MemoryContext",
     "MemoryGraph",
+    "MemoryKeys",
     "MemoryNode",
+    "MemoryStats",
+    "NodeContext",
     "from_experience_tree",
     "SlotUtilityGate",
     "CircuitMemory",
