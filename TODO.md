@@ -12,10 +12,19 @@
 > **当前详细流水看板**：[docs/current-tasks.md](docs/current-tasks.md)
 > **技术细节与默认配置**：[docs/current-status-and-config.md](docs/current-status-and-config.md)
 > **设计原则**：[docs/hierarchical-state-design.md](docs/hierarchical-state-design.md)
+> **内部决策（2026-12-15）**　[两槽控制与失败轨迹复核](docs/self-monitoring-design-2026-12-14.md#read-audit) · [下一轮验收](docs/current-tasks.md#register-next)
 >
 > 注：2026-12-10 及更早的阶段性诊断与实验流水已精简并归档至文末索引。
 
 ---
+
+## 当前重点（2026-12-15）　内部决策与历史反馈
+
+直接 FittedQ 已可选启用两槽自主读取。两批三线索测试共 6144 局，1124 次错误都出现在槽内线索不一致时。探索期和冻结期相同的读取内容可能代表不同的历史。直接改选另一槽会损害随机延迟单线索任务，暂不改变默认策略。
+
+- **P0** 保留当时的读取、预测与真实反馈。单独按当前策略重建同一历史的绑定，检查经验混用对估值的影响。
+- **P0** 用后续真实预测残差检验内部操作的效用，分开记录选读、写入和停止的得失。
+- **P1** 评估节点组合提供的增量信息，复核互补、冗余与写入机会成本。
 
 ## 一、近期改造方向与进度（2026-12-11 ~ 2026-12-12）
 
