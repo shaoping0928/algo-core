@@ -2,7 +2,8 @@
 from .boundary_rules import BoundaryLiteral, BoundaryRule, BoundaryRuleSet
 from .edges import Edge, EdgeBank
 from .score_policy import ScorePolicy
-from .symbol_world import SymbolEncoder, SymbolWorldModel, build_symbol_world
+from .symbol_world import SymbolContext, SymbolEncoder, SymbolWorldModel, build_symbol_world
+from .transition_memory import RecallConfig, TransitionMemory
 from .virtual_nodes import (
     BidirectionalVirtualNodeDAG,
     VirtualBridgeAdvisor,
@@ -122,6 +123,8 @@ from .memory_nodes import (
 )
 from .memory_readout import MemoryReadout, MemoryReadoutResult
 from .memory_registers import MemoryRegisterBank, RegisterSlot
+from .self_observation import RegisterObservation, Binding
+from .decision_registers import RegisterConfig
 from .recall import (
     RecallController,
     RecallDecision,
@@ -292,6 +295,9 @@ __all__ = [
     "RecallDecision",
     "RecallSignal",
     "RegisterSlot",
+    "RegisterObservation",
+    "RegisterConfig",
+    "Binding",
     "RunningScale",
     "NodeContext",
     "from_experience_tree",
@@ -346,6 +352,9 @@ __all__ = [
     "StateTransition",
     "SymbolEncoder",
     "SymbolWorldModel",
+    "SymbolContext",
+    "RecallConfig",
+    "TransitionMemory",
     "build_symbol_world",
     "System",
     "SystemConfig",

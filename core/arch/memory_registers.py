@@ -37,6 +37,7 @@ class RegisterSlot:
     last_used: int = 0
     pinned: bool = False
     active: bool = False
+    generation: int = 0
 
     def __post_init__(self) -> None:
         self.id = int(self.id)
@@ -46,13 +47,25 @@ class RegisterSlot:
         self.pinned = bool(self.pinned)
         self.active = bool(self.active and self.node is not None)
 
+    def clear(self) -> None:
+        self.node = None
+        self.active = self.pinned = False
+        self.age = self.hits = self.last_used = 0
+
+    def live(self) -> bool:
+        if self.active and (self.node is None or not self.node.active):
+            self.clear()
+        return self.active
+
 
 class MemoryRegisterBank:
     """Fixed-capacity working set over ``MemoryNode`` records.
 
     ``query`` mirrors the ``MemoryGraph.query`` interface so a
     ``MemoryReadout`` can read registers directly.  ``load`` is the only path
-    that touches the long-term graph.
+    that touches the long-term graph. Loading a rebuilt graph invalidates
+    references from the previous graph, including pins. Hits and misses count
+    lookup requests (get, single-slot read, query), not individual neighbours.
     """
 
     def __init__(self, slots: int = 8, policy: str = "lru") -> None:
@@ -74,28 +87,28 @@ class MemoryRegisterBank:
         self._clock += 1
 
     def __len__(self) -> int:
-        return sum(int(slot.active) for slot in self.slots)
+        return sum(slot.live() for slot in self.slots)
 
     @property
     def active_slots(self) -> List[RegisterSlot]:
-        return [slot for slot in self.slots if slot.active]
+        return [slot for slot in self.slots if slot.live()]
 
     def _find(self, node_id: int) -> Optional[RegisterSlot]:
         for slot in self.slots:
-            if slot.active and slot.node is not None and slot.node.id == int(node_id):
+            if slot.live() and slot.node.id == int(node_id):
                 return slot
         return None
 
     def _free(self) -> Optional[RegisterSlot]:
         for slot in self.slots:
-            if not slot.active:
+            if not slot.live():
                 return slot
         return None
 
-    def _victim(self, exclude: Optional[RegisterSlot] = None):
+    def _victim(self, protected=()):
         candidates = [
             slot for slot in self.slots
-            if slot.active and not slot.pinned and slot is not exclude
+            if slot.live() and not slot.pinned and slot.node.id not in protected
         ]
         if not candidates:
             return None
@@ -111,22 +124,28 @@ class MemoryRegisterBank:
         )
 
     def _place(
-        self, node: MemoryNode, *, pinned: bool = False,
+        self, node: MemoryNode, *, pinned: bool = False, protected=(),
     ) -> Optional[RegisterSlot]:
+        if not node.active:
+            return None
         existing = self._find(node.id)
+        if existing is not None and existing.node is not node:
+            # A direct write may also reuse an id from an earlier snapshot.
+            existing.clear()
+            existing = None
         if existing is not None:
             existing.age = 0
-            existing.hits += 1
             existing.pinned = bool(existing.pinned or pinned)
             self._touch(existing)
             return existing
         slot = self._free()
         if slot is None:
-            slot = self._victim()
+            slot = self._victim(protected)
         if slot is None:
             return None
         if slot.active:
             self.evictions += 1
+        slot.generation += 1
         slot.node = node
         slot.age = 0
         slot.hits = 0
@@ -140,6 +159,28 @@ class MemoryRegisterBank:
     ) -> Optional[RegisterSlot]:
         """Write one node into a free or evicted slot."""
         return self._place(node, pinned=pinned)
+
+    def sync(self, nodes: Iterable[MemoryNode]) -> None:
+        """Adopt an exact working set, retaining shared slots and their ages."""
+        selected = {}
+        for node in nodes:
+            if not node.active or node.id in selected:
+                raise ValueError("working set requires active nodes with distinct ids")
+            selected[node.id] = node
+        if len(selected) > len(self.slots):
+            raise ValueError("working set exceeds register capacity")
+        active = self.active_slots
+        if any(s.pinned and selected.get(s.node.id) is not s.node for s in active):
+            raise ValueError("working set would evict a pinned node")
+        for slot in active:
+            if selected.get(slot.node.id) is slot.node:
+                del selected[slot.node.id]
+            else:
+                slot.clear()
+                self.evictions += 1
+        for node in selected.values():
+            self.write(node)
+            self.loads += 1
 
     def load(
         self,
@@ -158,14 +199,28 @@ class MemoryRegisterBank:
             key, space=space, k=k, context=context, before=before,
             min_support=min_support,
         )
-        loaded_ids = set()
+        for slot in self.active_slots:
+            index = slot.node.id
+            if not 0 <= index < len(graph) or graph.get(index) is not slot.node:
+                slot.clear()
+
+        # Reserve slots for the best hits as a batch. A later, lower-ranked
+        # hit must never evict a better one, even under hits/support policies.
+        pins = {slot.node.id for slot in self.active_slots if slot.pinned}
+        available = len(self.slots) - len(pins)
+        selected = []
         for node, _ in hits:
-            if self._place(node, pinned=pinned) is not None:
-                loaded_ids.add(node.id)
-        loaded = [
-            slot for slot in self.active_slots
-            if slot.node is not None and slot.node.id in loaded_ids
-        ]
+            if node.id not in pins:
+                if not available:
+                    continue
+                available -= 1
+            selected.append(node)
+        protected = {node.id for node in selected}
+        loaded = []
+        for node in selected:
+            slot = self._place(node, pinned=pinned, protected=protected)
+            if slot is not None:
+                loaded.append(slot)
         self.loads += len(loaded)
         return loaded
 
@@ -173,7 +228,11 @@ class MemoryRegisterBank:
         """Return the active node with ``node_id``, or raise ``KeyError``."""
         slot = self._find(int(node_id))
         if slot is None or slot.node is None:
+            self.misses += 1
             raise KeyError(node_id)
+        self.hits += 1
+        slot.hits += 1
+        self._touch(slot)
         return slot.node
 
     def read(self, slot_id: Optional[int] = None):
@@ -183,13 +242,25 @@ class MemoryRegisterBank:
             if index < 0 or index >= len(self.slots):
                 raise IndexError(index)
             slot = self.slots[index]
-            if slot.active and slot.node is not None:
+            if slot.live():
+                self.hits += 1
                 slot.hits += 1
                 self._touch(slot)
                 return slot.node
             self.misses += 1
             return None
         return [slot.node for slot in self.active_slots]
+
+    def visible_slots(self, before, *, schema=None):
+        """Inspect without touching ages, pins, LRU, hits or stale references."""
+        for slot in self.slots:
+            node = slot.node
+            if not slot.active or node is None or not node.active:
+                continue
+            if schema is not None and node.context.schema != schema:
+                continue
+            if is_before(node.context, before):
+                yield slot
 
     def invalidate(
         self,
@@ -208,12 +279,7 @@ class MemoryRegisterBank:
                 slot.node is None or slot.node.id != int(node_id)
             ):
                 continue
-            slot.node = None
-            slot.active = False
-            slot.pinned = False
-            slot.age = 0
-            slot.hits = 0
-            slot.last_used = 0
+            slot.clear()
             removed += 1
         return removed
 
@@ -248,11 +314,13 @@ class MemoryRegisterBank:
     ) -> List[Tuple[MemoryNode, float]]:
         """Score only the active register slots (same interface as the graph)."""
         if key is None:
+            self.misses += 1
             return []
         query = self._normalize(
             np.asarray(key, dtype=float).reshape(-1),
         )
         if query.size == 0:
+            self.misses += 1
             return []
         banned = {int(item) for item in exclude}
         scored = []
@@ -275,14 +343,17 @@ class MemoryRegisterBank:
                 continue
             score = float(query @ self._normalize(candidate))
             scored.append((node, score))
-        scored.sort(key=lambda item: item[1], reverse=True)
+        # Break ties in graph insertion order, independent of slot reuse.
+        scored.sort(key=lambda item: (-item[1], item[0].id))
         result = scored[:max(int(k), 0)]
         for node, _ in result:
             slot = self._find(node.id)
             if slot is not None:
                 slot.hits += 1
                 self._touch(slot)
-        if not result:
+        if result:
+            self.hits += 1
+        else:
             self.misses += 1
         return result
 

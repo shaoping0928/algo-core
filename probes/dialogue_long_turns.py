@@ -3,11 +3,11 @@
 The short curriculum only has a target preference, a few distractors and
 filler.  This probe adds name/feeling exchanges and longer fact/filler blocks,
 then asks the final preference question.  Memory nodes store preference facts
-from training episodes; the query uses the last mentioned colour as focus.
+from training episodes. Both keys use only observed symbol pairs.
 
 Conditions vary:
 
-* number of distractor colour facts before the target;
+* number of distractor colour facts interleaved with the target;
 * number of filler exchanges after the target;
 * whether name/feeling exchanges are present.
 
@@ -30,7 +30,7 @@ if str(_ROOT) not in sys.path:
 
 from memory_node_retrieval import (  # noqa: E402
     COLORS, VOCAB, bag_of_words, build_symbol_world, colour_bow, encode,
-    focus_key, last_colour,
+    fact_turns, focus_key,
 )
 from memory_readout_dialogue import (  # noqa: E402
     colour_distribution, colour_logits,
@@ -57,6 +57,7 @@ def mixed_dialogue(
     distractors=(),
     filler: int = 0,
     profile: bool = False,
+    target_slot: int = 0,
 ):
     turns = [turn("A", ["hi"]), turn("B", ["hi"])]
     if profile:
@@ -66,15 +67,7 @@ def mixed_dialogue(
             turn("A", ["how", "are", "you"], "?"),
             turn("B", ["i", "am", feeling]),
         ])
-    for colour in distractors:
-        turns.extend([
-            turn("A", ["i", "like", colour]),
-            turn("B", ["good"]),
-        ])
-    turns.extend([
-        turn("A", ["i", "like", target]),
-        turn("B", ["good"]),
-    ])
+    turns.extend(fact_turns(target, distractors, target_slot))
     for _ in range(filler):
         turns.extend([turn("A", ["hi"]), turn("B", ["hi"])])
     turns.extend([
@@ -113,7 +106,7 @@ def train_stream(seed: int, dialogues: int = 3000) -> list[str]:
 def build_memory(model, seed: int, count: int = 240) -> MemoryGraph:
     rng = np.random.default_rng(seed)
     graph = MemoryGraph()
-    for _ in range(count):
+    for index in range(count):
         target = str(rng.choice(COLORS))
         tokens = flatten([
             turn("A", ["i", "like", target]),
@@ -129,9 +122,10 @@ def build_memory(model, seed: int, count: int = 240) -> MemoryGraph:
             keys=MemoryKeys(
                 content=bag_of_words(tokens),
                 entity=colour_bow(tokens),
-                extra={"focus": focus_key(target)},
+                extra={"focus": focus_key(tokens)},
             ),
-            context=MemoryContext(level=0, step=0, schema="preference"),
+            context=MemoryContext(level=0, episode=index, step=len(tokens) - 1,
+                                  schema="preference"),
             stats=MemoryStats(count=1, support=1.0),
         )
     return graph
@@ -160,6 +154,7 @@ def run_condition(model, graph, condition, seed, count=40, alpha=6.0):
         )
         turns = mixed_dialogue(
             target, name=name, feeling=feeling, distractors=distractors,
+            target_slot=int(rng.integers(len(distractors) + 1)),
             filler=condition.get("filler", 0),
             profile=condition.get("profile", False),
         )
@@ -167,7 +162,7 @@ def run_condition(model, graph, condition, seed, count=40, alpha=6.0):
         logits = colour_logits(model, tokens)
         baseline += int(COLORS[int(np.argmax(logits))] == target)
 
-        result = readout.read(focus_key(last_colour(tokens)))
+        result = readout.read(focus_key(tokens))
         dist = colour_distribution(graph, result)
         gate_sum += result.gate
         consensus_sum += result.consensus

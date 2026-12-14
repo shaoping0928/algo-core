@@ -44,9 +44,9 @@ CONDITIONS = {
 
 
 def softmax(logits):
-    shifted = logits - logits.max()
+    shifted = logits - logits.max(axis=-1, keepdims=True)
     exp = np.exp(shifted)
-    return exp / exp.sum()
+    return exp / exp.sum(axis=-1, keepdims=True)
 
 
 def prompt_nll(model, tokens, tail=8):
@@ -81,7 +81,7 @@ def run_condition(
         support_prior=1.0, label_field="target",
     )
     baseline = always = triggered = 0
-    trigger_count = 0
+    trigger_count = nll_z_count = 0
     for _ in range(count):
         target = str(rng.choice(COLORS))
         distractors = tuple(
@@ -93,6 +93,7 @@ def run_condition(
         turns = dialogue(
             target, filler=condition.get("filler", 0),
             distractors=distractors,
+            target_slot=int(rng.integers(len(distractors) + 1)),
         )
         tokens = prompt(turns, "canonical") + ["i", "like"]
         logits = colour_logits(model, tokens)
@@ -118,6 +119,7 @@ def run_condition(
         baseline += int(COLORS[int(np.argmax(logits))] == target)
         always += int(COLORS[int(np.argmax(memory_logits))] == target)
         trigger_count += int(decision.triggered)
+        nll_z_count += int("prediction_nll_z" in decision.reasons)
         chosen = memory_logits if decision.triggered else logits
         triggered += int(COLORS[int(np.argmax(chosen))] == target)
     return {
@@ -125,6 +127,7 @@ def run_condition(
         "always": always / count,
         "triggered": triggered / count,
         "trigger": trigger_count / count,
+        "nll_z": nll_z_count / count,
     }
 
 
@@ -157,8 +160,8 @@ def main() -> None:
             args.nll_z,
         )
     )
-    print("%-4s %-6s %-7s %-7s %-8s %-7s" % (
-        "cond", "seed", "base", "always", "trigger", "rate",
+    print("%-4s %-6s %-7s %-7s %-8s %-7s %-7s" % (
+        "cond", "seed", "base", "always", "trigger", "rate", "nll_z",
     ))
     for seed in args.seeds:
         model = build_symbol_world(
@@ -179,9 +182,9 @@ def main() -> None:
                 count=args.queries, alpha=args.alpha,
                 window=args.window, nll_scale=scale,
             )
-            print("%-4s %-6d %-7.3f %-7.3f %-8.3f %-7.3f" % (
+            print("%-4s %-6d %-7.3f %-7.3f %-8.3f %-7.3f %-7.3f" % (
                 name, seed, stats["baseline"], stats["always"],
-                stats["triggered"], stats["trigger"],
+                stats["triggered"], stats["trigger"], stats["nll_z"],
             ))
 
 

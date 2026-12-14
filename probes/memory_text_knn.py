@@ -1,6 +1,6 @@
 """Real-text kNN memory probe on repository Markdown prose.
 
-The corpus is cleaned Chinese prose from ``docs/**/*.md`` (fences, tables,
+The corpus is cleaned Chinese prose from repository Markdown (fences, tables,
 inline code and links removed).  A character-level model is trained on the
 first part of the corpus; a memory graph stores (hidden/content key -> next
 character) pairs from the training stream.  Held-out windows are scored with
@@ -31,7 +31,7 @@ from core.arch.memory_nodes import (  # noqa: E402
     MemoryGraph, MemoryKeys, MemoryStats,
 )
 from memory_code_knn import (  # noqa: E402
-    evaluate, hidden_stream, key_matrix, memory_distribution, model_probs,
+    hidden_stream, model_probs, report_scores,
     normalize_rows,
 )
 
@@ -109,6 +109,7 @@ def content_keys_at(stream, positions, window: int, vocab_size: int):
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=_ROOT, help="repository root")
     parser.add_argument("--train-chars", type=int, default=120000)
     parser.add_argument("--vocab", type=int, default=512)
     parser.add_argument("--hidden", type=int, default=128)
@@ -120,7 +121,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.1)
     args = parser.parse_args()
 
-    text = clean_markdown(Path(r"D:\workspace\code\algo-core"))
+    text = clean_markdown(args.root)
     vocab, train, dev, total = build_data(
         text, args.train_chars, args.vocab,
     )
@@ -140,7 +141,8 @@ def main() -> None:
 
     hidden_train = hidden_stream(model, train)
     targets_train = train[1:1 + len(hidden_train)]
-    positions = list(range(0, len(targets_train), args.stride))
+    positions = [i for i in range(0, len(targets_train), args.stride)
+                 if targets_train[i] > 0]
     content_train = content_keys_at(
         train, positions, args.content_window, len(vocab),
     )
@@ -173,35 +175,9 @@ def main() -> None:
     targets = np.concatenate(target_parts, axis=0)
     hidden_dev = np.concatenate(hidden_parts, axis=0)
     content_dev = np.concatenate(content_parts, axis=0)
-    print("dev windows=%d chars=%d" % (len(dev), len(targets)))
-
-    base_nll = float(-np.log(
-        np.maximum(
-            probs_model[np.arange(len(targets)), targets], 1e-12,
-        ),
-    ).mean())
-    base_top1 = float(np.mean(probs_model.argmax(axis=1) == targets))
-    print("baseline nll=%.4f top1=%.3f" % (base_nll, base_top1))
-
-    lambdas = (0.02, 0.05, 0.1, 0.2, 0.4)
-    for space, query in (
-        ("hidden", hidden_dev),
-        ("content", content_dev),
-    ):
-        keys, memory_targets = key_matrix(graph, space)
-        probs_memory = memory_distribution(
-            query, keys, memory_targets, len(vocab),
-            args.k, args.temperature,
-        )
-        memory_top1 = float(np.mean(
-            probs_memory.argmax(axis=1) == targets,
-        ))
-        print("\nspace=%s memory_top1=%.3f" % (space, memory_top1))
-        print("%-6s %-8s %-6s" % ("lambda", "nll", "top1"))
-        for lam, nll, top1 in evaluate(
-            probs_model, probs_memory, targets, lambdas,
-        ):
-            print("%-6.2f %-8.4f %-6.3f" % (lam, nll, top1))
+    print("dev windows=%d" % len(dev))
+    report_scores(graph, probs_model, targets, hidden_dev, content_dev,
+                  args.k, args.temperature)
 
 
 if __name__ == "__main__":

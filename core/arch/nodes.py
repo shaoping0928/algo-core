@@ -183,6 +183,18 @@ class _InputNodeSupport:
             raise KeyError(name)
         return next(node for node in self.input_nodes if node.name == name)
 
+    def internal_input_layout(self, names):
+        """Extend the input namespace for a detached reader, never a fitted column."""
+        extra = tuple(names)
+        first = min(self.input_ids.values(), default=0) - 1
+        layout = _InputNodeSupport()
+        layout._init_input_nodes([
+            *self.input_nodes,
+            *(InputNode(first - index, name, source="internal")
+              for index, name in enumerate(extra)),
+        ])
+        return layout
+
     def annotate_inputs(self, state: State, values) -> State:
         """Return a state copy with built-in input-node values merged in."""
         if not self.input_nodes or not values:

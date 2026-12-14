@@ -26,6 +26,24 @@ def add_node(
 
 
 class MemoryRegisterBankTests(unittest.TestCase):
+    def test_sync_retains_shared_slots_and_rejects_invalid_changes_atomically(self):
+        graph = MemoryGraph()
+        a, b, c = [graph.add("frame", [i, 1.]) for i in range(3)]
+        bank = MemoryRegisterBank(slots=2)
+        bank.sync([a, b])
+        bank.tick()
+        slot = bank.write(a, pinned=True)
+        bank.tick()
+        bank.get(a.id)
+        for invalid in ([b, c], [a, b, c], [a, a]):
+            with self.assertRaises(ValueError):
+                bank.sync(invalid)
+            self.assertEqual(bank.summary()["nodes"], [a.id, b.id])
+        bank.sync([c, a])
+        self.assertIs(slot.node, a)
+        self.assertEqual((slot.age, slot.hits, slot.pinned), (1, 1, True))
+        self.assertEqual((bank.loads, bank.evictions), (3, 1))
+
     def test_load_query_and_read(self) -> None:
         graph = MemoryGraph()
         red = graph.add(
@@ -60,7 +78,62 @@ class MemoryRegisterBankTests(unittest.TestCase):
         loaded = bank.load(graph, [1.0, 0.0], space="focus", k=3)
         self.assertEqual(len(loaded), 2)
         self.assertEqual(len(bank), 2)
-        self.assertEqual(bank.summary()["evictions"], 1)
+        self.assertEqual([s.node.id for s in loaded], [0, 1])
+        self.assertEqual(bank.summary()["evictions"], 0)
+
+    def test_load_protects_best_hits_with_and_without_pins(self):
+        graph = MemoryGraph()
+        ranked = [graph.add("frame", key) for key in
+                  ([1, 0], [1, 1], [0, 1], [-1, 0])]
+        for policy in ("lru", "hits", "support"):
+            bank = MemoryRegisterBank(slots=3, policy=policy)
+            bank.write(ranked[3], pinned=True)
+            bank.write(ranked[2])
+            bank.write(ranked[1])
+            loaded = bank.load(graph, [1, 0], k=4)
+            self.assertEqual([s.node.id for s in loaded], [0, 1, 3])
+            self.assertEqual(bank.summary()["evictions"], 1)
+            self.assertIs(bank.query([1, 0], k=1)[0][0], ranked[0])
+
+    def test_load_rebuilt_graph_replaces_even_pinned_reused_ids(self):
+        old, new = MemoryGraph(), MemoryGraph()
+        old.add("frame", [1], {"net": 1})
+        old.add("frame", [1], {"net": 1})
+        fresh = new.add("frame", [1], {"net": -1})
+        bank = MemoryRegisterBank(slots=2)
+        bank.load(old, [1], pinned=True)
+        bank.load(new, [1])
+        self.assertIs(bank.get(0), fresh)
+        self.assertEqual(len(bank), 1)
+        self.assertLess(MemoryReadout(bank).read([1]).residual()[0], 0)
+        bank.write(old.get(0))
+        self.assertIs(bank.get(0), old.get(0))
+
+    def test_inactive_nodes_never_read_or_block_a_slot(self):
+        graph = MemoryGraph()
+        node = graph.add("frame", [1], {"net": 1})
+        bank = MemoryRegisterBank(slots=1)
+        bank.write(node, pinned=True)
+        node.active = False
+        self.assertEqual(MemoryReadout(bank).read([1]).gate, 0.0)
+        self.assertIsNone(bank.read(0))
+        self.assertEqual(bank.read(), [])
+        with self.assertRaises(KeyError):
+            bank.get(0)
+        self.assertIsNone(bank.write(node))
+        self.assertIsNotNone(bank.write(graph.add("frame", [1])))
+
+    def test_hit_statistics_count_lookup_requests(self):
+        graph = MemoryGraph()
+        bank = MemoryRegisterBank(slots=2)
+        for key in ([1, 0], [1, 1]):
+            bank.write(graph.add("frame", key))
+        bank.read(0)
+        bank.get(1)
+        bank.query([1, 0], k=2)
+        bank.query([1, 0], exclude=(0, 1))
+        self.assertEqual(bank.summary()["hits"], 3)
+        self.assertEqual(bank.summary()["misses"], 1)
 
     def test_lru_evicts_oldest(self) -> None:
         graph = MemoryGraph()

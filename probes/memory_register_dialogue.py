@@ -29,7 +29,7 @@ from dialogue_long_turns import (  # noqa: E402
     FEELINGS, NAMES, build_memory, mixed_dialogue, prompt, train_stream,
 )
 from memory_node_retrieval import (  # noqa: E402
-    COLORS, VOCAB, build_symbol_world, encode, focus_key, last_colour,
+    COLORS, VOCAB, build_symbol_world, encode, focus_key,
 )
 from memory_readout_dialogue import (  # noqa: E402
     colour_distribution, colour_logits,
@@ -72,11 +72,12 @@ def run_condition(
         )
         turns = mixed_dialogue(
             target, name=name, feeling=feeling, distractors=distractors,
+            target_slot=int(rng.integers(len(distractors) + 1)),
             filler=condition.get("filler", 0),
             profile=condition.get("profile", False),
         )
         tokens = prompt(turns) + ["i", "like"]
-        key = focus_key(last_colour(tokens))
+        key = focus_key(tokens)
         logits = colour_logits(model, tokens)
         baseline += int(COLORS[int(np.argmax(logits))] == target)
 

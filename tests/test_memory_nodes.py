@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from core.arch.experience_tree import Frame, Passage, Summary
+from core.arch.experience_tree import ExperienceTree, Frame, Passage, Summary
+from core.arch.types import Signal, Transition
 from core.arch.memory_nodes import (
     MemoryContext,
     MemoryGraph,
@@ -205,12 +206,51 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertEqual(frame_node.stats.count, 1)
         self.assertEqual(frame_node.stats.support, 1.0)
         self.assertEqual(passage_node.context.level, 1)
-        self.assertEqual(passage_node.context.step, 2)
+        self.assertEqual(passage_node.context.step, 1)
         self.assertEqual(passage_node.context.source, "start")
         self.assertEqual(passage_node.context.target, "done")
         self.assertEqual(passage_node.stats.count, 2)
         self.assertEqual(episode_node.context.level, 2)
-        self.assertEqual(episode_node.context.step, 2)
+        self.assertEqual(episode_node.context.step, 1)
+
+    def test_boundaries_use_local_last_step_and_only_boundary_data(self):
+        tree = ExperienceTree(horizon=4, frame_window=1)
+        for ep in (5, 9):
+            for step in range(5):
+                tree.append(Transition(
+                    np.ones(1), 0, np.ones(1),
+                    Signal(dopamine=1, done=step == 4), episode=ep, step=step,
+                ), cut="next" if step == 0 else None)
+
+        tree.passages[0].duration_forecast = {"observed": 4}
+        tree.passages[0].transfer_forecast = {"observed": "terminal"}
+
+        def key_at_boundary(kind, record):
+            if kind == "passage":
+                self.assertIsNone(record.tail_end)
+                self.assertEqual((record.tail_steps, record.tail_net), (0, 0.0))
+                self.assertIsNone(record.feedback)
+                self.assertIsNone(record.duration_forecast)
+                self.assertIsNone(record.transfer_forecast)
+                return MemoryKeys(content=[record.count])
+
+        graph = from_experience_tree(tree, frame_limit=1, key_builder=key_at_boundary)
+        self.assertEqual(graph.summary()["kinds"]["frame"], 1)
+        for ep in (5, 9):
+            def visible(step, kind="passage"):
+                return [node for node, _ in graph.query(
+                    [1.0], kind=kind, context={"episode": ep}, before=(ep, step),
+                )]
+            self.assertEqual(visible(0), [])
+            first, = visible(1)
+            self.assertEqual(first.context.step, 0)
+            self.assertNotIn("tail_end", first.value)
+            self.assertEqual(len(visible(4)), 1)
+            self.assertEqual(len(visible(5)), 2)
+            self.assertEqual(visible(4, "episode"), [])
+            self.assertEqual(len(visible(5, "episode")), 1)
+        self.assertEqual(tree.passages[0].tail_end, "terminal")
+        self.assertEqual(tree.passages[0].tail_net, 4.0)
 
     def test_negative_frame_limit_is_rejected(self) -> None:
         with self.assertRaises(ValueError):

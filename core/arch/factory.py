@@ -5,6 +5,7 @@ from dataclasses import replace
 from typing import Callable
 
 from .edges import EdgeBank
+from .decision_registers import DecisionRegisters, RegisterConfig
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .forest_field import LocalForestValue
@@ -152,6 +153,7 @@ def build_reference_q_system(
     edge_prefer_cross: bool = True,
     edge_shrink: float = 5.0,
     termination: bool = False,
+    registers: RegisterConfig | None = None,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -174,7 +176,17 @@ def build_reference_q_system(
         raise ValueError("unknown feature_map: %s" % feature_map)
     state_map = None
     basis = None
-    if feature_map == "node":
+    if registers is not None:
+        if feature_map != "quadratic" or lookahead or edge_lookahead or normalize:
+            raise ValueError("register reads require the direct fitted-Q feature path")
+        if node_bank is None:
+            node_bank = NodeBank([
+                Node(i, f"coordinate_{i}", "observed" if i < encoder.dim else "latent",
+                     i, i+1, i < encoder.dim) for i in range(state_dim)])
+        axes = [(n.id, i) for n in node_bank.nodes if n.observed
+                for i in range(n.stop-n.start)]
+        state_map = DecisionRegisters(registers, axes, quadratic)
+    elif feature_map == "node":
         if node_bank is None:
             raise ValueError("feature_map='node' requires node_bank")
         base_map = NodeFeatureMap(

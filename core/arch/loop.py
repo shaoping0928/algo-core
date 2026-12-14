@@ -26,6 +26,8 @@ from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
 from .reference import EpsilonGreedy, PlannerPolicy
+from .self_observation import RecentObservations
+from .decision_registers import DecisionRegisters
 from .slot_growth import SlotUtilityGate
 from .types import (
     Plan, State, StateTransition, Transition, advance_action_history,
@@ -484,7 +486,12 @@ class System:
                 adapt_fn(node_err)
 
     # ---- collection --------------------------------------------------------
-    def collect_round(self, steps: int | None = None) -> List[Transition]:
+    def _register_model(self):
+        mapping = getattr(self.value, "state_map", None)
+        return mapping if isinstance(mapping, DecisionRegisters) else None
+
+    def collect_round(self, steps: int | None = None, *,
+                      register_observer=None, register_slots=8, register_trace=None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
         transitions: List[Transition] = []
         planner = getattr(self.policy, "planner", None)
@@ -501,6 +508,11 @@ class System:
                     tree.truncate()
                     self._episode_counter = max(self._episode_counter, tree.next_episode)
                 episode = self._episode_counter
+                registers = self._register_model()
+                session = (registers.episode(episode, seed=[self.config.seed, episode])
+                           if registers is not None else None)
+                observer = (RecentObservations(episode, register_slots, register_observer)
+                            if register_observer is not None and session is None else None)
                 # Keep training worlds distinct across rounds.  Episode IDs are
                 # already globally increasing and also provide reproducible seeds.
                 env = self.env_factory(self.config.seed + episode)
@@ -525,6 +537,15 @@ class System:
                 last_transition = None
                 for step in range(self.config.max_episode_steps):
                     state = self.state(obs, history, signal=last_signal)
+                    if observer is not None:
+                        observer.observe(state)
+                    if session is not None:
+                        state, decision = session.decide(state, register_observer)
+                        if register_trace is not None:
+                            register_trace(decision)
+                        if last_transition is not None:
+                            last_transition.info["next_register_read"] = decision.read
+                            last_transition.info["next_register_second_read"] = decision.second_read
                     if last_transition is not None:
                         last_transition.info["next_input_values"] = dict(
                             state.node_values
@@ -594,6 +615,8 @@ class System:
                         "predicted_doomed": predicted_doomed,
                         "input_values": dict(state.node_values),
                     }
+                    if session is not None:
+                        info["register_step"] = decision
                     if raw_error is not None:
                         info["raw_prediction_error"] = raw_error
                     cur_circuit = state.info.get("circuit")
@@ -692,6 +715,14 @@ class System:
                         observed_next - self._predicted_observed(predicted)
                     ))
                 next_state = self._compose(observed_next)
+                decision = row.info.get("register_step")
+                if decision is not None:
+                    if decision.before != (row.episode, row.step):
+                        raise ValueError("register decision belongs to a different step")
+                    state.info["register_read"] = decision.read
+                    state.info["register_second_read"] = decision.second_read
+                    next_state.info["register_read"] = row.info.get("next_register_read", ())
+                    next_state.info["register_second_read"] = row.info.get("next_register_second_read", ())
                 next_input_values = row.info.get("next_input_values")
                 if next_input_values:
                     next_state = self._apply_input_values(
@@ -972,6 +1003,9 @@ class System:
             value_rows, observe_regions=False, observe_edges=False,
         )
         self.value.fit(value_encoded)
+        registers = self._register_model()
+        if registers is not None:
+            registers.review(self.value, encoded)
         if self.termination is not None:
             self.termination.fit(encoded)
         if refresh_edges:
@@ -1053,7 +1087,7 @@ class System:
     # ---- evaluation --------------------------------------------------------
     def evaluate(
         self, worlds: int = 20, seed_base: int = 10_000,
-        details: bool = False,
+        details: bool = False, *, register_observer=None, register_slots=8, register_trace=None,
     ) -> Dict[str, object]:
         success = 0
         pain = 0
@@ -1067,6 +1101,10 @@ class System:
         with self.evaluation_mode():
             bias = getattr(self.world, "residual_bias", None)
             for world in range(int(worlds)):
+                registers = self._register_model()
+                session = registers.episode(world) if registers is not None else None
+                observer = (RecentObservations(world, register_slots, register_observer)
+                            if register_observer is not None and session is None else None)
                 env = self.env_factory(seed_base + world)
                 obs = np.asarray(env.reset(), dtype=float)
                 self.encoder.reset()
@@ -1083,6 +1121,12 @@ class System:
                 world_pain = False
                 for _ in range(self.config.max_episode_steps):
                     state = self.state(obs, history, signal=last_signal)
+                    if observer is not None:
+                        observer.observe(state)
+                    if session is not None:
+                        state, decision = session.decide(state, register_observer)
+                        if register_trace is not None:
+                            register_trace(decision)
                     action = int(self.policy.act(state, history=history))
                     predicted = self._feedback_prediction(state, action, history)
                     next_obs, signal, done = env.step(action)

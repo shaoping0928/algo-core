@@ -25,6 +25,7 @@ from .edge_readout import EdgeReadout
 from .experience_tree import ExperienceTree
 from .node_circuit import ParallelRC, _load_opencl_accelerator
 from .nodes import Node, NodeBank
+from .transition_memory import RecallConfig, TransitionMemory
 from .types import Signal, State, Transition
 
 
@@ -96,6 +97,15 @@ class SymbolEncoder:
             idx = int(symbol)
             return idx if 0 <= idx < self.dim else 0
         return int(self.vocab.get(str(symbol), 0))
+
+    def normalize_ids(self, tokens, *, out=None):
+        """Map out-of-vocabulary IDs to unknown, just as symbol_id does."""
+        raw = np.asarray(tokens).reshape(-1)
+        if out is None:
+            out = np.empty(len(raw), dtype=np.int32)
+        np.clip(raw, 0, self.dim, out=out, casting="unsafe")
+        out[out == self.dim] = 0
+        return out
 
     def encode_text(self, text: str) -> np.ndarray:
         vget = self.vocab.get
@@ -301,6 +311,8 @@ class SymbolWorldModel:
 
     def reset_state(self) -> np.ndarray:
         """Reset live ``NodeCircuitField`` potentials and return initial snapshot."""
+        if self.experience_tree is not None and self._last_sym is not None:
+            self.experience_tree.truncate()
         self.circuit.reset()
         if self.trace is not None:
             self.trace.value.fill(0.)
@@ -521,6 +533,17 @@ class SymbolWorldModel:
         """Commit a real symbol and return its detached model snapshot."""
         sym = self.encoder.symbol_id(symbol)
         prev_sym = self._last_sym
+        tree = self.experience_tree
+        recording = record_experience and prev_sym is not None and tree is not None
+        if tree is not None and not record_experience and tree.episodes:
+            # A gap must not appear as a contiguous recorded trajectory.
+            tree.truncate()
+        if recording:
+            # Persist the pre-transition state, not a scalar categorical id.
+            # Retain the old layout when appending to a legacy checkpoint.
+            legacy = bool(tree.frames and len(tree.frames[0].before) == 1)
+            before = (np.array([float(prev_sym)]) if legacy else
+                      self._hidden(self._live_feature()[None])[0][0])
         one_hot = self.encoder.one_hot(sym)
         self.circuit.step(one_hot, self.node_bank.nodes,
                           self.edge_bank if self.propagation == "circuit" else None)
@@ -528,18 +551,26 @@ class SymbolWorldModel:
             previous = None if prev_sym is None else self.trace.value
             self.trace.value[:] = self.trace.advance(
                 one_hot.astype(np.float32), previous, self.trace.coefficients(self.circuit))
-        if record_experience and prev_sym is not None and self.experience_tree is not None:
-            tr = Transition(
-                obs=np.array([float(prev_sym)], dtype=float),
-                action=sym,
-                next_obs=np.array([float(sym)], dtype=float),
-                signal=Signal(dopamine=0.0, pain=0.0),
-                episode=0,
-                step=len(self.experience_tree.frames),
-            )
-            self.experience_tree.append(tr)
         self._last_sym = sym
-        return self._live_feature()
+        snapshot = self._live_feature()
+        if recording:
+            last = tree.episodes[-1] if tree.episodes else None
+            continuing = last is not None and last.end is None
+            tr = Transition(
+                obs=before,
+                action=sym,
+                next_obs=(np.array([float(sym)]) if legacy else
+                          self._hidden(snapshot[None])[0][0]),
+                signal=Signal(dopamine=0.0, pain=0.0),
+                episode=last.episode if continuing else tree.next_episode,
+                step=last.count if continuing else 0,
+            )
+            tree.append(tr)
+        return snapshot
+
+    def context_stream(self, config: RecallConfig = RecallConfig(), *, register_observer=None):
+        """Start a fresh online context without mutating the trained model."""
+        return SymbolContext(self, config, register_observer=register_observer)
 
     def predict_logits(self, snapshot: Optional[np.ndarray] = None) -> np.ndarray:
         """Read next-symbol logits directly from ``NodeBank`` + ``NodeCircuitField``."""
@@ -557,6 +588,10 @@ class SymbolWorldModel:
         exclude_unk: bool = False,
     ) -> List[Tuple[int, float]]:
         probs = self.predict_probs(snapshot)
+        return self._top_k(probs, k, exclude_unk)
+
+    @staticmethod
+    def _top_k(probs, k, exclude_unk):
         if exclude_unk and len(probs) > 1:
             probs = probs.copy()
             probs[0] = 0.0
@@ -874,7 +909,7 @@ class SymbolWorldModel:
         log_every: int = 0,
     ) -> "SymbolWorldModel":
         """Fit ``EdgeBank``, ``NodeCircuitField`` R/C, and circuit readout on a real stream."""
-        raw = np.asarray(tokens, dtype=np.int32).reshape(-1)
+        raw = np.asarray(tokens).reshape(-1)
         n = len(raw)
         if n < 2:
             return self
@@ -884,7 +919,7 @@ class SymbolWorldModel:
         B = min(max(int(stream_chunks), 1), max((n - 1) // 8, 1))
         L = (n - 1 + B - 1) // B
         arr = np.empty(B * L + 1, dtype=np.int32)
-        np.clip(raw, 0, self.vocab_size - 1, out=arr[:n])
+        self.encoder.normalize_ids(raw, out=arr[:n])
         del raw
         arr[n:] = 0
         self._refresh_edges_from_stream(arr[:n])
@@ -977,8 +1012,8 @@ class SymbolWorldModel:
         self.last_loss = loss
         return loss
 
-    def _batch_logits(self, X: np.ndarray) -> np.ndarray:
-        """Compute next-symbol logits for a batch of model snapshots."""
+    def _batch_logits(self, X: np.ndarray, *, return_hidden=False):
+        """Optionally reuse the exact state that generated each row of logits."""
         if X.ndim != 2 or X.shape[1] != self.snapshot_dim:
             raise ValueError(f"expected a batch of snapshots with width {self.snapshot_dim}")
         N = len(X)
@@ -987,13 +1022,14 @@ class SymbolWorldModel:
             logits = (h @ self.W2 + self.b2).astype(np.float32)
             if self.edge_readout is not None:
                 self.edge_readout.forward(X, h, logits)
-            return logits
+            return (logits, h) if return_hidden else logits
         gpu = self.gpu
         F = 5 * self.vocab_size
         H = self.hidden_dim
         V = self.vocab_size
         chunk = min(N, 512)
         out = np.empty((N, V), dtype=np.float32)
+        states = np.empty((N, H), dtype=np.float32) if return_hidden else None
         bufs: List[object] = []
         try:
             b_W1 = gpu.create_buffer_from_array(np.ascontiguousarray(self.W1, dtype=np.float32), read_only=True)
@@ -1011,6 +1047,8 @@ class SymbolWorldModel:
                 h_buf = np.empty((m, H), dtype=np.float32)
                 gpu.read_buffer(b_h, h_buf)
                 h, _ = self._hidden(xb, h_buf + self.b1)
+                if return_hidden:
+                    states[s:e] = h
                 gpu.write_buffer(b_h, h)
                 gpu.launch_sgemm(m, V, H, b_h, b_W2, b_L)
                 l_buf = np.empty((m, V), dtype=np.float32)
@@ -1018,7 +1056,7 @@ class SymbolWorldModel:
                 out[s:e] = l_buf + self.b2
                 if self.edge_readout is not None:
                     self.edge_readout.forward(xb, h, out[s:e])
-            return out
+            return (out, states) if return_hidden else out
         finally:
             for b in bufs:
                 try:
@@ -1031,9 +1069,13 @@ class SymbolWorldModel:
         tokens: Sequence[int],
         *,
         warmup: int = 16,
+        recall: Optional[RecallConfig] = None,
+        register_observer=None,
     ) -> Dict[str, float]:
         """Teacher-forced read-only evaluation using chunked detached ``NodeCircuitField`` rollouts."""
-        arr = np.clip(np.asarray(tokens, dtype=np.int32).reshape(-1), 0, self.vocab_size - 1)
+        if register_observer is not None and recall is None:
+            raise ValueError("register observation requires recall")
+        arr = self.encoder.normalize_ids(tokens)
         if len(arr) <= warmup + 1:
             return {"tokens": 0.0, "nll": float("nan"), "ppl": float("nan"), "top1": 0.0, "top5": 0.0}
         inp = arr[:-1]
@@ -1048,11 +1090,24 @@ class SymbolWorldModel:
         top5 = 0
         k5 = min(5, self.vocab_size)
         state = None
+        memory = (TransitionMemory(recall, self.hidden_dim, register_observer=register_observer)
+                  if recall is not None else None)
+        if memory is not None:
+            chunk_len = min(chunk_len, 1024)
         for s in range(0, N, chunk_len):
             e = min(s + chunk_len, N)
             X_win, state = self._rollout_circuit_window_cpu(inp[s:e].reshape(1, -1), state)
             X_chunk = X_win[0]
             Y_chunk = tgts[s:e]
+            if memory is not None:
+                # Include the warmup and unknown inputs in the prefix. At
+                # position i only the previous prediction can be settled.
+                logits, hidden = self._batch_logits(X_chunk, return_hidden=True)
+                raw = _softmax(logits)
+                recalled = np.empty(raw.shape, dtype=float)
+                for i, token in enumerate(inp[s:e]):
+                    recalled[i] = memory.advance(int(token), hidden[i], raw[i],
+                                                 valid_target=token > 0)
             # Drop warmup prefix in the chunk(s) covering [0, warmup)
             if e <= warmup:
                 continue
@@ -1063,10 +1118,11 @@ class SymbolWorldModel:
             mask = Y_chunk > 0
             if not np.any(mask):
                 continue
-            X_val = X_chunk[mask]
             Y_val = Y_chunk[mask]
-            logits = self._batch_logits(X_val)
-            probs = _softmax(logits)
+            if memory is None:
+                probs = _softmax(self._batch_logits(X_chunk[mask]))
+            else:
+                probs = recalled[max(0, warmup - s):][mask]
             p_true = np.maximum(probs[np.arange(len(Y_val)), Y_val], 1e-12)
             nll_sum += float(np.sum(-np.log(p_true)))
             top5_idx = np.argpartition(-probs, k5 - 1, axis=1)[:, :k5]
@@ -1095,16 +1151,24 @@ class SymbolWorldModel:
         top_k: int = 16,
         rep_penalty: float = 1.25,
         seed: int = 0,
+        recall: Optional[RecallConfig] = None,
     ) -> List[int]:
         """Open-loop continuation using detached ``NodeCircuitField`` snapshots."""
         rng = np.random.default_rng(seed)
         seq = [self.encoder.symbol_id(t) for t in prompt_tokens]
+        session = self.context_stream(recall) if recall is not None else None
         snap = None
         for tok in seq:
-            snap = self._step_snapshot(tok, snap)
+            if session is None:
+                snap = self._step_snapshot(tok, snap)
+            else:
+                session.observe(tok)
         out: List[int] = []
         for _ in range(int(length)):
-            cands = self.propose_top_k(k=top_k, snapshot=snap, exclude_unk=True)
+            if session is None:
+                cands = self.propose_top_k(k=top_k, snapshot=snap, exclude_unk=True)
+            else:
+                cands = self._top_k(session.predict_probs(), top_k, True)
             if not cands:
                 break
             recent12 = set(seq[-12:])
@@ -1124,8 +1188,34 @@ class SymbolWorldModel:
             nxt = int(rng.choice(toks, p=vp))
             out.append(nxt)
             seq.append(nxt)
-            snap = self._step_snapshot(nxt, snap)
+            if session is None:
+                snap = self._step_snapshot(nxt, snap)
+            else:
+                session.observe(nxt, observed=False)
         return out
+
+
+class SymbolContext:
+    """Detached circuit state and causal recall for one continuous stream."""
+
+    def __init__(self, model: SymbolWorldModel, config: RecallConfig, *, register_observer=None):
+        self.model = model
+        self.memory = TransitionMemory(config, model.hidden_dim, register_observer=register_observer)
+        self.snapshot = None
+
+    def observe(self, symbol, *, observed=True):
+        token = self.model.encoder.symbol_id(symbol)
+        self.snapshot = self.model._step_snapshot(token, self.snapshot)
+        logits, hidden = self.model._batch_logits(self.snapshot[None], return_hidden=True)
+        return self.memory.advance(
+            token, hidden[0], _softmax(logits[0]),
+            observed=observed, valid_target=token > 0,
+        )
+
+    def predict_probs(self):
+        if self.snapshot is None:
+            return self.model.predict_probs(np.zeros(self.model.snapshot_dim, dtype=np.float32))
+        return self.memory.prediction.copy()
 
 
 def build_symbol_world(

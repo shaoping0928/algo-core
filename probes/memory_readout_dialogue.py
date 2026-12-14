@@ -3,7 +3,7 @@
 Memories come from seen conditions only.  At question time three key spaces
 are compared:
 
-* focus   - last mentioned colour;
+* focus   - binary symbol-pair signature;
 * content - bag of words of the prompt;
 * entity  - colour multi-hot.
 
@@ -31,7 +31,7 @@ if str(_ROOT) not in sys.path:
 from memory_node_retrieval import (  # noqa: E402
     COLORS, CONDITIONS, VOCAB, bag_of_words, build_memory,
     build_symbol_world, colour_bow, dialogue, encode, focus_key,
-    last_colour, prompt, train_stream,
+    prompt, train_stream,
 )
 from core.arch.memory_readout import MemoryReadout  # noqa: E402
 
@@ -48,7 +48,7 @@ def colour_logits(model, tokens):
 def query_keys(turns, question):
     tokens = prompt(turns, question)
     return {
-        "focus": focus_key(last_colour(tokens)),
+        "focus": focus_key(tokens),
         "content": bag_of_words(tokens),
         "entity": colour_bow(tokens),
     }
@@ -90,6 +90,7 @@ def run_space(
         turns = dialogue(
             target, filler=condition.get("filler", 0),
             distractors=distractors,
+            target_slot=int(rng.integers(len(distractors) + 1)),
         )
         key = query_keys(turns, question)[space]
         result = readout.read(key)

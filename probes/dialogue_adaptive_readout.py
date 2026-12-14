@@ -32,7 +32,7 @@ from dialogue_long_turns import (  # noqa: E402
 )
 from memory_node_retrieval import (  # noqa: E402
     COLORS, VOCAB, bag_of_words, build_symbol_world, colour_bow, encode,
-    focus_key, last_colour,
+    focus_key,
 )
 from memory_readout_dialogue import (  # noqa: E402
     colour_distribution, colour_logits,
@@ -79,13 +79,14 @@ def run_condition(model, graph, condition, seed, space="focus", count=40):
         )
         turns = mixed_dialogue(
             target, name=name, feeling=feeling, distractors=distractors,
+            target_slot=int(rng.integers(len(distractors) + 1)),
             filler=condition.get("filler", 0),
             profile=condition.get("profile", False),
         )
         tokens = prompt(turns) + ["i", "like"]
         logits = colour_logits(model, tokens)
         if space == "focus":
-            key = focus_key(last_colour(tokens))
+            key = focus_key(tokens)
         elif space == "content":
             key = bag_of_words(tokens)
         else:

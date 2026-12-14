@@ -1,18 +1,9 @@
 """Memory-node retrieval probe on the simple dialogue preference task.
 
-The probe measures key geometry, not key extraction.  One memory node is
-written per dialogue at the target ``i like <colour> .`` turn:
-
-* ``hidden``  - model hidden state at that turn;
-* ``content`` - bag of words of the dialogue prefix up to that turn;
-* ``entity``  - multi-hot of colours mentioned in the prefix;
-* ``focus``   - one-hot of the stored target colour (a caller-defined space).
-
-At question time the same four keys are built from the prompt.  ``content``
-and ``entity`` are available from the prompt without knowing the answer;
-``focus`` uses the last mentioned colour, which is the current focus in this
-simple dialogue.  The probe asks whether those keys survive filler,
-distractors and paraphrases better than the hidden state does.
+Memory records contain the observed dialogue before the question. The answer
+is a training payload only. Queries compare the hidden state, bag of words,
+colour set and a label-blind signature of adjacent symbols ("focus"). The
+latter is a fixed representation, not evidence of learned focus selection.
 
 Usage:
     python probes/memory_node_retrieval.py --seeds 7 17
@@ -35,6 +26,7 @@ from core.arch import build_symbol_world  # noqa: E402
 from core.arch.memory_nodes import (  # noqa: E402
     MemoryContext, MemoryGraph, MemoryKeys, MemoryStats,
 )
+from core.arch.memory_readout import MemoryReadout  # noqa: E402
 
 
 COLORS = ["red", "blue", "green"]
@@ -63,19 +55,22 @@ def turn(speaker: str, words: list[str], end: str = ".") -> list[str]:
     return [speaker, ":"] + words + [end]
 
 
+def fact_turns(target, distractors, target_slot=0):
+    """Mix the user's statement with unrelated facts on either side."""
+    facts = [turn("A", ["my", "cat", "is", colour]) for colour in distractors]
+    facts.insert(target_slot, turn("A", ["i", "like", target]))
+    return [item for fact in facts for item in (fact, turn("B", ["good"]))]
+
+
 def dialogue(
     target: str,
     *,
     filler: int = 0,
     distractors: tuple[str, ...] = (),
     question: str = "canonical",
+    target_slot: int = 0,
 ) -> list[list[str]]:
-    turns: list[list[str]] = []
-    for colour in distractors:
-        turns.append(turn("A", ["i", "like", colour]))
-        turns.append(turn("B", ["good"]))
-    turns.append(turn("A", ["i", "like", target]))
-    turns.append(turn("B", ["good"]))
+    turns = fact_turns(target, distractors, target_slot)
     for _ in range(filler):
         turns.append(turn("A", ["hi"]))
         turns.append(turn("B", ["hi"]))
@@ -131,6 +126,7 @@ def train_stream(seed: int) -> list[str]:
                 target,
                 filler=condition.get("filler", 0),
                 distractors=distractors,
+                target_slot=int(rng.integers(len(distractors) + 1)),
             )))
     return out
 
@@ -152,33 +148,18 @@ def colour_bow(tokens: list[str]) -> np.ndarray:
     return vector
 
 
-def last_colour(tokens: list[str]):
-    for token in reversed(tokens):
-        if token in COLORS:
-            return token
-    return None
+def focus_key(tokens: list[str]) -> np.ndarray:
+    """Presence of ordered symbol pairs, independent of labels and repetition."""
+    ids = [TOKEN_INDEX.get(token, 0) for token in tokens]
+    vector = np.zeros((len(VOCAB), len(VOCAB)), dtype=float)
+    if len(ids) > 1:
+        vector[ids[:-1], ids[1:]] = 1.0
+    return vector.ravel()
 
 
-def focus_key(colour) -> np.ndarray:
-    vector = np.zeros(len(COLORS), dtype=float)
-    if colour in COLORS:
-        vector[COLORS.index(colour)] = 1.0
-    return vector
-
-
-def preference_span(turns: list[list[str]], target: str):
-    flat = flatten(turns)
-    best = None
-    cursor = 0
-    for words in turns:
-        for index in range(len(words) - 2):
-            if (
-                words[index:index + 2] == ["i", "like"]
-                and words[index + 2] == target
-            ):
-                best = cursor + index + 3
-        cursor += len(words)
-    return best, flat
+def memory_prefix(turns: list[list[str]]) -> list[str]:
+    """Exclude the question, response and two closing turns."""
+    return flatten(turns[:-4])
 
 
 def hidden_at(model, tokens: list[str]) -> np.ndarray:
@@ -205,11 +186,10 @@ def build_memory(model, seed: int, per_condition: int = 40) -> MemoryGraph:
                 target,
                 filler=condition.get("filler", 0),
                 distractors=distractors,
+                target_slot=int(rng.integers(len(distractors) + 1)),
             )
-            end, flat = preference_span(turns, target)
-            if end is None:
-                continue
-            prefix = flat[:end]
+            prefix = memory_prefix(turns)
+            end = len(prefix) - 1
             graph.add(
                 "preference",
                 hidden_at(model, prefix),
@@ -223,7 +203,7 @@ def build_memory(model, seed: int, per_condition: int = 40) -> MemoryGraph:
                 keys=MemoryKeys(
                     content=bag_of_words(prefix),
                     entity=colour_bow(prefix),
-                    extra={"focus": focus_key(target)},
+                    extra={"focus": focus_key(prefix)},
                 ),
                 context=MemoryContext(
                     level=0, step=end, schema="preference",
@@ -257,13 +237,14 @@ def evaluate(
                 target,
                 filler=condition.get("filler", 0),
                 distractors=distractors,
+                target_slot=int(rng.integers(len(distractors) + 1)),
             )
             query_tokens = prompt(turns, question)
             keys = {
                 "hidden": hidden_at(model, query_tokens),
                 "content": bag_of_words(query_tokens),
                 "entity": colour_bow(query_tokens),
-                "focus": focus_key(last_colour(query_tokens)),
+                "focus": focus_key(query_tokens),
             }
             total += 1
             for space, key in keys.items():
@@ -289,6 +270,28 @@ def print_table(data: dict, title: str) -> None:
         ))
 
 
+def position_control(graph):
+    """Compare memory with the last-colour shortcut on every fact ordering."""
+    readout = MemoryReadout(graph, space="focus", k=5, label_field="target")
+    total = shortcut = retrieved = nonlast = 0
+    for target, first, second, filler, slot in itertools.product(
+        COLORS, COLORS, COLORS, (0, 4, 16, 64), range(3),
+    ):
+        turns = dialogue(target, filler=filler, distractors=(first, second),
+                         target_slot=slot)
+        tokens = prompt(turns, "canonical")
+        labels = readout.read(focus_key(tokens)).labels
+        correct = max(labels, key=labels.get, default=None) == target
+        # This baseline is scored separately and never enters the query key.
+        last = next(token for token in reversed(tokens) if token in COLORS)
+        total += 1
+        shortcut += int(last == target)
+        retrieved += int(correct)
+        nonlast += int(correct and last != target)
+    return dict(cases=total, last_colour=shortcut, focus_top1=retrieved,
+                nonlast_correct=nonlast, nonlast_total=total - shortcut)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", nargs="+", type=int, default=[7, 17])
@@ -296,6 +299,7 @@ def main() -> None:
     parser.add_argument("--queries", type=int, default=40)
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--hidden", type=int, default=128)
+    parser.add_argument("--position-control", action="store_true")
     args = parser.parse_args()
 
     for seed in args.seeds:
@@ -310,6 +314,8 @@ def main() -> None:
             )
         graph = build_memory(model, seed + 100, per_condition=args.memory)
         print("\nseed", seed, "memory nodes", len(graph))
+        if args.position_control:
+            print("position control", position_control(graph))
         print_table(
             evaluate(
                 model, graph, seed + 200, per_condition=args.queries,

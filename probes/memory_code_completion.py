@@ -132,6 +132,7 @@ def syntax_ok(text):
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=_ROOT, help="repository root")
     parser.add_argument("--train-tokens", type=int, default=120000)
     parser.add_argument("--vocab", type=int, default=512)
     parser.add_argument("--hidden", type=int, default=128)
@@ -145,9 +146,8 @@ def main() -> None:
     parser.add_argument("--lambda", dest="lam", type=float, default=0.4)
     args = parser.parse_args()
 
-    root = Path(r"D:\workspace\code\algo-core")
     vocab, train, dev, total = build_data(
-        root, args.train_tokens, args.vocab,
+        args.root, args.train_tokens, args.vocab,
     )
     print("tokens=%d train=%d vocab=%d" % (total, len(train), len(vocab)))
     model = build_symbol_world(

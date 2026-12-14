@@ -17,7 +17,7 @@ does not modify experience, and retrieval does not update weights.
 from __future__ import annotations
 
 from collections.abc import Mapping as MappingABC
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -113,6 +113,9 @@ class NodeContext:
     state_nodes: Tuple[int, ...] = ()
     input_nodes: Tuple[int, ...] = ()
     node_values: Dict[int, float] = field(default_factory=dict)
+    # Explicitly published observation components (node, local offset, value).
+    # Never infer these from arbitrary payloads, reward or hindsight metadata.
+    observed: Tuple[Tuple[int, int, float], ...] = ()
 
     def __post_init__(self) -> None:
         self.state_nodes = tuple(
@@ -125,6 +128,7 @@ class NodeContext:
             int(key): float(value)
             for key, value in dict(self.node_values or {}).items()
         }
+        self.observed = tuple((int(n), int(i), float(x)) for n, i, x in self.observed)
 
 
 @dataclass
@@ -133,7 +137,7 @@ class MemoryContext:
 
     Context is a filter/prior, not a retrieval key by default.  ``level`` is
     the compression depth (0 frame, 1 passage, 2 episode).  ``step`` is the
-    exclusive upper bound used by temporal filters: a record with
+    last observed transition within the episode, zero-based. A record with
     ``step == current_step`` is not visible to an online reader.
     """
 
@@ -578,7 +582,8 @@ def from_experience_tree(
 
     ``key`` for a frame is its pre-transition state.  Passage and episode keys
     use their recorded mean state.  Parent links follow episode -> passage ->
-    frame, but all three levels remain independently queryable.
+    frame, but all three levels remain independently queryable. Passage
+    snapshots exclude continuation outcomes learned after the boundary.
 
     ``key_builder`` is an optional caller-supplied function
     ``(kind, record) -> MemoryKeys | mapping | None``.  It is how a text or
@@ -620,7 +625,7 @@ def from_experience_tree(
                 context=MemoryContext(
                     level=2,
                     episode=int(episode.episode),
-                    step=int(episode.count),
+                    step=int(episode.count) - 1,
                 ),
                 stats=MemoryStats(
                     count=int(episode.count),
@@ -632,16 +637,28 @@ def from_experience_tree(
             episode_nodes[int(episode.episode)] = node.id
 
     passage_for_frame: Dict[int, int] = {}
-    for index, passage in enumerate(tree.passages):
-        for frame_index in range(int(passage.first), int(passage.stop)):
-            passage_for_frame[frame_index] = index
+    first_frame = 0 if frame_limit is None else max(0, len(tree.frames) - int(frame_limit))
+    if include_frames:
+        for index, passage in enumerate(tree.passages):
+            for frame_index in range(max(first_frame, int(passage.first)), int(passage.stop)):
+                passage_for_frame[frame_index] = index
 
     if include_passages:
+        episode_origins = {}
         for index, passage in enumerate(tree.passages):
+            origin = episode_origins.setdefault(passage.episode, int(passage.first))
             key = getattr(passage, "mean", None)
             if key is None:
                 continue
             parent = episode_nodes.get(int(passage.episode))
+            # stop is global and exclusive. Avoid reloading archived frames.
+            last_step = int(passage.stop) - origin - 1
+            # Don't give adapters the future outcome through the key either.
+            boundary = replace(
+                passage, tail_end=None, tail_net=0.0, tail_steps=0,
+                feedback=None,  # links acquire residual shares at settlement
+                duration_forecast=None, transfer_forecast=None,  # next-passage outcomes
+            ) if key_builder is not None else passage
             node = graph.add(
                 "passage",
                 key,
@@ -650,17 +667,16 @@ def from_experience_tree(
                     "source": passage.source,
                     "target": passage.target,
                     "end": passage.end,
-                    "tail_end": passage.tail_end,
                     "count": int(passage.count),
                     "net": float(passage.net),
                 },
                 parent=parent,
                 metadata={"passage": int(index)},
-                keys=build_keys("passage", passage),
+                keys=build_keys("passage", boundary),
                 context=MemoryContext(
                     level=1,
                     episode=int(passage.episode),
-                    step=int(passage.stop),
+                    step=last_step,
                     passage=int(index),
                     schema=passage.schema,
                     source=passage.source,
@@ -676,11 +692,7 @@ def from_experience_tree(
             passage_nodes[int(index)] = node.id
 
     if include_frames:
-        frame_indices = range(len(tree.frames))
-        if frame_limit is not None:
-            frame_indices = range(max(len(tree.frames) - int(frame_limit), 0),
-                                  len(tree.frames))
-        for frame_index in frame_indices:
+        for frame_index in range(first_frame, len(tree.frames)):
             frame = tree.frames[frame_index]
             parent_index = passage_for_frame.get(frame_index)
             parent = passage_nodes.get(parent_index) if parent_index is not None else None

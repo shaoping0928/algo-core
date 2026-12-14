@@ -118,6 +118,8 @@ def build_graph(
 ):
     graph = MemoryGraph()
     for index in range(0, len(targets), stride):
+        if targets[index] == 0:
+            continue
         graph.add(
             "token",
             keys=MemoryKeys(
@@ -131,6 +133,8 @@ def build_graph(
 
 def key_matrix(graph: MemoryGraph, space: str):
     nodes = [node for node in graph.nodes if node.keys.get(space) is not None]
+    if not nodes:
+        raise ValueError("no known targets in memory")
     matrix = np.stack([node.keys.get(space) for node in nodes])
     targets = np.asarray(
         [int(node.value["next_token"]) for node in nodes], dtype=int,
@@ -142,20 +146,22 @@ def memory_distribution(
     query: np.ndarray, keys: np.ndarray, targets: np.ndarray,
     vocab_size: int, k: int, temperature: float, batch: int = 256,
 ):
+    k = min(int(k), len(keys))
+    if k < 1:
+        raise ValueError("positive k and non-empty memory required")
     query = normalize_rows(query)
     out = np.zeros((len(query), vocab_size), dtype=np.float64)
     for start in range(0, len(query), batch):
         stop = min(start + batch, len(query))
         scores = query[start:stop] @ keys.T
         top = np.argpartition(
-            -scores, kth=min(k, scores.shape[1]) - 1, axis=1,
+            -scores, kth=k - 1, axis=1,
         )[:, :k]
         top_scores = np.take_along_axis(scores, top, axis=1)
         top_scores = top_scores / max(float(temperature), 1e-6)
         top_scores = top_scores - top_scores.max(axis=1, keepdims=True)
         weights = np.exp(top_scores)
         weights = weights / weights.sum(axis=1, keepdims=True)
-        rows = np.arange(stop - start)[:, None]
         np.add.at(
             out,
             (np.repeat(np.arange(start, stop), k), targets[top].reshape(-1)),
@@ -168,6 +174,13 @@ def evaluate(
     probs_model: np.ndarray, probs_memory: np.ndarray,
     targets: np.ndarray, lambdas,
 ):
+    """Match SymbolWorld evaluation: skip unknown labels, keep all logits."""
+    valid = targets > 0
+    if not valid.any():
+        raise ValueError("no known evaluation targets")
+    targets = targets[valid]
+    probs_model = probs_model[valid]
+    probs_memory = probs_memory[valid]
     rows = []
     vocab = probs_model.shape[1]
     smooth_memory = (
@@ -184,8 +197,41 @@ def evaluate(
     return rows
 
 
+def report_scores(graph, probs_model, targets, hidden_dev, content_dev,
+                  k, temperature):
+    valid = targets > 0
+    print("known=%d total=%d skipped_UNK=%d" % (
+        valid.sum(), len(targets), (~valid).sum(),
+    ))
+    _, base_nll, base_top1 = evaluate(
+        probs_model, np.zeros_like(probs_model), targets, [0.0],
+    )[0]
+    print("baseline nll=%.4f top1=%.3f" % (base_nll, base_top1))
+
+    lambdas = (0.02, 0.05, 0.1, 0.2, 0.4)
+    for space, query in (
+        ("hidden", hidden_dev),
+        ("content", content_dev),
+    ):
+        keys, memory_targets = key_matrix(graph, space)
+        probs_memory = memory_distribution(
+            query, keys, memory_targets, probs_model.shape[1],
+            k, temperature,
+        )
+        memory_top1 = float(np.mean(
+            probs_memory[valid].argmax(axis=1) == targets[valid],
+        ))
+        print("\nspace=%s memory_top1=%.3f" % (space, memory_top1))
+        print("%-6s %-8s %-6s" % ("lambda", "nll", "top1"))
+        for lam, nll, top1 in evaluate(
+            probs_model, probs_memory, targets, lambdas,
+        ):
+            print("%-6.2f %-8.4f %-6.3f" % (lam, nll, top1))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=_ROOT, help="repository root")
     parser.add_argument("--train-tokens", type=int, default=120000)
     parser.add_argument("--vocab", type=int, default=512)
     parser.add_argument("--hidden", type=int, default=128)
@@ -197,9 +243,8 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.1)
     args = parser.parse_args()
 
-    root = Path(r"D:\workspace\code\algo-core")
     vocab, train, dev, total = build_data(
-        root, args.train_tokens, args.vocab,
+        args.root, args.train_tokens, args.vocab,
     )
     print("tokens=%d train=%d vocab=%d" % (total, len(train), len(vocab)))
 
@@ -239,35 +284,9 @@ def main() -> None:
     targets = np.concatenate(target_parts, axis=0)
     hidden_dev = np.concatenate(hidden_parts, axis=0)
     content_dev = np.concatenate(content_parts, axis=0)
-    print("dev windows=%d tokens=%d" % (len(dev), len(targets)))
-
-    base_nll = float(-np.log(
-        np.maximum(
-            probs_model[np.arange(len(targets)), targets], 1e-12,
-        ),
-    ).mean())
-    base_top1 = float(np.mean(probs_model.argmax(axis=1) == targets))
-    print("baseline nll=%.4f top1=%.3f" % (base_nll, base_top1))
-
-    lambdas = (0.02, 0.05, 0.1, 0.2, 0.4)
-    for space, query in (
-        ("hidden", hidden_dev),
-        ("content", content_dev),
-    ):
-        keys, memory_targets = key_matrix(graph, space)
-        probs_memory = memory_distribution(
-            query, keys, memory_targets, len(vocab),
-            args.k, args.temperature,
-        )
-        memory_top1 = float(np.mean(
-            probs_memory.argmax(axis=1) == targets,
-        ))
-        print("\nspace=%s memory_top1=%.3f" % (space, memory_top1))
-        print("%-6s %-8s %-6s" % ("lambda", "nll", "top1"))
-        for lam, nll, top1 in evaluate(
-            probs_model, probs_memory, targets, lambdas,
-        ):
-            print("%-6.2f %-8.4f %-6.3f" % (lam, nll, top1))
+    print("dev windows=%d" % len(dev))
+    report_scores(graph, probs_model, targets, hidden_dev, content_dev,
+                  args.k, args.temperature)
 
 
 if __name__ == "__main__":
