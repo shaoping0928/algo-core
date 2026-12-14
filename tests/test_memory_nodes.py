@@ -105,6 +105,15 @@ class MemoryGraphTests(unittest.TestCase):
         result = graph.query([1.0, 0.0], space="content", k=1)
         self.assertEqual(result[0][0].id, node.id)
 
+    def test_extra_key_space_is_queryable(self) -> None:
+        graph = MemoryGraph()
+        node = graph.add(
+            "preference", keys=MemoryKeys(extra={"focus": [0.0, 1.0, 0.0]}),
+        )
+        result = graph.query([0.0, 1.0, 0.0], space="focus", k=1)
+        self.assertEqual(result[0][0].id, node.id)
+        self.assertEqual(node.key.tolist(), [0.0, 1.0, 0.0])
+
     def test_context_temporal_and_support_filters(self) -> None:
         graph = MemoryGraph()
         old = graph.add(

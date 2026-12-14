@@ -577,36 +577,77 @@ compare: global / oracle / learned hard / soft mixture
 
 
 
-### 9.4 Memory nodes 与 retrieval probe（2026-12-14）
+### 9.4 Memory nodes：多 key 上下文记录与 retrieval probe（2026-12-14）
 
-新增核心模块 `core/arch/memory_nodes.py`：
+`core/arch/memory_nodes.py` 已从单一 key/value 记录升级为结构化记录：
 
 ```text
-MemoryNode: id / kind / key / value / parent / children / metadata
-MemoryGraph: add / get / ancestors / descendants / query / nearest
-from_experience_tree: episode -> passage -> frame 的可检索节点视图
+MemoryNode
+├─ keys: hidden / content / entity / context (+ extra)
+├─ context: level / episode / step / passage / schema / source / target /
+│           action / demand / factor / state_nodes / input_nodes
+├─ value: payload
+├─ stats: count / support / recency / uncertainty / last_seen / protected
+└─ relations: parent / children / links
 ```
 
 设计要点：
 
-- 压缩树仍然保留；
-- frame / passage / episode 都有稳定节点 id；
+- 压缩树保留，frame / passage / episode 都有稳定节点 id；
 - 父节点只做索引，子节点仍可独立查询；
-- retrieval 是 key 的余弦 top-k，不修改记忆或参数。
+- 多个 key **不拼接**：hidden / content / entity / focus 分别查询；
+- context 是过滤器和先验，不是默认余弦空间；
+- `query_tree()` 先查 parent，再展开 children 重排，parent score 只作为 prior；
+- `from_experience_tree(..., key_builder=...)` 允许文本适配器注入 content/entity key，核心不写死任务词汇；
+- 默认仍是 hidden key，旧行为不变。
 
-离线 probe：用训练场景构建记忆节点，查询 f16 的颜色。
+#### Probe 设置
 
-| key | top-1 | top-5 vote |
-|---|---:|---:|
-| hidden state | 25.0% | 25.0% |
-| content/entity one-hot | **100%** | **100%** |
+正式 probe：`probes/memory_node_retrieval.py`。
 
-结论：
+- 训练语料只包含 f0 / f2 / f4 / d1 / d2；
+- 记忆节点也只从这些已见条件构建；
+- 查询覆盖 seen、f8、f16、d1、d2 和三种问法；
+- 每个对话在 target `i like <color> .` 处写一个节点；
+- 查询时用同一套规则从 prompt 构建 key；
+- 四个 key space：
+  - `hidden`：模型 hidden state；
+  - `content`：对话前缀的 bag-of-words；
+  - `entity`：已出现颜色的 multi-hot；
+  - `focus`：最后一个颜色（caller-defined，放在 `MemoryKeys.extra`）。
 
-- hidden key 仍受上下文特异方向影响，不能直接跨 f16 检索；
-- content/entity key 可以 100% 取回颜色；
-- 系统需要的不只是 memory graph，还需要**正确的检索 key**；
-- 下一步是 content-aware key + memory readout 注入，而不是只用 hidden 近邻。
+`content` / `entity` 不需要知道答案，只从 prompt 可观测内容构建；`focus` 使用“最后提到的内容”这个通用近因规则。
+
+#### 结果（seed 7 / 17，40 记忆节点 × 40 查询，top-1）
+
+| key | f0–f16 | d1–d2 | paraphrase |
+|---|---:|---:|---:|
+| hidden | 22.5–50.0% | 27.5–40.0% | 22.5–55.0% |
+| content | **100%** | 45.0–85.0% | 45.0–100% |
+| entity | **100%** | 40.0–72.5% | 40.0–85.0% |
+| **focus** | **100%** | **100%** | **100%** |
+
+top-5 与 top-1 的关系：
+
+- hidden 的 top-5 几乎等于 top-1，说明 query hidden 在跨对话时坍缩到同一簇，不是“差一点找到”；
+- content/entity 在 filler 条件下 top-1/top-5 都是 100%，但 distractor 条件下 top-5 仍高于 top-1；
+- focus 在所有条件下 top-1/top-5 都是 100%。
+
+#### 结论
+
+- hidden state 不能直接作为跨上下文检索 key；它编码了上下文特异方向，而不是稳定的内容身份。
+- content/entity key 能解决 filler 漂移，但 bag-of-words / 集合 key 会丢失顺序和角色；有 distractor 时 target 和 distractor 都在 key 里，top-1 降到 45–85%。
+- focus key 解决 distractor：不是“对话里有哪些颜色”，而是“当前焦点是哪个颜色”。
+- 所以记忆检索至少需要三类独立地址：
+  - hidden：状态相似性；
+  - content/entity：内容身份；
+  - focus/role：当前指代对象。
+- 这不是任务特定结构：核心只提供 key space 和查询接口，具体 `focus` 由适配器构造；如果后续在别的任务也稳定，再考虑提升为一等 key。
+- 下一步不是直接做 readout，而是先决定 focus key 的来源：
+  - 规则近因（当前 probe）；
+  - 学习一个 focus/role 提取器；
+  - 或者由上层 query 显式提供。
+  然后才做 gated memory readout。
 
 
 
@@ -637,6 +678,13 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
   scene_augmentation.py
   readout_probe.py
   gating_prototype.py
+  memory_retrieval_probe.py
+```
+
+正式 probe：
+
+```text
+probes/memory_node_retrieval.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
