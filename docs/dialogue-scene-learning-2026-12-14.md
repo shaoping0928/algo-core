@@ -794,6 +794,41 @@ MemoryReadout(..., min_gate=0.2, min_consensus=0.8)
 
 当前默认路径仍未接入 memory readout。
 
+### 9.8 长 filler：记忆读出越过模型窗口（2026-12-14）
+
+正式 probe：`probes/memory_readout_long_filler.py`。
+
+设置：
+
+- 5 seeds：7 / 17 / 27 / 37 / 47；
+- 记忆只从 seen conditions 写入；
+- 查询 filler f0 / f4 / f8 / f16 / f32 / f64；
+- focus / content key；
+- 每个条件 40 次查询。
+
+baseline 颜色答案：
+
+| 条件 | baseline |
+|---|---:|
+| f0 | 30.0–100% |
+| f4–f64 | 27.5–35.0% |
+
+一旦 filler 超过模型窗口，hidden state 不再携带 target，baseline 基本回到 chance。
+
+记忆读出：
+
+| key | hit f0–f64 | gated f0–f64 | gate | consensus |
+|---|---:|---:|---:|---:|
+| focus | 100% | 100% | 0.250 | 1.000 |
+| content | 100% | 100% | 0.241–0.249 | 1.000 |
+
+结论：
+
+- 记忆读出可以把窗口外的 target 恢复到 100%；
+- 这是 pure filler，没有 distractor，所以 content 也能 100%；
+- distractor 下只有 focus 可靠（见 9.6 / 9.7）；
+- 仍是 open-loop probe，不是 planner 闭环，但证明记忆读出可以补偿模型窗口限制。
+
 
 ## 10. 复现脚本（临时）
 
@@ -817,6 +852,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
   dialogue_paraphrase.py
   dialogue_memory_readout_probe.py
   dialogue_focus_readout_probe.py
+  dialogue_long_filler_probe.py
 
   # scene / retrieval
   scene_binding_probe.py
@@ -832,6 +868,7 @@ C:\Users\HX370\AppData\Local\Temp\opencode\
 ```text
 probes/memory_node_retrieval.py
 probes/memory_readout_dialogue.py
+probes/memory_readout_long_filler.py
 ```
 
 `MemoryGraph` / `MemoryNode` / `from_experience_tree` 已进入核心：
