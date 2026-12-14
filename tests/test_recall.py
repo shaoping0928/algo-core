@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import unittest
 
-from core.arch.recall import RecallController, RecallSignal
+from core.arch.recall import (
+    RecallController,
+    RecallSignal,
+    RunningScale,
+)
 
 
 class RecallControllerTests(unittest.TestCase):
@@ -59,6 +63,14 @@ class RecallControllerTests(unittest.TestCase):
             decision.reasons, ("uncertainty", "prediction_error"),
         )
 
+    def test_prediction_nll_triggers(self) -> None:
+        controller = RecallController(prediction_nll_threshold=4.5)
+        decision = controller.evaluate(
+            RecallSignal(prediction_nll=5.0),
+        )
+        self.assertTrue(decision.triggered)
+        self.assertIn("prediction_nll", decision.reasons)
+
     def test_horizon_overflow_triggers(self) -> None:
         controller = RecallController(horizon_threshold=1.0)
         decision = controller.evaluate(RecallSignal(horizon=1.5))
@@ -70,6 +82,24 @@ class RecallControllerTests(unittest.TestCase):
         decision = controller.evaluate(RecallSignal(risk=1.5))
         self.assertTrue(decision.triggered)
         self.assertIn("risk", decision.reasons)
+
+    def test_running_scale_normalises_signal(self) -> None:
+        scale = RunningScale(decay=0.5, min_count=3)
+        self.assertEqual(scale.z(5.0), 0.0)
+        for value in (1.0, 1.0, 1.0):
+            scale.update(value)
+        self.assertAlmostEqual(scale.z(1.0), 0.0)
+        self.assertGreater(scale.z(2.0), 100.0)
+        scale.reset()
+        self.assertEqual(scale.z(5.0), 0.0)
+
+    def test_prediction_nll_z_triggers(self) -> None:
+        controller = RecallController(prediction_nll_z_threshold=2.0)
+        decision = controller.evaluate(
+            RecallSignal(prediction_nll_z=2.5),
+        )
+        self.assertTrue(decision.triggered)
+        self.assertIn("prediction_nll_z", decision.reasons)
 
     def test_invalid_mode(self) -> None:
         with self.assertRaises(ValueError):

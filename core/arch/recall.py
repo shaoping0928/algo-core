@@ -7,12 +7,59 @@ trigger: it does not query memory and does not change the readout.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Tuple
 
 
 def _clip01(value: float) -> float:
     return float(min(max(float(value), 0.0), 1.0))
+
+
+class RunningScale:
+    """Running mean/std for normalising a scalar confidence signal.
+
+    Raw NLL (or any error scale) is model-specific.  A recall threshold in raw
+    units therefore does not transfer across seeds.  ``RunningScale`` lets a
+    caller convert a raw signal into a z-score relative to its own observed
+    distribution.
+    """
+
+    def __init__(
+        self,
+        *,
+        decay: float = 0.99,
+        min_count: int = 8,
+        eps: float = 1e-6,
+    ) -> None:
+        self.decay = float(min(max(float(decay), 0.0), 1.0))
+        self.min_count = max(int(min_count), 1)
+        self.eps = max(float(eps), 0.0)
+        self.mean = 0.0
+        self.var = 0.0
+        self.count = 0
+
+    def update(self, value: float) -> None:
+        value = float(value)
+        if self.count == 0:
+            self.mean = value
+            self.var = 0.0
+            self.count = 1
+            return
+        self.mean = self.decay * self.mean + (1.0 - self.decay) * value
+        delta = value - self.mean
+        self.var = self.decay * self.var + (1.0 - self.decay) * delta * delta
+        self.count += 1
+
+    def z(self, value: float) -> float:
+        if self.count < self.min_count:
+            return 0.0
+        return (float(value) - self.mean) / math.sqrt(self.var + self.eps)
+
+    def reset(self) -> None:
+        self.mean = 0.0
+        self.var = 0.0
+        self.count = 0
 
 
 @dataclass(frozen=True)
@@ -25,6 +72,8 @@ class RecallSignal:
 
     uncertainty: float = 0.0
     prediction_error: float = 0.0
+    prediction_nll: float = 0.0
+    prediction_nll_z: float = 0.0
     conflict: float = 0.0
     novelty: float = 0.0
     risk: float = 0.0
@@ -52,6 +101,8 @@ class RecallController:
         *,
         uncertainty_threshold: float = 0.5,
         prediction_error_threshold: float = 0.5,
+        prediction_nll_threshold: float = 5.0,
+        prediction_nll_z_threshold: float = 2.0,
         conflict_threshold: float = 0.5,
         novelty_threshold: float = 0.5,
         risk_threshold: float = 1.0,
@@ -65,6 +116,12 @@ class RecallController:
         self.uncertainty_threshold = _clip01(uncertainty_threshold)
         self.prediction_error_threshold = _clip01(
             prediction_error_threshold
+        )
+        self.prediction_nll_threshold = max(
+            float(prediction_nll_threshold), 0.0,
+        )
+        self.prediction_nll_z_threshold = max(
+            float(prediction_nll_z_threshold), 0.0,
         )
         self.conflict_threshold = _clip01(conflict_threshold)
         self.novelty_threshold = _clip01(novelty_threshold)
@@ -97,6 +154,22 @@ class RecallController:
                 self._excess(
                     signal.prediction_error,
                     self.prediction_error_threshold,
+                ),
+            ),
+            (
+                "prediction_nll",
+                self._excess(
+                    signal.prediction_nll,
+                    self.prediction_nll_threshold,
+                    clip=False,
+                ),
+            ),
+            (
+                "prediction_nll_z",
+                self._excess(
+                    signal.prediction_nll_z,
+                    self.prediction_nll_z_threshold,
+                    clip=False,
                 ),
             ),
             (

@@ -897,8 +897,81 @@ horizon > 1.0
 
 测试：
 
-- `tests/test_recall.py`：8 条；
-- 全量：`1516 tests OK (1 skipped)`。
+- `tests/test_recall.py`：11 条；
+- 全量：`1519 tests OK (1 skipped)`。
+
+### 9.10 NLL z-score：窗口内低置信也能触发（2026-12-14）
+
+问题：raw NLL 不可跨 seed。
+
+seed 7：
+
+```text
+f0  4.22
+f4  4.82
+f16 5.69
+f64 6.87
+d2  4.59
+```
+
+seed 17：
+
+```text
+f0  5.19
+f4  5.51
+f16 6.06
+f64 7.03
+d2  5.57
+```
+
+固定阈值 4.9 在 seed 7 上有效，在 seed 17 上会把所有条件都触发。
+
+新增：
+
+```text
+RunningScale:
+  decay / min_count / mean / var
+  .update(value)
+  .z(value)
+
+RecallSignal.prediction_nll_z
+RecallController.prediction_nll_z_threshold = 2.0
+```
+
+Probe 校准：
+
+- 每个 model 在 f0 的 40 条 prompt 上更新 `RunningScale`；
+- 评估时使用 `z(nll)`；
+- 触发条件：
+
+```text
+horizon > 1.0 or nll_z > 2.0
+```
+
+结果（seed 7 / 17，40 次查询）：
+
+| 条件 | baseline | triggered | trigger rate |
+|---|---:|---:|---:|
+| f0 | 52.5 / 100% | 52.5 / 100% | 0.0 |
+| f4 | 27.5% | **100%** | **1.0** |
+| f16 | 27.5% | **100%** | **1.0** |
+| f64 | 27.5% | **100%** | **1.0** |
+| d2 | 80.0 / 85.0% | **100%** | **1.0** |
+
+结论：
+
+- NLL z-score 捕获了窗口内的 f4 失败；
+- horizon 捕获 f16/f64；
+- f0 不触发，保持机制 1；
+- 单一 `z > 2.0` 阈值在两个 seed 上都工作；
+- d2 也会触发（distractor 提高 NLL），但 focus 读出正确，没有伤害；
+- 这是“机制 1 低置信 → 机制 2”的第一个跨 seed 可用信号。
+
+限制：
+
+- calibration 用 f0 是 probe 设定；真实系统需要 known-easy 基线或在线 running baseline；
+- d2 的无谓回想说明 trigger 仍偏保守；
+- 这是答案层 probe，不是 planner 闭环。
 
 
 ## 10. 复现脚本（临时）

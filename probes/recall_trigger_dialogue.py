@@ -29,7 +29,9 @@ from memory_readout_dialogue import (  # noqa: E402
     colour_distribution, colour_logits, query_keys,
 )
 from core.arch.memory_readout import MemoryReadout  # noqa: E402
-from core.arch.recall import RecallController, RecallSignal  # noqa: E402
+from core.arch.recall import (  # noqa: E402
+    RecallController, RecallSignal, RunningScale,
+)
 
 
 CONDITIONS = {
@@ -47,9 +49,31 @@ def softmax(logits):
     return exp / exp.sum()
 
 
+def prompt_nll(model, tokens, tail=8):
+    ids = encode(model.encoder, tokens)
+    x, _ = model._rollout_circuit_window_cpu(ids[None])
+    probs = softmax(model._batch_logits(x[0, :-1]))
+    y = ids[1:]
+    index = np.arange(len(y))
+    nll = -np.log(probs[index, y] + 1e-12)
+    valid = y > 0
+    if not valid.any():
+        return 0.0
+    return float(nll[valid][-tail:].mean())
+
+
+def calibrate_nll(model, scale, count=40, seed=0):
+    rng = np.random.default_rng(seed)
+    for _ in range(count):
+        target = str(rng.choice(COLORS))
+        turns = dialogue(target, filler=0)
+        tokens = prompt(turns, "canonical") + ["i", "like"]
+        scale.update(prompt_nll(model, tokens))
+
+
 def run_condition(
     model, graph, condition, seed, controller, count=40, alpha=6.0,
-    window=64,
+    window=64, nll_scale=None,
 ):
     rng = np.random.default_rng(seed)
     readout = MemoryReadout(
@@ -74,10 +98,15 @@ def run_condition(
         logits = colour_logits(model, tokens)
         probs = softmax(logits)
         ordered = np.sort(probs)[::-1]
+        nll = prompt_nll(model, tokens)
         signal = RecallSignal(
             uncertainty=float(1.0 - ordered[0]),
             margin=float(ordered[0] - ordered[1]),
             horizon=float(len(tokens)) / max(int(window), 1),
+            prediction_nll=nll,
+            prediction_nll_z=(
+                0.0 if nll_scale is None else nll_scale.z(nll)
+            ),
         )
         decision = controller.evaluate(signal)
         result = readout.read(
@@ -108,6 +137,8 @@ def main() -> None:
     parser.add_argument("--uncertainty", type=float, default=1.0)
     parser.add_argument("--margin", type=float, default=0.0)
     parser.add_argument("--horizon", type=float, default=1.0)
+    parser.add_argument("--nll", type=float, default=100.0)
+    parser.add_argument("--nll-z", type=float, default=2.0)
     parser.add_argument("--window", type=int, default=64)
     args = parser.parse_args()
 
@@ -115,11 +146,17 @@ def main() -> None:
         uncertainty_threshold=args.uncertainty,
         margin_threshold=args.margin,
         horizon_threshold=args.horizon,
+        prediction_nll_threshold=args.nll,
+        prediction_nll_z_threshold=args.nll_z,
         mode="any",
     )
-    print("trigger: uncertainty>%.2f or margin<%.2f or horizon>%.2f" % (
-        args.uncertainty, args.margin, args.horizon,
-    ))
+    print(
+        "trigger: uncertainty>%.2f or margin<%.2f or horizon>%.2f "
+        "or nll>%.2f or nll_z>%.2f" % (
+            args.uncertainty, args.margin, args.horizon, args.nll,
+            args.nll_z,
+        )
+    )
     print("%-4s %-6s %-7s %-7s %-8s %-7s" % (
         "cond", "seed", "base", "always", "trigger", "rate",
     ))
@@ -134,11 +171,13 @@ def main() -> None:
                 stream_chunks=16, window_steps=64,
             )
         graph = build_memory(model, seed + 100, per_condition=args.memory)
+        scale = RunningScale(decay=0.95, min_count=8)
+        calibrate_nll(model, scale, seed=seed + 50)
         for name, condition in CONDITIONS.items():
             stats = run_condition(
                 model, graph, condition, seed + 200, controller,
                 count=args.queries, alpha=args.alpha,
-                window=args.window,
+                window=args.window, nll_scale=scale,
             )
             print("%-4s %-6d %-7.3f %-7.3f %-8.3f %-7.3f" % (
                 name, seed, stats["baseline"], stats["always"],

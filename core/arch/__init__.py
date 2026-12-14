@@ -121,7 +121,12 @@ from .memory_nodes import (
     from_experience_tree,
 )
 from .memory_readout import MemoryReadout, MemoryReadoutResult
-from .recall import RecallController, RecallDecision, RecallSignal
+from .recall import (
+    RecallController,
+    RecallDecision,
+    RecallSignal,
+    RunningScale,
+)
 from .nodes import (
     DEFAULT_INPUT_NODES,
     InputNode,
@@ -284,6 +289,7 @@ __all__ = [
     "RecallController",
     "RecallDecision",
     "RecallSignal",
+    "RunningScale",
     "NodeContext",
     "from_experience_tree",
     "SlotUtilityGate",
