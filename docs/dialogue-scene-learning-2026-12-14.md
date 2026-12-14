@@ -464,6 +464,39 @@ compare: global / oracle / learned hard / soft mixture
 
 
 
+### 9.4 Memory nodes 与 retrieval probe（2026-12-14）
+
+新增核心模块 `core/arch/memory_nodes.py`：
+
+```text
+MemoryNode: id / kind / key / value / parent / children / metadata
+MemoryGraph: add / get / ancestors / descendants / query / nearest
+from_experience_tree: episode -> passage -> frame 的可检索节点视图
+```
+
+设计要点：
+
+- 压缩树仍然保留；
+- frame / passage / episode 都有稳定节点 id；
+- 父节点只做索引，子节点仍可独立查询；
+- retrieval 是 key 的余弦 top-k，不修改记忆或参数。
+
+离线 probe：用训练场景构建记忆节点，查询 f16 的颜色。
+
+| key | top-1 | top-5 vote |
+|---|---:|---:|
+| hidden state | 25.0% | 25.0% |
+| content/entity one-hot | **100%** | **100%** |
+
+结论：
+
+- hidden key 仍受上下文特异方向影响，不能直接跨 f16 检索；
+- content/entity key 可以 100% 取回颜色；
+- 系统需要的不只是 memory graph，还需要**正确的检索 key**；
+- 下一步是 content-aware key + memory readout 注入，而不是只用 hidden 近邻。
+
+
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：
