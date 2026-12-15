@@ -28,6 +28,7 @@ from .local_error import LocalTransitionLearner
 from .reference import EpsilonGreedy, PlannerPolicy
 from .self_observation import RecentObservations
 from .decision_registers import DecisionRegisters
+from .register_feedback import operation_predictions, prediction_support
 from .slot_growth import SlotUtilityGate
 from .types import (
     Plan, State, StateTransition, Transition, advance_action_history,
@@ -258,6 +259,7 @@ class System:
         self.memory = memory
         self.world = world
         self.value = value
+        self._register_evidence = None
         self.planner = planner
         self.objective = objective
         self.config = config or SystemConfig()
@@ -541,6 +543,7 @@ class System:
                         observer.observe(state)
                     if session is not None:
                         state, decision = session.decide(state, register_observer)
+                        register_q = tuple(map(float, self.value.q_values(state)))
                         if register_trace is not None:
                             register_trace(decision)
                         if last_transition is not None:
@@ -553,6 +556,19 @@ class System:
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     action = int(self.behavior.act(state, history=history))
+                    predictions = None
+                    if (session is not None and registers.config.feedback != "off"
+                            and self.value.weights is not None):
+                        # Use the same factual head for every read prefix. The
+                        # projected decision head rarely saw partial reads.
+                        evidence = self._register_evidence or self.value
+                        final_q = register_q if evidence is self.value else tuple(
+                            map(float, evidence.q_values(state)))
+                        predictions = operation_predictions(
+                            evidence, state, decision, final_q, action)
+                        supported = prediction_support(
+                            registers.feedback_support, state, decision, action,
+                            width=registers.evidence_width)
                     last_plan = getattr(self.policy, "last_plan", None)
                     predicted_doomed = bool(
                         last_plan is not None
@@ -617,6 +633,10 @@ class System:
                     }
                     if session is not None:
                         info["register_step"] = decision
+                        info["register_q"] = register_q
+                        if predictions is not None:
+                            info["register_predictions"] = predictions
+                            info["register_supported"] = supported
                     if raw_error is not None:
                         info["raw_prediction_error"] = raw_error
                     cur_circuit = state.info.get("circuit")
@@ -651,6 +671,10 @@ class System:
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
                             tree.truncate()
                     transitions.append(transition)
+                    if (done and registers is not None and
+                            (registers.config.explore_pairs or registers.config.accumulate)):
+                        registers.observe_episode(
+                            r.info["register_step"] for r in transitions[-(step+1):])
                     last_transition = transition
                     self.encoder.observe(transition)
                     history = next_history
@@ -680,6 +704,12 @@ class System:
             rows = grouped[episode]
             self.encoder.reset()
             self.memory.reset()
+            registers = self._register_model()
+            if registers is not None and registers.config.concept_lag and rows[0].step:
+                stop = rows[0].step
+                start = max(0, stop-registers.config.concept_lag)
+                for idx in self.experience_tree.frame_range(episode, start, stop):
+                    self.memory.update(np.asarray(self.experience_tree.frames[idx].before))
             self.memory.update(rows[0].obs)
             last_signal = None
             for row in rows:
@@ -719,6 +749,11 @@ class System:
                 if decision is not None:
                     if decision.before != (row.episode, row.step):
                         raise ValueError("register decision belongs to a different step")
+                    state.info["register_step"] = decision
+                    state.info["register_q"] = row.info.get("register_q")
+                    if "register_predictions" in row.info:
+                        state.info["register_predictions"] = row.info["register_predictions"]
+                        state.info["register_supported"] = row.info["register_supported"]
                     state.info["register_read"] = decision.read
                     state.info["register_second_read"] = decision.second_read
                     next_state.info["register_read"] = row.info.get("next_register_read", ())
@@ -976,6 +1011,8 @@ class System:
         if gate is not None:
             gate.review(self.experience_tree, encoded, self.world)
         pools = []
+        registers = self._register_model()
+        capacity = registers.config.value_concepts if registers is not None else 0
         bank = self.node_bank if getattr(self.node_bank, "concept_capacity", 0) else None
         if getattr(self.world, "concept_growth", False):
             from .concepts import learn_concepts
@@ -986,7 +1023,7 @@ class System:
                 self.world.shared_concepts = bank.derived_graph
             self.world.concepts = learn_concepts(
                 self.experience_tree, encoded, self.world,
-                on_pool=pools.append if self.stage_entry_shadow is not None else None)
+                on_pool=pools.append if self.stage_entry_shadow is not None or capacity else None)
             if bank is not None:
                 bank.register_concepts(self.world.concepts, self.encoder.dim, "frame")
         if gate is None:
@@ -1002,10 +1039,37 @@ class System:
         value_encoded = encoded if value_rows is None else self.encode_transitions(
             value_rows, observe_regions=False, observe_edges=False,
         )
-        self.value.fit(value_encoded)
-        registers = self._register_model()
-        if registers is not None:
-            registers.review(self.value, encoded)
+        if registers is not None and registers.config.reinterpret:
+            # Estimate the operating policy solely from actual reads. The
+            # external Q head gets one row per position in the new view.
+            # Its weights cannot flow back into the operating-policy review.
+            if self._register_evidence is None or (
+                    capacity and self._register_evidence.state_map is registers):
+                self._register_evidence = copy.copy(self.value)
+                if capacity:
+                    # Factual operation credit must not see a new value basis.
+                    self._register_evidence.state_map = DecisionRegisters(
+                        registers.config, registers.axes, registers.quadratic)
+            self._register_evidence.fit(encoded)
+            registers.review(self._register_evidence, encoded)
+            if capacity and pools and value_encoded:
+                from .value_concepts import select_value_concepts
+                registers.value_graph, registers.value_report = select_value_concepts(
+                    pools[-1], registers.value_graph, self.experience_tree, encoded,
+                    self.value, self.world, capacity, recursive=registers.config.recursive_value)
+            projected = registers.reinterpret(value_encoded)
+            if projected:
+                # Earlier target weights refer to the previous binding policy.
+                self.value.weights = self.value.target_weights = None
+                self.value.fit(projected)
+        else:
+            if self._register_evidence is not None:
+                self.value.weights = self._register_evidence.weights
+                self.value.target_weights = self._register_evidence.target_weights
+                self._register_evidence = None
+            self.value.fit(value_encoded)
+            if registers is not None:
+                registers.review(self.value, encoded, fitted_rows=value_encoded)
         if self.termination is not None:
             self.termination.fit(encoded)
         if refresh_edges:
@@ -1043,7 +1107,8 @@ class System:
                 self.stage_bridge.fit(transitions, concepts=concepts)
             else:
                 self.stage_bridge.fit(transitions)
-            if pools and aligned and self.stage_bridge.memory is not None:
+            if (pools and self.stage_entry_shadow is not None and aligned
+                    and self.stage_bridge.memory is not None):
                 self.stage_entry_shadow.advance(self.stage_bridge, self.experience_tree,
                                                 pools.pop(), self.world.concept_lag)
                 if self.entry_advisor is not None:
@@ -1287,6 +1352,11 @@ class System:
             observe_edges=False,
             track_candidates=False,
         )
+        registers = self._register_model()
+        if registers is not None and registers.config.reinterpret:
+            encoded = registers.reinterpret(encoded)
+        if hasattr(self.value, "bellman_residual"):
+            return self.value.bellman_residual(encoded)
         gamma = float(
             getattr(self.value, "value_gamma", None) or self.config.gamma
         )

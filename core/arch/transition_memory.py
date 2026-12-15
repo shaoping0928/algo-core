@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .concepts import ConceptGraph
 from .memory_nodes import MemoryContext, MemoryNode, NodeContext
 from .memory_readout import MemoryReadout
 from .memory_registers import MemoryRegisterBank
@@ -21,8 +22,11 @@ class RecallConfig:
     share: float = 0.01
     register_control: bool = False
     allow_advance: bool = True
+    operation_concepts: ConceptGraph | None = None
 
     def __post_init__(self):
+        if self.operation_concepts is not None and not self.register_control:
+            raise ValueError("operation concepts require register control")
         for size in (self.capacity, self.neighbors, self.max_order):
             if not isinstance(size, int) or size < 1:
                 raise ValueError("memory sizes must be positive integers")
@@ -52,7 +56,8 @@ class TransitionMemory:
         self.records: list[MemoryNode] = []
         self.bank = MemoryRegisterBank(slots=config.neighbors)
         self.reader = MemoryReadout(self.bank, k=config.neighbors, label_field="next")
-        self.controller = RegisterPolicy() if config.register_control else None
+        self.controller = (RegisterPolicy(concepts=config.operation_concepts)
+                           if config.register_control else None)
         self.weights = np.full(len(self.routes), 1.0 / len(self.routes))
         self.count = 0
         self.order = 0

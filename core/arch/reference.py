@@ -933,6 +933,26 @@ class FittedQ:
             [design @ column for column in weights], axis=1,
         )
 
+    def _reward(self, signal):
+        return (float(signal.dopamine) - self.risk_weight * float(signal.pain)
+                + self.goal_bonus * float(signal.done and signal.dopamine > 0.5))
+
+    def bellman_residual(self, rows):
+        """Action-conditioned residual with the same state map as training."""
+        if not rows:
+            return 0.
+        positions = {a: i for i, a in enumerate(self.action_space)}
+        error = magnitude = 0.
+        for row in rows:
+            q = self.q_values(row.state, row.history)[positions[row.action]]
+            target = self._reward(row.signal)
+            if not row.signal.done:
+                history = advance_action_history(row.history, row.action, self.history_dim)
+                target += self.gamma * float(np.max(self.q_values(row.next_state, history)))
+            error += abs(target - q)
+            magnitude += abs(q)
+        return float(error / max(len(rows), magnitude))
+
     def fit(self, transitions: Sequence[StateTransition],
             imagined: Sequence[StateTransition] = ()) -> None:
         rows = list(transitions) + list(imagined)
@@ -1020,17 +1040,7 @@ class FittedQ:
                 column.copy() for column in self.weights
             ]
         actions = np.asarray([row.action for row in rows], dtype=int)
-        rewards = np.asarray(
-            [
-                float(row.signal.dopamine)
-                - self.risk_weight * float(row.signal.pain)
-                + self.goal_bonus * float(
-                    row.signal.done and row.signal.dopamine > 0.5
-                )
-                for row in rows
-            ],
-            dtype=float,
-        )
+        rewards = np.asarray([self._reward(row.signal) for row in rows], dtype=float)
         done = np.asarray([bool(row.signal.done) for row in rows])
         pains = np.asarray(
             [float(row.signal.pain) for row in rows], dtype=float,

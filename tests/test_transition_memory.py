@@ -4,10 +4,40 @@ import unittest
 import numpy as np
 
 from core.arch import RecallConfig, TransitionMemory, build_symbol_world, from_experience_tree
+from core.arch.concepts import ConceptGraph
 from core.arch.register_policy import RegisterPolicy
 
 
 class RegisterControlTests(unittest.TestCase):
+    def test_operation_basis_is_frozen_and_updated_only_on_actual_outcomes(self):
+        g = ConceptGraph()
+        g.roots = [g.add("mul", g.add("input", value=0), g.add("input", value=2))]
+        memory = TransitionMemory(RecallConfig(register_control=True, operation_concepts=g), 2)
+        g.roots.clear()
+        policy = memory.controller
+        p = np.full(5, .2)
+        for symbol in (1, 2, 3, 1, 2):
+            memory.advance(symbol, [1, 0], p)
+            _, x = policy._pending
+            self.assertEqual(len(x), 7)
+            self.assertAlmostEqual(x[-1], x[1]*x[3])
+        self.assertGreater(x[-1], 0.)
+        self.assertEqual(policy.observations, 4)
+        coef = pickle.dumps(policy.coef)
+        for symbol in (3, 2, 1):
+            memory.advance(symbol, [1, 0], p, observed=False)
+        self.assertEqual(policy.observations, 4)
+        self.assertEqual(pickle.dumps(policy.coef), coef)
+
+    def test_operation_columns_cannot_access_action_or_unavailable_coordinates(self):
+        for op, index in (("action", 1), ("input", 5)):
+            g = ConceptGraph()
+            g.roots = [g.add(op, value=index)]
+            with self.assertRaises(ValueError):
+                RegisterPolicy(concepts=g)
+            with self.assertRaises(ValueError):
+                RecallConfig(operation_concepts=g)
+
     def test_feedback_changes_the_next_action_and_settles_only_once(self):
         policy = RegisterPolicy()
         args = dict(occupancy=1., similarity=.8, confidence=.1,

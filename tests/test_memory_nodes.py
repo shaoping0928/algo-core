@@ -183,7 +183,14 @@ class MemoryGraphTests(unittest.TestCase):
 
     def test_query_tree_respects_filters_and_falls_back(self) -> None:
         graph = MemoryGraph()
-        root = graph.add("passage", [1.0, 0.0])
+        context = MemoryContext(episode=0, step=0, schema="x")
+        root = graph.add("passage", [1.0, 0.0], context=context)
+        # A flat fallback would also return this eligible leaf. Only the
+        # coarse search can exclude it by selecting the better parent.
+        other = graph.add("passage", [0.0, 1.0], context=context)
+        graph.add("frame", [1.0, 0.0], parent=other.id, context=context)
+        graph.add("frame", [1.0, 0.0], parent=root.id,
+                  context=MemoryContext(episode=0, step=1, schema="y"))
         allowed = graph.add(
             "frame", [1.0, 0.0], parent=root.id,
             context=MemoryContext(episode=0, step=1, schema="x"),
@@ -193,7 +200,7 @@ class MemoryGraphTests(unittest.TestCase):
             context=MemoryContext(episode=0, step=2, schema="x"),
         )
         result = graph.query_tree(
-            [1.0, 0.0], coarse_k=4, leaf_k=4,
+            [1.0, 0.0], coarse_k=1, leaf_k=4,
             context={"schema": "x"}, before=(0, 2),
         )
         self.assertEqual([node.id for node, _ in result], [allowed.id])

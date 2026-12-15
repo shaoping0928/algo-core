@@ -161,6 +161,19 @@ def build_reference_q_system(
         config = replace(config, replay_size=int(replay_size))
     env = env_factory(config.seed)
     encoder = IdentityEncoder(env.obs_dim)
+    lag = registers.concept_lag if registers else 0
+    if registers and (lag or registers.value_concepts):
+        config = replace(config, experience_tree=True)
+        if lag:
+            if memory is None:
+                memory = WindowMemory(env.obs_dim, lag+1)
+            if not (isinstance(memory, WindowMemory) and memory.history == lag+1
+                    and memory.obs_dim == env.obs_dim):
+                raise ValueError("register concept lag requires a matching observation window")
+            if node_bank is not None and (node_bank.dim != env.obs_dim+memory.dim or
+                    not all(node_bank.observed_mask[:env.obs_dim]) or
+                    any(node_bank.observed_mask[env.obs_dim:])):
+                raise ValueError("concept window requires an observed prefix and private history")
     memory = memory if memory is not None else NullMemory()
     state_dim = (
         int(node_bank.dim) if node_bank is not None
@@ -171,7 +184,12 @@ def build_reference_q_system(
         outcomes=outcomes, outcome_ridge=outcome_ridge,
         positive_weight=positive_weight,
         history_dim=config.max_history,
+        obs_dim=env.obs_dim if lag else None,
+        memory_step_fn=memory.advance_window if lag else None,
     )
+    if registers and (lag or registers.value_concepts):
+        world.concept_growth = True
+        world.concept_lag = lag
     if feature_map not in ("quadratic", "rbf", "node"):
         raise ValueError("unknown feature_map: %s" % feature_map)
     state_map = None

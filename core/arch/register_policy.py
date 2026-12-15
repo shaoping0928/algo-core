@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from .concepts import ConceptGraph
+
 
 @dataclass(frozen=True)
 class RegisterDecision:
@@ -24,12 +26,22 @@ class RegisterPolicy:
     has exactly zero gain. No task reward or imagined label is used.
     """
 
-    def __init__(self, exploration: float = 0.25):
+    def __init__(self, exploration: float = 0.25, *, concepts: ConceptGraph | None = None):
         if not math.isfinite(exploration) or exploration < 0:
             raise ValueError("exploration must be finite and nonnegative")
         self.exploration = exploration
-        self.inverse = {name: np.eye(6) for name in ("load", "keep", "advance")}
-        self.coef = {name: np.zeros(6) for name in self.inverse}
+        width = 6
+        self.concepts = None
+        if concepts is not None:
+            # Keep a fixed basis for the entire lifetime of the RLS coefficients.
+            graph = ConceptGraph.restore(concepts.snapshot(concepts.roots))
+            if any(n["op"] == "action" or (n["op"] == "input" and n["value"] >= 5)
+                   for n in graph.nodes.values()):
+                raise ValueError("operation concepts require pre-decision observations")
+            self.concepts = graph
+            width += len(graph.roots)
+        self.inverse = {name: np.eye(width) for name in ("load", "keep", "advance")}
+        self.coef = {name: np.zeros(width) for name in self.inverse}
         self.updates = {name: 0 for name in self.inverse}
         self.observations = 0
         self.decision = None
@@ -45,6 +57,8 @@ class RegisterPolicy:
     def choose(self, *, occupancy, similarity, confidence, match, available, successors):
         """Inspect only the current working set and cheap predictor signals."""
         x = np.array([1., occupancy, similarity, confidence, match, successors])
+        if getattr(self, "concepts", None) is not None:
+            x = np.concatenate((x, self.concepts.columns(x[None, 1:])[0]))
         load = self._score("load", x) if available else 0.
         keep = self._score("keep", x) if occupancy else None
         advance = self._score("advance", x) if successors else None

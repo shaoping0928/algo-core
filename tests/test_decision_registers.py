@@ -23,6 +23,110 @@ def state(*xs):
 
 
 class InternalOperationTests(unittest.TestCase):
+    def test_adaptive_round_residual_uses_projected_actions_and_terminal_mask(self):
+        m = build(RegisterConfig(second="adaptive", reinterpret=True),
+                  adaptive_rounds=True, min_rounds=1, max_rounds=1, steps_per_round=120)
+        self.assertTrue(np.isfinite(m.run()[0]["value_residual"]))
+        encoded = m.encode_transitions(m.collect_round(24))
+        projected = m.value.state_map.reinterpret(encoded)
+        v = m.value
+        v.risk_weight, v.goal_bonus = .25, .5
+        errors, values = [], []
+        for t in projected:
+            q = v.q_values(t.state)[t.action]
+            y = t.signal.dopamine - .25 * t.signal.pain
+            if t.signal.done:
+                y += .5 * t.signal.dopamine
+            else:
+                y += v.gamma * v.q_values(t.next_state).max()
+            errors.append(abs(y - q))
+            values.append(abs(q))
+        self.assertAlmostEqual(v.bellman_residual(projected),
+                               np.mean(errors)/max(1., np.mean(values)))
+
+    def test_reinterpret_retains_original_decisions_and_restores_successors(self):
+        m = build(RegisterConfig(second="adaptive", reinterpret=True), experience_frame_window=4)
+        replay = m.experience_tree.replay_window(96)
+        rows = m.collect_round(96)
+        replay.extend(rows)
+        original = pickle.dumps(rows)
+        encoded = m.fit(list(replay))
+        mapping = m.value.state_map
+        saved = pickle.dumps(mapping)
+        view = mapping.reinterpret(encoded)
+        self.assertEqual(pickle.dumps(rows), original)
+        self.assertEqual(pickle.dumps(mapping), saved)
+        self.assertEqual(len(view), len(rows))
+        self.assertEqual(len(m.experience_tree.frames), len(rows))
+        for i, (old, new) in enumerate(zip(encoded, view)):
+            self.assertNotIn("register_view", old.state.info)
+            self.assertEqual((new.episode, new.step, new.action, new.signal),
+                             (old.episode, old.step, old.action, old.signal))
+            np.testing.assert_array_equal(new.history, old.history)
+            np.testing.assert_array_equal(new.state.vector, old.state.vector)
+            fact = new.state.info["register_step"]
+            self.assertEqual(fact, rows[i].info["register_step"])
+            self.assertEqual(fact.version, 0)
+            self.assertEqual(new.state.info["register_q"], (0., 0.))
+            event = new.state.info["register_view"]
+            self.assertEqual(event.before, fact.before)
+            self.assertEqual(event.version, 1)
+            self.assertFalse(event.exploring)
+            self.assertEqual(event.policy, mapping.config)
+            self.assertEqual(new.state.info["register_read"], event.read)
+            after = None if old.signal.done else view[i+1].state.info["register_view"]
+            self.assertEqual(new.next_state.info["register_view"], after)
+            self.assertEqual(new.next_state.info["register_read"], after.read if after else ())
+            self.assertEqual(new.next_state.info["register_second_read"],
+                             after.second_read if after else ())
+        with self.assertRaisesRegex(ValueError, "operation credit"):
+            mapping.review(m.value, view)
+        with self.assertRaisesRegex(ValueError, "factual"):
+            mapping.reinterpret(view)
+        new_rows = m.collect_round(6)
+        self.assertEqual(new_rows[0].info["register_step"].version, 1)
+        self.assertEqual(new_rows[0].info["register_q"],
+                         tuple(m.value.q_values(m.encode_transitions(new_rows)[0].state)))
+
+    def test_prefix_integrity_and_partial_replay(self):
+        m = build(RegisterConfig(second="adaptive", reinterpret=True))
+        rows = m.collect_round(60)
+        encoded = m.fit(rows)
+        mapping = m.value.state_map
+        full = mapping.reinterpret(encoded)
+        prefix = mapping.reinterpret(encoded[:4])
+        self.assertEqual(prefix[-1].next_state.info["register_view"],
+                         full[4].state.info["register_view"])
+        self.assertEqual(prefix[1].state.info["register_view"], full[1].state.info["register_view"])
+        tail = mapping.reinterpret(encoded[2:])
+        self.assertTrue(all("register_view" not in x.state.info for x in tail[:4]))
+        self.assertIn("register_view", tail[4].state.info)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            mapping.reinterpret(encoded[:2] * 2)
+        with self.assertRaisesRegex(ValueError, "terminal"):
+            mapping.reinterpret([replace(encoded[0], signal=Signal(done=True)), encoded[1]])
+        with self.assertRaisesRegex(ValueError, "successor"):
+            mapping.reinterpret([replace(encoded[0], next_state=encoded[0].state), encoded[1]])
+
+    def test_only_factual_history_changes_register_policy(self):
+        actual = build(RegisterConfig(second="adaptive"))
+        other = build(RegisterConfig(second="adaptive", reinterpret=True))
+        for _ in range(2):
+            rows = actual.collect_round(6*48)
+            actual.fit(rows)
+            encoded = other.fit(rows)
+            a, b = actual.value.state_map, other.value.state_map
+            self.assertEqual(a.relevance, b.relevance)
+            self.assertEqual(a.retention, b.retention)
+            self.assertEqual(a.second_effects, b.second_effects)
+            self.assertEqual(a.version, b.version)
+            self.assertFalse(any("register_view" in x.state.info for x in encoded))
+            np.testing.assert_allclose(actual.value.weights, other._register_evidence.weights)
+            np.testing.assert_allclose(actual.world.weights, other.world.weights)
+            self.assertFalse(np.shares_memory(other.value.weights[0],
+                                              other._register_evidence.weights[0]))
+        self.assertIsNone(actual._register_evidence)
+
     def test_pair_is_symmetric_with_explicit_missing_values(self):
         mapping = DecisionRegisters(RegisterConfig(second="adaptive"), [(0, 0), (1, 0)])
         sample = state(1, 1)

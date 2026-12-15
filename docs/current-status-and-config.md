@@ -1,5 +1,24 @@
 # 当前状态、配置与机制说明
 
+## 2026-12-16 补充　直接 FittedQ 的两槽试验
+
+两个独立开关均默认关闭。将下列配置传给 `build_reference_q_system(..., registers=registers)` 可以复现组合探索单开组。
+
+```python
+from core.arch import RegisterConfig
+
+registers = RegisterConfig(
+    slots=2, budget=2, placement="learned", scope="adaptive",
+    second="adaptive", reinterpret=True, feedback="history",
+    concept_lag=5, value_concepts=4,
+    explore_pairs=True, accumulate=False,
+)
+```
+
+`explore_pairs` 控制互补内容的探索、信用回溯与组合读取。`accumulate` 允许一次读取和一次原槽写回完成逐分量累加。试验开关要求两槽、两次操作、自适应双读、学习式替换，以及 `history` 或 `joint` 信用估计。复现结果需使用[实验脚本中的训练环境与种子](register-combine.md#复现)。最新任务见[内部决策看板](current-tasks.md#register-next)。
+
+## 历史配置与控制任务结果
+
 日期：2026-12-08  
 范围：`core/arch` search stack（CartPole / Flappy / Pendulum / DelayedCartPole）  
 用途：把当前实现、默认配置、机制解释、实验结果和待查问题集中到一处，方便后续定位。

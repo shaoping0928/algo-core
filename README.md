@@ -1,5 +1,9 @@
 # Algo Core：节点信号基建与 Flappy Bird 实验
 
+## 当前进展（2026-12-16）
+
+新架构正在验证系统如何从真实经历中学习保留、组合和读取信息。见 [TODO](TODO.md)、[当前任务看板](docs/current-tasks.md#register-next) 和 [两槽寄存器实验](docs/register-combine.md)。读写试验开关默认关闭。下文按日期保留的旧版实验配置仅用于复现对应结果。
+
 ## 代码实现边界
 
 - `core/arch/` 保存新架构的独立状态、节点/边、规划器与 System 闭环。
