@@ -1592,6 +1592,84 @@ focus key 学习/适配             未接
 
 代码文件变化会移动开发窗口。用 `python probes/memory_code_knn.py --root <冻结源码根目录> --seed 7` 固定语料，目录下应有 `core/arch`。三个真实语料脚本默认读取当前仓库。开发扫描中，冻结代码 λ=0.2 得到 1.7478，中文 λ=0.1 得到 3.5207，需在新窗口确认。工作区代码补全在种子 7 有 36 条可评分行，生成 token 准确率从 17.7% 升至 21.3%，整行命中均为 0/36。以上实验未改变默认规划器。
 
+### 9.22 扩展复测：更多 seed 与边界测试（2026-12-15）
+
+在 8394203 上补充了更多 seed 与单元测试。
+
+**focus position control**（5 seeds：7 / 17 / 27 / 37 / 47）：
+
+```text
+每个 seed：cases=324, last_colour=180, focus_top1=324,
+          nonlast_correct=144/144
+合计：1620 例，focus 1620/1620，末色 900/1620
+```
+
+**recall trigger**（5 seeds，40 queries）：
+
+```text
+nll_z > 2 触发：0 / 1000
+f16 / f64：由 horizon 触发
+f0 / f4 / d2：不触发
+```
+
+**真实代码 kNN**（5 seeds：7 / 17 / 27 / 37 / 47）：
+
+| 配置 | NLL 均值 | Top-1 均值 |
+|---|---:|---:|
+| baseline | 1.8403 | 56.96% |
+| hidden λ=0.2 | 1.8112 | 57.32% |
+| hidden λ=0.4 | 1.8415 | 57.64% |
+
+结论不变：收益很小，λ=0.4 的 NLL 并不优于 baseline。
+
+**Markdown kNN**（3 seeds：7 / 17 / 27）：
+
+| 配置 | NLL 均值 | Top-1 均值 |
+|---|---:|---:|
+| baseline | 3.5026 | 27.93% |
+| hidden λ=0.2 | 3.4736 | 28.80% |
+
+**代码行补全**（3 seeds，每个 40 行）：
+
+```text
+token_acc：32.07% -> 34.13%（+2.07 点）
+top1：     64.70% -> 65.73%（+1.03 点）
+exact：    seed7 7.5->5.0，seed17 10->10，seed27 7.5->5.0
+tokenize： 混合方向
+AST：      全部 0
+```
+
+结论：token 级小收益跨 seed 一致；整行匹配不稳定。
+
+**graph vs register**（3 seeds）：
+
+```text
+graph / register 准确率完全一致
+50 次重复读出：speedup 约 13.2–14.7x
+```
+
+**register_second_read**（seed 8101）：
+
+```text
+single   wins 156/256
+spare    wins 256/256, corrected 100, lost 0
+fixed    wins 184/256, corrected 69, lost 72
+adaptive wins 256/256, corrected 100, lost 0, operations 1698
+```
+
+**新增单元测试**：
+
+- `test_query_tree_respects_filters_and_falls_back`
+- `test_visible_slots_is_read_only_and_filters`
+
+全量：
+
+```text
+1577 tests OK (1 skipped)
+```
+
+说明：当前工作树包含 96a5c75 新增的 core 文件，代码 kNN 的 `known=2838`（文档表为 2726），Markdown `known=2879`（文档表为 2875），绝对数值有窗口偏移；但所有方向与结论一致。
+
 ## 10. 复现脚本（临时）
 
 当前实验脚本位于：

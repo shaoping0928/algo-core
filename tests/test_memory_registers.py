@@ -135,6 +135,34 @@ class MemoryRegisterBankTests(unittest.TestCase):
         self.assertEqual(bank.summary()["hits"], 3)
         self.assertEqual(bank.summary()["misses"], 1)
 
+    def test_visible_slots_is_read_only_and_filters(self) -> None:
+        graph = MemoryGraph()
+        allowed = graph.add(
+            "frame", [1.0, 0.0],
+            context=MemoryContext(episode=0, step=1, schema="x"),
+        )
+        too_new = graph.add(
+            "frame", [1.0, 0.0],
+            context=MemoryContext(episode=0, step=2, schema="x"),
+        )
+        wrong_schema = graph.add(
+            "frame", [1.0, 0.0],
+            context=MemoryContext(episode=0, step=1, schema="y"),
+        )
+        inactive = graph.add(
+            "frame", [1.0, 0.0],
+            context=MemoryContext(episode=0, step=0, schema="x"),
+        )
+        inactive.active = False
+        bank = MemoryRegisterBank(slots=4)
+        for node in (allowed, too_new, wrong_schema, inactive):
+            bank.write(node, pinned=node is allowed)
+        before = bank.summary()
+        slots = list(bank.visible_slots((0, 2), schema="x"))
+        self.assertEqual([slot.node.id for slot in slots], [allowed.id])
+        self.assertEqual(bank.summary(), before)
+        self.assertTrue(all(slot.hits == 0 for slot in bank.slots))
+
     def test_lru_evicts_oldest(self) -> None:
         graph = MemoryGraph()
         first = graph.add(

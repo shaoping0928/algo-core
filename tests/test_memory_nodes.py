@@ -181,6 +181,35 @@ class MemoryGraphTests(unittest.TestCase):
         )
         self.assertEqual(without_prior[0][0].id, leaf_b.id)
 
+    def test_query_tree_respects_filters_and_falls_back(self) -> None:
+        graph = MemoryGraph()
+        root = graph.add("passage", [1.0, 0.0])
+        allowed = graph.add(
+            "frame", [1.0, 0.0], parent=root.id,
+            context=MemoryContext(episode=0, step=1, schema="x"),
+        )
+        excluded = graph.add(
+            "frame", [1.0, 0.0], parent=root.id,
+            context=MemoryContext(episode=0, step=2, schema="x"),
+        )
+        result = graph.query_tree(
+            [1.0, 0.0], coarse_k=4, leaf_k=4,
+            context={"schema": "x"}, before=(0, 2),
+        )
+        self.assertEqual([node.id for node, _ in result], [allowed.id])
+        self.assertNotIn(excluded.id, [node.id for node, _ in result])
+
+        fallback_root = graph.add("passage", [0.0, 1.0])
+        fallback = graph.add(
+            "frame", keys=MemoryKeys(content=[1.0, 0.0]),
+            parent=fallback_root.id,
+        )
+        content_result = graph.query_tree(
+            [1.0, 0.0], space="content", kind="frame",
+            coarse_k=4, leaf_k=1,
+        )
+        self.assertEqual([node.id for node, _ in content_result], [fallback.id])
+
     def test_from_experience_tree_keeps_all_levels(self) -> None:
         tree = sample_tree()
         graph = from_experience_tree(tree)
