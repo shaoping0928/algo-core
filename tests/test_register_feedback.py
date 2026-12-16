@@ -134,6 +134,15 @@ class RegisterFeedbackTests(unittest.TestCase):
                          (0., 1., 2.))
         self.assertEqual(x.info["register_second_read"], event.second_read)
 
+    def test_configured_feedback_evidence_can_end_cold_start(self):
+        mapping = DecisionRegisters(
+            RegisterConfig(second="adaptive", feedback="read"), [(0, 0)],
+        )
+        mapping.feedback.first[((0, 0, 1.),), ((0, 0, 2.),)] = ResidualStats(2, 1.)
+        self.assertTrue(mapping._feedback_ready())
+        mapping.config = replace(mapping.config, feedback="observe")
+        self.assertFalse(mapping._feedback_ready())
+
     def test_feedback_is_opt_in_and_evaluation_never_learns(self):
         m = build(RegisterConfig(second="adaptive", feedback="observe", reinterpret=True))
         initial = m.collect_round(6*80)

@@ -123,6 +123,15 @@ from .memory_nodes import (
 )
 from .memory_readout import MemoryReadout, MemoryReadoutResult
 from .memory_registers import MemoryRegisterBank, RegisterSlot
+from .memory_runtime import MemoryRuntime, OperationCandidate, OperationOutcome
+from .reference_memory import (
+    FailureDrivenPointerRules,
+    PointerRule,
+    ReferenceRuleController,
+    ReferenceTreeMemory,
+    resolve_rule,
+)
+from .register_policy import ObservedDecision, SelfObservedOperationPolicy
 from .self_observation import RegisterObservation, Binding
 from .decision_registers import RegisterConfig
 from .recall import (
@@ -290,7 +299,17 @@ __all__ = [
     "MemoryReadout",
     "MemoryReadoutResult",
     "MemoryRegisterBank",
+    "MemoryRuntime",
     "MemoryStats",
+    "OperationCandidate",
+    "OperationOutcome",
+    "FailureDrivenPointerRules",
+    "PointerRule",
+    "ReferenceRuleController",
+    "ReferenceTreeMemory",
+    "resolve_rule",
+    "ObservedDecision",
+    "SelfObservedOperationPolicy",
     "RecallController",
     "RecallDecision",
     "RecallSignal",

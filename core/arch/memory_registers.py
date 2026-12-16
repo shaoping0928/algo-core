@@ -193,11 +193,12 @@ class MemoryRegisterBank:
         before=None,
         min_support: float = 0.0,
         pinned: bool = False,
+        exclude: Iterable[int] = (),
     ) -> List[RegisterSlot]:
         """Load the top-k graph results into the working set."""
         hits = graph.query(
             key, space=space, k=k, context=context, before=before,
-            min_support=min_support,
+            min_support=min_support, exclude=exclude,
         )
         for slot in self.active_slots:
             index = slot.node.id

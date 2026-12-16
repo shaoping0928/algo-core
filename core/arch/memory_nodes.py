@@ -360,6 +360,40 @@ class MemoryGraph:
         self.nodes.append(node)
         return node
 
+    def attach(self, parent_id: int, children: Iterable[int]) -> MemoryNode:
+        """Attach existing active nodes under one compression-tree parent."""
+        parent_id = int(parent_id)
+        if not 0 <= parent_id < len(self.nodes):
+            raise IndexError(parent_id)
+        parent = self.nodes[parent_id]
+        if not parent.active:
+            raise ValueError("parent node is inactive")
+        child_nodes = []
+        for child in children:
+            child_id = int(child)
+            if not 0 <= child_id < len(self.nodes):
+                raise IndexError(child_id)
+            node = self.nodes[child_id]
+            if node.id == parent.id:
+                raise ValueError("a node cannot be its own child")
+            if not node.active:
+                raise ValueError("child node is inactive")
+            if any(
+                item.id == parent.id for item in self.descendants(node.id)
+            ):
+                raise ValueError("attach would create a cycle")
+            child_nodes.append(node)
+        for child in child_nodes:
+            if child.parent is not None and child.parent != parent.id:
+                old_parent = self.get(child.parent)
+                old_parent.children = [
+                    item for item in old_parent.children if item != child.id
+                ]
+            if child.id not in parent.children:
+                parent.children.append(child.id)
+            child.parent = parent.id
+        return parent
+
     def get(self, node_id: int) -> MemoryNode:
         return self.nodes[int(node_id)]
 
@@ -495,8 +529,12 @@ class MemoryGraph:
         """Retrieve coarse parents, then rerank their descendants.
 
         The parent score is only a prior.  Every descendant is re-scored with
-        the same query and the leaf payload remains the returned record.  When
-        no parent has a key in ``space`` this falls back to a flat query.
+        the same query and the leaf payload remains the returned record.  Leaf
+        filters (``context``, ``before``, ``min_support``, ``exclude``) are
+        applied only after reranking: a parent scope can cover a later
+        boundary than its children, so filtering parents by them would hide
+        valid earlier leaves.  When no parent has a key in ``space`` this
+        falls back to a flat query.
         """
         if key is None:
             return []
@@ -516,8 +554,8 @@ class MemoryGraph:
             )
         coarse = self._rank(
             query, space=space, k=coarse_k, kind=None, level=None,
-            context=context, before=before, min_support=min_support,
-            exclude=exclude, candidates=parent_ids,
+            context=None, before=None, min_support=0.0,
+            exclude=(), candidates=parent_ids,
         )
         parents = [
             (node, score) for node, score in coarse if node.children

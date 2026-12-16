@@ -13,9 +13,10 @@ from itertools import combinations
 import numpy as np
 
 from .memory_nodes import MemoryContext, MemoryNode, NodeContext
-from .memory_registers import MemoryRegisterBank
+from .memory_runtime import MemoryRuntime, OperationCandidate
 from .register_feedback import DelayedCredit, RegisterFeedback, _episodes, support_index
-from .self_observation import Components, RegisterObservation, observed_components
+from .register_policy import SelfObservedOperationPolicy
+from .self_observation import Components, observed_components
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class RegisterConfig:
     recursive_value: bool = False
     explore_pairs: bool = False
     accumulate: bool = False
+    self_observed_control: bool = False
+    self_observation_axes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.slots, int) or self.slots < 1:
@@ -62,6 +65,12 @@ class RegisterConfig:
             raise ValueError("recursive value proposals require a value concept budget")
         if not 0 <= self.exploration <= 1 or not 0 <= self.min_effect < np.inf:
             raise ValueError("invalid exploration or effect threshold")
+        if self.self_observed_control and (
+                self.second != "disabled" or self.feedback != "off"
+                or self.explore_pairs or self.accumulate or self.reinterpret):
+            raise ValueError(
+                "self-observed control requires the isolated factual register path"
+            )
 
 
 @dataclass(frozen=True)
@@ -87,6 +96,7 @@ class RegisterStep:
     matched_support: int = 0
     derived: Components = ()
     pair_effect: float = 0.
+    operation_trace: tuple[OperationCandidate, ...] = ()
 
     @property
     def payload(self):
@@ -105,12 +115,22 @@ class DecisionRegisters:
     all action values conveys no preference information.
     """
 
-    def __init__(self, config, axes, quadratic=True):
+    def __init__(self, config, axes, quadratic=True, *, action_space=()):
         self.config = config
         self.axes = tuple(axes)
         self.quadratic = quadratic
+        self.action_space = tuple(int(action) for action in action_space)
         # Fix the Q layout at construction, even when ablating reads later.
         self.paired = config.second != "disabled"
+        self.self_observed_policy = (
+            SelfObservedOperationPolicy(
+                exploration=config.exploration,
+                axes=config.self_observation_axes,
+            )
+            if config.self_observed_control else None
+        )
+        self.observation_weight = None
+        self.observation_target_dim = None
         self.second_effects = {}
         self.relevance = {}
         self.retention = {}
@@ -156,6 +176,89 @@ class DecisionRegisters:
     def fit(self, rows):
         # Only the external selection step can replace the concept basis.
         pass
+
+    def _self_supervised_features(self, state, action=None):
+        """Stable observation features for the auxiliary self-supervised head."""
+        raw = state.as_array()
+        if self.config.concept_lag:
+            raw = raw[:len(self.axes)]
+        parts = [raw, self._vector(state.info.get("register_read", ()))]
+        if self.paired:
+            parts.append(self._vector(state.info.get("register_second_read", ())))
+        features = np.concatenate(parts)
+        if action is not None and self.action_space:
+            onehot = np.zeros(len(self.action_space), dtype=float)
+            if action in self.action_space:
+                onehot[self.action_space.index(action)] = 1.0
+            features = np.concatenate((features, onehot))
+        return np.concatenate((features, [1.0]))
+
+    def _fit_self_supervised(self, rows, value):
+        if not self.config.self_observed_control or not rows:
+            return
+        selected = list(rows[-2048:])
+        designs, targets = [], []
+        for row in selected:
+            target = np.asarray(row.next_state.as_array(), dtype=float)
+            if not np.isfinite(target).all():
+                continue
+            actual = row.state
+            baseline = replace(actual, info={
+                **actual.info, "register_read": (), "register_second_read": (),
+            })
+            x_actual = self._self_supervised_features(actual, row.action)
+            x_base = self._self_supervised_features(baseline, row.action)
+            if not (np.isfinite(x_actual).all() and np.isfinite(x_base).all()):
+                continue
+            designs.extend((x_actual, x_base))
+            targets.extend((target, target))
+        if not designs:
+            return
+        x = np.stack(designs)
+        y = np.stack(targets)
+        ridge = max(float(getattr(value, "ridge", 1e-4)), 1e-8)
+        gram = x.T @ x + ridge * np.eye(x.shape[1])
+        rhs = x.T @ y
+        try:
+            weight = np.linalg.solve(gram, rhs)
+        except np.linalg.LinAlgError:
+            weight = np.linalg.lstsq(x, y, rcond=None)[0]
+        if not np.isfinite(weight).all():
+            return
+        self.observation_weight = weight
+        self.observation_target_dim = int(weight.shape[1])
+
+    def self_supervised_prediction(self, state, action=None):
+        if self.observation_weight is None:
+            return None
+        features = self._self_supervised_features(state, action)
+        if features.shape != (self.observation_weight.shape[0],):
+            return None
+        prediction = features @ self.observation_weight
+        return prediction if np.isfinite(prediction).all() else None
+
+    def self_supervised_loss(self, state, action, target):
+        prediction = self.self_supervised_prediction(state, action)
+        if prediction is None:
+            return None
+        target = np.asarray(target, dtype=float).reshape(-1)
+        if target.shape != prediction.shape or not np.isfinite(target).all():
+            return None
+        difference = target - prediction
+        loss = float(np.mean(difference * difference))
+        return loss if np.isfinite(loss) else None
+
+    def self_supervised_gain(self, state, action, target):
+        if self.observation_weight is None:
+            return None
+        baseline = replace(state, info={
+            **state.info, "register_read": (), "register_second_read": (),
+        })
+        loss_base = self.self_supervised_loss(baseline, action, target)
+        loss_assisted = self.self_supervised_loss(state, action, target)
+        if loss_base is None or loss_assisted is None:
+            return None
+        return loss_base - loss_assisted
 
     def _vector(self, binding):
         if self.config.accumulate and binding and binding[0][0] >= self.summary_offset:
@@ -230,12 +333,35 @@ class DecisionRegisters:
         return score + (stats.correction if stats else 0.)
 
     def second_effect(self, query, first):
-        score = self.second_effects.get((query, first), 0.)
+        # The decision contrast uses the same projected query and content
+        # axes as relevance. Factual feedback keys below stay raw.
+        key = (self._recurring(query), self._recurring(first))
+        score = self.second_effects.get(key, 0.)
         if self.config.feedback in ("read", "both"):
             stats = self.feedback.second.get((query, first))
             if stats:
                 score += stats.correction
         return score
+
+    def _feedback_ready(self):
+        mode = self.config.feedback
+        if mode in ("read", "both", "write"):
+            tables = []
+            if mode in ("read", "both"):
+                tables.extend((self.feedback.first, self.feedback.second))
+            if mode in ("write", "both"):
+                tables.append(self.feedback.writes)
+            return any(
+                stat.correction != 0. for table in tables for stat in table.values()
+            )
+        if mode in ("paired", "pooled"):
+            table = (self.feedback.conditioned if mode == "paired"
+                     else self.feedback.pooled)
+            return any(
+                stat.correction != 0.
+                for groups in table.values() for stat in groups.values()
+            )
+        return False
 
     def choose_replacement(self, query, items):
         """Evaluate each possible eviction with its own surviving contents."""
@@ -282,10 +408,14 @@ class DecisionRegisters:
     def review(self, value, rows, *, fitted_rows=None):
         mode = self.config.feedback
         if self.config.explore_pairs or self.config.accumulate:
-            self.common = None
+            observed = None
             for _, episode in _episodes(rows):
                 if episode and all("register_step" in r.state.info for r in episode):
-                    self.observe_episode(r.state.info["register_step"] for r in episode)
+                    present = {r.state.info["register_step"].query for r in episode}
+                    observed = present if observed is None else observed & present
+            if observed is not None:
+                self.common = (observed if self.common is None
+                               else self.common & observed)
         if mode in ("history", "joint"):
             self.delayed = DelayedCredit.review(rows, value, conditioning=mode,
                                                 explore_pairs=self.config.explore_pairs)
@@ -332,8 +462,12 @@ class DecisionRegisters:
             if self.paired and second:
                 # The pair representation is symmetric. Either binding can
                 # serve as the known first item, once per real observation.
-                for known, other in {(binding, second), (second, binding)}:
-                    entries = pairs[query, known]
+                pair_query = self._recurring(query)
+                first_key, second_key = (self._recurring(binding),
+                                         self._recurring(second))
+                for known, other in {(first_key, second_key),
+                                     (second_key, first_key)}:
+                    entries = pairs[pair_query, known]
                     total, count = entries.get(other, (0., 0))
                     entries[other] = (total + q, count + 1)
                 continue
@@ -384,8 +518,17 @@ class DecisionRegisters:
                 gain = np.max(totals, axis=1).sum() - np.max(np.sum(totals, axis=0))
                 self.second_effects[key] = max(0., float(gain)) / (n + 1)
         # Double reads can provide delayed evidence even if there is no
-        # contrast between single reads yet. End compulsory exploration.
-        self.fitted = bool(self.relevance or self.delayed.writes or self.delayed.potential)
+        # contrast between single reads yet. End compulsory exploration once
+        # any configured decision signal has nonzero evidence.
+        self.fitted = bool(
+            self.relevance
+            or self.delayed.writes
+            or self.delayed.potential
+            or any(score > 0. for score in self.second_effects.values())
+            or self._feedback_ready()
+        )
+        if self.config.self_observed_control:
+            self._fit_self_supervised(rows, value)
         self.version += 1
 
     def reinterpret(self, rows):
@@ -447,7 +590,10 @@ class RegisterSession:
 
     def __init__(self, model, episode, seed):
         self.model = model
-        self.bank = MemoryRegisterBank(model.config.slots)
+        self.runtime = MemoryRuntime(
+            model.config.slots, policy="lru", schema="observed-state-v1",
+        )
+        self.bank = self.runtime.bank
         self.episode = episode
         self.step = 0
         self.rng = None if seed is None else np.random.default_rng(seed)
@@ -456,6 +602,111 @@ class RegisterSession:
         self.pair_trial = model.config.explore_pairs and seed is not None and self.rng.random() < .5
         self.sum_trial = model.config.accumulate and (seed is None or self.rng.random() < .5)
         self.arrivals = 0
+        self.last_source = None
+        self.write_ops = {}
+
+    def _decide_self_observed(self, state, query, pos, schema, view):
+        cfg = self.model.config
+        policy = self.model.self_observed_policy
+        if policy is None:
+            raise ValueError("self-observed control policy is missing")
+        self.last_source = None
+        candidates = [OperationCandidate.bypass()]
+        if cfg.budget >= 1:
+            for binding in view.bindings:
+                candidates.append(OperationCandidate.read(binding.slot))
+        if cfg.budget >= 2 and query:
+            for binding in view.bindings:
+                if self.model.reduce(binding.content, query):
+                    candidates.append(OperationCandidate.merge(binding.slot))
+        if cfg.budget >= 1 and query:
+            if len(view.bindings) < cfg.slots:
+                candidates.append(OperationCandidate.write())
+            else:
+                for binding in view.bindings:
+                    if binding.content != query:
+                        candidates.append(OperationCandidate.write(binding.slot))
+        candidate = policy.choose(view, candidates)
+        features = (None if policy.last_features is None
+                    else policy.last_features.copy())
+        read = ()
+        source = None
+        written = False
+        evicted = None
+        derived = ()
+        write_record = None
+        if candidate.kind == "read":
+            outcome = self.runtime.execute(candidate)
+            read = outcome.content
+            source = outcome.origin[1] if outcome.origin is not None else None
+        elif candidate.kind == "merge":
+            binding = next(
+                item for item in view.bindings if item.slot == candidate.slots[0]
+            )
+            read = binding.content
+            source = binding.source[1] if binding.source else None
+            derived = self.model.reduce(read, query)
+            node = MemoryNode(
+                self.step, "observation", context=MemoryContext(
+                    episode=self.episode, step=self.step, schema=schema,
+                    nodes=NodeContext(observed=derived)),
+                stats={"count": 1, "support": 1.})
+            outcome = self.runtime.execute(candidate, node=node)
+            written = outcome.written
+            evicted = outcome.evicted
+            if written:
+                write_record = (candidate, features)
+        elif candidate.kind == "write":
+            node = MemoryNode(
+                self.step, "observation", context=MemoryContext(
+                    episode=self.episode, step=self.step, schema=schema,
+                    nodes=NodeContext(observed=query)),
+                stats={"count": 1, "support": 1.})
+            outcome = self.runtime.execute(candidate, node=node)
+            written = outcome.written
+            evicted = outcome.evicted
+            if written:
+                write_record = (candidate, features)
+        else:
+            outcome = self.runtime.note(candidate)
+        if write_record is not None:
+            self.write_ops[self.step] = write_record
+        self.last_source = source
+        trace = RegisterStep(
+            pos, query, read, source, written, evicted,
+            self.runtime.retained(), 0., 0., False, (), None, 0., 0.,
+            self.model.version, cfg, evicted, 0., 0., derived, 0.,
+            operation_trace=(candidate,))
+        self.step += 1
+        return replace(state, info={
+            **state.info, "register_read": read, "register_second_read": (),
+        }), trace
+
+    def settle_self_supervised(self, state, action, target, *, discount=1.0):
+        """Settle the chosen operation from the auxiliary prediction objective."""
+        if not self.model.config.self_observed_control:
+            return None
+        policy = self.model.self_observed_policy
+        if policy is None or policy.pending is None:
+            return None
+        candidate = policy.pending[0]
+        if candidate.kind in ("bypass", "write"):
+            policy.clear_pending()
+            return 0.0
+        gain = self.model.self_supervised_gain(state, action, target)
+        if gain is None:
+            policy.clear_pending()
+            return None
+        policy.settle_gain(gain)
+        if (gain != 0. and self.last_source is not None
+                and self.last_source in self.write_ops):
+            source_candidate, source_features = self.write_ops[self.last_source]
+            lag = max(self.step - 1 - self.last_source, 0)
+            policy.update(
+                source_candidate, source_features,
+                gain * (float(discount) ** lag),
+            )
+        return gain
 
     def decide(self, state, observer=None):
         cfg = self.model.config
@@ -464,10 +715,12 @@ class RegisterSession:
         query = observed_components(state)
         pos = (self.episode, self.step)
         schema = "observed-state-v1"
-        self.bank.tick()
-        view = RegisterObservation.capture(self.bank, query, before=pos, schema=schema)
+        self.runtime.tick()
+        view = self.runtime.observe(query, before=pos)
         if observer is not None:
             observer(view)
+        if cfg.self_observed_control:
+            return self._decide_self_observed(state, query, pos, schema, view)
         items = view.bindings
         explore = self.rng is not None and (
             not self.model.fitted or self.rng.random() < cfg.exploration)
@@ -496,9 +749,11 @@ class RegisterSession:
                     else:
                         merge = min(choices, key=lambda b: (self.model.effect(b.content), -b.age))
         read, source, effect = (), None, 0.
+        read_slot = second_slot = write_slot = None
         if items and remaining:
             if merge is not None:
                 selected = merge
+                effect = self.model.effect(selected.content, query)
             elif explore:
                 # No-read samples also anchor the immediate prediction.
                 idx = int(self.rng.integers(len(items) + int(not pair_trial and cfg.second != "always")))
@@ -509,8 +764,12 @@ class RegisterSession:
                 if max(effect, pair_effect) <= cfg.min_effect and cfg.second != "always":
                     selected = None
             if selected is not None:
-                node = self.bank.read(selected.slot)
-                read, source = node.context.nodes.observed, node.context.step
+                outcome = self.runtime.read(
+                    selected.slot, operation=OperationCandidate.read(selected.slot),
+                )
+                read = outcome.content
+                source = outcome.origin[1] if outcome.origin is not None else None
+                read_slot = int(selected.slot)
                 remaining -= 1
 
         # Decide whether to admit the current observation for future reads.
@@ -569,22 +828,49 @@ class RegisterSession:
                     rank = (self.model.effect if cfg.feedback in ("delayed", "history", "joint")
                             else self.model._contrast)
                     other = max(others, key=lambda b: (rank(b.content, query), b.age))
-                node = self.bank.read(other.slot)
-                second, second_source = node.context.nodes.observed, node.context.step
+                outcome = self.runtime.read(
+                    other.slot, operation=OperationCandidate.read(other.slot),
+                )
+                second = outcome.content
+                second_source = outcome.origin[1] if outcome.origin is not None else None
+                second_slot = int(other.slot)
                 write, victim = False, None
         if write:
-            if victim is not None:
-                self.bank.invalidate(victim.slot)
-            self.bank.write(MemoryNode(
-                self.step, "observation", context=MemoryContext(
-                    episode=self.episode, step=self.step, schema=schema,
-                    nodes=NodeContext(observed=payload)),
-                stats={"count": 1, "support": 1.}))
+            operation = (
+                OperationCandidate.merge(victim.slot if victim is not None else read_slot)
+                if derived else
+                OperationCandidate.write(victim.slot if victim is not None else None)
+            )
+            outcome = self.runtime.write(
+                MemoryNode(
+                    self.step, "observation", context=MemoryContext(
+                        episode=self.episode, step=self.step, schema=schema,
+                        nodes=NodeContext(observed=payload)),
+                    stats={"count": 1, "support": 1.}),
+                slot=victim.slot if victim is not None else None,
+                operation=operation,
+            )
+            if outcome.written:
+                write_slot = outcome.slot
+            else:
+                write = False
+        if derived and write and write_slot is not None:
+            operation_trace = (OperationCandidate.merge(write_slot),)
+        else:
+            operations = []
+            if read_slot is not None:
+                operations.append(OperationCandidate.read(read_slot))
+            if second_slot is not None:
+                operations.append(OperationCandidate.read(second_slot))
+            if write and write_slot is not None:
+                operations.append(OperationCandidate.write(write_slot))
+            operation_trace = tuple(operations)
         trace = RegisterStep(
             pos, query, read, source, write, victim.record if victim else None,
-            tuple(n.id for n in self.bank.read()), effect, score, explore,
+            self.runtime.retained(), effect, score, explore,
             second, second_source, second_effect, gain, self.model.version, cfg,
-            proposed, delta, support, derived, pair_effect)
+            proposed, delta, support, derived, pair_effect,
+            operation_trace=operation_trace)
         self.step += 1
         return replace(state, info={**state.info, "register_read": read,
                                     "register_second_read": second}), trace

@@ -94,6 +94,14 @@ def _grow_value_roots(graph, incumbent, fit_inputs, seed):
         sig = signature(k)
         (redundant if sig in seen or np.all(values[k] == values[k][0]) else remaining).append(k)
         seen.add(sig)
+    unique_added, added_seen = [], set()
+    for k in added:
+        sig = signature(k)
+        if sig in seen or sig in added_seen:
+            continue
+        added_seen.add(sig)
+        unique_added.append(k)
+    added = unique_added
     rng.shuffle(redundant)
     rng.shuffle(remaining)
     retired = set((redundant + remaining)[:len(added)])

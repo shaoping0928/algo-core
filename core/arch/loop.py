@@ -614,6 +614,12 @@ class System:
                         prediction_error = float(np.linalg.norm(
                             observed_next - self._predicted_observed(predicted)
                         ))
+                    self_supervised_gain = None
+                    if session is not None and registers.config.self_observed_control:
+                        self_supervised_gain = session.settle_self_supervised(
+                            state, action, self._compose(observed_next).as_array(),
+                            discount=float(getattr(self.value, "gamma", 1.0)),
+                        )
                     raw_error = self._observe_world_residual(observed_next, predicted)
                     self._step_node_circuit(next_obs, predicted=predicted)
                     next_circuit = (
@@ -634,6 +640,10 @@ class System:
                     if session is not None:
                         info["register_step"] = decision
                         info["register_q"] = register_q
+                        if registers.config.self_observed_control:
+                            info["register_self_supervised_gain"] = (
+                                self_supervised_gain
+                            )
                         if predictions is not None:
                             info["register_predictions"] = predictions
                             info["register_supported"] = supported
@@ -1045,11 +1055,28 @@ class System:
             # Its weights cannot flow back into the operating-policy review.
             if self._register_evidence is None or (
                     capacity and self._register_evidence.state_map is registers):
-                self._register_evidence = copy.copy(self.value)
+                evidence = copy.copy(self.value)
+                # FittedQ.fit mutates weight arrays in place. Detach them so
+                # fitting the factual evidence head can never alias the
+                # externally reinterpreted value head.
+                evidence.weights = (
+                    None if evidence.weights is None
+                    else [column.copy() for column in evidence.weights]
+                )
+                evidence.target_weights = (
+                    None if evidence.target_weights is None
+                    else [column.copy() for column in evidence.target_weights]
+                )
+                evidence.pain_weights = (
+                    None if evidence.pain_weights is None
+                    else evidence.pain_weights.copy()
+                )
                 if capacity:
                     # Factual operation credit must not see a new value basis.
-                    self._register_evidence.state_map = DecisionRegisters(
-                        registers.config, registers.axes, registers.quadratic)
+                    evidence.state_map = DecisionRegisters(
+                        registers.config, registers.axes, registers.quadratic,
+                        action_space=registers.action_space)
+                self._register_evidence = evidence
             self._register_evidence.fit(encoded)
             registers.review(self._register_evidence, encoded)
             if capacity and pools and value_encoded:

@@ -203,7 +203,9 @@ def build_reference_q_system(
                      i, i+1, i < encoder.dim) for i in range(state_dim)])
         axes = [(n.id, i) for n in node_bank.nodes if n.observed
                 for i in range(n.stop-n.start)]
-        state_map = DecisionRegisters(registers, axes, quadratic)
+        state_map = DecisionRegisters(
+            registers, axes, quadratic, action_space=tuple(env.action_space),
+        )
     elif feature_map == "node":
         if node_bank is None:
             raise ValueError("feature_map='node' requires node_bank")

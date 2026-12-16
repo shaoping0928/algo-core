@@ -2,7 +2,9 @@ import pickle
 import unittest
 from dataclasses import replace
 
-from core.arch import RegisterConfig, Signal, StateTransition, SystemConfig
+from core.arch import (
+    OperationCandidate, RegisterConfig, Signal, StateTransition, SystemConfig,
+)
 from core.arch.decision_registers import DecisionRegisters
 from core.arch.factory import build_reference_q_system
 from core.arch.register_feedback import DelayedCredit
@@ -30,6 +32,8 @@ class CombinedRegisterTests(unittest.TestCase):
         # The first two entries are ordinary observations. A sum numerically
         # equal to the second observation must remain distinguishable.
         self.assertNotEqual(steps[2].payload, steps[1].payload)
+        self.assertEqual(steps[0].operation_trace, (OperationCandidate.write(0),))
+        self.assertEqual(steps[1].operation_trace, (OperationCandidate.write(1),))
         for i, expected in enumerate((3., 7., 12.), 2):
             e = steps[i]
             self.assertEqual((e.evicted, e.operations), (e.source, 2))
@@ -37,6 +41,9 @@ class CombinedRegisterTests(unittest.TestCase):
             self.assertEqual(e.read, steps[e.source].payload)
             self.assertEqual(reg._vector(e.payload).tolist(), [1., expected, 1.])
             self.assertEqual(set(e.retained), {1, i})
+            self.assertEqual(len(e.operation_trace), 1)
+            self.assertEqual(e.operation_trace[0].kind, "merge")
+            self.assertEqual(e.operation_trace[0].cost, e.operations)
         self.assertFalse(reg.reduce(atoms(1), ((0, 1, 2.),)))
         self.assertFalse(reg.reduce(atoms(1e308), atoms(1e308)))
 
@@ -53,6 +60,40 @@ class CombinedRegisterTests(unittest.TestCase):
         self.assertFalse(steps[2].written)
         self.assertTrue(steps[3].derived)
         self.assertEqual(reg.common, {atoms(3)})
+
+    def test_partial_review_preserves_closed_common_queries(self):
+        reg = DecisionRegisters(config(accumulate=True), [(0, 0)])
+        session = reg.episode(0)
+        reg.observe_episode([session.decide(state(i))[1] for i in (1, 2, 3, 3)])
+        saved = set(reg.common)
+        self.assertFalse(reg.varying(atoms(1)))
+
+        class Value:
+            gamma = .5
+
+            def _reward(self, signal):
+                return float(signal.dopamine)
+
+            def q_values(self, state):
+                return (0., 1.)
+
+        partial = StateTransition(state(1), 0, state(2), Signal(), 0, 1)
+        reg.review(Value(), [partial])
+        self.assertEqual(reg.common, saved)
+        self.assertFalse(reg.varying(atoms(1)))
+
+    def test_reduction_read_records_its_effect(self):
+        reg = DecisionRegisters(config(accumulate=True), [(0, 0)])
+        session = reg.episode(1)
+        session.decide(state(1.))
+        session.decide(state(3.))
+        query = atoms(2)
+        reg.queries.add(query)
+        reg.relevance[query, atoms(1)[0]] = .5
+        reg.relevance[query, atoms(3)[0]] = .5
+        _, event = session.decide(state(2.))
+        self.assertTrue(event.derived)
+        self.assertAlmostEqual(event.read_effect, .5)
 
     def test_conditional_evidence_promotes_real_double_reads_in_both_orders(self):
         m = build(config(explore_pairs=True))
