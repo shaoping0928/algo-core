@@ -124,6 +124,12 @@ from .memory_nodes import (
 from .memory_readout import MemoryReadout, MemoryReadoutResult
 from .memory_registers import MemoryRegisterBank, RegisterSlot
 from .memory_runtime import MemoryRuntime, OperationCandidate, OperationOutcome
+from .pointer_search import PointerHop, PointerPath, PointerPrediction, PointerSearchConfig
+from .stage_recall import StageRecallConfig
+from .stage_forecast import StageForecastConfig
+from .rule_features import RuleFeatureConfig
+from .feature_relay import ConceptLink, FeaturePoint
+from .relay_control import RelayControlConfig
 from .reference_memory import (
     FailureDrivenPointerRules,
     PointerRule,
@@ -300,9 +306,19 @@ __all__ = [
     "MemoryReadoutResult",
     "MemoryRegisterBank",
     "MemoryRuntime",
+    "StageRecallConfig",
+    "StageForecastConfig",
+    "RuleFeatureConfig",
     "MemoryStats",
     "OperationCandidate",
     "OperationOutcome",
+    "PointerHop",
+    "PointerPath",
+    "PointerPrediction",
+    "PointerSearchConfig",
+    "ConceptLink",
+    "FeaturePoint",
+    "RelayControlConfig",
     "FailureDrivenPointerRules",
     "PointerRule",
     "ReferenceRuleController",

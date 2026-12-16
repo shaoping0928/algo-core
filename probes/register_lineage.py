@@ -44,13 +44,14 @@ def describe(graph, previous, width):
 
 def frozen(m, first, patterns, delay, *, trace=None):
     """Collect the deployed design before each final action, no replay learning."""
-    events, design, raw = [], [], []
+    events, design, raw, values = [], [], [], []
     reg = m.value.state_map
     original = m.policy.act
 
     def capture(state, history=None):
         if events[-1].before[1] == delay:
             design.append(reg.transform(state))
+            values.append(m.value.q_values(state))
             raw.append(state.as_array().copy())
         return original(state, history=history)
 
@@ -68,7 +69,8 @@ def frozen(m, first, patterns, delay, *, trace=None):
     w = np.asarray(m.value.weights).T
     labels = np.asarray([int(m.env_factory(first+i).answer()) for i in range(len(patterns))])
     assert all(np.array_equal(m.env_factory(first+i).cue, p) for i, p in enumerate(patterns))
-    action = (x @ w).argmax(axis=1)
+    estimates = np.stack(values)
+    action = estimates.argmax(axis=1)
     np.testing.assert_array_equal(action == labels, result["world_returns"])
     roots = reg.value_graph.roots if reg.value_graph else []
     n = len(roots)
@@ -79,6 +81,10 @@ def frozen(m, first, patterns, delay, *, trace=None):
     # Average over all *different* donor histories. Hold the other channel
     # and the trained coefficients fixed. This is a sensitivity diagnostic.
     def mismatch(component):
+        if m.value.local_value_capacity:
+            # Swapping only linear contributions is not a valid intervention
+            # on a readout indexed by the complete joint design.
+            return None
         delta = component.sum(axis=1, keepdims=True)
         margin = x @ (w[:, 1]-w[:, 0])
         changes = margin[:, None] - delta + delta.T
@@ -104,6 +110,8 @@ def frozen(m, first, patterns, delay, *, trace=None):
         cutoff = min(events[j*(delay+1)+pos].write_effect for pos in before)
         margins.append(float(event.write_effect-cutoff-reg.config.min_effect))
     return dict(wins=int(sum(result["world_returns"])), n=len(patterns),
+                margins=(estimates[:, 1]-estimates[:, 0]).tolist(),
+                input_ids=[sha256(row.tobytes()).hexdigest()[:16] for row in x],
                 decisions=action.tolist(), targets=labels.tolist(),
                 after_fifth=[list(e.retained) for e in events[4::delay+1]],
                 fifth_score=[float(e.write_effect) for e in events[4::delay+1]],
@@ -121,7 +129,8 @@ def frozen(m, first, patterns, delay, *, trace=None):
                 other_columns_mismatched=mismatch(reads), concepts_mismatched=mismatch(contribution))
 
 
-def run(job, *, credit_probe=None, credit_mode="delayed", register_options=None):
+def run(job, *, credit_probe=None, credit_mode="delayed", register_options=None,
+        holdout=False, followup_episodes=0, cue_offset=0, local_value_capacity=0):
     part, seed, layout, rule, delay, out = job
     concepts = part in ("concepts", "recursive")
     train, test = pattern_split(seed)
@@ -129,11 +138,20 @@ def run(job, *, credit_probe=None, credit_mode="delayed", register_options=None)
     offset = seed + 300000
 
     class History(CueControl):
+        def obs(self):
+            x = super().obs()
+            if cue_offset:
+                x[:self.cues] = 0.
+                i = self.phase - cue_offset
+                if 0 <= i < self.cues:
+                    x[0] = self.cue[i]
+            return x
+
         def reset(self):
             super().reset()
             if self.seed >= offset:
                 self.cue = all_patterns[self.seed-offset].copy()
-            elif concepts:
+            elif concepts or holdout:
                 self.cue = train[(self.seed-seed) % len(train)].copy()
             return self.obs()
 
@@ -158,7 +176,8 @@ def run(job, *, credit_probe=None, credit_mode="delayed", register_options=None)
                          concept_lag=5, value_concepts=4,
                          recursive_value=part == "recursive", **(register_options or {}))
     m = build_reference_q_system(lambda i: History(i, layout, rule), SystemConfig(
-        seed=seed, epsilon=1., max_episode_steps=delay+1), registers=cfg)
+        seed=seed, epsilon=1., max_episode_steps=delay+1), registers=cfg,
+        local_value_capacity=local_value_capacity)
     reg = m.value.state_map
     rows, rounds = [], []
     old_value = old_world = None
@@ -167,6 +186,20 @@ def run(job, *, credit_probe=None, credit_mode="delayed", register_options=None)
         rows.extend(m.collect_round(512*(delay+1)))
         encoded = m.fit(rows)
         if credit_probe:
+            if followup_episodes:
+                initial = reg.accumulation_report
+                first = frozen(m, offset, all_patterns, delay)
+                del encoded
+                rows.extend(m.collect_round(followup_episodes*(delay+1)))
+                encoded = m.fit(rows)
+                record = credit_probe(m, encoded, offset, all_patterns, delay, rule, seed, out)
+                record["initial_accept"] = initial.accepted
+                record["initial_actions"] = first["decisions"]
+                record["initial_reads"] = first["last_read"]
+                record["initial_kept"] = first["kept"]
+                if "merged" in record and "raw" in record:
+                    record["unchanged_gate"] = record["merged" if initial.accepted else "raw"]
+                return record
             return credit_probe(m, encoded, offset, all_patterns, delay, rule, seed, out)
         record = frozen(m, offset, all_patterns, delay)
         final_reads = [row.info["register_step"] for row in rows if row.step == delay]

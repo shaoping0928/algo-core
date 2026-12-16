@@ -1084,28 +1084,33 @@ class StageBridge:
 
     def factor_satisfied(self, states: np.ndarray) -> np.ndarray:
         """Return boolean mask of states satisfying the active demanded factor."""
-        if self.demand is None or len(states) == 0:
+        return self.test_demand(self.demand, states)
+
+    def test_demand(self, demand, states):
+        """Also usable for a frozen demand after observe_step has moved on."""
+        if demand is None or len(states) == 0:
             return np.zeros(len(states), dtype=bool)
-        if self.demand.condition is not None:
-            return self.demand.condition.match(self._condition_inputs(states))
-        vals = self.factor_values(states)
+        if demand.condition is not None:
+            return demand.condition.match(self._condition_inputs(states))
+        vals = self.factor_values(states, demand=demand)
         if vals is None:
             return np.zeros(len(states), dtype=bool)
-        if self.demand.above:
-            return vals >= self.demand.threshold
-        return vals <= self.demand.threshold
+        if demand.above:
+            return vals >= demand.threshold
+        return vals <= demand.threshold
 
-    def factor_values(self, states):
-        if self.demand.condition is not None and self.demand.condition.extra:
-            return self.demand.condition.margin(self._condition_inputs(states))
-        if self.demand.condition is not None:
+    def factor_values(self, states, *, demand=None):
+        demand = self.demand if demand is None else demand
+        if demand.condition is not None and demand.condition.extra:
+            return demand.condition.margin(self._condition_inputs(states))
+        if demand.condition is not None:
             ext = self._condition_inputs(states)
         else:
             ext = self._extend_obs(states) if self._obs_dim > 0 else states
-        col = self.demand.factor_id
+        col = demand.factor_id
         if col >= ext.shape[1]:
             return None
-        return np.abs(ext[:, col]) if self.demand.magnitude else ext[:, col]
+        return np.abs(ext[:, col]) if demand.magnitude else ext[:, col]
 
     def _route(self, src, dst, col, above, magnitude, threshold, pre_exit=False, condition=None):
         from hashlib import sha256

@@ -14,6 +14,8 @@ from typing import Iterable, List, Sequence, Tuple
 
 import numpy as np
 
+from .local_value import design_key, fit_local_residuals
+
 from .types import (
     Plan, Signal, State, StateTransition, Transition, advance_action_history,
 )
@@ -825,6 +827,9 @@ class FittedQ:
     convergence loop needs.
     """
 
+    # Older serialized heads have no local table.
+    local_value_capacity = 0
+
     def __init__(self, state_dim: int, action_space: Sequence[int],
                  gamma: float = 0.99, ridge: float = 1e-4,
                  quadratic: bool = False, inner_iters: int = 8,
@@ -832,7 +837,12 @@ class FittedQ:
                  goal_bonus: float = 0.0,
                  normalize: bool = False, feature_map=None,
                  error_weighting: bool = False, state_map=None,
-                 history_dim: int = 0, clip_z: float | None = None):
+                 history_dim: int = 0, clip_z: float | None = None,
+                 local_value_capacity: int = 0):
+        if type(local_value_capacity) is not int or local_value_capacity < 0:
+            raise ValueError("local value capacity must be a nonnegative integer")
+        self.local_value_capacity = local_value_capacity
+        self.local_residuals = {}
         self._state_dim = int(state_dim)
         self.action_space = tuple(int(a) for a in action_space)
         self.gamma = float(gamma)
@@ -1096,17 +1106,26 @@ class FittedQ:
                 )
             ]
 
+        # Keep this readout outside the target network. It cannot bootstrap
+        # its own evidence or turn simulated branches into local support.
+        self.local_residuals = fit_local_residuals(
+            transitions, design, targets, self.weights, self.action_space,
+            self.local_value_capacity)
+
     def q_values(
         self, state: State, history: np.ndarray | None = None,
     ) -> np.ndarray:
         if self.weights is None:
             return np.zeros(len(self.action_space), dtype=float)
         design = self._state_design(state, history=history)
-        return np.asarray(
+        values = np.asarray(
             [float((design @ weights).reshape(-1)[0])
              for weights in self.weights],
             dtype=float,
         )
+        if self.local_value_capacity:
+            values += self.local_residuals.get(design_key(design), 0.)
+        return values
 
     def intensities(
         self, state: State, history: np.ndarray | None = None,

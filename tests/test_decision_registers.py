@@ -416,6 +416,70 @@ class InternalOperationTests(unittest.TestCase):
         self.assertEqual(event.operations, 2)
         self.assertEqual(event.retained, (2,))
 
+    def test_self_observed_merge_reaches_both_prediction_heads(self):
+        reg = DecisionRegisters(
+            RegisterConfig(self_observed_control=True, slots=1, exploration=0.),
+            [(0, 0), (1, 0)], quadratic=False,
+        )
+        policy = reg.self_observed_policy
+        for second, expected in [((3., 4.), (4., 6.)), ((6., 7.), (7., 9.))]:
+            session = reg.episode(0)
+            for name, inputs in (("write", (1., 2.)), ("merge", second),
+                                 ("read", (0., 0.))):
+                for kind, coef in policy.coef.items():
+                    coef[0] = float(kind == name)
+                active, event = session.decide(state(*inputs))
+                self.assertEqual(event.operation_trace[0].kind, name)
+            self.assertEqual(event.source, 1)
+            self.assertEqual(tuple(x for _, _, x in event.read), expected)
+            # Current state, read presence and values, then the intercept.
+            features = [0., 0., 1., *expected, 1.]
+            np.testing.assert_array_equal(reg.transform(active), features)
+            np.testing.assert_array_equal(reg._self_supervised_features(active), features)
+
+    def test_self_observed_execution_is_separate_from_delayed_credit(self):
+        reg = DecisionRegisters(
+            RegisterConfig(self_observed_control=True, slots=1, budget=1),
+            [(0, 0)],
+        )
+        policy = reg.self_observed_policy
+        session = reg.episode(0)
+        active, event = session.decide(state(1.))
+        self.assertTrue(event.written)
+        x = policy.last_features.copy()
+        self.assertEqual(policy.executions, 0)
+        session.settle_self_supervised(active, 0, [1.])
+        session.settle_self_supervised(active, 0, [1.])
+        self.assertEqual(policy.executions, 1)
+        self.assertEqual(policy.observations, 0)
+        self.assertEqual(policy.updates["write"], 0)
+        np.testing.assert_array_equal(policy.inverse["write"], np.eye(policy.width))
+        visited = policy.execution_inverse["write"].copy()
+        self.assertLess(x @ visited @ x, x @ x)
+
+        # Only a real later read supplies a target for the earlier write.
+        reg.observation_weight = np.array([[0.], [0.], [1.], [0.]])
+        active, event = session.decide(state(1.))
+        self.assertEqual(event.source, 0)
+        self.assertEqual(session.settle_self_supervised(active, 0, [1.]), 1.)
+        self.assertEqual(policy.executions, 2)
+        self.assertEqual(policy.updates["write"], 1)
+        np.testing.assert_array_equal(policy.execution_inverse["write"], visited)
+
+    def test_self_observed_repeated_writes_do_not_starve_reads(self):
+        m = build(RegisterConfig(self_observed_control=True))
+        policy = m.value.state_map.self_observed_policy
+        history = []
+        for iteration in range(5):
+            before = policy.observations
+            rows = m.collect_round(6 * 32)
+            history.extend(rows)
+            if iteration >= 2:
+                events = [row.info["register_step"] for row in rows]
+                self.assertTrue(any(event.read for event in events))
+                self.assertGreater(policy.observations, before)
+            m.fit(history)
+
     def test_self_observed_control_settles_prediction_gain_and_reuse(self):
         reg = DecisionRegisters(
             RegisterConfig(
@@ -466,12 +530,16 @@ class InternalOperationTests(unittest.TestCase):
         saved = pickle.dumps((
             reg.self_observed_policy.coef,
             reg.self_observed_policy.inverse,
+            reg.self_observed_policy.execution_inverse,
+            reg.self_observed_policy.executions,
             reg.observation_weight,
         ))
         m.evaluate(2)
         self.assertEqual(saved, pickle.dumps((
             reg.self_observed_policy.coef,
             reg.self_observed_policy.inverse,
+            reg.self_observed_policy.execution_inverse,
+            reg.self_observed_policy.executions,
             reg.observation_weight,
         )))
 

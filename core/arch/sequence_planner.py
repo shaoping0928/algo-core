@@ -574,7 +574,11 @@ class SequenceSearchPlanner:
         if advisor is not None and (not advisor.active or _local_retry or self.stage_tie_break
                                     or self.stage_veto or cooldown_active):
             advisor = None
-        ancestry = [] if self.selected_path_sink is not None or advisor is not None else None
+        forecasts = getattr(self, "stage_forecasts", None) if demand is not None else None
+        if forecasts is not None and not forecasts.collecting:
+            forecasts = None
+        capture = self.selected_path_sink is not None or forecasts is not None
+        ancestry = [] if capture or advisor is not None else None
         while frame < self.max_horizon:
             stride = 1 if frame < fine_steps else self.step_stride
             stride = min(stride, self.max_horizon - frame)
@@ -655,24 +659,31 @@ class SequenceSearchPlanner:
                     phi_prev = self.novelty_model.score_batch(prev_q)
                     phi_next = self.novelty_model.score_batch(next_q)
                     cand_curio += phi_prev - phi_next
+                stage_states = cand_states
+                query = state.info.get("stage_query") if frame == 0 else None
+                if (query is not None and demand is not None and query.demand is demand
+                        and score_stage and self.stage_bonus_weight > 0):
+                    # Evaluate the same demand against a verified recollection.
+                    # Keep physics, local cost, hazard and further rollout intact.
+                    stage_states = query.stage_states(cand_states, cand_actions)
                 if pre_exit:
                     # Keep one provisional bonus while held. Freeze it on
                     # the first target crossing, or revoke on any other exit.
                     crossing, target = self.stage_bridge.predicted_crossings(before, cand_states, frame)
                     active = ~cand_closed & ~crossing
-                    lost = (active & ~self.stage_bridge.factor_satisfied(cand_states)
+                    lost = (active & ~self.stage_bridge.factor_satisfied(stage_states)
                             | (~cand_closed & crossing & ~target))
                     cand_stage[lost] = 0.
                     if trace_hit:
                         cand_hit[lost] = 0
                     cand_closed |= crossing
                 if trace_hit and stage_active and frame < self.horizon:
-                    reached = self.stage_bridge.factor_satisfied(cand_states)
+                    reached = self.stage_bridge.factor_satisfied(stage_states)
                     if pre_exit:
                         reached &= active
                     cand_hit[(cand_hit == 0) & reached] = frame + 1
                 if score_stage and frame < self.horizon:
-                    bonus = disc * self.stage_bridge.stage_bonus(cand_states)
+                    bonus = disc * self.stage_bridge.stage_bonus(stage_states)
                     if pre_exit:
                         bonus[~active] = 0.
                     if action_sink is not None and len(earliest) < n_actions:
@@ -964,7 +975,7 @@ class SequenceSearchPlanner:
                 )
         if entry_update is not None:
             advisor.record(rank, entry_update, first_action, best, blocked=max_pain >= .99)
-        if self.selected_path_sink is not None:
+        if capture:
             index = int(best)
             reverse = []
             for survivors, controls, snapshots in reversed(ancestry):
@@ -972,10 +983,15 @@ class SequenceSearchPlanner:
                 for predicted, risks in reversed(snapshots):
                     reverse.append((int(controls[child]), predicted[child].copy(), float(risks[child])))
                 index = child // n_actions
-            self.selected_path_sink(tuple(reversed(reverse)))
+            path = tuple(reversed(reverse))
+            if forecasts is not None:
+                forecasts.path = path
+            if self.selected_path_sink is not None:
+                self.selected_path_sink(path)
         chosen_state = State(
             first_state[best],
-            info=dict(state.info),
+            info={k: v for k, v in state.info.items()
+                  if k not in ("stage_query", "experience_view")},
             node_ids=state.node_ids.copy(),
             observed_mask=state.observed_mask.copy(),
             node_values=dict(state.node_values),

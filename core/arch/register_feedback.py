@@ -199,15 +199,18 @@ class DelayedCredit:
     pair_change: dict = field(default_factory=dict)
     pair_access: dict = field(default_factory=dict)
     potential: dict = field(default_factory=dict)
+    pair_forecast: dict = field(default_factory=dict)
 
     @classmethod
-    def review(cls, rows, value, *, conditioning="reads", explore_pairs=False):
+    def review(cls, rows, value, *, conditioning="reads", explore_pairs=False,
+               predictive_pairs=False):
         if conditioning not in ("reads", "history", "joint"):
             raise ValueError("unknown register credit conditioning")
         result = cls()
         use_prefix = conditioning != "reads"
         outcomes = defaultdict(_PrefixOutcomes if use_prefix else _ReadOutcomes)
         potential = {}
+        proposals = defaultdict(set)
         for _, ordered in _episodes(rows):
             if ordered is None:
                 result.incomplete += 1
@@ -217,6 +220,8 @@ class DelayedCredit:
             pair_storage = defaultdict(float)
             resident = set()
             first = {}
+            forecast_gains = {}
+            proposed = set()
             for row in ordered:
                 event = row.state.info.get("register_step")
                 if event is None:
@@ -243,10 +248,26 @@ class DelayedCredit:
                             raise ValueError("invalid register reduction")
                         first.setdefault(event.derived, row.step)
                 pending.append((forecast, row.step if use_prefix else reads, y))
+                if predictive_pairs and use_prefix:
+                    # An earlier real double read proposes a hypothesis.
+                    # Test it on later prefixes, even when the pair wasn't
+                    # read. This predicts information, never operation credit.
+                    for pair in proposals.get(event.query, ()):
+                        a, b = pair
+                        if (a == b or first.get(a, row.step) >= row.step
+                                or first.get(b, row.step) >= row.step):
+                            continue
+                        gains = forecast.gain(y, a, b), forecast.gain(y, b, a)
+                        if None not in gains:
+                            key = event.query, pair
+                            total, count = forecast_gains.get(key, (0., 0))
+                            forecast_gains[key] = total + min(gains) / 2, count + 1
                 if explore_pairs and use_prefix and len(reads) == 2:
                     # The pair must predict better than either member alone.
                     # No credit for a merely redundant second read.
                     a, b = event.read, event.second_read
+                    if predictive_pairs:
+                        proposed.add((event.query, tuple(sorted((a, b)))))
                     gains = forecast.gain(y, a, b), forecast.gain(y, b, a)
                     if None not in gains:
                         key = event.query, tuple(sorted((a, b)))
@@ -276,6 +297,10 @@ class DelayedCredit:
                     delayed[source, event.query] += credit * share * value.gamma ** (row.step-source)
             # Never learn the outcome from another frame of this episode
             # before scoring the episode. Count a reused write once per query.
+            for query, pair in proposed:
+                proposals[query].add(pair)
+            for key, (total, count) in forecast_gains.items():
+                result.pair_forecast.setdefault(key, ReadGain()).add(total / count)
             for forecast, context, y in pending:
                 if use_prefix:
                     forecast.add(first, context, y)

@@ -37,6 +37,33 @@ class Frame:
     done: bool
 
 
+@dataclass(frozen=True, slots=True)
+class LevelView:
+    """Immutable aggregates with absolute half-open frame addresses."""
+    first: int
+    stop: int
+    mean: tuple[float, ...]
+    motion: tuple[float, ...]
+    end: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExperienceView:
+    episode: int
+    frame: LevelView
+    passage: LevelView
+    whole: LevelView
+    previous: LevelView | None
+    after: tuple[float, ...]
+    action: int
+
+    def addresses(self, limit: int, *, include_previous=False):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("positive frame limit required")
+        first = self.previous if include_previous and self.previous else self.passage
+        return range(max(first.first, self.frame.stop-limit), self.frame.stop)
+
+
 @dataclass(slots=True)
 class Summary:
     """Children occupy [first, stop) in the level below. Means weight frames."""
@@ -122,6 +149,25 @@ class ExperienceTree:
 
     def replay_window(self, limit):
         return TreeReplay(self, limit)
+
+    def latest(self, episode: int) -> ExperienceView | None:
+        """Current prefix only. Never fall through to another episode at reset."""
+        if not self.episodes or self.episodes[-1].episode != episode:
+            return None
+        e, p, f = self.episodes[-1], self.passages[-1], self.frames[-1]
+        stop = len(self.frames)
+
+        def level(summary):
+            return LevelView(summary.first, summary.stop, tuple(summary.mean),
+                             tuple(summary.motion), summary.end)
+
+        frame = LevelView(stop-1, stop, tuple(f.before),
+                          tuple(abs(a-b) for a, b in zip(f.after, f.before)), p.end)
+        whole = LevelView(self.passages[e.first].first, stop, tuple(e.mean),
+                          tuple(e.motion), e.end)
+        previous = level(self.passages[-2]) if e.stop - e.first > 1 else None
+        return ExperienceView(episode, frame, level(p), whole, previous,
+                              tuple(f.after), f.action)
 
     def frame_range(self, episode: int, start: int, stop: int) -> range:
         """Translate a nonempty episode-local interval into real frame indices.

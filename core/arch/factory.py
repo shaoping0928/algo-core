@@ -34,6 +34,8 @@ from .reference import (
 )
 from .sequence_planner import SequenceSearchPlanner
 from .stage_bridge import StageBridge
+from .stage_recall import StageRecall, StageRecallConfig
+from .stage_forecast import StageForecastConfig, StageForecasts
 from .termination import TerminationModel
 
 
@@ -154,6 +156,7 @@ def build_reference_q_system(
     edge_shrink: float = 5.0,
     termination: bool = False,
     registers: RegisterConfig | None = None,
+    local_value_capacity: int = 0,
 ) -> System:
     """The fitted-Q stack: Bellman backups, greedy Q, same loop."""
     config = config or SystemConfig()
@@ -242,6 +245,7 @@ def build_reference_q_system(
         risk_weight=risk_weight, goal_bonus=goal_bonus,
         normalize=normalize, feature_map=basis,
         error_weighting=error_weighting, state_map=state_map,
+        local_value_capacity=local_value_capacity,
     )
     termination_model = None
     if termination:
@@ -418,9 +422,15 @@ def build_search_system(
     transition_patches: bool = False,
     adaptive_replay: bool = False,
     online_transition: bool = False,
+    stage_recall: StageRecallConfig | None = None,
+    stage_forecasts: StageForecastConfig | None = None,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
+    if stage_recall is not None or stage_forecasts is not None:
+        if not (config.stage_search if stage_search is None else stage_search):
+            raise ValueError("stage recall and forecasts require stage search")
+        config = replace(config, experience_tree=True)
     if shared_concept_slots:
         from .conditional_transition import MAX_SHARED
         if not isinstance(shared_concept_slots, int) or not 1 <= shared_concept_slots <= MAX_SHARED:
@@ -671,6 +681,10 @@ def build_search_system(
         if diverse_cold_start
         else None
     )
+    if stage_recall is not None:
+        planner.stage_recall = StageRecall(stage_recall, encoder.dim, planner.stage_bridge)
+    if stage_forecasts is not None:
+        planner.stage_forecasts = StageForecasts(stage_forecasts)
     return System(
         env_factory=env_factory,
         encoder=encoder,

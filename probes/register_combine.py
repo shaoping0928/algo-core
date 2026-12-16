@@ -1,5 +1,6 @@
 """Two-slot factorial exploration and recursive reduction experiment."""
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 import argparse
@@ -15,6 +16,8 @@ def audit(m, rows, offset, patterns, delay, rule, seed, out):
     reg = m.value.state_map
     cfg = reg.config
     mode = MODES[int(cfg.explore_pairs) + 2*int(cfg.accumulate)]
+    if cfg.validate_accumulation:
+        mode = "validated"
     events = []
     report = frozen(m, offset, patterns, delay, trace=events)
     digest = sha256()
@@ -24,6 +27,12 @@ def audit(m, rows, offset, patterns, delay, rule, seed, out):
         digest.update(repr((r.action, r.signal)).encode())
         training.append(r.state.info["register_step"])
     report.update(seed=seed, delay=delay, rule=rule, mode=mode, experience=digest.hexdigest())
+    if cfg.validate_accumulation:
+        from probes.register_arch_audit import ceiling
+        blocks = [events[i:i+delay+1] for i in range(0, len(events), delay+1)]
+        report["validation"] = asdict(reg.accumulation_report)
+        report["ceilings"] = [ceiling(blocks, report["targets"], t)
+                              for t in (1, 2, 3, 4, delay-1)]
     assert report["windows"] == 1
     for label, trace in (("train", training), ("eval", events)):
         samples = []
@@ -63,7 +72,9 @@ def audit(m, rows, offset, patterns, delay, rule, seed, out):
 
 def trial(job):
     mode, seed, rule, delay, out = job
-    options = dict(explore_pairs=mode in ("pairs", "both"), accumulate=mode in ("sum", "both"))
+    options = dict(explore_pairs=mode in ("pairs", "both", "validated"),
+                   accumulate=mode in ("sum", "both", "validated"),
+                   validate_accumulation=mode == "validated")
     return run(("credit", seed, "serial", rule, delay, out), credit_probe=audit,
                credit_mode="history", register_options=options)
 
@@ -101,6 +112,9 @@ def report(jobs, out):
         for mode, records in group.items():
             counts = {k:sum(p[k] for p in records) for k in ("wins", "n", "design_ceiling")}
             counts["wins_by_seed"] = [r["wins"] for r in records]
+            if mode == "validated":
+                counts["reports"] = [r["validation"] for r in records]
+                counts["ceilings"] = [sum(col) for col in zip(*(r["ceilings"] for r in records))]
             if records[0]["rule"] == "majority":
                 counts["majority_audit"] = majority_audit(records)
             for label in ("train", "eval"):
@@ -120,10 +134,11 @@ if __name__ == "__main__":
     p.add_argument("--rules", nargs="+", default=["xor","majority","last","first"],
                    choices=["xor","majority","last","first"])
     p.add_argument("--summary", action="store_true")
+    p.add_argument("--modes", nargs="+", choices=(*MODES, "validated"), default=MODES)
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     jobs = [(m, args.start+1000*i, r, d, args.out)
-            for i in range(args.seeds) for r in args.rules for d in args.delays for m in MODES]
+            for i in range(args.seeds) for r in args.rules for d in args.delays for m in args.modes]
     if not args.summary:
         with ProcessPoolExecutor(args.jobs) as pool:
             for line in pool.map(trial, jobs):

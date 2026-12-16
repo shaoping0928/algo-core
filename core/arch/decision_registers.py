@@ -16,6 +16,7 @@ from .memory_nodes import MemoryContext, MemoryNode, NodeContext
 from .memory_runtime import MemoryRuntime, OperationCandidate
 from .register_feedback import DelayedCredit, RegisterFeedback, _episodes, support_index
 from .register_policy import SelfObservedOperationPolicy
+from .register_redundancy import matched_redundancy
 from .self_observation import Components, observed_components
 
 
@@ -38,8 +39,29 @@ class RegisterConfig:
     accumulate: bool = False
     self_observed_control: bool = False
     self_observation_axes: tuple[tuple[int, int], ...] = ()
+    validate_accumulation: bool = False
+    rolling_validation: bool = False
+    eviction_min_episodes: int = 0
+    eviction_min_contexts: int = 0
+    predictive_pairs: bool = False
 
     def __post_init__(self):
+        if self.predictive_pairs and not self.explore_pairs:
+            raise ValueError("pair forecasts require factual pair exploration")
+        if type(self.eviction_min_contexts) is not int or (
+                self.eviction_min_contexts != 0 and (
+                    self.eviction_min_contexts < 2 or not self.eviction_min_episodes)):
+            raise ValueError("matched eviction requires eviction and at least two contexts")
+        if type(self.eviction_min_episodes) is not int or (
+                self.eviction_min_episodes != 0 and self.eviction_min_episodes < 2):
+            raise ValueError("redundancy eviction requires zero or at least two episodes")
+        if self.eviction_min_episodes and (
+                self.placement != "learned" or self.feedback not in ("history", "joint")):
+            raise ValueError("redundancy eviction requires learned placement and prefix credit")
+        if self.rolling_validation and not self.validate_accumulation:
+            raise ValueError("rolling validation requires accumulation validation")
+        if self.validate_accumulation and not (self.accumulate and self.reinterpret):
+            raise ValueError("accumulation validation requires accumulation and reinterpretation")
         if not isinstance(self.slots, int) or self.slots < 1:
             raise ValueError("positive register capacity required")
         if not isinstance(self.budget, int) or self.budget not in (0, 1, 2):
@@ -97,6 +119,10 @@ class RegisterStep:
     derived: Components = ()
     pair_effect: float = 0.
     operation_trace: tuple[OperationCandidate, ...] = ()
+    redundant_input: bool = False
+    evicted_redundant: bool = False
+    pair_forecast: float = 0.
+    forecast_support: int = 0
 
     @property
     def payload(self):
@@ -143,9 +169,14 @@ class DecisionRegisters:
         self.feedback_support = set()
         self.value_graph = None
         self.value_report = {}
+        self.accumulation_report = None
+        self.active_policy = None
+        self.pending_policy = None
         self.support = {}
         self.query_axes = None
         self.common = None
+        self.redundant_at = {}
+        self.matched_evidence = {}
         self.summary_offset = 1 + max((n for n, _ in self.axes), default=0)
 
     def observe_episode(self, steps):
@@ -158,6 +189,56 @@ class DecisionRegisters:
 
     def varying(self, binding):
         return self.common is None or binding not in self.common
+
+    def _protected(self):
+        used = {b for (_, b), stat in self.delayed.storage.items() if stat.correction > 0}
+        return used | {b for b, score in self.delayed.potential.items() if score > 0}
+
+    def redundant(self, t, binding):
+        if self.redundant_at.get(t) == binding:
+            return True
+        if self.config.eviction_min_contexts:
+            evidence = self.matched_evidence.get(t)
+            return bool(evidence and not evidence.protected and binding in evidence.variants)
+        return False
+
+    def _find_redundant(self, rows):
+        """Only invariant observations with invariant occurrence times compete last.
+
+        Retain the intersection of one episode's positions, never the history.
+        A shift, omission or extra occurrence invalidates the whole binding.
+        """
+        reference = None
+        stable = set()
+        count = 0
+        diverse = False
+        for _, episode in _episodes(rows):
+            if not episode or any("register_step" not in r.state.info for r in episode):
+                continue
+            positions = defaultdict(list)
+            for row in episode:
+                positions[row.state.info["register_step"].query].append(row.step)
+            count += 1
+            if reference is None:
+                reference = positions
+                stable = set(positions)
+            else:
+                diverse |= positions != reference
+                stable = {b for b in stable if positions.get(b) == reference[b]}
+                if not stable:
+                    return {}
+        if not diverse or count < self.config.eviction_min_episodes:
+            return {}
+        # Preserve even a specialized use that was masked by a larger loss
+        # elsewhere. Raw and derived records have disjoint namespaces.
+        stable.difference_update(self._protected())
+        return {t: b for b in stable if b for t in reference[b]}
+
+    @property
+    def accumulation_enabled(self):
+        if not self.config.validate_accumulation:
+            return self.config.accumulate
+        return self.accumulation_report is not None and self.accumulation_report.accepted
 
     def reduce(self, binding, query):
         # A disjoint namespace distinguishes a sum from an equally valued
@@ -261,7 +342,9 @@ class DecisionRegisters:
         return loss_base - loss_assisted
 
     def _vector(self, binding):
-        if self.config.accumulate and binding and binding[0][0] >= self.summary_offset:
+        # Both register policies encode derived values in the same disjoint
+        # namespace. Decode the record by its origin, independent of policy.
+        if binding and binding[0][0] >= self.summary_offset:
             values = {(n-self.summary_offset, i): x for n, i, x in binding}
         else:
             values = {(n, i): x for n, i, x in binding}
@@ -406,6 +489,9 @@ class DecisionRegisters:
         return max((self.relevance.get((query, k), 0.) for k in self._keys(binding)), default=0.)
 
     def review(self, value, rows, *, fitted_rows=None):
+        if self.config.validate_accumulation and not self.config.rolling_validation:
+            from .register_validation import validate_accumulation
+            self.accumulation_report = validate_accumulation(self, value, rows)
         mode = self.config.feedback
         if self.config.explore_pairs or self.config.accumulate:
             observed = None
@@ -418,11 +504,18 @@ class DecisionRegisters:
                                else self.common & observed)
         if mode in ("history", "joint"):
             self.delayed = DelayedCredit.review(rows, value, conditioning=mode,
-                                                explore_pairs=self.config.explore_pairs)
+                                                explore_pairs=self.config.explore_pairs,
+                                                predictive_pairs=self.config.predictive_pairs)
         elif mode in ("delayed_write", "delayed"):
             self.delayed = DelayedCredit.review(rows, value)
         else:
             self.delayed = DelayedCredit()
+        if self.config.eviction_min_episodes:
+            self.redundant_at = self._find_redundant(rows)
+        if self.config.eviction_min_contexts:
+            self.matched_evidence = matched_redundancy(
+                rows, self.config.eviction_min_contexts, self._protected(),
+                self.config.eviction_min_episodes)
         if self.config.feedback != "off":
             self.feedback = RegisterFeedback.review(rows, value)
             self.feedback_support = support_index(rows if fitted_rows is None else fitted_rows,
@@ -524,12 +617,17 @@ class DecisionRegisters:
             self.relevance
             or self.delayed.writes
             or self.delayed.potential
+            or any(s.correction > self.config.min_effect
+                   for s in self.delayed.pair_forecast.values())
             or any(score > 0. for score in self.second_effects.values())
             or self._feedback_ready()
         )
         if self.config.self_observed_control:
             self._fit_self_supervised(rows, value)
         self.version += 1
+        if self.config.rolling_validation:
+            from .register_validation import review_rolling
+            review_rolling(self, value, rows)
 
     def reinterpret(self, rows):
         """Recompute decision features, keeping the real trajectory intact.
@@ -582,7 +680,8 @@ class DecisionRegisters:
         })
 
     def episode(self, episode, *, seed=None):
-        return RegisterSession(self, episode, seed)
+        policy = self.active_policy if self.config.rolling_validation else None
+        return RegisterSession(policy or self, episode, seed)
 
 
 class RegisterSession:
@@ -691,14 +790,11 @@ class RegisterSession:
             return None
         candidate = policy.pending[0]
         if candidate.kind in ("bypass", "write"):
-            policy.clear_pending()
+            policy.settle_gain(None)
             return 0.0
         gain = self.model.self_supervised_gain(state, action, target)
-        if gain is None:
-            policy.clear_pending()
-            return None
         policy.settle_gain(gain)
-        if (gain != 0. and self.last_source is not None
+        if (gain is not None and gain != 0. and self.last_source is not None
                 and self.last_source in self.write_ops):
             source_candidate, source_features = self.write_ops[self.last_source]
             lag = max(self.step - 1 - self.last_source, 0)
@@ -728,19 +824,35 @@ class RegisterSession:
         varied = (cfg.accumulate or cfg.explore_pairs) and self.model.varying(query)
         self.arrivals += int(varied)
         pair_trial = self.pair_trial and explore
+        redundant_input = False
+        expendable = ()
+        if cfg.eviction_min_episodes and not explore and len(items) == cfg.slots:
+            redundant_input = self.model.redundant(self.step, query)
+            expendable = tuple(b for b in items
+                               if self.model.redundant(b.source[1], b.content))
         pair_effect = 0.
+        forecast = None
+        forecast_effect = 0.
         if cfg.explore_pairs and len(items) == 2 and not explore:
             pair = tuple(sorted(b.content for b in items))
             evidence = self.model.delayed.pair_access.get((query, pair))
             if evidence:
                 pair_effect = evidence.correction
+            if cfg.predictive_pairs:
+                forecast = self.model.delayed.pair_forecast.get((query, pair))
+                if forecast:
+                    forecast_effect = forecast.correction
         # A reduction is an explicit read followed by an in-place write.
         # Prefer continuing a reduction over losing another raw observation.
         merge = None
-        if (cfg.accumulate and (not explore or self.sum_trial) and varied
-                and query and len(items) == cfg.slots):
+        accumulate = self.sum_trial if explore else self.model.accumulation_enabled
+        # An in-place reduction needs no extra slot. Reclamation must not
+        # turn a valid merge into an unrelated raw write.
+        if (accumulate and varied and query and len(items) == cfg.slots
+                and not redundant_input):
             if explore or pair_effect <= cfg.min_effect:
-                candidates = [b for b in items if self.model.varying(b.content)]
+                candidates = [b for b in items if b not in expendable
+                              and self.model.varying(b.content)]
                 if candidates:
                     summaries = [b for b in candidates if b.content[0][0] >= self.model.summary_offset]
                     choices = summaries or candidates
@@ -779,7 +891,7 @@ class RegisterSession:
         score = self.model.effect(payload)
         victim = None
         proposed, delta, support = None, 0., 0
-        write = bool(remaining and query)
+        write = bool(remaining and query and not redundant_input)
         if write and len(items) == cfg.slots:
             if derived:
                 victim = merge
@@ -801,12 +913,22 @@ class RegisterSession:
                 index = int(self.rng.integers(self.step + 1))
                 victim = items[index] if index < len(items) else None
             elif all(b.content != query for b in items):
-                candidate, delta, support = self.model.choose_replacement(query, items)
+                candidate, delta, support = self.model.choose_replacement(query, expendable or items)
                 proposed = candidate.record
-                if score + delta > self.model.effect(candidate.content) + cfg.min_effect:
+                if expendable or score + delta > self.model.effect(candidate.content) + cfg.min_effect:
                     victim = candidate
             write = victim is not None
-        gain = (score - (self.model.effect(victim.content) if victim else 0.) + delta) if write else 0.
+        reclaim = bool(victim and victim in expendable)
+        cost = self.model.effect(victim.content) if victim and not reclaim else 0.
+        gain = (score - cost + delta) if write else 0.
+        # A pair can be informative even when neither member earned a solo
+        # read. Start that pair only after admission has left both ops free.
+        if not write and not read and remaining == 2 and forecast_effect > cfg.min_effect:
+            selected = max(items, key=lambda b: (self.model.effect(b.content, query), b.age))
+            effect = self.model.effect(selected.content, query)
+            outcome = self.runtime.read(selected.slot, operation=OperationCandidate.read(selected.slot))
+            read, source, read_slot = outcome.content, outcome.origin[1], int(selected.slot)
+            remaining -= 1
         second, second_source, second_effect = (), None, 0.
         if not derived and read and remaining and len(items) > 1 and cfg.second != "disabled":
             others = [b for b in items if b.slot != selected.slot]
@@ -821,6 +943,10 @@ class RegisterSession:
                 again = self.rng.random() < .5
             else:
                 again = max(second_effect, pair_effect) > max(cfg.min_effect, gain)
+                # A forecast may spend spare capacity, never cancel a
+                # chosen write or claim its own storage credit.
+                if not write and forecast_effect > cfg.min_effect:
+                    again = True
             if again:
                 if explore:
                     other = others[int(self.rng.integers(len(others)))]
@@ -870,7 +996,9 @@ class RegisterSession:
             self.runtime.retained(), effect, score, explore,
             second, second_source, second_effect, gain, self.model.version, cfg,
             proposed, delta, support, derived, pair_effect,
-            operation_trace=operation_trace)
+            operation_trace=operation_trace, redundant_input=redundant_input,
+            evicted_redundant=write and reclaim, pair_forecast=forecast_effect,
+            forecast_support=forecast.support if forecast else 0)
         self.step += 1
         return replace(state, info={**state.info, "register_read": read,
                                     "register_second_read": second}), trace

@@ -24,6 +24,7 @@ from typing import Callable, Iterable
 
 from .memory_nodes import MemoryGraph, MemoryNode
 from .memory_runtime import MemoryRuntime, OperationCandidate
+from .pointer_search import PointerSearch, PointerSearchConfig
 
 
 def _default_content(node: MemoryNode):
@@ -321,7 +322,11 @@ class FailureDrivenPointerRules:
 
 
 class ReferenceRuleController:
-    """One public entry combining tree handles and failure-driven rules."""
+    """One public entry combining tree handles and failure-driven rules.
+
+    With path_search enabled, pair forecast(..., learn=True) and
+    observe_result for each factual event. select and predict stay read-only.
+    """
 
     def __init__(
         self,
@@ -331,6 +336,7 @@ class ReferenceRuleController:
         window: int = 8,
         max_rules: int = 8,
         max_named: int = 16,
+        path_search: PointerSearchConfig | None = None,
     ):
         if runtime is None:
             runtime = MemoryRuntime(
@@ -340,11 +346,12 @@ class ReferenceRuleController:
         self.tree = ReferenceTreeMemory(
             runtime, content=content, max_named=max_named,
         )
-        self.rules = FailureDrivenPointerRules(
-            window=window, max_rules=max_rules,
-        )
+        self.rules = (FailureDrivenPointerRules(window=window, max_rules=max_rules)
+                      if path_search is None else PointerSearch(path_search, window, max_rules))
 
     def begin_episode(self) -> None:
+        if isinstance(self.rules, PointerSearch):
+            self.rules.pending = None
         self.tree.begin_episode()
 
     def remember_leaf(self, tokens, **kwargs) -> int:
@@ -360,23 +367,35 @@ class ReferenceRuleController:
         return self.tree.focus(handle)
 
     def select(self, context):
+        if isinstance(self.rules, PointerSearch):
+            result = self.forecast(context)
+            return result.value, result.path
         return self.rules.select(context, self.tree.records())
 
     def predict(self, context):
-        return self.rules.predict(context, self.tree.records())
+        return self.select(context)[0]
+
+    def forecast(self, context, *, baseline=None, learn=False):
+        """Freeze the visible subtree before receiving a factual outcome."""
+        if not isinstance(self.rules, PointerSearch):
+            raise RuntimeError("forecast requires path_search")
+        return self.rules.forecast(self.tree, context, baseline=baseline, learn=learn)
 
     def observe_failure(self, context, actual):
+        if isinstance(self.rules, PointerSearch):
+            return self.observe_result(context, actual)
         return self.rules.observe_failure(
             context, actual, self.tree.records(),
         )
 
     def observe_result(self, context, actual, *, prediction=None, rule=None):
-        """Update rules only when the observed continuation was a surprise.
+        """Settle a path forecast or update the original single-hop learner.
 
-        A successful prediction changes nothing. On a failure the rule that
-        produced the wrong prediction (if any) is removed before re-deriving
-        from the observed outcome inside the currently focused subtree.
+        The single-hop learner ignores success. Multi-hop candidates need
+        subsequent evidence, even on steps where the baseline was correct.
         """
+        if isinstance(self.rules, PointerSearch):
+            return self.rules.settle(context, actual, prediction=prediction, rule=rule)
         if prediction is not None and prediction == actual:
             return None
         if rule is not None:

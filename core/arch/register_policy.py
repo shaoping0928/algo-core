@@ -135,6 +135,10 @@ class SelfObservedOperationPolicy:
         }
         self.updates = {name: 0 for name in self._LEARNED_KINDS}
         self.observations = 0
+        # For delayed feedback, exposure to an operation and evidence of its
+        # gain arrive at different times. Only the latter fits the coefficients.
+        self.executions = 0
+        self.execution_inverse = {}
         self.decision = None
         self.last_features = None
         self._pending = None
@@ -189,9 +193,13 @@ class SelfObservedOperationPolicy:
     def _score(self, candidate, x):
         if candidate.kind not in self.coef:
             raise ValueError(f"unknown operation kind: {candidate.kind}")
+        # Symbol-stream reads settle immediately and use the original RLS
+        # confidence. FittedQ tracks each executed choice once, even when
+        # the write is never read or the prediction head is still unfitted.
+        inverse = self.execution_inverse.get(candidate.kind, self.inverse[candidate.kind])
         uncertainty = math.sqrt(
-            math.log(2 + self.observations)
-            * max(0.0, float(x @ self.inverse[candidate.kind] @ x))
+            math.log(2 + (self.executions or self.observations))
+            * max(0.0, float(x @ inverse @ x))
         )
         return float(self.coef[candidate.kind] @ x) + self.exploration * uncertainty
 
@@ -246,14 +254,23 @@ class SelfObservedOperationPolicy:
         self._update(candidate.kind, x, gain)
 
     def settle_gain(self, gain):
-        """Settle the pending candidate with an arbitrary self-supervised gain."""
+        """Count a factual execution once. None means no gain target yet."""
         pending, self._pending = self._pending, None
         if pending is None:
             return
         candidate, x = pending
-        self.observations += 1
+        self.executions += 1
         if candidate.kind == "bypass":
             return
+        kind = candidate.kind
+        if kind not in self.execution_inverse:
+            self.execution_inverse[kind] = np.eye(self.width)
+        inverse = self.execution_inverse[kind]
+        projection = inverse @ x
+        inverse -= np.outer(projection, projection) / (1.0 + x @ projection)
+        if gain is None:
+            return
+        self.observations += 1
         self._update(candidate.kind, x, float(gain))
 
     def update(self, candidate, features, gain):

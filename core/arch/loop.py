@@ -492,6 +492,12 @@ class System:
         mapping = getattr(self.value, "state_map", None)
         return mapping if isinstance(mapping, DecisionRegisters) else None
 
+    def _search_planner(self):
+        # Stage wiring may wrap the sequence planner after the first fit.
+        if self.config.stage_wiring:
+            return getattr(self.planner, "inner", self.planner)
+        return self.planner
+
     def collect_round(self, steps: int | None = None, *,
                       register_observer=None, register_slots=8, register_trace=None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
@@ -500,6 +506,12 @@ class System:
         if planner is not None and hasattr(planner, "exploring"):
             planner.exploring = True
         tree = self.experience_tree
+        search = self._search_planner()
+        recall = getattr(search, "stage_recall", None)
+        forecasts = getattr(search, "stage_forecasts", None)
+        if forecasts is not None:
+            forecasts.version += 1
+            forecasts.collecting = True
         online = getattr(getattr(self.world, 'replay_gate', None), 'online', None)
         schema = self.stage_bridge.cut_schema() if tree is not None and self.stage_bridge else ""
         novelty = self.novelty
@@ -555,7 +567,11 @@ class System:
                         )
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
+                    query = (recall.prepare(tree, episode, state, self.stage_bridge.demand)
+                             if recall else None)
                     action = int(self.behavior.act(state, history=history))
+                    if query is not None:
+                        state.info.pop("stage_query", None)
                     predictions = None
                     if (session is not None and registers.config.feedback != "off"
                             and self.value.weights is not None):
@@ -587,6 +603,11 @@ class System:
                         forecast = None
                         if predicted is not None and getattr(self.world, "weights", True) is not None:
                             forecast = self._predicted_observed(predicted).copy()
+                    if query is not None:
+                        query.begin(action, forecast)
+                    if forecasts is not None:
+                        forecasts.issue(tree, self.stage_bridge, episode, step,
+                                        self._predicted_observed(state), action)
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
@@ -676,9 +697,17 @@ class System:
                             settlement=self.stage_bridge.last_settlement if self.stage_bridge else None,
                             transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
+                        if committed and query is not None:
+                            query.settle(tree.frames[-1])
+                            info["stage_recall"] = dict(query.trace)
+                            info["stage_recall_audit"] = query.audit
                         if committed and online is not None:
                             online.observe(tree.frames[-1], state, history, self.world)
+                        if committed and forecasts is not None:
+                            forecasts.observe(tree, self.stage_bridge)
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
+                            if forecasts is not None:
+                                forecasts.close()
                             tree.truncate()
                     transitions.append(transition)
                     if (done and registers is not None and
@@ -692,6 +721,11 @@ class System:
                     if done or len(transitions) >= budget:
                         break
         finally:
+            if forecasts is not None:
+                forecasts.collecting = False
+                forecasts.close(commit=False)
+            if recall is not None:
+                recall.rules.pending = None
             if bias is not None:
                 bias.reset()
             if planner is not None and hasattr(planner, "exploring"):
@@ -1056,6 +1090,10 @@ class System:
             if self._register_evidence is None or (
                     capacity and self._register_evidence.state_map is registers):
                 evidence = copy.copy(self.value)
+                if getattr(evidence, "local_value_capacity", 0):
+                    # Keep local decision residuals out of register credit.
+                    evidence.local_value_capacity = 0
+                    evidence.local_residuals = {}
                 # FittedQ.fit mutates weight arrays in place. Detach them so
                 # fitting the factual evidence head can never alias the
                 # externally reinterpreted value head.
@@ -1206,6 +1244,8 @@ class System:
                 if bias is not None:
                     bias.reset()
                 self._begin_stage_demand()
+                recall = getattr(self._search_planner(), "stage_recall", None)
+                scratch = ExperienceTree() if recall else None
                 history = np.zeros(0, dtype=float)
                 last_signal = None
                 steps = 0
@@ -1219,7 +1259,11 @@ class System:
                         state, decision = session.decide(state, register_observer)
                         if register_trace is not None:
                             register_trace(decision)
+                    query = (recall.prepare(scratch, world, state, self.stage_bridge.demand)
+                             if recall else None)
                     action = int(self.policy.act(state, history=history))
+                    if query is not None:
+                        state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
@@ -1232,10 +1276,18 @@ class System:
                         if self.entry_advisor is not None:
                             self.entry_advisor.observe(obs, next_obs, signal, done)
                         hits = bridge.observe_step(obs, next_obs, signal, done)
+                        if scratch is not None:
+                            scratch.append(Transition(
+                                self._predicted_observed(state), action,
+                                self._observed(next_obs, advance_action_history(
+                                    history, action, self.config.max_history)), signal, world, steps),
+                                cut=hits[0] if hits else None)
                         plan = getattr(self.policy, "last_plan", None) if details else None
                         scores = plan.components if plan is not None else {}
-                        if details and (hits or done or scores.get("local_action", action) != action):
+                        if details and (hits or done or scores.get("local_action", action) != action
+                                        or (query and query.trace)):
                             stage_events.append({
+                                **({"stage_recall": dict(query.trace)} if query else {}),
                                 "world": seed_base + world, "step": steps,
                                 "target": demand.stage_signal if demand else None,
                                 "factor": demand.factor_id if demand else None,
@@ -1347,6 +1399,12 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
         """Reset per-run learner state so ``run()`` can be called again."""
+        registers = self._register_model()
+        if registers is not None and registers.config.rolling_validation:
+            # Episode IDs restart below. A pending fence from the previous
+            # run must not consume or suppress any evidence in the new run.
+            registers.pending_policy = registers.active_policy = None
+            registers.accumulation_report = None
         fitted = getattr(self.behavior, "fitted", None)
         if fitted is not None:
             self.behavior.fitted = False

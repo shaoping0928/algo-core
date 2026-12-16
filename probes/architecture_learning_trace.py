@@ -54,7 +54,8 @@ JOINT = dict(stage_prefer_validated_factor=True, stage_guard_return=True,
 
 
 def trace_system(task, seed, *, rule_memory=False, partition_memory=False, joint=False,
-                 entry_mode="off", shared_concept_slots=0, frame_window=0):
+                 entry_mode="off", shared_concept_slots=0, frame_window=0, stage_recall=None,
+                 stage_forecasts=None):
     config = SystemConfig(rounds=12, steps_per_round=500, max_episode_steps=CAPS[task],
                           horizon=12, gamma=.98, epsilon=.25, epsilon_decay=.65,
                           min_epsilon=.05, max_history=4, replay_size=2000, seed=seed,
@@ -67,7 +68,8 @@ def trace_system(task, seed, *, rule_memory=False, partition_memory=False, joint
         rule_memory = partition_memory = True
         options = dict(JOINT, memory=WindowMemory(factory(seed).obs_dim, history=2))
     return build_search_system(
-        factory, config, stage_search=True, use_boundary_rules=True, **options,
+        factory, config, stage_search=True, use_boundary_rules=True, stage_recall=stage_recall,
+        stage_forecasts=stage_forecasts, **options,
         stage_action_contrast=True, stage_rule_memory=rule_memory,
         stage_partition_memory=partition_memory,
         concept_growth=True, shared_concept_slots=shared_concept_slots,
