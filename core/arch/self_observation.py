@@ -8,6 +8,7 @@ import numpy as np
 
 from .memory_nodes import MemoryContext, MemoryNode, NodeContext
 from .memory_registers import MemoryRegisterBank
+from .memory_runtime import MemoryRuntime, OperationCandidate
 
 
 # Node IDs identify columns, never distances. A missing component is unknown,
@@ -164,21 +165,24 @@ class RecentObservations:
         if not isinstance(slots, int) or slots <= 0:
             raise ValueError("expected a positive register capacity")
         self.episode = episode
-        self.bank = MemoryRegisterBank(slots)
+        self.runtime = MemoryRuntime(
+            slots, policy="lru", schema="observed-state-v1",
+        )
+        self.bank = self.runtime.bank
         self.sink = sink
         self.step = 0
 
     def observe(self, state):
         query = observed_components(state)
-        schema = "observed-state-v1"
-        self.bank.tick()
-        self.sink(RegisterObservation.capture(
-            self.bank, query, before=(self.episode, self.step), schema=schema,
+        self.runtime.tick()
+        self.sink(self.runtime.observe(
+            query, before=(self.episode, self.step),
         ))
-        self.bank.write(MemoryNode(
+        self.runtime.write(MemoryNode(
             self.step, "observation",
-            context=MemoryContext(episode=self.episode, step=self.step, schema=schema,
+            context=MemoryContext(episode=self.episode, step=self.step,
+                                  schema="observed-state-v1",
                                   nodes=NodeContext(observed=query)),
             stats={"count": 1, "support": 1.},
-        ))
+        ), operation=OperationCandidate.write())
         self.step += 1

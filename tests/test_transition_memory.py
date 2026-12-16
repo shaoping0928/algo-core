@@ -3,8 +3,13 @@ import unittest
 
 import numpy as np
 
-from core.arch import RecallConfig, TransitionMemory, build_symbol_world, from_experience_tree
+from core.arch import (
+    MemoryContext, MemoryNode, MemoryRuntime, OperationCandidate,
+    RecallConfig, SelfObservedOperationPolicy, TransitionMemory,
+    build_symbol_world, from_experience_tree,
+)
 from core.arch.concepts import ConceptGraph
+from core.arch.memory_nodes import NodeContext
 from core.arch.register_policy import RegisterPolicy
 
 
@@ -113,6 +118,75 @@ class RegisterControlTests(unittest.TestCase):
         self.assertEqual(prev, pickle.dumps((ctrl.coef, ctrl.inverse, ctrl.updates, ctrl.observations)))
         ctx.observe(1)
         self.assertEqual(ctrl.observations, 4)
+
+
+class SelfObservedControlTests(unittest.TestCase):
+    def test_self_observed_policy_consumes_observation_and_settles_self_supervised(self):
+        runtime = MemoryRuntime(2, schema="x")
+        nodes = [
+            MemoryNode.from_key(
+                uid, "record", (1.0, 0.0), {},
+                context=MemoryContext(
+                    episode=0, step=uid, schema="x",
+                    nodes=NodeContext(observed=((0, 0, value),)),
+                ),
+            )
+            for uid, value in ((0, 1.0), (1, -1.0))
+        ]
+        runtime.execute(OperationCandidate.write(), node=nodes[0])
+        runtime.execute(OperationCandidate.write(), node=nodes[1])
+        view = runtime.observe(((0, 0, 1.0),), before=(0, 2))
+        candidates = (OperationCandidate.read(0), OperationCandidate.read(1))
+        policy = SelfObservedOperationPolicy(exploration=0.)
+        # Index 10 is the product feature of the selected binding.
+        policy.coef["read"][10] = 1.0
+        chosen = policy.choose(view, candidates)
+        self.assertEqual(chosen, OperationCandidate.read(0))
+        self.assertEqual(policy.decision.action, "read")
+        before = policy.coef["read"].copy()
+        policy.settle(assisted=.8, base=.4)
+        self.assertEqual(policy.observations, 1)
+        self.assertFalse(np.array_equal(policy.coef["read"], before))
+        # The same policy flips when the observed relation flips.
+        flipped = runtime.observe(((0, 0, -1.0),), before=(0, 2))
+        policy.exploration = 0.
+        self.assertEqual(policy.choose(flipped, candidates), OperationCandidate.read(1))
+
+    def test_transition_memory_self_observed_closed_loop(self):
+        mem = TransitionMemory(RecallConfig(
+            register_control=True, self_observed_control=True,
+            capacity=8, neighbors=3,
+        ), 2)
+        self.assertIsInstance(mem.controller, SelfObservedOperationPolicy)
+        p = np.full(5, .2)
+        for symbol in (1, 2, 1, 3, 2, 4, 1):
+            mem.advance(symbol, [1.0, 0.0], p)
+            self.assertIsNotNone(mem.controller.decision)
+            self.assertIsInstance(mem.controller.decision.candidate,
+                                  OperationCandidate)
+            self.assertEqual(mem.runtime.last_outcome.operation.kind,
+                             mem.controller.decision.action)
+            self.assertIn(mem.controller.decision.action,
+                          ("bypass", "load", "keep", "advance"))
+        self.assertGreater(mem.controller.observations, 0)
+        self.assertTrue(mem.controller.updates)
+        # Imaginary steps still use the observation loop but never settle credit.
+        before = pickle.dumps((mem.controller.coef, mem.controller.inverse,
+                               mem.controller.observations))
+        mem.advance(3, [1.0, 0.0], p, observed=False)
+        self.assertEqual(before, pickle.dumps((mem.controller.coef,
+                                               mem.controller.inverse,
+                                               mem.controller.observations)))
+
+    def test_self_observed_config_validation(self):
+        with self.assertRaises(ValueError):
+            RecallConfig(self_observed_control=True)
+        graph = ConceptGraph()
+        with self.assertRaises(ValueError):
+            RecallConfig(
+                register_control=True, self_observed_control=True,
+                operation_concepts=graph,
+            )
 
 
 class TransitionMemoryTests(unittest.TestCase):

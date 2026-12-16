@@ -1118,8 +1118,16 @@ core/arch/self_observation.py
   Components / observed_components / Binding
   RegisterObservation / RecentObservations
 
+core/arch/memory_runtime.py
+  OperationCandidate / OperationOutcome / MemoryRuntime
+  tick / observe / read / write / sync / execute / remember / retrieve
+
 core/arch/register_policy.py
-  RegisterPolicy / RegisterDecision
+  RegisterPolicy / RegisterDecision / SelfObservedOperationPolicy / ObservedDecision
+
+core/arch/reference_memory.py
+  ReferenceTreeMemory / FailureDrivenPointerRules / ReferenceRuleController
+  PointerRule / resolve_rule
 
 core/arch/register_feedback.py
   evidence_key / support_index / prediction_support
@@ -1173,4 +1181,104 @@ memory_readout 不自动接入默认决策
 ## 13. 一句话总结
 
 > **当前代码已经把“经历记忆、固定工作集、只读自观测、受限内部操作、真实反馈延迟信用、事实/重建隔离、价值概念递归”这些零件搭出来了，但仍是几条分开的 opt-in 实验路径。最终目标是让内部操作成为与外部动作并列、可观测、可预测、可评估、可调节的一等决策对象，而不是靠会污染过程的人类式内省。**
+
+---
+
+## 14. 2026-12-16 后续：统一运行时与自观测闭环（第一步，仍 opt-in）
+
+本次在不改默认路径的前提下补了两块基础：
+
+```text
+core/arch/memory_runtime.py
+  OperationCandidate / OperationOutcome / MemoryRuntime
+  tick / observe / read / write / sync / execute / available_candidates
+
+core/arch/register_policy.py
+  SelfObservedOperationPolicy / ObservedDecision
+```
+
+### 已统一
+
+- `RegisterSession`、`RecentObservations`、`TransitionMemory` 共用 `MemoryRuntime` 管理有界寄存器银行和只读 `RegisterObservation` 快照。
+- `RegisterStep.operation_trace` 记录规范化的内部操作候选（read / write / merge / second read 等），操作成本之和与既有 `operations` 计数一致。
+- `TransitionMemory` 的加载、保留、前进、绕过都通过统一运行时执行并产生 `OperationOutcome`。
+- `SelfObservedOperationPolicy` 直接消费 `RegisterObservation.project(axes)`、绑定关系与候选操作结构；它没有定义手工价值特征，只接收宿主提供的自监督预测增益（当前是下一符号对数似然相对 baseline 的改善），并按 RLS bandit 更新。
+
+### 当前边界
+
+- `RecallConfig.self_observed_control=True` 是显式 opt-in，默认 `False`；要求 `register_control=True`，不使用 `operation_concepts`。
+- FittedQ 的 `DecisionRegisters` 路径新增 `RegisterConfig(self_observed_control=True)` opt-in：由 `MemoryRuntime.available` 语义一致生成候选操作，`SelfObservedOperationPolicy` 直接读取 `RegisterObservation` 与槽位关系特征；目标只来自辅助的下一观测预测头（岭回归预测真实后继状态向量），不使用任务奖励或手工价值。读取增益按 MSE 改善结算，写入收益在后续被读取时沿来源步骤延迟回传。该路径与旧 `second/feedback/reinterpret` 组合互斥，默认仍关闭。
+- `MemoryRuntime` 新增可选 `MemoryGraph` 持久存储挂载：`retrieve` 将持久记录装入工作集，`remember` 写入持久存储并可选缓存；两者返回统一的 `OperationOutcome`，操作候选使用 `scope="store"`。`MemoryRegisterBank.load` 同步支持 `exclude` 过滤。现有三条运行路径默认仍未挂载持久存储，`System` 也尚未默认接入 `MemoryGraph`。
+- 默认外部动作空间、默认寄存器/召回开关保持不变。
+
+验证：当时全量 `1654 tests OK (1 skipped)`；新增运行时、持久存储桥接、规范化操作轨迹、自观测策略和自监督预测目标单测。
+
+---
+
+## 15. 2026-12-16 后续：失败驱动联想与压缩树指针规则接入（仍 opt-in）
+
+本节的逻辑已经接入核心，不再只存在于探针脚本中：
+
+```text
+core/arch/reference_memory.py
+  ReferenceTreeMemory
+    MemoryRuntime + MemoryGraph 压缩树存储
+    单槽 focus（通过 OperationCandidate load / scope="store"）
+    有界命名 handle 表（OperationCandidate keep）
+    递归展开当前 focus 节点子树中的原始内容
+
+  PointerRule(query_offset, memory_offset)
+  resolve_rule(context, records, rule)
+
+  FailureDrivenPointerRules
+    仅在预测失败时观察真实结果
+    在 focus 子树内容中寻找真实结果
+    用查询上下文 anchor 对齐并派生相对指针规则
+    有界规则表；规则冲突/歧义时弃权
+
+  ReferenceRuleController
+    remember_leaf / group / keep / focus
+    select / predict / observe_failure / observe_result
+```
+
+`MemoryGraph.attach` 用于把已存在的活动节点挂到摘要节点下，支持压缩树建链、重挂父节点，并拒绝环路和失效节点。命名 handle 只是工作区中的节点身份引用；focus 槽被覆盖不会销毁树节点，`begin_episode` 清空工作集和命名表但保留持久树。
+
+### 失败驱动闭环
+
+```text
+预测值 != 真实观测
+  -> 若错误预测来自某条派生规则，先撤销该规则
+  -> 用真实结果在 focus 子树内搜索
+  -> 从最近查询上下文取 anchor token
+  -> 在子树内容中找同一 anchor 与真实结果的位置关系
+  -> 派生 (query_offset, memory_offset) 相对指针规则
+  -> 后续预测用当前上下文 anchor 沿 focus 子树解引用
+```
+
+规则不保存实体/值查表项，也不把 token id、节点 id 或槽位 id 当作距离特征；它只保存相对偏移。预测正确时 `observe_result` 不改变规则表，学习信号只有下一内容预测是否与真实结果一致。
+
+### 接入后的探针结果
+
+`probes/failure_tree_probe.py` 已改为直接调用 `ReferenceRuleController`，在 seed 7/17/27、每 seed 90 条 novel 配对上的结果与接入前一致：
+
+```text
+baseline novel accuracy: 0.000
+flat 8-token window control: 0.000
+compressed-tree failure rules: 0.989
+after rule derived: 1.000
+failures per seed: 1
+derived rule: (-3, 2)
+visited leaves: leaf=1, group=2, root=4
+post-rule accuracy by focus level: leaf=1.000, group=1.000, root=1.000
+```
+
+### 当前边界
+
+- `ReferenceRuleController` 目前是 opt-in 组件，未接入 `System` 默认路径，也未替换现有三条记忆路径。
+- 当前派生的是单个 anchor + 相对偏移的一步指针规则；尚未实现多跳指针链、条件分支、指针版本/失效传播或跨层摘要内容上的规则组合。
+- 探针中的树摘要节点是结构摘要（子节点索引），内容展开到叶子原文；语义摘要与内容压缩本身尚未和该规则机制合并训练。
+- 规则冲突、anchor 歧义和候选越界都会弃权；错误规则在下一次预测失败时撤销并重新派生。
+- 验证只覆盖合成探针和单元测试，尚无一般文本/任务上的收益证据。
+
+验证：当前工作树全量 `1677 tests OK (1 skipped)`；其中 3 个旧 legacy 测试模块需要把 `core/legacy` 与 `core/legacy/modules` 加入 `PYTHONPATH` 才能导入（单独运行 13 项全部通过）。新增 `tests/test_reference_memory.py` 与失败驱动探针单测覆盖压缩树挂接、focus/命名 handle、规则派生/撤销/歧义弃权、运行时操作桥接及接入后的探针路径。
 

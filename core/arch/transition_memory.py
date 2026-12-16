@@ -8,9 +8,8 @@ import numpy as np
 from .concepts import ConceptGraph
 from .memory_nodes import MemoryContext, MemoryNode, NodeContext
 from .memory_readout import MemoryReadout
-from .memory_registers import MemoryRegisterBank
-from .register_policy import RegisterPolicy
-from .self_observation import RegisterObservation
+from .memory_runtime import MemoryRuntime, OperationCandidate
+from .register_policy import RegisterPolicy, SelfObservedOperationPolicy
 
 
 @dataclass(frozen=True)
@@ -23,10 +22,18 @@ class RecallConfig:
     register_control: bool = False
     allow_advance: bool = True
     operation_concepts: ConceptGraph | None = None
+    self_observed_control: bool = False
+    self_observation_axes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self):
         if self.operation_concepts is not None and not self.register_control:
             raise ValueError("operation concepts require register control")
+        if self.self_observed_control and not self.register_control:
+            raise ValueError("self-observed control requires register control")
+        if self.self_observed_control and self.operation_concepts is not None:
+            raise ValueError(
+                "self-observed control does not use operation concepts"
+            )
         for size in (self.capacity, self.neighbors, self.max_order):
             if not isinstance(size, int) or size < 1:
                 raise ValueError("memory sizes must be positive integers")
@@ -54,10 +61,21 @@ class TransitionMemory:
         self.histories = np.full((config.capacity, config.max_order), -1, dtype=np.int64)
         self.history = np.full(config.max_order, -1, dtype=np.int64)
         self.records: list[MemoryNode] = []
-        self.bank = MemoryRegisterBank(slots=config.neighbors)
+        self.runtime = MemoryRuntime(
+            config.neighbors, policy="lru", schema="discrete-outcome-v1",
+        )
+        self.bank = self.runtime.bank
         self.reader = MemoryReadout(self.bank, k=config.neighbors, label_field="next")
-        self.controller = (RegisterPolicy(concepts=config.operation_concepts)
-                           if config.register_control else None)
+        if config.register_control:
+            self.controller = (
+                SelfObservedOperationPolicy(
+                    axes=config.self_observation_axes,
+                )
+                if config.self_observed_control else
+                RegisterPolicy(concepts=config.operation_concepts)
+            )
+        else:
+            self.controller = None
         self.weights = np.full(len(self.routes), 1.0 / len(self.routes))
         self.count = 0
         self.order = 0
@@ -112,21 +130,34 @@ class TransitionMemory:
                     and nxt.context.step == node.context.step + 1):
                 yield nxt
 
-    def _read_registers(self, base, indices):
+    def _read_registers(self, base, indices, view=None):
         successors = []
         if self.controller is not None:
-            self.bank.tick()
+            self.runtime.tick()
             active = self.bank.read()
             if self.config.allow_advance:
                 successors = list(self._successors(active))
-            similarity = max((float(n.key @ self._key) for n in active), default=0.)
-            action = self.controller.choose(
-                occupancy=len(active) / self.config.neighbors,
-                similarity=similarity, confidence=float(base.max()),
-                match=self.order / self.config.max_order, available=bool(len(indices)),
-                successors=len(successors) / self.config.neighbors,
-            )
+            if isinstance(self.controller, SelfObservedOperationPolicy):
+                if view is None:
+                    raise ValueError("self-observed control requires an observation")
+                candidates = [OperationCandidate.bypass()]
+                if len(indices):
+                    candidates.append(OperationCandidate.load())
+                if len(active):
+                    candidates.append(OperationCandidate.keep())
+                if len(successors):
+                    candidates.append(OperationCandidate.advance())
+                action = self.controller.choose(view, candidates).kind
+            else:
+                similarity = max((float(n.key @ self._key) for n in active), default=0.)
+                action = self.controller.choose(
+                    occupancy=len(active) / self.config.neighbors,
+                    similarity=similarity, confidence=float(base.max()),
+                    match=self.order / self.config.max_order, available=bool(len(indices)),
+                    successors=len(successors) / self.config.neighbors,
+                )
             if action == "bypass":
+                self.runtime.note(OperationCandidate.bypass())
                 return base
         else:
             action = "load"
@@ -135,20 +166,23 @@ class TransitionMemory:
             scores = self.keys[:len(indices)] @ self._key
             best = indices[np.argsort(-scores[indices], kind="stable")[:self.config.neighbors]]
             selected = [self.records[i] for i in best]
-            if self.controller is None:
-                self.bank.clear()
-                for node in selected:
-                    self.bank.write(node)
-            else:
-                self.bank.sync(selected)
+            self.runtime.sync(
+                selected,
+                operation=OperationCandidate.load(),
+                clear=self.controller is None,
+            )
         elif action == "advance":
-            self.bank.sync(successors)
+            self.runtime.sync(
+                successors, operation=OperationCandidate.advance(),
+            )
+        else:
+            self.runtime.note(OperationCandidate.keep())
         result = self.reader.read(self._key)
         if result.scores and result.scores[0] > 0:
             return self._mix(base, result.labels)
         return base
 
-    def _recall(self, base):
+    def _recall(self, base, view=None):
         size = len(self.records)
         self.order = 0
         if not size and self.controller is None:
@@ -174,7 +208,7 @@ class TransitionMemory:
                 label = self.records[index].value["next"]
                 votes[label] = votes.get(label, 0.0) + 1.0 / len(selected)
             suffix = self._mix(base, votes)
-        return self._read_registers(base, all_indices), suffix
+        return self._read_registers(base, all_indices, view=view), suffix
 
     def _mix(self, base, votes):
         strength = self.config.strength
@@ -204,13 +238,16 @@ class TransitionMemory:
         self.history[1:] = self.history[:-1]
         self.history[0] = symbol
         self._key = hidden / max(float(np.linalg.norm(hidden)), 1e-12)
-        if self.register_observer is not None and observed:
+        view = None
+        if ((self.register_observer is not None and observed)
+                or self.config.self_observed_control):
             query = ((symbol, 0, 1.),) if valid_target else ()
-            self.register_observer(RegisterObservation.capture(
-                self.bank, query, before=(0, self.position), schema="discrete-outcome-v1",
-                hidden=self._key,
-            ))
-        state, suffix = self._recall(base)
+            view = self.runtime.observe(
+                query, before=(0, self.position), hidden=self._key,
+            )
+            if self.register_observer is not None and observed:
+                self.register_observer(view)
+        state, suffix = self._recall(base, view=view)
         self.proposals = np.stack((base, state, suffix))
         self.prediction = self.weights @ self.proposals
         if not observed:

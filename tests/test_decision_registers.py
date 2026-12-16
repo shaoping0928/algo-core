@@ -5,7 +5,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from core.arch import RegisterConfig, State, StateTransition, Signal, SystemConfig
+from core.arch import (
+    OperationCandidate, RegisterConfig, State, StateTransition, Signal,
+    SystemConfig,
+)
 from core.arch.decision_registers import DecisionRegisters, RegisterSession
 from core.arch.factory import build_reference_q_system
 from core.arch.toy import CueDelayWalk
@@ -176,6 +179,35 @@ class InternalOperationTests(unittest.TestCase):
             self.assertEqual(event.written, not read)
             self.assertEqual(active.info["register_second_read"], b if read else ())
 
+    def test_adaptive_pair_effect_uses_projected_query(self):
+        mapping = DecisionRegisters(
+            RegisterConfig(scope="adaptive", second="adaptive"), [(0, 0), (1, 0)],
+        )
+        a = ((1, 0, 1.),)
+        b = ((1, 0, 2.),)
+        c = ((1, 0, 3.),)
+        rows = []
+        for episode, other in enumerate((b, c)):
+            x = state(float(episode), 5.)
+            x.info.update(register_read=other, register_second_read=a)
+            rows.append(StateTransition(x, 0, state(0., 0.), Signal(), episode, 0))
+
+        class Scores:
+            def q_values(self, s):
+                return (np.array([1., 0.]) if s.info["register_read"] == b
+                        else np.array([0., 1.]))
+
+        mapping.review(Scores(), rows)
+        projected = ((1, 0, 5.),)
+        raw = ((0, 0, 0.), (1, 0, 5.))
+        self.assertEqual(mapping.query_axes, {(1, 0)})
+        self.assertIn((projected, a), mapping.second_effects)
+        self.assertNotIn((raw, a), mapping.second_effects)
+        score = mapping.second_effects[projected, a]
+        self.assertGreater(score, 0.)
+        self.assertEqual(mapping.second_effect(raw, a), score)
+        self.assertTrue(mapping.fitted)
+
     def test_second_read_value_requires_different_evidence_and_action_preferences(self):
         mapping = DecisionRegisters(RegisterConfig(second="adaptive"), [(0, 0)])
         a, b, c, q = [((0, 0, float(x)),) for x in range(4)]
@@ -328,6 +360,135 @@ class InternalOperationTests(unittest.TestCase):
         self.assertGreater(sum(t.source == 0 for t in trace[5::6]), 32)
         mapping.config = replace(mapping.config, placement="fifo")
         self.assertGreater(active["success_rate"], m.evaluate(64)["success_rate"])
+
+    def test_reinterpret_evidence_copies_weights_before_fitting(self):
+        m = build(RegisterConfig(second="adaptive", reinterpret=False,
+                                 feedback="observe"))
+        rows = m.collect_round(6 * 8)
+        m.fit(rows)
+        before = [column.copy() for column in m.value.weights]
+        target_before = [column.copy() for column in m.value.target_weights]
+        m.value.state_map.config = replace(
+            m.value.state_map.config, reinterpret=True,
+        )
+        # Empty value rows force reinterpret to exit before refitting value;
+        # establishing the evidence copy must not mutate value weights.
+        m.fit(rows, value_rows=[])
+        self.assertIsNotNone(m._register_evidence)
+        for old, new in zip(before, m.value.weights):
+            np.testing.assert_array_equal(old, new)
+        for old, new in zip(target_before, m.value.target_weights):
+            np.testing.assert_array_equal(old, new)
+        for value, evidence in zip(m.value.weights,
+                                   m._register_evidence.weights):
+            self.assertFalse(np.shares_memory(value, evidence))
+
+    def test_self_observed_control_uses_canonical_runtime_operations(self):
+        reg = DecisionRegisters(
+            RegisterConfig(
+                self_observed_control=True, slots=2, budget=2, exploration=0.,
+            ),
+            [(0, 0)], action_space=(0, 1),
+        )
+        policy = reg.self_observed_policy
+        session = reg.episode(0)
+        policy.coef["write"][0] = 10.
+        active, event = session.decide(state(1.))
+        self.assertTrue(event.written)
+        self.assertEqual(event.operation_trace, (OperationCandidate.write(),))
+        self.assertEqual(event.operations, 1)
+        self.assertEqual(event.retained, (0,))
+        self.assertEqual(active.info["register_read"], ())
+        policy.coef["read"][0] = 20.
+        active, event = session.decide(state(2.))
+        self.assertEqual(event.read, ((0, 0, 1.),))
+        self.assertEqual(event.source, 0)
+        self.assertEqual(event.operation_trace, (OperationCandidate.read(0),))
+        self.assertEqual(event.operations, 1)
+        self.assertEqual(active.info["register_read"], event.read)
+        policy.coef["merge"][0] = 30.
+        active, event = session.decide(state(3.))
+        self.assertTrue(event.derived)
+        self.assertEqual(event.derived, ((1, 0, 4.),))
+        self.assertEqual(event.evicted, 0)
+        self.assertEqual(event.operation_trace, (OperationCandidate.merge(0),))
+        self.assertEqual(event.operation_trace[0].cost, event.operations)
+        self.assertEqual(event.operations, 2)
+        self.assertEqual(event.retained, (2,))
+
+    def test_self_observed_control_settles_prediction_gain_and_reuse(self):
+        reg = DecisionRegisters(
+            RegisterConfig(
+                self_observed_control=True, slots=1, budget=2, exploration=0.,
+            ),
+            [(0, 0)], action_space=(0, 1),
+        )
+        # Feature layout: raw, [present, value], action one-hot, bias.
+        weight = np.zeros((6, 1))
+        weight[2, 0] = 1.0
+        reg.observation_weight = weight
+        policy = reg.self_observed_policy
+        session = reg.episode(0)
+        policy.coef["write"][0] = 10.
+        _, write_event = session.decide(state(1.))
+        self.assertTrue(write_event.written)
+        policy.coef["read"][0] = 10.
+        state_after, read_event = session.decide(state(1.))
+        self.assertEqual(read_event.operation_trace, (OperationCandidate.read(0),))
+        self.assertEqual(read_event.source, 0)
+        gain = session.settle_self_supervised(
+            state_after, 0, np.asarray([1.0]), discount=.5,
+        )
+        self.assertAlmostEqual(gain, 1.0)
+        self.assertIsNone(policy.pending)
+        self.assertEqual(policy.updates["read"], 1)
+        self.assertEqual(policy.updates["write"], 1)
+        self.assertEqual(policy.observations, 2)
+
+    def test_self_observed_control_end_to_end_and_frozen_evaluation(self):
+        m = build(RegisterConfig(
+            self_observed_control=True, slots=2, budget=2, exploration=.25,
+        ))
+        rows = m.collect_round(6 * 8)
+        m.fit(rows)
+        reg = m.value.state_map
+        self.assertIsNotNone(reg.observation_weight)
+        self.assertEqual(reg.self_observed_policy.observations, 0)
+        more = m.collect_round(6 * 8)
+        self.assertGreater(reg.self_observed_policy.observations, 0)
+        self.assertTrue(
+            all("register_self_supervised_gain" in row.info for row in more)
+        )
+        self.assertTrue(any(
+            row.info["register_self_supervised_gain"] is not None
+            for row in more
+        ))
+        saved = pickle.dumps((
+            reg.self_observed_policy.coef,
+            reg.self_observed_policy.inverse,
+            reg.observation_weight,
+        ))
+        m.evaluate(2)
+        self.assertEqual(saved, pickle.dumps((
+            reg.self_observed_policy.coef,
+            reg.self_observed_policy.inverse,
+            reg.observation_weight,
+        )))
+
+    def test_self_observed_control_validation(self):
+        for change in (
+            dict(second="adaptive"), dict(feedback="observe"),
+            dict(reinterpret=True), dict(explore_pairs=True),
+            dict(accumulate=True),
+        ):
+            with self.assertRaises(ValueError):
+                RegisterConfig(self_observed_control=True, **change)
+        reg = DecisionRegisters(
+            RegisterConfig(self_observed_control=True, budget=0), [(0, 0)],
+        )
+        _, event = reg.episode(0).decide(state(1.))
+        self.assertEqual(event.operations, 0)
+        self.assertEqual(event.operation_trace, (OperationCandidate.bypass(),))
 
     def test_bad_settings_and_unsupported_paths(self):
         for options in (dict(slots=0), dict(budget=3), dict(scope="invalid"),

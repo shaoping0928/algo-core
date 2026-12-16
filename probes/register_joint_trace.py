@@ -23,8 +23,10 @@ def trace(m, rows, offset, patterns, delay, rule, seed, out):
     for i, event in enumerate(events[delay::delay+1]):
         def scores(source):
             binding = events[i*(delay+1)+source].query
+            pair_query = reg._recurring(event.query)
+            pair_binding = reg._recurring(binding)
             return dict(source=source, first=float(reg.effect(binding, event.query)),
-                        paired_support=(event.query, binding) in reg.second_effects,
+                        paired_support=(pair_query, pair_binding) in reg.second_effects,
                         second_after=float(reg.second_effect(event.query, binding)))
         details.append(dict(
             pattern=result["patterns"][i], target=result["targets"][i],

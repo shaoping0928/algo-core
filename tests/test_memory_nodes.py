@@ -217,6 +217,68 @@ class MemoryGraphTests(unittest.TestCase):
         )
         self.assertEqual([node.id for node, _ in content_result], [fallback.id])
 
+    def test_query_tree_leaf_filters_do_not_filter_parent_prior(self) -> None:
+        graph = MemoryGraph()
+        early = graph.add(
+            "passage", [0.2, 1.0],
+            context=MemoryContext(episode=0, step=0, schema="x"),
+        )
+        graph.add(
+            "frame", [0.1, 1.0], parent=early.id,
+            context=MemoryContext(episode=0, step=1, schema="x"),
+        )
+        late = graph.add(
+            "passage", [1.0, 0.0],
+            context=MemoryContext(episode=0, step=5, schema="x"),
+        )
+        visible = graph.add(
+            "frame", [1.0, 0.0], parent=late.id,
+            context=MemoryContext(episode=0, step=1, schema="x"),
+        )
+        # The open passage ends at step 5, but this frame is already visible
+        # before (0, 3). Parent scoring must not apply the leaf time filter.
+        graph.add(
+            "frame", [1.0, 0.0], parent=late.id,
+            context=MemoryContext(episode=0, step=4, schema="x"),
+        )
+        result = graph.query_tree(
+            [1.0, 0.0], coarse_k=1, leaf_k=4, kind="frame",
+            context={"schema": "x"}, before=(0, 3),
+        )
+        self.assertEqual([node.id for node, _ in result], [visible.id])
+
+    def test_attach_builds_compression_tree_and_checks_cycles(self) -> None:
+        graph = MemoryGraph()
+        leaf_a = graph.add("leaf", [1.0, 0.0])
+        leaf_b = graph.add("leaf", [0.0, 1.0])
+        leaf_c = graph.add("leaf", [1.0, 1.0])
+        group = graph.add("summary", [0.5, 0.5])
+        root = graph.add("summary", [0.5, 0.5])
+        graph.attach(group.id, [leaf_a.id, leaf_b.id])
+        self.assertEqual(group.children, [leaf_a.id, leaf_b.id])
+        self.assertEqual((leaf_a.parent, leaf_b.parent), (group.id, group.id))
+        graph.attach(root.id, [group.id, leaf_c.id])
+        self.assertEqual(root.children, [group.id, leaf_c.id])
+        self.assertEqual(group.parent, root.id)
+
+        other = graph.add("summary", [0.0, 0.0])
+        graph.attach(other.id, [leaf_a.id])
+        self.assertEqual(leaf_a.parent, other.id)
+        self.assertNotIn(leaf_a.id, group.children)
+        self.assertEqual(other.children, [leaf_a.id])
+
+        with self.assertRaises(ValueError):
+            graph.attach(group.id, [root.id])
+        with self.assertRaises(ValueError):
+            graph.attach(leaf_c.id, [leaf_c.id])
+        with self.assertRaises(IndexError):
+            graph.attach(999, [])
+        with self.assertRaises(IndexError):
+            graph.attach(group.id, [-1])
+        leaf_b.active = False
+        with self.assertRaises(ValueError):
+            graph.attach(other.id, [leaf_b.id])
+
     def test_from_experience_tree_keeps_all_levels(self) -> None:
         tree = sample_tree()
         graph = from_experience_tree(tree)
