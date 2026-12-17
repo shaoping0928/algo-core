@@ -30,10 +30,16 @@ from core.arch import build_symbol_world  # noqa: E402
 from core.arch.memory_nodes import (  # noqa: E402
     MemoryGraph, MemoryKeys, MemoryStats,
 )
-from memory_code_knn import (  # noqa: E402
-    hidden_stream, model_probs, report_scores,
-    normalize_rows,
-)
+try:
+    from probes.memory_code_knn import (  # noqa: E402
+        hidden_stream, model_probs, report_scores,
+        normalize_rows,
+    )
+except ImportError:  # direct script execution
+    from memory_code_knn import (  # noqa: E402
+        hidden_stream, model_probs, report_scores,
+        normalize_rows,
+    )
 
 
 SKIP = {".git", ".venv", "results", "__pycache__"}

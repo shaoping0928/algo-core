@@ -110,7 +110,7 @@ flowchart TB
 
 ## 5. 核心对象
 
-### 5.1 `RuleSlot` 与 `Binding`
+### 5.1 `RuleSlot` 与 `RuleBinding`
 
 宏规则不保存具体实体、值或节点 ID，而保存参数槽：
 
@@ -120,7 +120,7 @@ RuleSlot
   kind: 通用类型描述，例如 node_handle / content / feature / region
   required: 是否必需
 
-Binding
+RuleBinding
   slot -> 当前查询/记忆/特征中的具体值或稳定句柄
   provenance: 来源节点/区域/步
 ```
@@ -435,3 +435,107 @@ Phase 0 探针
 先验证：**一条由两个已知原子步骤组合成的宏规则，能否通过特征/记忆画像被召回、正确绑定、展开、在独立预测中优于 baseline，并且把信用正确传回两步子规则。**
 
 这个切片通过后，再增加自动提议和结构特化/泛化。
+
+## 13. 当前实现状态（2026-12-17）
+
+本文第 1–12 节为目标设计的一部分已经落地为最小垂直切片：
+
+```text
+core/arch/macro_rules.py
+  RuleSlot / RuleBinding / StepResult / RuleStep
+  AtomicRule / MacroRule
+  RuleProfile / RuleEvidence / RuleLibrary
+  MacroRuleExecutor / MacroRuleController
+  RuleMatch / RuleExecution / MacroRulePrediction / MacroObservation
+  MacroRuleProposer / rule_interface
+
+probes/macro_rule_probe.py
+probes/macro_proposal_probe.py
+probes/macro_quality_probe.py
+probes/macro_structured_text_probe.py
+probes/macro_structured_text_stress.py
+tests/test_macro_rules.py
+tests/test_macro_rule_probe.py
+tests/test_macro_proposer.py
+tests/test_macro_proposal_probe.py
+tests/test_macro_quality_probe.py
+tests/test_macro_structured_text_probe.py
+tests/test_macro_structured_text_stress.py
+```
+
+当前已实现：
+
+- 参数化槽位与输入/输出绑定，原子/宏规则统一接口与输入/输出类型；
+- 原子规则与嵌套宏规则的有限深度执行、循环检测、条件检查和失败原因记录；
+- 规则库的稳定版本、结构引用、有界容量、候选/活跃/退休状态，以及等价规则合并；
+- 基于 `ContextProfile` 的规则适用画像召回；
+- 结构化相似度 + 规则历史验证证据的候选评分；
+- `predict(..., learn=True)` 冻结候选、`settle(actual)` 后更新宏规则整体证据；
+- 只沿被选中宏规则的实际子步骤传播子规则信用，影子候选不更新子规则信用；
+- 候选规则达到独立验证门槛后晋升为 active；
+- 步骤置信度传播与可选的宏规则最低置信度门控；同分时包含子规则的父规则优先，其余冲突弃权；
+- 稳定结构签名去重、提议预算和最大步骤数限制；
+- `MacroRuleProposer` 的结构提议算子：
+  - `chain`：按名称/类型唯一匹配输出与输入，也可显式 `connect`，自动生成参数化步骤；
+  - `reuse`：从已有宏规则提取连续子链并继承适用画像；
+  - `specialize`：在已有规则上追加条件并生成新候选版本；
+  - `generalize`：移除条件生成新候选版本，若已有等价活跃规则则直接复用；
+  - `split`：按谓词拆分为 true/false 两个候选分支；
+  - `substitute`：替换单个子步骤为兼容规则并重映射绑定；
+  - `merge` / `merge_duplicates`：合并等价规则证据与画像并退休重复项；
+- 切换版本的名字空间、图/规则身份作用域和冻结评测。
+
+探针结果：
+
+- `probes/macro_rule_probe.py`（8 个查询键、4 次在线验证、16 次冻结查询）：两条原子模糊查询步骤组成宏规则，前两次在线结算后由 `candidate` 晋升为 `active`；宏规则冻结准确率 16/16 = 1.0，单步原子查询 0/8（只给出中间值），baseline 0.0；宏规则与两个子步骤各自的 evidence 均记录 2/4 次独立命中。
+- `probes/macro_proposal_probe.py`：同样的两步模糊查询但宏规则不再手写，由 `MacroRuleProposer.chain` 根据 `ref -> ref` 接口自动连接并提议；提议初始为 `candidate`，两次独立在线结算后晋升 `active`；冻结准确率 16/16 = 1.0，单步原子查询 0/8，baseline 0.0。提议器只产生 1 条规则，未复制任何验证证据。
+
+质量验证与评估（`probes/macro_quality_probe.py`）：
+
+| 项目 | 结果 |
+|---|---|
+| 自监督不变量 | 预测前证据不变；`settle` 同时给宏规则与两个子步骤记独立命中；候选经 2 次独立验证晋升 active；冻结预测重复 5 次不修改证据/状态/画像 |
+| 画像门控消融 | 匹配画像冻结准确率 16/16 = 1.0；正交不匹配画像 0/16 = 0.0（回退 baseline），说明召回画像确实控制规则适用 |
+| 多规模确定性扫掠 | `(count, train, tests)` = `(4,2,8)/(6,3,12)/(8,4,16)/(12,4,20)`：均只提议 1 条规则、晋升 active、冻结准确率 1.0、单步 0；重复运行结果逐字段一致 |
+| 负迁移与恢复 | 共享画像的旧规则在新语境冻结前准确率 0.0（旧语境保持 1.0）；在线第 1 个 episode 仍被旧规则抢占，第 2 个 episode 起新规则被选择并晋升 active；适应后两个语境冻结准确率均 1.0，旧规则仍保持 active |
+| 容量约束 | 规则库容量按“规则版本条目”计数，达到 `max_rules` 后新增版本会被拒绝 |
+
+构造结构化文本验证（`probes/macro_structured_text_probe.py`）：
+
+复用 `probes/text_scenario_suite.py` 的确定性场景生成器，在 8 种表面格式（KV 记录、JSON 配置、日志、过程英语、对话、SQL、中文记录、公式轨迹）中构造记录文本并存入记忆树。原子规则 `lookup_link` 与 `lookup_target` 从记忆文本中扫描字段；只有先取链接记录再取目标字段才能回答两跳查询，`MacroRuleProposer.chain` 根据类型接口自动提议该两步宏规则。
+
+| 指标 | 结果 |
+|---|---|
+| 在线验证 | 3 个种子，每个在 4 种训练格式上各用 2 条记录；首条在线预测即可选，候选 2 次独立结算后晋升 active |
+| 冻结留出 | 3 种子 × 8 格式 × 2 条留出记录 = **48/48 = 1.0**，每种格式 6/6 |
+| 未见格式迁移 | 训练只用 KV/JSON/日志/对话；冻结测试包含未参与训练的 procedural_en、SQL、中文记录、公式轨迹，均 1.0 |
+| 单步与基线 | 只取链接 `lookup_link` 0/48；直接取目标字段 `lookup_target` 0/48；baseline 0.0 |
+| 冻结约束 | 冻结评测前后规则/子步骤证据计数不变；宏规则与两个原子步骤各记录 8 次独立命中 |
+
+同时修复公共导出冲突：宏规则的绑定对象更名为 `RuleBinding`，保留 `core.arch.Binding` 原有的 `self_observation` 语义，并增加了导出回归测试。
+
+结构化文本压力与失败模式验证（`probes/macro_structured_text_stress.py`）：
+
+| 项目 | 结果 |
+|---|---|
+| 强基线与信用消融 | 宏规则冻结准确率 1.0，与手写固定两步管线 1.0 相同；单步取链接 0.0、直接取目标 0.0；把第一步替换为读取缺失字段的原子规则后 4/4 以 `field_not_found` 失败、错误采用 0；训练后宏规则与两个子步骤证据均为 2 tries / 2 hits；冻结评测证据不变 |
+| 异常字段审计 | 合法记录（含同值重复字段）3/3 正确；缺字段、重复字段取值冲突、链接记录缺目标字段、未知记录均回退 `fallback` 且宏规则失败原因分别为 `field_not_found` / `ambiguous_field` / `field_not_found` / `unknown_record`；错误采用 0，记入 4 次执行失败 |
+| 字段标签进化 | `specialize` 加两次 `substitute` 生成候选版本链（共 4 次提议）；旧版本 1/2 留在 `candidate` 且各记录 2 次执行失败，最终版本 3 经 2 次独立验证晋升 `active`；冻结标准格式 4/4、替代字段格式 4/4；带错误 variant 条件时回退 |
+| 噪声检索审计 | 控制器 `min_confidence=0.2` 时：噪声 0 / 0.25 准确率 1.0；0.4 / 0.45 / 0.55 / 0.6 均 4/4 弃权（`low_evidence`）；0.5 平局 4/4 弃权（`conflict`）；0.75 / 1.0 仍 4/4 跟随错误线索给出错误答案 |
+
+置信度与嵌套仲裁优化（2026-12-17 后续）：
+
+- `StepResult` 增加可选 `confidence ∈ [0,1]`，默认 1.0；`MacroStepTrace`、`MacroRuleResult` 按步骤取最小值传播，`MacroRulePrediction` 暴露最终置信度。
+- `MacroRuleController` 增加可选 `min_confidence`，默认 0 保持原有行为；启用后低于阈值的候选不参与选择，全部不足时回退 baseline 并返回 `low_evidence`。
+- 结构化文本探针的 `LookupField` 从 `FuzzyReferenceController.forecast` 计算 top-1 与 top-2 结构化分差作为步骤置信度，检索冲突直接返回 `conflict` 失败原因。
+- 当同一排名的多个成功候选输出不同、但其中一个候选实际展开并包含了其余候选时，控制器选择包含它们的父规则；只对互不包含的同分冲突继续弃权。这修复了嵌套宏子规则与父规则同分冲突的问题。
+- `RuleProfile.add` 对相同 `ContextProfile` 去重并刷新到最近位置，避免重复使用经验把容量耗尽。
+- 噪声审计仍存在的边界：当线索本身高度且稳定地偏向错误记录时，单凭检索置信度无法识别，需依赖后续独立验证或额外一致性证据。
+- 证据与失败驱动提议加固：`RuleEvidence` 增加 `zero_gain` 并在均值分母计入零增益；`failure_penalty` 将失败/冲突纳入评分可靠性；影子规则不计真实信用；冲突只记录最高并列组；`merge_into` 使用合并后的统计晋升；`chain` 校验显式连接 kind 并保留可选槽；`split` 失败时回滚已登记分支；`settle` 记录 `RuleFailure`（含失败 step），`MacroRuleProposer.propose_from_failures` 可基于失败 step 从候选替换规则生成修复提案。
+
+- 失败驱动/需求驱动的提议触发与记忆树 provenance 的完整双向挂接（目前算子已可手动/由调用方触发）；
+- 基于持续反例/衰减的自动退休调度，以及失败语境上的自动特化/拆分决策；
+- 跨任务宏规则库持久化、完整多通道画像以及真实任务接入；
+- 宏规则候选与外部原子/模糊/baseline 的统一仲裁器（当前仍由 `MacroRuleController` 在宏规则集合内仲裁）。
+
+以上仍按 opt-in 原则留在后续阶段，不改变默认路径。

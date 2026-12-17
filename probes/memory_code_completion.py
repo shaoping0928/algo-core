@@ -35,10 +35,16 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from memory_code_knn import (  # noqa: E402
-    build_data, build_graph, content_keys, hidden_stream, key_matrix,
-    memory_distribution, model_probs, tokenize,
-)
+try:
+    from probes.memory_code_knn import (  # noqa: E402
+        build_data, build_graph, content_keys, hidden_stream, key_matrix,
+        memory_distribution, model_probs, tokenize,
+    )
+except ImportError:  # direct script execution
+    from memory_code_knn import (  # noqa: E402
+        build_data, build_graph, content_keys, hidden_stream, key_matrix,
+        memory_distribution, model_probs, tokenize,
+    )
 from core.arch import build_symbol_world  # noqa: E402
 
 
@@ -144,6 +150,7 @@ def main() -> None:
     parser.add_argument("--k", type=int, default=16)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--lambda", dest="lam", type=float, default=0.4)
+    parser.add_argument("--samples", type=int, default=0)
     args = parser.parse_args()
 
     vocab, train, dev, total = build_data(
@@ -179,9 +186,11 @@ def main() -> None:
         "baseline": [0, 0.0, 0.0, 0.0, 0, 0],
         "memory": [0, 0.0, 0.0, 0.0, 0, 0],
     }
+    samples = []
     for prompt, target in lines:
         ids = np.concatenate([prompt, target])
         start = len(prompt)
+        decoded = {}
         for name, lam in (("baseline", 0.0), ("memory", args.lam)):
             generated = generate(
                 model, prompt, len(target), keys, memory_targets,
@@ -197,6 +206,7 @@ def main() -> None:
             )
             prompt_text = model.encoder.decode_tokens(prompt)
             generated_text = model.encoder.decode_tokens(generated)
+            decoded[name] = generated_text
             tokenize_ok, ast_ok = syntax_ok(prompt_text + generated_text)
             row = rows[name]
             row[0] += exact
@@ -205,6 +215,13 @@ def main() -> None:
             row[3] += top5
             row[4] += int(tokenize_ok)
             row[5] += int(ast_ok)
+        if len(samples) < args.samples:
+            samples.append({
+                "prompt": model.encoder.decode_tokens(prompt),
+                "target": model.encoder.decode_tokens(target),
+                "baseline": decoded["baseline"],
+                "memory": decoded["memory"],
+            })
 
     total_lines = len(lines)
     print("%-8s %-6s %-9s %-6s %-6s %-11s %-6s" % (
@@ -217,6 +234,12 @@ def main() -> None:
             row[2] / total_lines, row[3] / total_lines,
             row[4] / total_lines, row[5] / total_lines,
         ))
+    for index, sample in enumerate(samples, 1):
+        print("--- sample %d ---" % index)
+        print("prompt  :", sample["prompt"])
+        print("target  :", sample["target"])
+        print("baseline:", sample["baseline"])
+        print("memory  :", sample["memory"])
 
 
 if __name__ == "__main__":
