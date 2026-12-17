@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -35,6 +36,7 @@ class Frame:
     factor: int | None
     cut: str | None
     done: bool
+    search_feedback: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +295,7 @@ class ExperienceTree:
             pred.tolist() if pred is not None else None,
             float(np.linalg.norm(after - pred)) if pred is not None else None,
             local_action, demand, factor, cut, bool(row.signal.done),
+            deepcopy(row.info["search_feedback"]) if "search_feedback" in getattr(row, "info", {}) else None,
         )
         if new:
             start = len(self.passages)

@@ -1,6 +1,6 @@
 # 当前任务看板
 
-> 更新于 2026-12-16。
+> 更新于 2026-12-18。
 > 技术细节与默认配置：[docs/current-status-and-config.md](current-status-and-config.md)。
 > bug 审计：[docs/logic-bug-audit.md](logic-bug-audit.md)。
 > 设计原则：[docs/hierarchical-state-design.md](hierarchical-state-design.md)。
@@ -8,10 +8,16 @@
 
 ---
 
+## 2026-12-18　自主规则发现与搜索反省
+
+新架构已接入连续残差规则、条件选择、操作监测和搜索授权。训练先冻结预测，真实动作提交后结算。搜索反省和有限发现预算均需显式启用。参阅[实验记录与复现命令](residual-rule-search-2026-12-17.md#reflection-results)和[下一轮验收](../TODO.md#下一轮验收)。
+
+优先复核规则通过验证时究竟见过多少不同情境，再比较条件切换和固定模式各自带来的回报。当前越界回退只作诊断，跨模块发现预算仍待验证。
+
 <a id="register-next"></a>
 ## 2026-12-16　内部决策的下一轮验收
 
-**当前优先级**见[今日架构与接线图](architecture-2026-12-16.md)和[下一轮验收](../TODO.md#下一轮验收)。先对照组合所需信息的写入、共同留存和读取，再查价值修正是否泛化。查询失配、递归信用和分层历史地址仍须独立验证。下表按实验先后保留结论。
+**寄存器方向**见[架构与接线图](architecture-2026-12-16.md)和[持续验收](../TODO.md#工作记忆与分层转移的持续验收)。先对照组合所需信息的写入、共同留存和读取，再查价值修正是否泛化。查询失配、递归信用和分层历史地址仍须独立验证。下表按实验先后保留结论。
 
 [两槽轨迹审计](self-monitoring-design-2026-12-14.md#read-audit) 和[历史重解释首轮复核](self-monitoring-design-2026-12-14.md#register-reinterpret) 已完成。限定在直接 FittedQ 的可选寄存器路径。每条训练经历只结算一次实际动作和真实反馈，重建结果不增加外界帧、标签或信用。
 

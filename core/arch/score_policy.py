@@ -29,9 +29,9 @@ class ScorePolicy:
             raise ValueError(
                 "risk_stat must be 'max', 'sum', or 'max_plus_sum'"
             )
-        if value_aggregation not in ("sum", "terminal", "blend"):
+        if value_aggregation not in ("sum", "terminal", "blend", "path"):
             raise ValueError(
-                "value_aggregation must be 'sum', 'terminal', or 'blend'"
+                "value_aggregation must be 'sum', 'terminal', 'blend' or 'path'"
             )
         self.risk_weight = float(risk_weight)
         self.sum_pain_weight = float(sum_pain_weight)
@@ -54,6 +54,7 @@ class ScorePolicy:
         cand_curio: np.ndarray | None = None,
         *,
         stage_signal: str = "",
+        path_value: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(cand_cost, cand_local, cand_risk, cand_value)`` for beams."""
         # Signal names identify boundaries, not reward scales.
@@ -73,7 +74,11 @@ class ScorePolicy:
             stage_eligible = cand_max_pain < 0.99
         stage_term = np.where(stage_eligible, eff_sbw * cand_stage, 0.0)
 
-        if self.value_aggregation == "terminal":
+        if self.value_aggregation == "path":
+            if path_value is None:
+                raise ValueError("path aggregation requires a path value")
+            cand_value = path_value
+        elif self.value_aggregation == "terminal":
             cand_value = cand_last_val
         elif self.value_aggregation == "sum":
             cand_value = cand_sum_val

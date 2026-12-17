@@ -916,7 +916,6 @@ class FeatureValidationTransition:
                 "adapter": "feature_library",
                 "layer": "meta",
                 "operator": "record_validation",
-                "target": "feature_library",
             },
         )
 
@@ -947,8 +946,9 @@ class FeatureValidationTransition:
             before = _feature_library_snapshot(library)
             gain = library.record_validation(
                 feature_id, nll_before, nll_after, tokens,
+                version=state.values.get("version"),
             )
-            node = library.get(feature_id)
+            node = library.get(feature_id, state.values.get("version"))
             after = _feature_library_snapshot(library)
         except Exception as exc:
             return _failure(
@@ -958,6 +958,7 @@ class FeatureValidationTransition:
             )
         outputs = {
             "feature_id": node.feature_id,
+            "version": node.version,
             "status": node.status,
             "gain": float(gain),
             "size_penalty": float(node.evidence.size_penalty_last),
@@ -990,6 +991,9 @@ class FeatureValidationTransition:
                 "adapter": "feature_library",
                 "layer": "meta",
                 "operator": "record_validation",
+                "observed_gain": float(gain),
+                "feedback_context": {"feature_id": feature_id, "version": node.version,
+                                     "tokens": tokens, "adjusted_gain": outputs["adjusted_gain"]},
                 "feature_status": node.status,
             },
         )

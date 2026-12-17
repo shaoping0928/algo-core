@@ -59,6 +59,13 @@ class ContextualSymbolModel:
     def reconfigure(self, config: ContextualSymbolConfig):
         if not isinstance(config, ContextualSymbolConfig):
             raise TypeError("config must be ContextualSymbolConfig")
+        # Existing counts remain valid for shared orders. Newly requested
+        # orders back off until the next context fit.
+        for order in config.context.orders:
+            self.context_features.suffix.tables.setdefault(order, {})
+        if any(getattr(config.context, k) != getattr(self.config.context, k)
+               for k in ("max_line_scan", "line_bucket", "run_limit", "boundary_ids")):
+            self.context_features.structural.counts.clear()
         self.config = config
         self.context_features.config = config.context
         self.context_features.suffix.config = config.context

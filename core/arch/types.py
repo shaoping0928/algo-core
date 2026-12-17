@@ -12,6 +12,8 @@ from typing import Any, Dict, List
 
 import numpy as np
 
+from .search_monitor import SearchObservation
+
 
 def advance_action_history(
     history: np.ndarray, action: int, max_history: int | None = None,
@@ -136,6 +138,7 @@ class Plan:
     states: List[State]
     cost: float = 0.0
     components: Dict[str, float] = field(default_factory=dict)
+    search_observation: SearchObservation | None = None
 
     @property
     def first_action(self) -> int:

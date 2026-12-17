@@ -369,11 +369,17 @@ class WiredPlanner:
         self.rewarded += int(any(
             scores[action] > bases[action] for action in actions
         ))
+        # A stage override did not execute the inner planner's choice.
+        observation = getattr(local, "search_observation", None) if best == local.first_action else None
+        monitor = ({k: v for k, v in local.components.items() if k.startswith("monitor_")}
+                   if observation is not None else {})
         return Plan(
             [best],
             [predictions[best]],
             cost=float(-scores[best]),
+            search_observation=observation,
             components={
+                **monitor,
                 "local_action": float(local.first_action),
                 "wired_action": float(best),
                 "stage_id": float(self.demand.stage_id) if self.demand is not None else -1.0,

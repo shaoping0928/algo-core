@@ -7,6 +7,7 @@ All candidates carry explicit operator/trigger/parent/discovery provenance.
 """
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 from itertools import combinations
 from math import isfinite
@@ -276,6 +277,10 @@ class FeatureProposalEngine:
         else:
             selected = proposals[:top_k]
             selection_policy = "score"
+        # Publish the batch atomically. Registration mutates only new nodes.
+        staging = copy(self.library)
+        staging._nodes = self.library._nodes.copy()
+        staging._latest = self.library._latest.copy()
         selected_ids = {id(proposal) for proposal in selected}
         for proposal in selected:
             proposal.selected = True
@@ -297,8 +302,9 @@ class FeatureProposalEngine:
                 "discovery_rank": proposal.discovery_rank,
                 "selection_policy": selection_policy,
             })
-            self.library.register(node)
+            staging.register(node)
             proposal.status = node.status
+        self.library._nodes, self.library._latest = staging._nodes, staging._latest
         for proposal in proposals:
             if id(proposal) in selected_ids:
                 continue
@@ -361,6 +367,9 @@ class FeatureProposalEngine:
                 feature_id, kind, dict(params),
                 operator="structure_scan", trigger="context_scan", node=node,
             ))
+        # Repeat scans advance to previously unassessed primitives.
+        candidates = [candidate for candidate in candidates
+                      if self.library.next_version(candidate.feature_id) == 1]
         return self._rank(
             candidates, train_stream, val_stream,
             self.config.max_primitive_proposals, trigger="context_scan",
@@ -372,13 +381,15 @@ class FeatureProposalEngine:
     ):
         if type(round_index) is not int or round_index < 1:
             raise ValueError("round_index must be a positive integer")
-        active = tuple(active_nodes)
+        active = tuple({node.key: node for node in active_nodes}.values())
         eligible = []
         skipped = []
         decisions = []
         mode = self.config.composition_mode
         for left, right in combinations(active, 2):
             feature_id = f"compose_{left.feature_id}_{right.feature_id}"
+            if left.version != 1 or right.version != 1:
+                feature_id += f"@{left.version}.{right.version}"
             pair_key = tuple(sorted((left.key, right.key)))
             expression = (
                 f"pair_{mode}("
@@ -437,7 +448,6 @@ class FeatureProposalEngine:
                 right, self.vocab_size, self.library,
             )
             raw_count = left_count * right_count
-            self._attempted_pairs.add(pair_key)
             if mode == "product" and raw_count > self.config.max_bucket_count:
                 skipped.append(FeatureProposal(
                     feature_id, "pair_compose", params,
@@ -493,14 +503,6 @@ class FeatureProposalEngine:
                 parents=parents, level=node.level, version=node.version,
                 bucket_count=count, node=node, expression=expression,
             ))
-            for parent in (left, right):
-                reuse = parent.metadata.setdefault("reuse_as_parent", [])
-                reuse.append({
-                    "round": round_index,
-                    "child": feature_id,
-                    "trigger": "active_composition",
-                })
-                parent.metadata["reuse_count"] = len(reuse)
             decisions.append({
                 "round": round_index,
                 "feature_id": feature_id,
@@ -516,6 +518,16 @@ class FeatureProposalEngine:
             eligible, train_stream, val_stream,
             self.config.max_compositions, trigger="active_composition",
         )
+        for item in ranked:
+            if not item.selected:
+                continue
+            parents = [self.library.get(*ref) for ref in item.parents]
+            self._attempted_pairs.add(tuple(sorted(p.key for p in parents)))
+            for parent in parents:
+                reuse = parent.metadata.setdefault("reuse_as_parent", [])
+                reuse.append({"round": round_index, "child": item.feature_id,
+                              "trigger": "active_composition"})
+                parent.metadata["reuse_count"] = len(reuse)
         by_id = {item.feature_id: item for item in eligible}
         for decision in decisions:
             proposal = by_id.get(decision["feature_id"])
@@ -581,7 +593,7 @@ class FeatureProposalEngine:
             stopped_reason = None
             if not proposals:
                 stopped_reason = "no_new_composition_candidates"
-            elif not promoted:
+            elif not promoted and not any(p.rejection_reason == "selection_budget" for p in proposals):
                 stopped_reason = "no_promoted_compositions"
             elif round_index == rounds:
                 stopped_reason = "max_rounds_reached"

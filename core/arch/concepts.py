@@ -282,7 +282,7 @@ def learn_concepts(tree, transitions, world, *, on_pool=None):
         # Use the deployed history selection and robust refit. Never modify
         # transient corrections or the fitted predictor during selection.
         model = copy(world)
-        model.residual_bias = None
+        model.residual_bias = model.rule_bank = None
         model.concepts = concepts
         model.fit(real[:cut])
         pred = model.predict_batch(states[cut:], actions[cut:], [r.history for r in real[cut:]])

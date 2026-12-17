@@ -256,7 +256,7 @@ class ContextFeatureLibraryTests(unittest.TestCase):
             gate.check(collapsed, role_mi=0.1), "low_bucket_entropy",
         )
         self.assertEqual(
-            gate.check(collapsed, role_mi=0.6), "role_proxy",
+            gate.check(collapsed, role_mi=0.6), "low_bucket_entropy",
         )
         flat = FeatureContentAudit(
             samples=100, unique_buckets=10, top_bucket=1,
@@ -372,7 +372,7 @@ class ContextFeatureLibraryTests(unittest.TestCase):
             {"max_distance": 8, "buckets": (1, 2, 4)},
         ))
         profiler = FeatureProfiler(
-            library, ["<UNK>", "a", "b", "\n", "c"],
+            library, ["<UNK>", "a", "b", "\n", "c"], boundary_ids=(3,),
         )
         stream = [1, 2, 3, 4, 1, 2, 4, 1]
         np.testing.assert_array_equal(

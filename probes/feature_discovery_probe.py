@@ -324,7 +324,7 @@ def run(
         promotion_relative_gain=promotion_relative_gain,
         min_validations=len(folds),
     )
-    profiler = FeatureProfiler(library, vocab)
+    profiler = FeatureProfiler(library, vocab, boundary_ids=[i for i, v in enumerate(vocab) if v == "\n"])
     engine = FeatureProposalEngine(
         library, profiler,
         config=FeatureProposalConfig(
@@ -389,13 +389,14 @@ def run(
         buckets_val = profiler.buckets(val, node)
         audit = profiler.audit(train, node)
         role_mi = role_mutual_information(buckets_train, train_roles)
-        gate_reason = content_gate.check(audit, role_mi)
+        gate_reason = content_gate.check(audit)
         if gate_reason is not None:
             rejection_result = transition_session.run(
                 rejection_transition,
                 TransitionState(
                     values={
                         "feature_id": node.feature_id,
+                        "version": node.version,
                         "reason": gate_reason,
                     },
                     artifacts={"feature_library": library},
@@ -437,6 +438,7 @@ def run(
                 TransitionState(
                     values={
                         "feature_id": node.feature_id,
+                        "version": node.version,
                         "nll_before": nll_before,
                         "nll_after": nll_after,
                         "tokens": int(len(fold)),
@@ -553,7 +555,7 @@ def run(
         stopped_reason = None
         if not proposals:
             stopped_reason = "no_new_composition_candidates"
-        elif not promoted:
+        elif not promoted and not any(p.rejection_reason == "selection_budget" for p in proposals):
             stopped_reason = "no_promoted_compositions"
         elif round_index == composition_rounds:
             stopped_reason = "max_rounds_reached"
@@ -686,6 +688,8 @@ def run(
                 "attempts": stats.attempts,
                 "successes": stats.successes,
                 "failures": stats.failures,
+                "feedback_count": stats.feedback_count,
+                "mean_gain": stats.mean_gain,
             }
             for transition in (
                 scan_transition, validation_transition,

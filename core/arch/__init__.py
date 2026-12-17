@@ -340,6 +340,7 @@ from .state_taxonomy import (
 )
 from .taxonomy_world import TaxonomyWorldModel
 from .sequence_planner import SequenceSearchPlanner
+from .search_monitor import SearchMonitor, SearchMonitorConfig, SearchObservation
 from .stage_bridge import ActiveStageDemand, StageBridge
 from .termination import TerminationModel
 from .toy import (
@@ -356,7 +357,12 @@ from .toy import (
 from .types import Plan, Signal, State, StateTransition, Transition
 from .world import ConnectedWorld, connect_world, make_flappy_env
 
+from .residual_search import ResidualRuleSearch
+from .conditional_rules import ConditionalRuleSearch
+
 __all__ = [
+    "ResidualRuleSearch",
+    "ConditionalRuleSearch",
     "ActionAccount",
     "ActionOutcome",
     "ActiveStageDemand",
@@ -567,6 +573,9 @@ __all__ = [
     "RuleSelector",
     "ScalarObjective",
     "SequenceSearchPlanner",
+    "SearchMonitor",
+    "SearchMonitorConfig",
+    "SearchObservation",
     "ScopedNode",
     "ShadowDecision",
     "Situation",

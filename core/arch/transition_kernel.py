@@ -7,6 +7,7 @@ meta-layer operations (propose, validate, compose, promote, retire) can share.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import Callable, Mapping, Protocol, runtime_checkable
@@ -455,6 +456,7 @@ class TransitionKernel:
         self._transitions: dict[tuple[str, int], TransitionOperator] = {}
         self._specs: dict[tuple[str, int], TransitionSpec] = {}
         self._latest: dict[str, int] = {}
+        self._observed: dict[str, int] = {}
         self.episodes: list[TransitionEpisode] = []
         self.feedback: list[TransitionFeedback] = []
         self._stats: dict[tuple[str, int], TransitionStats] = {}
@@ -501,7 +503,7 @@ class TransitionKernel:
             self._latest.get(transition_id)
             if version is None else version
         )
-        key = (transition_id, version)
+        key = (transition_id, version if version is not None else self._observed.get(transition_id))
         if key not in self._specs:
             raise KeyError(key)
         return self._specs[key]
@@ -538,28 +540,33 @@ class TransitionKernel:
         operator = self.resolve(transition, version)
         spec = validate_transition(operator)
         spec_key = (spec.transition_id, spec.version)
-        self._specs.setdefault(spec_key, spec)
-        self._latest[spec.transition_id] = max(
-            spec.version, self._latest.get(spec.transition_id, 0),
-        )
+        # Ad hoc versions must never change default registered dispatch.
+        # Capture mutable artifacts before apply, not when the log is read.
+        before = deepcopy(state)
+        episode_metadata = deepcopy(_string_key_mapping(metadata, "metadata"))
         result = operator.apply(state)
         if not isinstance(result, TransitionResult):
             raise TypeError("transition apply must return TransitionResult")
-        key = (spec.transition_id, spec.version)
-        stats = self._stats.setdefault(key, TransitionStats())
+        self._specs.setdefault(spec_key, spec)
+        self._observed[spec.transition_id] = max(
+            spec.version, self._observed.get(spec.transition_id, 0))
+        stats = self._stats.setdefault(spec_key, TransitionStats())
         stats.observe_result(result.success)
         episode = TransitionEpisode(
             episode_id=self._next_episode_id,
             transition_id=spec.transition_id,
             version=spec.version,
-            state_before=state,
-            result=result,
-            metadata=_string_key_mapping(metadata, "metadata"),
+            state_before=before,
+            result=deepcopy(result),
+            metadata=episode_metadata,
         )
         self._next_episode_id += 1
         self.episodes.append(episode)
         if len(self.episodes) > self.max_episodes:
             del self.episodes[:len(self.episodes) - self.max_episodes]
+        if result.success and "observed_gain" in result.metadata:
+            self.observe_feedback(episode.episode_id, result.metadata["observed_gain"],
+                                  metadata=result.metadata.get("feedback_context"))
         return result
 
     def observe_feedback(
@@ -580,7 +587,7 @@ class TransitionKernel:
             transition_id=episode.transition_id,
             version=episode.version,
             gain=gain,
-            metadata=_string_key_mapping(metadata, "metadata"),
+            metadata=deepcopy(_string_key_mapping(metadata, "metadata")),
         )
         key = (feedback.transition_id, feedback.version)
         stats = self._stats.setdefault(key, TransitionStats())
@@ -595,7 +602,7 @@ class TransitionKernel:
         if not isinstance(transition_id, str) or not transition_id:
             raise ValueError("transition_id must be a nonempty string")
         version = (
-            self._latest.get(transition_id)
+            self._latest.get(transition_id, self._observed.get(transition_id))
             if version is None else version
         )
         return self._stats.setdefault(

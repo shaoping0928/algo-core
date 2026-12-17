@@ -25,7 +25,7 @@ import numpy as np
 from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
-from .reference import EpsilonGreedy, PlannerPolicy
+from .reference import EpsilonGreedy, PlannerPolicy, WindowMemory
 from .self_observation import RecentObservations
 from .decision_registers import DecisionRegisters
 from .register_feedback import operation_predictions, prediction_support
@@ -180,6 +180,7 @@ class SystemConfig:
     stage_entry_mode: str = "off"
     experience_frame_window: int = 0
     hierarchical_feedback: bool = True
+    monitor_operations: bool = False
 
 
 class FailurePreservingReplay:
@@ -263,6 +264,10 @@ class System:
         self.planner = planner
         self.objective = objective
         self.config = config or SystemConfig()
+        self._reset_operation_monitors()
+        if self._reflection() is not None:
+            from .control_review import ReviewWorlds
+            self._review_worlds = ReviewWorlds(self.config.seed)
         self.node_bank = node_bank
         self.edge_bank = edge_bank
         self.termination = termination
@@ -418,6 +423,10 @@ class System:
                 vector, (0, int(self.node_bank.dim) - vector.size),
             )
         state = self._annotate(State(vector))
+        if getattr(self.world, "rule_bank", None) is not None and isinstance(self.memory, WindowMemory):
+            # Zero-filled history slots are not observations. Simulated
+            # branches acquire one more usable slot per predicted step.
+            state.info["rule_warmup"] = self.memory.history - len(self.memory.frames)
         if annotate_inputs:
             if self.node_bank is not None:
                 snap_fn = getattr(self.node_bank, "circuit_snapshot", None)
@@ -452,19 +461,22 @@ class System:
         if callable(step_fn):
             step_fn(self._compose(obs).as_array(), self.edge_bank)
 
-    def _observe_world_residual(self, observed, predicted):
+    def _observe_world_residual(self, observed, predicted, baseline=None):
         bias = getattr(self.world, "residual_bias", None)
         if bias is None or predicted is None or self.world.weights is None:
             return None
-        raw = bias.observe(observed, self._predicted_observed(predicted))
+        if baseline is None and getattr(self.world, "rule_bank", None) is not None:
+            baseline = predicted.info.get("rule_baseline")
+        if baseline is None:
+            baseline = self._predicted_observed(predicted)
+        raw = bias.observe(observed, baseline)
         return float(np.linalg.norm(raw))
 
     def _feedback_prediction(self, state, action, history):
         # Unfitted ridge models return an identity placeholder. Do not count
         # that as prediction evidence for node growth or RC adaptation.
-        if self.predictive_memory or (
-            self.node_bank is not None and getattr(self.world, "weights", True) is not None
-        ):
+        track = self.node_bank is not None or getattr(self.world, "rule_bank", None) is not None
+        if self.predictive_memory or (track and getattr(self.world, "weights", True) is not None):
             return self.world.predict(state, int(action), history)
         return None
 
@@ -492,11 +504,31 @@ class System:
         mapping = getattr(self.value, "state_map", None)
         return mapping if isinstance(mapping, DecisionRegisters) else None
 
+    def _reset_operation_monitors(self):
+        self.operation_monitor = self.beam_monitor = None
+        if not self.config.monitor_operations:
+            return
+        from .operation_monitor import OperationMonitor
+        from .transition_kernel import TransitionKernel
+        monitor = getattr(self._search_planner(), "search_monitor", None)
+        # Register-based policies have no search planner. They still report
+        # their factual operations to the same transition interface.
+        kernel = monitor.kernel if monitor is not None else TransitionKernel()
+        self.operation_monitor = OperationMonitor(kernel)
+        if monitor is not None:
+            from .beam_feedback import BeamFeedback
+            monitor.operations = True
+            self.beam_monitor = BeamFeedback(kernel)
+
     def _search_planner(self):
         # Stage wiring may wrap the sequence planner after the first fit.
         if self.config.stage_wiring:
             return getattr(self.planner, "inner", self.planner)
         return self.planner
+
+    def _reflection(self):
+        monitor = getattr(self._search_planner(), "search_monitor", None)
+        return getattr(monitor, "reflection", None)
 
     def collect_round(self, steps: int | None = None, *,
                       register_observer=None, register_slots=8, register_trace=None) -> List[Transition]:
@@ -507,6 +539,14 @@ class System:
             planner.exploring = True
         tree = self.experience_tree
         search = self._search_planner()
+        monitor = getattr(search, "search_monitor", None)
+        operations = getattr(self, "operation_monitor", None)
+        beam = getattr(self, "beam_monitor", None)
+        reflection = self._reflection()
+        if reflection is not None:
+            reflection.approved_version = None
+        if monitor is not None:
+            monitor.collecting = True
         recall = getattr(search, "stage_recall", None)
         forecasts = getattr(search, "stage_forecasts", None)
         if forecasts is not None:
@@ -516,12 +556,19 @@ class System:
         schema = self.stage_bridge.cut_schema() if tree is not None and self.stage_bridge else ""
         novelty = self.novelty
         bias = getattr(self.world, "residual_bias", None)
+        rules = getattr(self.world, "rule_bank", None)
+        if rules is not None and self.world.weights is None:
+            rules = None
         try:
             while len(transitions) < budget:
                 if tree is not None:
                     tree.truncate()
                     self._episode_counter = max(self._episode_counter, tree.next_episode)
                 episode = self._episode_counter
+                seed = self.config.seed + episode
+                if reflection is not None:
+                    seed = self._review_worlds.training_seed(episode)
+                    reflection.refresh(monitor, operations, beam)
                 registers = self._register_model()
                 session = (registers.episode(episode, seed=[self.config.seed, episode])
                            if registers is not None else None)
@@ -529,7 +576,7 @@ class System:
                             if register_observer is not None and session is None else None)
                 # Keep training worlds distinct across rounds.  Episode IDs are
                 # already globally increasing and also provide reproducible seeds.
-                env = self.env_factory(self.config.seed + episode)
+                env = self.env_factory(seed)
                 self._episode_counter += 1
                 obs = np.asarray(env.reset(), dtype=float)
                 self.encoder.reset()
@@ -586,11 +633,24 @@ class System:
                             registers.feedback_support, state, decision, action,
                             width=registers.evidence_width)
                     last_plan = getattr(self.policy, "last_plan", None)
+                    observation = None
+                    if monitor is not None:
+                        observation = getattr(last_plan, "search_observation", None)
+                        planned = observation is not None and last_plan.first_action == action
+                        if not planned:
+                            # Exploration also exposes a real label, but cannot
+                            # be credited as a choice made by the monitor.
+                            observation = monitor.preview(self.world, state, self.world.action_space, history)
                     predicted_doomed = bool(
                         last_plan is not None
                         and float(last_plan.components.get("all_doomed", 0.0)) > 0.5
                     )
-                    predicted = self._feedback_prediction(state, action, history)
+                    # Planning and replay can revisit any branch. Only the
+                    # chosen action earns evidence from the next observation.
+                    if rules is not None:
+                        predicted = self.world.predict(state, action, history, learn_rules=True)
+                    else:
+                        predicted = self._feedback_prediction(state, action, history)
                     local_prediction = (
                         self.local_learner.predict(state, action, real=True)
                         if self.local_learner is not None else None
@@ -608,16 +668,29 @@ class System:
                     if forecasts is not None:
                         forecasts.issue(tree, self.stage_bridge, episode, step,
                                         self._predicted_observed(state), action)
+                    if reflection is not None and observation is not None:
+                        reflection.issue(observation)
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
                     next_obs = np.asarray(next_obs, dtype=float)
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
+                    baseline = rule_feedback = None
+                    if rules is not None and rules.baseline is not None:
+                        # Credit each upstream correction against its own
+                        # forecast, even when an active rule replaced it.
+                        baseline = rules.baseline
+                        if done and self.world.drop_terminal:
+                            rules.cancel()
+                        else:
+                            rule_feedback = rules.settle(observed_next)
                     patches = getattr(self.world, "patches", None)
                     if patches is not None and predicted is not None:
+                        if baseline is None:
+                            baseline = self._predicted_observed(predicted)
                         patches.observe((episode, step), self.world.concept_inputs(state.as_array()[None]),
-                                        action, self._predicted_observed(predicted), observed_next)
+                                        action, baseline, observed_next)
                     self._advance_stage_demand(next_obs)
                     hits = ()
                     if self.entry_advisor is not None:
@@ -641,7 +714,7 @@ class System:
                             state, action, self._compose(observed_next).as_array(),
                             discount=float(getattr(self.value, "gamma", 1.0)),
                         )
-                    raw_error = self._observe_world_residual(observed_next, predicted)
+                    raw_error = self._observe_world_residual(observed_next, predicted, baseline)
                     self._step_node_circuit(next_obs, predicted=predicted)
                     next_circuit = (
                         self.node_bank.circuit_snapshot()
@@ -658,6 +731,18 @@ class System:
                         "predicted_doomed": predicted_doomed,
                         "input_values": dict(state.node_values),
                     }
+                    if rule_feedback is not None:
+                        info["rule_feedback"] = rule_feedback
+                    if observation is not None:
+                        operation = last_plan.components if planned else {}
+                        info["search_feedback"] = observation.feedback(
+                            action, signal, planned=planned,
+                            controlled=bool(operation.get("monitor_controlled", False)),
+                            tied_actions=operation.get("monitor_tied_actions", 0))
+                        if beam is not None:
+                            info["search_feedback"]["beam"] = beam.match(
+                                episode, step, action, observation.trace if planned else None,
+                                self._predicted_observed(state), observed_next, planned)
                     if session is not None:
                         info["register_step"] = decision
                         info["register_q"] = register_q
@@ -704,13 +789,32 @@ class System:
                             info["stage_recall"] = dict(query.trace)
                             info["stage_recall_audit"] = query.audit
                         if committed and online is not None:
-                            online.observe(tree.frames[-1], state, history, self.world)
+                            frame = tree.frames[-1]
+                            if rule_feedback and rule_feedback.get("selected"):
+                                # The online update changes the ridge weights.
+                                # Keep the deployed forecast in the tree.
+                                frame = replace(frame, prediction=baseline.tolist(),
+                                                error=float(np.linalg.norm(observed_next - baseline)))
+                            online.observe(frame, state, history, self.world)
                         if committed and forecasts is not None:
                             forecasts.observe(tree, self.stage_bridge)
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
                             if forecasts is not None:
                                 forecasts.close()
                             tree.truncate()
+                    if tree is None or committed:
+                        if observation is not None:
+                            close = done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps
+                            record = (tree.frames[-1].search_feedback if reflection is not None
+                                      else info["search_feedback"])
+                            monitor.observe(episode, step, record, close=close)
+                            if beam is not None:
+                                beam.commit(episode, step, action, observation.trace if planned else None,
+                                            info["search_feedback"]["beam"], signal, close=close)
+                        if operations is not None:
+                            operations.observe(episode, step, dict(info, action=action))
+                    elif reflection is not None:
+                        reflection.cancel()
                     transitions.append(transition)
                     if (done and registers is not None and
                             (registers.config.explore_pairs or registers.config.accumulate)):
@@ -723,6 +827,15 @@ class System:
                     if done or len(transitions) >= budget:
                         break
         finally:
+            if monitor is not None:
+                monitor.collecting = False
+            if reflection is not None:
+                reflection.cancel()
+                reflection.refresh(monitor, operations, beam)
+            if beam is not None:
+                beam.cancel()
+            if rules is not None and rules.baseline is not None:
+                rules.cancel()
             if forecasts is not None:
                 forecasts.collecting = False
                 forecasts.close(commit=False)
@@ -827,6 +940,12 @@ class System:
                     else np.zeros(0, dtype=float)
                 )
                 transition_key = (int(row.episode), int(row.step))
+                feedback = row.info.get("rule_feedback")
+                if feedback and feedback.get("selected"):
+                    # Carry only the pre-action forecasts needed by replay.
+                    state.info["rule_baselines"] = {
+                        int(i): entry["baseline"] for i, entry in feedback["selected"].items()
+                    }
                 if (
                     observe_regions
                     and self.node_bank is not None
@@ -1043,6 +1162,9 @@ class System:
 
     # ---- learning ----------------------------------------------------------
     def fit(self, transitions: Sequence[Transition], *, value_rows=None) -> List[StateTransition]:
+        reflection = self._reflection()
+        if reflection is not None:
+            reflection.approved_version = None
         refresh_edges = bool(
             self.config.edge_refresh
             and self.local_learner is None
@@ -1217,17 +1339,42 @@ class System:
         return encoded
 
     # ---- evaluation --------------------------------------------------------
+    def review_search_control(self, *, seed_base: int, pairs_per_window: int = 8, confidence: float = 2.):
+        """Explicit validation on fresh worlds, separate from ordinary evaluation."""
+        reflection = self._reflection()
+        if reflection is None:
+            raise ValueError("requires SearchMonitorConfig(reflection=True)")
+
+        def run_world(seed):
+            return self._evaluate(1, seed, False, review=True)
+
+        return reflection.review(self.world.signal_version, self._review_worlds, run_world,
+                                 seed_base=seed_base, pairs_per_window=pairs_per_window, confidence=confidence)
+
     def evaluate(
         self, worlds: int = 20, seed_base: int = 10_000,
         details: bool = False, *, register_observer=None, register_slots=8, register_trace=None,
     ) -> Dict[str, object]:
+        """Run each world until done or the step limit.
+
+        Pain rate counts worlds with any pain above 0.5, including worlds
+        that later succeed or time out. Returns sum dopamine as before.
+        Net returns subtract all pain, including values below the threshold.
+        """
+        reflection = self._reflection()
+        if reflection is not None:
+            self._review_worlds.evaluate(seed_base, worlds)
+        return self._evaluate(worlds, seed_base, details, register_observer=register_observer,
+                              register_slots=register_slots, register_trace=register_trace)
+
+    def _evaluate(self, worlds, seed_base, details, *, register_observer=None, register_slots=8,
+                  register_trace=None, review=False):
         success = 0
-        pain = 0
         timeout = 0
         lengths = []
-        returns = []
         errors = []
         world_returns = []
+        world_net_returns = []
         world_pains = []
         stage_events = []
         with self.evaluation_mode():
@@ -1251,7 +1398,10 @@ class System:
                 history = np.zeros(0, dtype=float)
                 last_signal = None
                 steps = 0
+                controlled = 0
+                done = False
                 episode_return = 0.0
+                net_return = 0.0
                 world_pain = False
                 for _ in range(self.config.max_episode_steps):
                     state = self.state(obs, history, signal=last_signal)
@@ -1264,6 +1414,10 @@ class System:
                     query = (recall.prepare(scratch, world, state, self.stage_bridge.demand)
                              if recall else None)
                     action = int(self.policy.act(state, history=history))
+                    if review:
+                        plan = getattr(self.policy, "last_plan", None)
+                        if plan is not None and plan.first_action == action:
+                            controlled += int(plan.components.get("monitor_controlled", 0))
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
@@ -1304,14 +1458,11 @@ class System:
                                 ),
                             })
                     steps += 1
-                    episode_return += float(signal.dopamine)
-                    if signal.pain > 0.5:
-                        pain += 1
-                        world_pain = True
-                        break
-                    if done and signal.dopamine > 0.5:
-                        success += 1
-                        break
+                    reward = float(signal.dopamine)
+                    pain = float(signal.pain)
+                    episode_return += reward
+                    net_return += reward - pain
+                    world_pain = world_pain or pain > 0.5
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
                     if self.predictive_memory:
@@ -1330,30 +1481,37 @@ class System:
                     history = next_history
                     obs = next_obs
                     if done:
-                        # The environment contract exposes only `done`, not a
-                        # termination reason.  A neutral terminal is therefore
-                        # counted as an unsuccessful terminal/timeout.
-                        timeout += 1
+                        # Terminal pain takes precedence over reward. Without
+                        # a termination reason, neutral endings count as timeouts.
+                        if pain <= 0.5:
+                            if reward > 0.5:
+                                success += 1
+                            else:
+                                timeout += 1
                         break
                 else:
                     timeout += 1
                 lengths.append(steps)
-                returns.append(episode_return)
-                world_returns.append(float(episode_return))
+                world_returns.append(episode_return)
+                world_net_returns.append(net_return)
                 world_pains.append(1.0 if world_pain else 0.0)
+                if review:
+                    return net_return, bool(done), controlled
             total = max(int(worlds), 1)
             result = dict(
                 success_rate=success / total,
-                pain_rate=pain / total,
+                pain_rate=sum(world_pains) / total,
                 timeout_rate=timeout / total,
                 mean_steps=float(np.mean(lengths)),
-                mean_return=float(np.mean(returns)),
+                mean_return=float(np.mean(world_returns)),
+                mean_net_return=float(np.mean(world_net_returns)),
                 mean_prediction_error=(
                     float(np.mean(errors)) if errors else 0.0
                 ),
             )
             if details:
                 result["world_returns"] = world_returns
+                result["world_net_returns"] = world_net_returns
                 result["world_pains"] = world_pains
                 if self.stage_bridge is not None:
                     result["stage_events"] = stage_events
@@ -1401,6 +1559,12 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
         """Reset per-run learner state so ``run()`` can be called again."""
+        monitor = getattr(self._search_planner(), "search_monitor", None)
+        if monitor is not None:
+            monitor.reset()
+            self.world.signal_weights = self.world.signal_reference = None
+            self.world.signal_version = 0
+        self._reset_operation_monitors()
         registers = self._register_model()
         if registers is not None and registers.config.rolling_validation:
             # Episode IDs restart below. A pending fence from the previous

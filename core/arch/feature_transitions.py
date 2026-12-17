@@ -381,7 +381,7 @@ class FeatureRejectionTransition:
             )
         before = _feature_library_snapshot(library)
         try:
-            node = library.record_rejection(feature_id, reason)
+            node = library.record_rejection(feature_id, reason, version=state.values.get("version"))
             after = _feature_library_snapshot(library)
         except Exception as exc:
             return _failure(

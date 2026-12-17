@@ -14,6 +14,7 @@ from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
 from .online_value import OnlineValueHead
 from .readout import ReadoutBank
+from .search_monitor import SearchMonitor, SearchMonitorConfig
 from .static_features import StaticStateFeatures
 from .loop import System, SystemConfig
 from .novelty import InputNovelty
@@ -424,9 +425,17 @@ def build_search_system(
     online_transition: bool = False,
     stage_recall: StageRecallConfig | None = None,
     stage_forecasts: StageForecastConfig | None = None,
+    residual_rules: bool = False,
+    path_tie_break: bool = False,
+    beam_tie_reserve: int = 0,
+    search_monitor: SearchMonitorConfig | None = None,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search."""
     config = config or SystemConfig()
+    if config.monitor_operations and search_monitor is None:
+        search_monitor = SearchMonitorConfig()
+    if search_monitor is not None and search_monitor.reflection:
+        config = replace(config, monitor_operations=True, experience_tree=True)
     if stage_recall is not None or stage_forecasts is not None:
         if not (config.stage_search if stage_search is None else stage_search):
             raise ValueError("stage recall and forecasts require stage search")
@@ -484,8 +493,9 @@ def build_search_system(
         getattr(memory, "step_batch", None)
         if memory.dim > 0 else None
     )
-    lag = memory.history - 1 if concept_growth and isinstance(memory, WindowMemory) else 0
-    if lag:
+    window = isinstance(memory, WindowMemory)
+    lag = memory.history - 1 if window and (concept_growth or residual_rules) else 0
+    if lag or (residual_rules and window):
         memory_step_fn = memory.advance_window
     world = RidgeWorldModel(
         state_dim, env.action_space,
@@ -498,9 +508,17 @@ def build_search_system(
         use_gpu=bool(node_circuit_gpu),
         residual_width=encoder.dim if world_residual else 0,
         transition_patches=transition_patches,
+        outcomes=path_tie_break or value_aggregation == "path" or search_monitor is not None,
+        positive_weight=1.0,
     )
     world.concept_growth = concept_growth
     world.concept_lag = lag
+    if residual_rules:
+        from .world_rules import WorldRuleBank
+        world.rule_bank = WorldRuleBank(encoder.dim)
+        # Shifting the corrected window must not remove the history features
+        # used by the original ridge predictor.
+        world.include_memory_features = window and not (concept_growth and lag)
     if concept_growth or adaptive_replay:
         from .transition_replay import TransitionReplay
         world.replay_gate = TransitionReplay(adaptive=adaptive_replay)
@@ -668,6 +686,8 @@ def build_search_system(
         ),
         noise_seed=int(config.seed),
         hop_steps=int(hop_steps),
+        path_tie_break=path_tie_break,
+        beam_tie_reserve=beam_tie_reserve,
         virtual_bridge=vbridge,
         virtual_bridge_weight=float(virtual_bridge_weight),
     )
@@ -681,6 +701,8 @@ def build_search_system(
         if diverse_cold_start
         else None
     )
+    if search_monitor is not None:
+        planner.search_monitor = SearchMonitor(search_monitor, node_bank)
     if stage_recall is not None:
         planner.stage_recall = StageRecall(stage_recall, encoder.dim, planner.stage_bridge)
     if stage_forecasts is not None:

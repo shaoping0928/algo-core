@@ -349,18 +349,7 @@ def run(
             "normalized_entropy": bucket_audit.normalized_entropy,
             "role_mutual_information": role_mi,
         }
-        if role_mi > max_role_proxy_mi:
-            library.record_rejection(node.feature_id, "role_proxy")
-            candidate_rows.append({
-                "feature_id": node.feature_id,
-                "kind": node.kind,
-                "params": dict(node.params),
-                "status": node.status,
-                "rejection_reason": "role_proxy",
-                "bucket_audit": content_audit,
-                "evidence_rejections": node.evidence.rejections,
-            })
-            continue
+        content_audit["high_role_mi"] = role_mi > max_role_proxy_mi
         bucket_count = profiler.bucket_count(node)
         factor = SparseFeatureFactorHead(
             len(vocab), bucket_count,

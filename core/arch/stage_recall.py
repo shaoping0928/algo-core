@@ -6,6 +6,7 @@ import numpy as np
 
 from .feature_relay import FeaturePoint
 from .fuzzy_pointer import (
+    default_loss,
     FuzzyPointerConfig,
     FuzzyReferenceController,
     PROFILE_METADATA_KEY,
@@ -43,6 +44,13 @@ class StageRecallConfig:
 @dataclass(frozen=True)
 class _Successor:
     value: bool | tuple[float, ...]
+
+
+def _successor_loss(prediction, actual):
+    if isinstance(prediction, _Successor) and isinstance(actual, _Successor):
+        if isinstance(actual.value, tuple) and isinstance(prediction.value, tuple):
+            return default_loss(np.asarray(prediction.value), np.asarray(actual.value))
+    return default_loss(prediction, actual)
 
 
 @dataclass(frozen=True)
@@ -155,6 +163,7 @@ class _Query:
         self.fuzzy_controllers = {}
         self.pending = None
         self.pending_source = None
+        self.pending_hit = None
         self.trace = {}
         self.audit = {}
 
@@ -227,7 +236,7 @@ class _Query:
                 self.fuzzy_controllers[action] = FuzzyReferenceController(
                     tree=tree,
                     scorer=self.owner.fuzzy_scorer,
-                    config=self.owner.fuzzy_config,
+                    config=self.owner.fuzzy_config, loss=_successor_loss,
                 )
 
     def _predict(self, action, baseline, learn):
@@ -320,6 +329,7 @@ class _Query:
         if hit is not None:
             self.pending = action
             self.pending_source = hit.source
+            self.pending_hit = hit
 
     def settle(self, frame):
         if self.pending is None:
@@ -344,12 +354,17 @@ class _Query:
                 controller.pending = None
             self.pending = None
             self.pending_source = None
+            self.pending_hit = None
             self.owner.rules.pending = None
             return
         actual = self._target(frame.after)
         snapshot, baseline, result, trials = self.owner.rules.pending
+        hit = self.pending_hit
         self.audit = dict(visible=actual in snapshot.index, baseline_hit=actual == baseline,
-                          tested=len(trials), applied=bool(result.path), correct=result.value == actual)
+                          tested=len(trials), applied=hit.source != "baseline" and not self.owner.config.shadow_only,
+                          correct=hit.value == actual,
+                          baseline_loss=_successor_loss(baseline, actual),
+                          prediction_loss=_successor_loss(hit.value, actual))
         if self.owner.config.near_radius is not None:
             self.audit["nearest"] = bool(snapshot.index.get(_NEAREST))
             self.audit["near_used"] = bool(result.path and result.path.query_offset == -1)
@@ -372,3 +387,4 @@ class _Query:
                 )
         self.pending = None
         self.pending_source = None
+        self.pending_hit = None

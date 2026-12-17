@@ -7,7 +7,7 @@ from the current inputs and atomic operations are replayed on every query.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isclose, isfinite
 from typing import Any, Callable, Mapping
 
@@ -444,11 +444,12 @@ class RuleLibrary:
             raise ValueError(f"duplicate rule version: {key}")
         if rule.rule_id in self._latest_atomic:
             raise ValueError("atomic and macro rules cannot share an id")
-        for step in rule.steps:
-            if step.version is None:
-                self.get_rule(step.rule_id)
-            else:
-                self.get_rule(step.rule_id, step.version)
+        # Pin the computation that owns this version's evidence, including
+        # implicit dependencies of manually constructed macros.
+        rule.steps = tuple(
+            replace(step, version=self.get_rule(step.rule_id, step.version).version)
+            for step in rule.steps
+        )
         self._macros[key] = rule
         self.evidence[key] = RuleEvidence()
         self._names.add(rule.rule_id)
@@ -495,6 +496,24 @@ class RuleLibrary:
             raise TypeError("only macro rules can be retired")
         rule.status = "retired"
         return rule
+
+    def discard_retired(self, rule: MacroRule) -> bool:
+        """Reclaim a retired version only when no registered step references it."""
+        key = (rule.rule_id, rule.version)
+        if self._macros.get(key) is not rule or rule.status != "retired":
+            return False
+        if any((step.rule_id, step.version) == key
+               for parent in self._macros.values() for step in parent.steps):
+            return False
+        del self._macros[key]
+        del self.evidence[key]
+        versions = [v for name, v in self._macros if name == rule.rule_id]
+        if versions:
+            self._latest_macro[rule.rule_id] = max(versions)
+        else:
+            del self._latest_macro[rule.rule_id]
+            self._names.discard(rule.rule_id)
+        return True
 
     def merge_into(
         self, keep: MacroRule, other: MacroRule, *,
@@ -569,6 +588,8 @@ class RuleLibrary:
         self, rule_id: str, version: int, gain: float,
     ):
         rule = self.get_rule(rule_id, version)
+        if isinstance(rule, MacroRule) and rule.status in ("shadow", "retired"):
+            raise ValueError("inactive rule cannot receive outcome credit")
         key = (rule.rule_id, rule.version)
         evidence = self.evidence[key]
         evidence.observe(gain)
@@ -677,6 +698,11 @@ class MacroRuleExecutor:
         visiting = visiting | {key}
         for step in rule.steps:
             child = self.library.get_rule(step.rule_id, step.version)
+            # Retirement removes a standalone choice. A pinned subroutine
+            # remains executable for parents with their own validation.
+            if isinstance(child, MacroRule) and child.status == "shadow":
+                return self._fail("inactive_dependency", inputs, trace, current,
+                                  failed_step=step.step_id)
             child_values = {}
             child_sources = {}
             for child_name, parent_name in step.inputs.items():
@@ -911,8 +937,11 @@ class MacroRuleController:
                 match.rule, binding, context=context,
             )
             executions.append(RuleExecution(match.rule, match, result))
-        successful = [item for item in executions if item.result.success]
-        if not matches:
+        successful = [
+            item for item in executions
+            if item.result.success and item.rule.status != "shadow"
+        ]
+        if not any(item.rule.status != "shadow" for item in executions):
             prediction = MacroRulePrediction(
                 baseline, reason="no_rule", candidates=tuple(executions),
             )
@@ -1038,7 +1067,7 @@ class MacroRuleController:
         )
         credited = set()
         for item, gain in zip(executions, gains):
-            if item.rule.status == "shadow":
+            if item.rule.status in ("shadow", "retired"):
                 continue
             key = (item.rule.rule_id, item.rule.version)
             # A selected parent's used child rules are credited once through
@@ -1095,7 +1124,7 @@ class MacroRuleController:
                     if key in credited:
                         continue
                     child = self.library.get_rule(child_id, child_version)
-                    if getattr(child, "status", None) == "shadow":
+                    if getattr(child, "status", None) in ("shadow", "retired"):
                         continue
                     self.library.record_outcome(
                         child.rule_id, child.version, selected_gain,
@@ -1110,6 +1139,7 @@ class MacroRuleController:
                 item for item in executions
                 if item.result.success
                 and item.rule.status != "shadow"
+                and item.result.confidence >= self.min_confidence
                 and item.match.score.adoptable(self.adoption_threshold)
             ]
             if candidates:
@@ -1149,7 +1179,8 @@ class MacroRuleController:
                         item.rule.rule_id, item.rule.version, "conflict",
                     )
         return MacroObservation(
-            settled=len([gain for gain in gains if gain is not None]),
+            settled=sum(gain is not None and item.rule.status != "shadow"
+                        for item, gain in zip(executions, gains)),
             updated=updated,
             reason="settled" if gains else "no_rule",
         )
@@ -1302,6 +1333,12 @@ class MacroRuleProposer:
             except (KeyError, TypeError):
                 continue
         return None
+
+    def propose(self, rule: MacroRule):
+        """Register a generated computation with fresh, unverified evidence."""
+        if rule.status != "candidate":
+            raise ValueError("generated rules must start as candidates")
+        return self._propose(rule)
 
     def _propose(self, rule: MacroRule):
         if not isinstance(rule, MacroRule):

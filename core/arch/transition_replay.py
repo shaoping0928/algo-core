@@ -8,11 +8,21 @@ def _position(row):
     return int(row.episode), int(row.step)
 
 
+def _predictions(frames, baselines):
+    """Restore overwritten coordinates before judging the underlying fit."""
+    values = np.asarray([f.prediction for f in frames], dtype=float)
+    if baselines is not None:
+        for frame, row in zip(frames, values):
+            for i, prediction in baselines[_position(frame)].items():
+                row[i] = prediction
+    return values
+
+
 def _background(world, rows):
-    # Compare like with like. Online offsets and patches are downstream of
+    # Compare like with like. Online offsets, patches and rules are downstream of
     # the ridge fit. Never update their evidence or reset the live model.
     model = copy(world)
-    model.residual_bias = model.patches = None
+    model.residual_bias = model.patches = model.rule_bank = None
     model.transition_patches = model.outcomes = False
     model.fit(rows)
     return model
@@ -66,16 +76,21 @@ class TransitionReplay:
             return
         start = self.stop
         self.report = dict(start=start, stop=stop, selected=sorted(self.starts))
+        baselines = None
+        if getattr(world, "rule_bank", None) is not None:
+            boundary = _position(tree.frames[start])
+            baselines = {_position(r): r.state.info.get("rule_baselines", {})
+                         for r in rows if _position(r) >= boundary}
         if getattr(self, "adaptive", True):
-            self._review_batch(tree, rows, world)
+            self._review_batch(tree, rows, world, baselines)
         online = getattr(self, "online", None)
         changes = online.refitting() if online is not None else {}
-        self._preserve(tree, start, stop, world, changes)
+        self._preserve(tree, start, stop, world, changes, baselines)
         self.starts.update(changes)
         self.report.update(selected=sorted(self.starts), online=sorted(changes))
         self.stop = stop
 
-    def _preserve(self, tree, start, stop, world, changes):
+    def _preserve(self, tree, start, stop, world, changes, baselines=None):
         """Judge deployed predictions on new real frames, even with tiny replay.
 
         A missing comparison supplies no new credit and cannot refute an
@@ -90,15 +105,18 @@ class TransitionReplay:
         first = None
         count = 0
         for i in range(start, stop, 1024):
+            # An evicted row may have been corrected by a rule. Its deployed
+            # prediction alone cannot establish that the ridge fit was right.
             frames = [f for f in tree.frames[i:min(i+1024, stop)]
-                      if f.prediction is not None and not (world.drop_terminal and f.done)]
+                      if f.prediction is not None and not (world.drop_terminal and f.done)
+                      and (baselines is None or _position(f) in baselines)]
             if not frames:
                 continue
             if first is None:
                 first = np.asarray(frames[0].after)
             values = np.asarray([f.after for f in frames])
             varied |= (values != first).any(axis=0)
-            matched &= np.isclose([f.prediction for f in frames], values, atol=1e-5).all(axis=0)
+            matched &= np.isclose(_predictions(frames, baselines), values, atol=1e-5).all(axis=0)
             count += len(frames)
         # Constant feedback cannot distinguish a correct rule from a
         # constant fit. With varied evidence allow normal concept renewal.
@@ -118,7 +136,7 @@ class TransitionReplay:
         if groups:
             self.carry = _combine(groups, world.history_dim)
 
-    def _review_batch(self, tree, rows, world):
+    def _review_batch(self, tree, rows, world, baselines=None):
         first = tree.frames[self.stop]
         boundary = _position(first)
         # Replayed transitions do not provide independent validation.
@@ -169,7 +187,7 @@ class TransitionReplay:
 
         full = errors(past + train)
         recent = errors(train)
-        actual = (np.array([f.prediction for f in frames]) - observed) ** 2
+        actual = (_predictions(frames, baselines) - observed) ** 2
         # Require a material gain in both chronological halves. Ignore
         # roundoff and isolated large errors. Once active, the deployed
         # model may already be accurate: compare against full replay again.

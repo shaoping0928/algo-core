@@ -5,8 +5,8 @@ The feature model is an opt-in, task-agnostic companion to
 symbol stream:
 
 * multi-order suffix statistics (interpolated backoff n-grams);
-* generic structural descriptors computed from local symbol categories,
-  line position and run length.
+* generic structural descriptors computed from local symbol identities,
+  segment position and run length.
 
 No task-specific field names or labels are used.  The model exposes next-token
 distributions that can be mixed with a neural/symbol base model or used as an
@@ -29,12 +29,17 @@ class ContextFeatureConfig:
     max_line_scan: int = 24
     line_bucket: int = 4
     run_limit: int = 3
+    boundary_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
         orders = tuple(self.orders)
         if not orders or any(type(order) is not int or order < 1 for order in orders):
             raise ValueError("orders must be positive integers")
         object.__setattr__(self, "orders", tuple(sorted(set(orders))))
+        boundaries = tuple(self.boundary_ids)
+        if any(type(n) is not int or n < 0 for n in boundaries):
+            raise ValueError("boundary ids must be nonnegative integers")
+        object.__setattr__(self, "boundary_ids", boundaries)
         for name in ("alpha", "structural_alpha"):
             value = getattr(self, name)
             if (isinstance(value, bool)
@@ -50,23 +55,6 @@ class ContextFeatureConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-
-
-def _symbol_category(char):
-    if char == "\n":
-        return "nl"
-    if char.isspace():
-        return "space"
-    code = ord(char)
-    if 0x4E00 <= code <= 0x9FFF:
-        return "han"
-    if char.isdigit():
-        return "digit"
-    if char.isalpha():
-        return "latin"
-    if char in "，。！？；：、,.!?;:\"'“”‘’()（）[]{}":
-        return "punct"
-    return "other"
 
 
 class SuffixContextModel:
@@ -135,15 +123,6 @@ class StructuralContextModel:
         self.vocab_size = len(self.vocab)
         self.config = config
         self.counts: dict[tuple, dict[int, int]] = {}
-        self._category_cache: dict[int, str] = {}
-
-    def _category(self, token: int) -> str:
-        value = self._category_cache.get(token)
-        if value is None:
-            char = self.vocab[token] if 0 <= token < len(self.vocab) else ""
-            value = _symbol_category(char) if len(char) == 1 else "unk"
-            self._category_cache[token] = value
-        return value
 
     def _descriptor(self, stream, position: int):
         token = int(stream[position])
@@ -161,13 +140,13 @@ class StructuralContextModel:
             symbol = int(stream[scan])
             if symbol < 0 or symbol >= len(self.vocab):
                 break
-            if self.vocab[symbol] == "\n":
+            if symbol in self.config.boundary_ids:
                 break
             line_pos += 1
             scan -= 1
         return (
-            self._category(token),
-            self._category(previous),
+            token,
+            previous,
             line_pos // self.config.line_bucket,
             min(run, self.config.run_limit),
         )
@@ -209,6 +188,7 @@ class ContextVectorConfig:
     max_line_scan: int = 24
     line_bucket: int = 4
     run_limit: int = 3
+    boundary_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
         if type(self.dim) is not int or self.dim < 1:
@@ -219,16 +199,14 @@ class ContextVectorConfig:
         if not orders or any(type(order) is not int or order < 1 for order in orders):
             raise ValueError("orders must be positive integers")
         object.__setattr__(self, "orders", tuple(sorted(set(orders))))
+        boundaries = tuple(self.boundary_ids)
+        if any(type(n) is not int or n < 0 for n in boundaries):
+            raise ValueError("boundary ids must be nonnegative integers")
+        object.__setattr__(self, "boundary_ids", boundaries)
         for name in ("max_line_scan", "line_bucket", "run_limit"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-
-
-_CATEGORY_IDS = {
-    "nl": 1, "space": 2, "han": 3, "digit": 4,
-    "latin": 5, "punct": 6, "other": 7, "unk": 8,
-}
 
 
 class ContextVectorizer:
@@ -240,16 +218,6 @@ class ContextVectorizer:
             raise ValueError("vocab must be nonempty")
         self.config = config or ContextVectorConfig()
         self.vocab_size = len(self.vocab)
-        self._category_cache: dict[int, int] = {}
-
-    def _category_id(self, token: int) -> int:
-        value = self._category_cache.get(token)
-        if value is None:
-            char = self.vocab[token] if 0 <= token < len(self.vocab) else ""
-            category = _symbol_category(char) if len(char) == 1 else "unk"
-            value = _CATEGORY_IDS.get(category, 7)
-            self._category_cache[token] = value
-        return value
 
     @staticmethod
     def _hash_values(salt: int, values, dim: int) -> int:
@@ -276,13 +244,13 @@ class ContextVectorizer:
             symbol = int(stream[scan])
             if symbol < 0 or symbol >= len(self.vocab):
                 break
-            if self.vocab[symbol] == "\n":
+            if symbol in self.config.boundary_ids:
                 break
             line_pos += 1
             scan -= 1
         return (
-            self._category_id(token),
-            self._category_id(previous),
+            token,
+            previous,
             line_pos // self.config.line_bucket,
             min(run, self.config.run_limit),
         )

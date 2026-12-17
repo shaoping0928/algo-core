@@ -379,6 +379,8 @@ class RidgeWorldModel:
         if not 0 <= residual_width <= (obs_dim or state_dim):
             raise ValueError("residual_width must fit the observed state")
         self.residual_bias = ResidualBias(residual_width) if residual_width else None
+        self.rule_bank = None
+        self.include_memory_features = False
         self.concept_growth = False
         self.concept_lag = 0  # Number of past frames, excluding the current observation.
         self.concepts = None
@@ -403,6 +405,8 @@ class RidgeWorldModel:
         self.positive_weight = float(positive_weight)
         self.weights = None
         self.signal_weights = None
+        self.signal_reference = None
+        self.signal_version = 0
         self.use_gpu = bool(use_gpu)
         self.gpu_min_batch = max(int(gpu_min_batch), 1)
         if self.use_gpu:
@@ -419,6 +423,10 @@ class RidgeWorldModel:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self.__dict__.setdefault("residual_bias", None)
+        self.__dict__.setdefault("rule_bank", None)
+        self.__dict__.setdefault("signal_reference", None)
+        self.__dict__.setdefault("signal_version", 0)
+        self.__dict__.setdefault("include_memory_features", False)
         self.__dict__.setdefault("concept_growth", False)
         self.__dict__.setdefault("concept_lag", 0)
         self.__dict__.setdefault("concepts", None)
@@ -500,7 +508,8 @@ class RidgeWorldModel:
         onehot = np.zeros((len(actions), len(self.action_space)), dtype=float)
         for column, action in enumerate(self.action_space):
             onehot[actions == action, column] = 1.0
-        parts = [states[:, :self.obs_dim] if self.memory_step_fn is not None else states, onehot]
+        observed_only = self.memory_step_fn is not None and not self.include_memory_features
+        parts = [states[:, :self.obs_dim] if observed_only else states, onehot]
         basis = self.concepts if basis is None else basis
         if include_concepts and basis is not None and basis.roots:
             parts.append(basis.columns(self.concept_inputs(states), actions))
@@ -614,7 +623,7 @@ class RidgeWorldModel:
             histories = [getattr(row, "history", None) for row in fit_rows]
             mask = np.ones(len(fit_rows), dtype=bool)
             for _ in range(2):
-                pred = self.predict_batch(states, actions, histories)
+                pred = self._predict_background(states, actions, histories)
                 if self.obs_dim is not None and self.memory_step_fn is not None:
                     err = np.abs(pred[:, :self.obs_dim] - targets[:, :self.obs_dim])
                 else:
@@ -636,7 +645,7 @@ class RidgeWorldModel:
             states = np.stack([r.state.as_array() for r in real])
             actions = np.array([r.action for r in real])
             observed = np.stack([r.next_state.as_array() for r in real])[:, :self.obs_dim]
-            pred = self.predict_batch(states, actions, [r.history for r in real])
+            pred = self._predict_background(states, actions, [r.history for r in real])
             self.patches = TransitionPatches()
             self.patches.fit(self.concept_inputs(states), actions,
                              observed - pred[:, :self.obs_dim], self.concepts, previous_patches)
@@ -683,6 +692,19 @@ class RidgeWorldModel:
                     signal_features.T
                     @ (column_weights * signals[:, column]),
                 )
+            self.signal_reference = (float(signals[:, 0].mean()), float(signals[:, 2].mean()))
+            self.signal_version += 1
+
+    def predict_signal_batch(self, states, actions, histories=None):
+        """Predict edge reward and terminal probability without opening a trial.
+
+        Pain is handled separately by the planner's existing risk readout.
+        """
+        if not self.outcomes or self.signal_weights is None:
+            return np.zeros(len(states)), np.zeros(len(states))
+        x = self._signal_features(states, actions, histories)
+        raw = x @ self.signal_weights
+        return np.maximum(raw[:, 0], 0.), np.clip(raw[:, 2], 0., 1.)
 
     def predict_signal(
         self, state: State, action: int, history: np.ndarray,
@@ -699,18 +721,8 @@ class RidgeWorldModel:
             done=bool(raw[2] >= 0.5),
         )
 
-    def predict_batch(
-        self,
-        states: np.ndarray,
-        actions: np.ndarray,
-        histories: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Vectorized one-step next-state prediction over a batch of states."""
-        states = np.asarray(states, dtype=float)
-        if states.ndim != 2:
-            raise ValueError("states must be a 2D array")
-        if self.weights is None:
-            return states.copy()
+    def _predict_background(self, states, actions, histories):
+        """Prediction before rule selection and deterministic memory updates."""
         features = self._features(states, actions, histories)
         result = self._matmul(features, self.weights)
         if self.retained is not None:
@@ -720,23 +732,60 @@ class RidgeWorldModel:
             self.patches.apply(self.concept_inputs(states), actions, result)
         if self.residual_bias is not None:
             self.residual_bias.apply(result)
+        return result
+
+    def predict_batch(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        histories: np.ndarray | None = None,
+        *,
+        learn_rules: bool = False,
+        rules_ready: bool = True,
+        _baseline_out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Forecast branches read-only unless issuing one factual rule trial."""
+        states = np.asarray(states, dtype=float)
+        if states.ndim != 2:
+            raise ValueError("states must be a 2D array")
+        if self.weights is None:
+            return states.copy()
+        result = self._predict_background(states, actions, histories)
+        if self.rule_bank is not None and rules_ready:
+            if _baseline_out is not None:
+                _baseline_out[:] = result[0, :len(_baseline_out)]
+            actions = np.asarray(actions, dtype=int).reshape(-1)
+            self.rule_bank.apply(self.concept_inputs(states), actions, result, learn=learn_rules)
         if self.obs_dim is not None and self.memory_step_fn is not None:
             next_mem = np.asarray(self.memory_step_fn(states[:, self.obs_dim:], result), dtype=float)
             return np.concatenate([result, next_mem], axis=1)
         return result
 
     def predict(
-        self, state: State, action: int, history: np.ndarray,
+        self, state: State, action: int, history: np.ndarray, *, learn_rules: bool = False,
     ) -> State:
+        info = dict(state.info)
         if self.weights is None:
             vector = state.as_array().copy()
         else:
+            baseline = None
+            warmup = info.get("rule_warmup", 0)
+            if warmup:
+                info["rule_warmup"] = warmup - 1
+            if self.rule_bank is not None and self.residual_bias is not None and not (learn_rules or warmup):
+                # Evaluation adapts its private bias against the background,
+                # without opening a trial or writing to the shared rule bank.
+                baseline = np.empty_like(self.residual_bias.offset)
             vector = self.predict_batch(
                 state.as_array()[None], np.asarray([int(action)]), [history],
+                learn_rules=learn_rules, rules_ready=not warmup, _baseline_out=baseline,
             )[0]
+            if baseline is not None:
+                baseline.setflags(write=False)
+                info["rule_baseline"] = baseline
         return State(
             vector,
-            info=dict(state.info),
+            info=info,
             node_ids=state.node_ids.copy(),
             observed_mask=state.observed_mask.copy(),
         )

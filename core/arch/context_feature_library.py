@@ -266,7 +266,7 @@ class FeatureContentAudit:
 
 @dataclass(frozen=True)
 class FeatureContentGate:
-    """Reject features whose bucket content is a role or degenerate proxy."""
+    """Reject collapsed partitions. Legacy role parameters are diagnostic only."""
 
     max_role_mi: float = 0.25
     min_normalized_entropy: float = 0.25
@@ -288,8 +288,6 @@ class FeatureContentGate:
 
     def check(self, audit: FeatureContentAudit,
               role_mi: float | None = None) -> str | None:
-        if role_mi is not None and role_mi > self.max_role_mi:
-            return "role_proxy"
         if audit.normalized_entropy < self.min_normalized_entropy:
             return "low_bucket_entropy"
         if audit.top_bucket_share > self.max_top_bucket_share:
@@ -598,7 +596,7 @@ def feature_complexity(
 class FeatureProfiler:
     """Convert a symbol stream to categorical buckets for feature nodes."""
 
-    def __init__(self, library: ContextFeatureLibrary, vocab):
+    def __init__(self, library: ContextFeatureLibrary, vocab, *, boundary_ids=()):
         if not isinstance(library, ContextFeatureLibrary):
             raise TypeError("library must be ContextFeatureLibrary")
         self.library = library
@@ -612,10 +610,7 @@ class FeatureProfiler:
             raise ValueError(
                 "profiler vocab size mismatches feature library vocab_size"
             )
-        self._newline_ids = {
-            index for index, symbol in enumerate(self.vocab)
-            if "\n" in symbol
-        }
+        self._boundary_ids = frozenset(boundary_ids)
 
     def bucket_count(self, node: ContextFeatureNode) -> int:
         return feature_bucket_count(
@@ -643,7 +638,7 @@ class FeatureProfiler:
             last_newline = -1
             for position in range(n):
                 token = int(safe[position])
-                if token in self._newline_ids:
+                if token in self._boundary_ids:
                     last_newline = position
                     out[position] = 0
                     continue
@@ -656,7 +651,7 @@ class FeatureProfiler:
             last_newline = -1
             for position in range(n):
                 token = int(safe[position])
-                if token in self._newline_ids:
+                if token in self._boundary_ids:
                     last_newline = position
                     distance = 0
                 else:
@@ -717,7 +712,7 @@ class FeatureProfiler:
             best_count = 0
             for position in range(n):
                 token = int(safe[position])
-                if token in self._newline_ids:
+                if token in self._boundary_ids:
                     out[position] = best_token + 1 if best_count else 0
                     counts = {}
                     best_token = -1
@@ -775,7 +770,14 @@ class FeatureProfiler:
             )
             if node.params.get("mode", "product") == "folded":
                 count = self.bucket_count(node)
-                return combined % count
+                if self.bucket_count(left) * right_count <= count:
+                    return combined
+                # Mix both operands before reduction. A saturated right
+                # radix would otherwise erase every bit of the left key.
+                x = combined.astype(np.uint64)
+                x = (x ^ (x >> 30)) * np.uint64(0xbf58476d1ce4e5b9)
+                x = (x ^ (x >> 27)) * np.uint64(0x94d049bb133111eb)
+                return ((x ^ (x >> 31)) % np.uint64(count)).astype(np.int64)
             return combined
         raise ValueError(f"unknown kind: {node.kind!r}")
 
