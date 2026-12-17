@@ -124,6 +124,29 @@ from .memory_nodes import (
 from .memory_readout import MemoryReadout, MemoryReadoutResult
 from .memory_registers import MemoryRegisterBank, RegisterSlot
 from .memory_runtime import MemoryRuntime, OperationCandidate, OperationOutcome
+from .rationality import (
+    CandidateScore,
+    ContextProfile,
+    ExperienceScore,
+    ExperienceTable,
+    RationalityScorer,
+    StructuredScore,
+    aggregate_profiles,
+    descriptor_similarity,
+    mapping_similarity,
+    profile_affinity,
+    tags_similarity,
+)
+from .fuzzy_pointer import (
+    FuzzyObservation,
+    FuzzyPointerConfig,
+    FuzzyPrediction,
+    FuzzyReferenceController,
+    PointerCandidate,
+    Region,
+    ScoredCandidate,
+    default_loss,
+)
 from .pointer_search import PointerHop, PointerPath, PointerPrediction, PointerSearchConfig
 from .stage_recall import StageRecallConfig
 from .stage_forecast import StageForecastConfig
@@ -135,6 +158,7 @@ from .reference_memory import (
     PointerRule,
     ReferenceRuleController,
     ReferenceTreeMemory,
+    RuleObservation,
     resolve_rule,
 )
 from .register_policy import ObservedDecision, SelfObservedOperationPolicy
@@ -316,6 +340,25 @@ __all__ = [
     "PointerPath",
     "PointerPrediction",
     "PointerSearchConfig",
+    "CandidateScore",
+    "ContextProfile",
+    "ExperienceScore",
+    "ExperienceTable",
+    "RationalityScorer",
+    "StructuredScore",
+    "aggregate_profiles",
+    "descriptor_similarity",
+    "mapping_similarity",
+    "profile_affinity",
+    "tags_similarity",
+    "FuzzyObservation",
+    "FuzzyPointerConfig",
+    "FuzzyPrediction",
+    "FuzzyReferenceController",
+    "PointerCandidate",
+    "Region",
+    "ScoredCandidate",
+    "default_loss",
     "ConceptLink",
     "FeaturePoint",
     "RelayControlConfig",
@@ -323,6 +366,7 @@ __all__ = [
     "PointerRule",
     "ReferenceRuleController",
     "ReferenceTreeMemory",
+    "RuleObservation",
     "resolve_rule",
     "ObservedDecision",
     "SelfObservedOperationPolicy",

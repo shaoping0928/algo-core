@@ -28,8 +28,11 @@ class FailureTreeProbeTests(unittest.TestCase):
         self.assertEqual(len(controller.tree.records()), 2)
         self.assertEqual(controller.select(context), (None, None))
 
-        rule = controller.observe_result(context, actual, prediction=-1)
-        self.assertEqual(rule, PointerRule(-3, 2))
+        observation = controller.observe_result(context, actual, prediction=-1)
+        self.assertEqual(observation.mode, "single")
+        self.assertEqual(observation.proposed, (PointerRule(-3, 2),))
+        self.assertTrue(observation.updated)
+        rule = observation.proposed[0]
         self.assertEqual(controller.select(context), (actual, rule))
 
         root_prefix, _, root_actual = parts_with_level("root")

@@ -56,7 +56,7 @@ def run(seed, depth, count, branch=False):
         single.observe_result(context, values[-1], prediction=prediction, rule=rule)
         result = model.forecast(context, learn=True)
         added = model.observe_result(context, values[-1])
-        log.append(dict(step=step, proposed=[asdict(p) for p in added],
+        log.append(dict(step=step, proposed=[asdict(p) for p in added.proposed],
                         used=result.path is not None, correct=result.value == values[-1]))
     verified = [asdict(path) for path in model.rules.evidence if model.rules.verified(path)]
     wins = single_wins = bad = broken = ambiguous = misleading = 0

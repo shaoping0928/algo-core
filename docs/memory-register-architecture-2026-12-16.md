@@ -1129,7 +1129,15 @@ core/arch/register_policy.py
 
 core/arch/reference_memory.py
   ReferenceTreeMemory / FailureDrivenPointerRules / ReferenceRuleController
-  PointerRule / resolve_rule
+  PointerRule / RuleObservation / resolve_rule
+
+core/arch/fuzzy_pointer.py
+  FuzzyPointerConfig / FuzzyReferenceController
+  Region / PointerCandidate / ScoredCandidate / FuzzyPrediction
+
+core/arch/rationality.py
+  ContextProfile / StructuredScore / ExperienceScore
+  ExperienceEntry / ExperienceTable / RationalityScorer
 
 core/arch/register_feedback.py
   evidence_key / support_index / prediction_support
@@ -1241,6 +1249,8 @@ core/arch/reference_memory.py
   ReferenceRuleController
     remember_leaf / group / keep / focus
     select / predict / observe_failure / observe_result
+  RuleObservation
+    mode / proposed / settled / updated / reason
 ```
 
 `MemoryGraph.attach` 用于把已存在的活动节点挂到摘要节点下，支持压缩树建链、重挂父节点，并拒绝环路和失效节点。命名 handle 只是工作区中的节点身份引用；focus 槽被覆盖不会销毁树节点，`begin_episode` 清空工作集和命名表但保留持久树。

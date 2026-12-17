@@ -226,7 +226,8 @@ class RelayIndex:
             p for p in tokens if isinstance(p, FeaturePoint) and len(p.values) == width
         )}
         self.width = width
-        self.graph = graph
+        self._base_graph = graph
+        self._private_graph = None
         self.config = config
         self.policy = policy
         self.anchors = ()
@@ -244,13 +245,18 @@ class RelayIndex:
             self.values = graph.evaluate(self.x)
         self.columns = None
 
+    @property
+    def graph(self):
+        """Current read view: the published base graph or its private copy."""
+        return self._base_graph if self._private_graph is None else self._private_graph
+
     def _recall(self, pairs):
         """Choose private seeds for this search, without editing the archive.
 
         Match the difference or reciprocal ratio of a currently available
         column. Only the normal budgeted search can execute a combination.
         """
-        published = self.graph.roots
+        published = self._base_graph.roots
         fallback = tuple(k for k in self.internal_roots if k not in published)
         if not self.reserve and not any(k not in fallback for k in self.archive):
             return fallback
@@ -287,13 +293,15 @@ class RelayIndex:
         return tuple(dict.fromkeys((*selected, *fallback)))[:self.config.structure_width]
 
     def _working_graph(self, pairs):
-        # Do not publish tentative operations to the live concept DAG.
+        # Keep tentative operations in a private copy; never replace the
+        # published graph reference while a search is in progress.
+        source = self.graph
         working = ConceptGraph()
-        working.nodes = self.graph.nodes.copy()
-        working.roots = list(self.graph.roots)
+        working.nodes = source.nodes.copy()
+        working.roots = list(source.roots)
         self.private_seeds = self._recall(pairs)
-        working.roots.extend(self.private_seeds)
-        self.graph = working
+        working.roots = list(dict.fromkeys([*working.roots, *self.private_seeds]))
+        self._private_graph = working
         return working
 
     def borrowed(self, root):

@@ -53,7 +53,7 @@ class FeatureRelayTests(unittest.TestCase):
                     for row in case.rows]
             mount(model, rows, case.order)
             model.forecast([case.query], learn=True)
-            self.assertFalse(model.observe_result([case.query], case.answer))
+            self.assertFalse(model.observe_result([case.query], case.answer).proposed)
         for args in ((), (float("nan"),), (float("inf"),)):
             with self.assertRaises(ValueError):
                 FeaturePoint(args)
@@ -90,7 +90,28 @@ class FeatureRelayTests(unittest.TestCase):
             if i == 0:
                 model.focus(model.group([model.tree.focus_id,
                                          model.remember_leaf(("origin", case.answer))]))
-            added = model.observe_result(["origin"], case.answer)
+            added = model.observe_result(["origin"], case.answer).proposed
             self.assertTrue(all(path.link and path.link.hop == 2 for path in added))
         self.assertEqual(result.value, case.answer)
         self.assertEqual(len(result.trace), 3)
+
+    def test_tentative_graph_is_a_private_copy_not_a_rebinding(self):
+        from core.arch.concepts import ConceptGraph
+        from core.arch.feature_relay import RelayIndex, RelayPolicy
+        from core.arch.relay_control import RelayControlConfig
+        config = PointerSearchConfig(
+            relay_width=2, relay_beam=1,
+            relay_control=RelayControlConfig(),
+        )
+        policy = RelayPolicy(config.relay_control)
+        graph = ConceptGraph()
+        root = graph.add("input", value=0)
+        graph.roots = [root]
+        nodes, roots = set(graph.nodes), list(graph.roots)
+        index = RelayIndex({}, graph, 2, config, policy, False)
+        self.assertIs(index.graph, graph)
+        working = index._working_graph(())
+        self.assertIsNot(index.graph, graph)
+        self.assertIs(index.graph, working)
+        self.assertEqual(set(graph.nodes), nodes)
+        self.assertEqual(graph.roots, roots)

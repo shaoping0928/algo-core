@@ -47,7 +47,7 @@ class OperandTests(unittest.TestCase):
             q, y, rows = training[0]
             mount(model, rows)
             model.forecast([q], learn=True)
-            added = model.observe_result([q], y)
+            added = model.observe_result([q], y).proposed
             self.assertEqual(bool(added), budget > 72)
             self.assertEqual(policy.evaluations, min(73, budget))
             self.assertTrue(all(len(s["chosen"]) <= 6 for s in policy.trace))

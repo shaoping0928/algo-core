@@ -59,7 +59,7 @@ def learn(model, cases, capture, reset=False):
         summary["ms"] += 1000 * (perf_counter() - start)
         summary["terms"] += policy.evaluations
         summary["correct"] += int(result.value == case.answer)
-        summary["proposed"] += len(added)
+        summary["proposed"] += len(added.proposed)
         trace = policy.control.trace if policy.control else []
         for item in trace:
             if "stop" in item:
@@ -70,7 +70,7 @@ def learn(model, cases, capture, reset=False):
         if capture:
             logs.append(dict(answer=case.answer, prediction=result.value, trace=trace,
                              intermediates=policy.trace, terms=policy.evaluations,
-                             proposed=len(added), verified=len(model.rules.concepts.roots)))
+                             proposed=len(added.proposed), verified=len(model.rules.concepts.roots)))
     return dict(summary=summary, logs=logs)
 
 

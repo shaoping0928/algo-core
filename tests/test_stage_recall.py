@@ -4,8 +4,9 @@ import unittest
 
 import numpy as np
 
-from core.arch import (PointerSearchConfig, Signal, StageRecallConfig, State,
-                       SystemConfig, Transition, build_search_system)
+from core.arch import (FuzzyPointerConfig, PointerSearchConfig, Signal,
+                       StageRecallConfig, State, SystemConfig, Transition,
+                       build_search_system)
 from core.arch.experience_tree import ExperienceTree
 from core.arch.stage_bridge import ActiveStageDemand, StageBridge
 from core.arch.stage_demand import StageLedger
@@ -103,8 +104,9 @@ class StageRecallTests(unittest.TestCase):
         self.assertIsNone(q.focus)
         saved = pickle.dumps(recall)
         commit(tree, 6, 2, 0., 1, 9.)
-        with self.assertRaises(ValueError):
-            q.begin(1, [0.])
+        q.begin(1, [0.])
+        self.assertEqual(q.audit.get("skipped"), "stale_prefix")
+        self.assertIsNone(q.pending)
         # Even late expansion of a frozen prefix cannot see the new frame.
         x = np.zeros((2, 1))
         np.testing.assert_equal(q.stage_states(x, [0, 1]), [[0.], [1.]])
@@ -142,14 +144,18 @@ class StageRecallTests(unittest.TestCase):
 
     def test_budget_action_and_confirmation(self):
         recall = StageRecall(StageRecallConfig(), 1, StageBridge())
-        for i in range(3):
+        for i in range(4):
             t = prefix(i)
             q = recall.prepare(t, i, State([0]), demand())
             np.testing.assert_equal(q.stage_states(np.zeros((1, 1)), [1]), 0.)
             q.begin(1, [0.])
             commit(t, i, 2, 0., 1, 1.)
-            with self.assertRaises(ValueError):
+            if i == 0:
                 q.settle(replace(t.frames[-1], action=0))
+                self.assertEqual(q.audit.get("skipped"), "action_mismatch")
+                self.assertIsNone(q.pending)
+                self.assertIsNone(recall.rules.pending)
+                continue
             q.settle(t.frames[-1])
         self.assertTrue(any(recall.rules.verified(p) for p in recall.rules.evidence))
         recall.config = replace(recall.config, frames=1)
@@ -158,6 +164,83 @@ class StageRecallTests(unittest.TestCase):
         self.assertFalse(q.trace)
         with self.assertRaises(ValueError):
             StageRecall(StageRecallConfig(search=PointerSearchConfig(relay_width=2)), 1, StageBridge())
+        with self.assertRaises(ValueError):
+            StageRecall(StageRecallConfig(search=PointerSearchConfig(window=99)), 1, StageBridge())
+
+    def test_prepare_runtime_mismatch_abstains_and_records_reason(self):
+        recall = StageRecall(StageRecallConfig(), 1, StageBridge())
+        tree = prefix(0)
+        state = State([1.])
+        self.assertIsNone(recall.prepare(tree, 0, state, demand()))
+        self.assertEqual(state.info["stage_query_skip"]["reason"], "prefix_mismatch")
+        self.assertNotIn("stage_query", state.info)
+        self.assertEqual(recall.skips["prefix_mismatch"], 1)
+
+        masked = State(
+            [0.], node_ids=np.array([0]),
+            observed_mask=np.array([False]),
+        )
+        self.assertIsNone(recall.prepare(tree, 0, masked, demand()))
+        self.assertEqual(masked.info["stage_query_skip"]["reason"], "observed_mask_mismatch")
+        self.assertEqual(recall.skips["observed_mask_mismatch"], 1)
+
+        good = State([0.])
+        query = recall.prepare(tree, 0, good, demand())
+        self.assertIsNotNone(query)
+        self.assertIn("stage_query", good.info)
+        self.assertNotIn("stage_query_skip", good.info)
+
+    def test_fuzzy_fallback_learns_and_changes_stage_state(self):
+        bridge = StageBridge()
+        recall = StageRecall(
+            StageRecallConfig(
+                target="observation", fuzzy=FuzzyPointerConfig(),
+            ),
+            2, bridge,
+        )
+        tree = ExperienceTree()
+
+        def append(step, before, action, after, done=False):
+            tree.append(Transition(
+                np.asarray(before, dtype=float), action,
+                np.asarray(after, dtype=float), Signal(done=done), 0, step,
+            ))
+
+        append(0, (0.98, 0.2), 1, (1.0, 1.0))
+        append(1, (-1.0, 0.0), 1, (-1.0, -1.0))
+        append(2, (0.0, -1.0), 0, (1.0, 0.0))
+        query = recall.prepare(tree, 0, State([1.0, 0.0]), demand())
+        self.assertIsNotNone(query)
+        self.assertFalse(any(
+            recall.rules.verified(p) for p in recall.rules.evidence
+        ))
+        states = np.zeros((1, 2))
+        predicted = query.stage_states(states, [1])
+        np.testing.assert_allclose(predicted[0], [1.0, 1.0])
+        self.assertEqual(query.trace, {1: (0,)})
+
+        recall.config = replace(recall.config, shadow_only=True)
+        shadow = recall.prepare(tree, 0, State([1.0, 0.0]), demand())
+        np.testing.assert_allclose(
+            shadow.stage_states(np.zeros((1, 2)), [1]), 0.0,
+        )
+        self.assertEqual(shadow.trace, {})
+        recall.config = replace(recall.config, shadow_only=False)
+
+        query = recall.prepare(tree, 0, State([1.0, 0.0]), demand())
+        query.begin(1, [0.0, 0.0])
+        self.assertEqual(query.pending_source, "fuzzy")
+        append(3, (1.0, 0.0), 1, (1.0, 1.0))
+        query.settle(tree.frames[-1])
+        self.assertIsNone(query.pending)
+        self.assertEqual(query.audit["source"], "fuzzy")
+        self.assertTrue(query.audit["fuzzy"]["updated"])
+        self.assertGreater(query.audit["fuzzy"]["settled"], 0)
+        self.assertGreater(recall.fuzzy_scorer.table.step, 0)
+        # Temporary per-query node ids must not become shared node experience.
+        self.assertEqual(recall.fuzzy_scorer.table.nodes, {})
+        with self.assertRaises(TypeError):
+            StageRecallConfig(fuzzy=object())
 
     def test_planner_changes_choice_without_overwriting_physics_or_bypassing_credit(self):
         bridge = StageBridge(min_factor_support=2, min_stage_confidence=.5)
@@ -184,6 +267,23 @@ class StageRecallTests(unittest.TestCase):
             self.assertNotIn("stage_query", choice.states[0].info)
             bridge.demand = None
             self.assertEqual(plan().first_action, 0)
+
+    def test_fuzzy_stage_recall_evaluation_is_frozen(self):
+        cfg = SystemConfig(max_episode_steps=3, horizon=1, stage_search=True)
+        m = build_search_system(
+            Stream, cfg,
+            stage_recall=StageRecallConfig(fuzzy=FuzzyPointerConfig()),
+            node_circuit_gpu=False,
+        )
+        m.stage_bridge.plan_stage = lambda source: demand()
+        m.behavior.act = lambda state, history: int(state.vector[0] == 0.)
+        m.collect_round(6)
+        scorer = m.planner.stage_recall.fuzzy_scorer
+        before = (scorer.table.step, pickle.dumps(scorer.table.entries))
+        m.evaluate(2)
+        self.assertEqual(
+            before, (scorer.table.step, pickle.dumps(scorer.table.entries)),
+        )
 
     def test_collect_and_evaluate_isolate_real_history(self):
         with self.assertRaises(ValueError):

@@ -1127,6 +1127,42 @@ class FittedQ:
             values += self.local_residuals.get(design_key(design), 0.)
         return values
 
+    def local_value_diagnostics(self, rows) -> Dict[str, float]:
+        """Measure exact-design cache coverage and action-order changes."""
+        base = dict(
+            capacity=int(self.local_value_capacity),
+            groups=len(self.local_residuals),
+            queries=0, hits=0, hit_rate=0.0, flipped=0, flipped_rate=0.0,
+        )
+        if not self.local_value_capacity or self.weights is None:
+            return base
+        queries = hits = flipped = 0
+        for row in rows:
+            queries += 1
+            design = self._state_design(
+                row.state, history=getattr(row, "history", None),
+            )
+            offset = self.local_residuals.get(design_key(design))
+            if offset is None:
+                continue
+            hits += 1
+            shared = np.asarray(
+                [float((design @ weights).reshape(-1)[0])
+                 for weights in self.weights],
+                dtype=float,
+            )
+            if int(shared.argmax()) != int((shared + offset).argmax()):
+                flipped += 1
+        return dict(
+            capacity=int(self.local_value_capacity),
+            groups=len(self.local_residuals),
+            queries=queries,
+            hits=hits,
+            hit_rate=hits / queries if queries else 0.0,
+            flipped=flipped,
+            flipped_rate=flipped / queries if queries else 0.0,
+        )
+
     def intensities(
         self, state: State, history: np.ndarray | None = None,
     ) -> Tuple[float, float]:

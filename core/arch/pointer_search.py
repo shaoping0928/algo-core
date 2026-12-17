@@ -6,6 +6,7 @@ proposes a path, never a transition probability or an external reward.
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from itertools import islice
 from math import isfinite, log2
@@ -24,6 +25,7 @@ class PointerSearchConfig:
     max_expansions: int = 2048
     max_nodes: int = 128
     max_tokens: int = 1024
+    window: int | None = None
     min_confirmations: int = 2
     max_specializations: int = 4
     relay_width: int = 0
@@ -40,6 +42,10 @@ class PointerSearchConfig:
 
     def __post_init__(self):
         for name, value in vars(self).items():
+            if name == "window":
+                if value is not None and (type(value) is not int or value < 1):
+                    raise ValueError("window must be a positive integer or None")
+                continue
             if name == "evidence_retention":
                 if type(value) is not bool:
                     raise ValueError("evidence_retention must be a boolean")
@@ -439,13 +445,17 @@ def _propose(snapshot, actual, cfg):
 class PointerSearch:
     """Online path proposals with separate prequential validation and use."""
 
-    def __init__(self, config, window, max_rules):
+    def __init__(self, config, max_rules, *, window=None):
         if not isinstance(config, PointerSearchConfig):
             raise TypeError("expected PointerSearchConfig")
-        if any(type(n) is not int or n < 1 for n in (window, max_rules)):
-            raise ValueError("window and max_rules must be positive integers")
+        if type(max_rules) is not int or max_rules < 1:
+            raise ValueError("max_rules must be a positive integer")
+        if window is not None and (type(window) is not int or window < 1):
+            raise ValueError("window must be a positive integer or None")
+        if window is not None and config.window is not None and window != config.window:
+            raise ValueError("window does not match PointerSearchConfig.window")
         self.config = config
-        self.window = window
+        self.window = config.window if window is None else window
         self.max_rules = max_rules
         self.evidence = {}
         self.concepts = ConceptGraph()
@@ -455,14 +465,36 @@ class PointerSearch:
         self.relay_policy = RelayPolicy(config.relay_control)
         self.pending = None
 
+    def _slice_context(self, context):
+        context = tuple(context)
+        if self.window is None:
+            return context
+        return context[-self.window:]
+
+    @staticmethod
+    def _path_window(path):
+        needed = -path.query_offset
+        for _, query_offset, _ in path.guards:
+            needed = max(needed, -query_offset)
+        return needed
+
+    def _check_window(self):
+        if self.window is None:
+            return
+        needed = max((self._path_window(path) for path in self.evidence), default=1)
+        if needed > self.window:
+            raise ValueError(
+                f"pointer rules require context window {needed}, configured {self.window}"
+            )
+
     def bind_associations(self, bank, node_ids):
         control = self.relay_policy.control
         if control is None:
             raise ValueError("enable relay_control to bind a node graph")
         control.bind(bank, node_ids, self.config.relay_width)
 
-    def verified(self, path):
-        stat = self.evidence[path]
+    def verified(self, path, evidence=None):
+        stat = (self.evidence if evidence is None else evidence)[path]
         return (stat.hits - stat.misses >= self.config.min_confirmations
                 and stat.improvement > 0
                 and (not self.config.min_evidence_bits
@@ -471,7 +503,8 @@ class PointerSearch:
     def forecast(self, tree, context, *, baseline=None, learn=False):
         if learn and self.pending is not None:
             raise RuntimeError("settle or cancel the previous forecast first")
-        snapshot = _Snapshot(tree, tuple(context)[-self.window:], self.config,
+        self._check_window()
+        snapshot = _Snapshot(tree, self._slice_context(context), self.config,
                              self.concepts, self.relay_policy, learn)
         if learn and self.structure:
             index = snapshot.relays
@@ -515,68 +548,200 @@ class PointerSearch:
             self.pending = snapshot, baseline, result, trials
         return result
 
-    def settle(self, context, actual, *, prediction=None, rule=None):
+    def _policy_checkpoint(self):
+        policy = self.relay_policy
+        control = policy.control
+        return (
+            dict(policy.credit),
+            list(policy.trace),
+            policy.evaluations,
+            None if control is None else (
+                deepcopy(control.effects),
+                list(control.trace),
+                control.searches,
+                deepcopy(control.innovation.history)
+                if control.innovation is not None else None,
+            ),
+        )
+
+    @staticmethod
+    def _publish_objects(target, source):
+        """Update a mapping in place, preserving identities of existing values."""
+        for key in [key for key in target if key not in source]:
+            del target[key]
+        for key, value in source.items():
+            if key in target:
+                current = target[key]
+                if hasattr(current, "__dict__") and hasattr(value, "__dict__"):
+                    current.__dict__.update(value.__dict__)
+                else:
+                    target[key] = value
+            else:
+                target[key] = value
+
+    @staticmethod
+    def _relay_checkpoint(relays):
+        if relays is None:
+            return None
+        session = relays.session
+        session_state = None if session is None else (
+            session.remaining, session.solved, session.resolved_pair,
+            copy(session.columns) if isinstance(session.columns, dict)
+            else session.columns,
+            copy(session.shift) if isinstance(session.shift, dict)
+            else session.shift,
+            session.reopened,
+        )
+        return (
+            relays._private_graph,
+            tuple(relays.private_seeds),
+            relays.probe_seed,
+            list(relays.recall_trace),
+            dict(relays.values),
+            relays.columns,
+            getattr(relays, "exprs", None),
+            getattr(relays, "valid", None),
+            session_state,
+        )
+
+    @staticmethod
+    def _restore_relays(relays, state):
+        if relays is None or state is None:
+            return
+        (private_graph, private_seeds, probe_seed, recall_trace, values,
+         columns, exprs, valid, session_state) = state
+        relays._private_graph = private_graph
+        relays.private_seeds = private_seeds
+        relays.probe_seed = probe_seed
+        relays.recall_trace = recall_trace
+        relays.values = values
+        relays.columns = columns
+        if exprs is not None:
+            relays.exprs = exprs
+        elif hasattr(relays, "exprs"):
+            del relays.exprs
+        if valid is not None:
+            relays.valid = valid
+        elif hasattr(relays, "valid"):
+            del relays.valid
+        if relays.session is not None and session_state is not None:
+            (remaining, solved, resolved_pair, session_columns,
+             shift, reopened) = session_state
+            relays.session.remaining = remaining
+            relays.session.solved = solved
+            relays.session.resolved_pair = resolved_pair
+            relays.session.columns = session_columns
+            relays.session.shift = shift
+            relays.session.reopened = reopened
+
+    def _restore_policy(self, checkpoint):
+        credit, trace, evaluations, control_state = checkpoint
+        policy = self.relay_policy
+        policy.credit = credit
+        policy.trace = trace
+        policy.evaluations = evaluations
+        if control_state is None:
+            return
+        effects, trace, searches, innovation = control_state
+        control = policy.control
+        control.effects = effects
+        control.trace = trace
+        control.searches = searches
+        if control.innovation is not None:
+            control.innovation.history = innovation
+
+    def settle(
+        self, context, actual, *, prediction=None, rule=None,
+    ) -> tuple[PointerPath, ...]:
+        """Settle one factual forecast, publishing all updates atomically."""
         if self.pending is None:
             raise RuntimeError("a factual forecast is required before settlement")
         snapshot, baseline, result, trials = self.pending
-        if (tuple(context)[-self.window:] != snapshot.context
+        if (self._slice_context(context) != snapshot.context
                 or (prediction is not None and prediction != result.value)
                 or (rule is not None and rule != result.path) or actual is None):
             raise ValueError("observation does not match the pending forecast")
-        self.pending = None
-        self.relay_policy.trace = []
-        self.relay_policy.evaluations = 0
-        if self.relay_policy.control:
-            self.relay_policy.control.trace = []
-        if self.config.relay_beam:
-            self.relay_policy.observe(self.concepts, trials, actual)
-        for path, value in trials.items():
-            stat = self.evidence[path]
-            hit = int(value == actual)
-            stat.hits += hit
-            stat.misses += 1 - hit
-            stat.improvement += hit - int(baseline == actual)
-            if path in snapshot.terminal_counts:
-                # Compare an equal mixture of rule and background to the
-                # background alone. A miss halves their likelihood ratio.
-                same, total = snapshot.terminal_counts[path]
-                stat.bits += log2((total + same) / (2 * same)) if hit else -1.0
-        proposed = []
-        if actual != result.value:
-            for path in _propose(snapshot, actual, self.config):
-                if path not in self.evidence:
-                    borrowed = (snapshot.relays.borrowed(path.link.root)
-                                if path.link and self.config.reuse_window else ())
-                    self.evidence[path] = _Evidence(borrowed=borrowed)
-                    proposed.append(path)
-        snapshot.proposal_count = len(proposed)
-        control = self.relay_policy.control
-        if control and control.trace and "stop" not in control.trace[-1]:
-            # A proposal limit can close the generator between two yields.
-            control.trace.append(dict(stop="beam", remaining=snapshot.relays.session.remaining))
-        # Conflicting evidence retires a candidate before mere non-use.
-        # At equal support, rotate unverified proposals under capacity pressure.
-        def rank(path):
-            stat = self.evidence[path]
-            if self.config.evidence_retention and stat.bits <= 0:
-                # A missing baseline makes even an ambiguous hit a positive
-                # improvement. Negative evidence must not beat a fresh trial.
-                return False, -int(stat.bits < 0), stat.bits
-            if (self.structure and self.config.min_evidence_bits
-                    and not stat.bits and not stat.misses):
-                # Hits shared by every alternative may teach structure,
-                # but should not monopolize the path validation slots.
-                return False, 0, 0
-            return self.verified(path), stat.improvement, stat.hits - stat.misses
+        self._check_window()
+        policy_checkpoint = self._policy_checkpoint()
+        relay_checkpoint = self._relay_checkpoint(snapshot.relays)
+        structure_copy = deepcopy(self.structure) if self.structure is not None else None
+        try:
+            self.relay_policy.trace = []
+            self.relay_policy.evaluations = 0
+            if self.relay_policy.control:
+                self.relay_policy.control.trace = []
+            if self.config.relay_beam:
+                self.relay_policy.observe(self.concepts, trials, actual)
+            evidence = {path: copy(stat) for path, stat in self.evidence.items()}
+            for path, value in trials.items():
+                stat = evidence.get(path)
+                if stat is None:
+                    continue
+                hit = int(value == actual)
+                stat.hits += hit
+                stat.misses += 1 - hit
+                stat.improvement += hit - int(baseline == actual)
+                if path in snapshot.terminal_counts:
+                    # Compare an equal mixture of rule and background to the
+                    # background alone. A miss halves their likelihood ratio.
+                    same, total = snapshot.terminal_counts[path]
+                    stat.bits += log2((total + same) / (2 * same)) if hit else -1.0
+            proposed = []
+            if actual != result.value:
+                for path in _propose(snapshot, actual, self.config):
+                    if path not in evidence:
+                        borrowed = (snapshot.relays.borrowed(path.link.root)
+                                    if path.link and self.config.reuse_window else ())
+                        evidence[path] = _Evidence(borrowed=borrowed)
+                        proposed.append(path)
+            snapshot.proposal_count = len(proposed)
+            control = self.relay_policy.control
+            if control and control.trace and "stop" not in control.trace[-1]:
+                # A proposal limit can close the generator between two yields.
+                control.trace.append(dict(stop="beam", remaining=snapshot.relays.session.remaining))
+            # Conflicting evidence retires a candidate before mere non-use.
+            # At equal support, rotate unverified proposals under capacity pressure.
+            def rank(path):
+                stat = evidence[path]
+                if self.config.evidence_retention and stat.bits <= 0:
+                    # A missing baseline makes even an ambiguous hit a positive
+                    # improvement. Negative evidence must not beat a fresh trial.
+                    return False, -int(stat.bits < 0), stat.bits
+                if (structure_copy is not None and self.config.min_evidence_bits
+                        and not stat.bits and not stat.misses):
+                    # Hits shared by every alternative may teach structure,
+                    # but should not monopolize the path validation slots.
+                    return False, 0, 0
+                return (self.verified(path, evidence), stat.improvement,
+                        stat.hits - stat.misses)
 
-        if len(self.evidence) > self.max_rules:
-            keep = sorted(reversed(self.evidence), key=rank, reverse=True)[:self.max_rules]
-            self.evidence = {p: s for p, s in self.evidence.items() if p in keep}
-        if self.structure:
-            published = {p.link.root for p in self.evidence if p.link and self.verified(p)}
-            self.structure.settle(snapshot.relays, snapshot.contributors,
-                                  result.value == actual, published)
+            if len(evidence) > self.max_rules:
+                keep = sorted(reversed(evidence), key=rank, reverse=True)[:self.max_rules]
+                evidence = {p: s for p, s in evidence.items() if p in keep}
+            if structure_copy is not None:
+                published = {p.link.root for p in evidence
+                             if p.link and self.verified(p, evidence)}
+                structure_copy.settle(snapshot.relays, snapshot.contributors,
+                                      result.value == actual, published)
+            concepts = self.concepts
+            if self.config.relay_width:
+                concepts = retained_graph(
+                    snapshot.relays.graph, evidence,
+                    lambda path: self.verified(path, evidence),
+                    structure_copy.candidates if structure_copy else ())
+        except Exception:
+            self._restore_policy(policy_checkpoint)
+            self._restore_relays(snapshot.relays, relay_checkpoint)
+            raise
+        # Publish only after every staged step succeeded. Existing evidence and
+        # structural objects are updated in place so callers holding them stay
+        # consistent with the published state.
+        self.pending = None
+        self._publish_objects(self.evidence, evidence)
+        if self.structure is not None and structure_copy is not None:
+            self._publish_objects(self.structure.candidates, structure_copy.candidates)
+            self.structure.roots = structure_copy.roots
+            self.structure.step = structure_copy.step
         if self.config.relay_width:
-            self.concepts = retained_graph(snapshot.relays.graph, self.evidence, self.verified,
-                                           self.structure.candidates if self.structure else ())
+            self.concepts = concepts
         return tuple(p for p in proposed if p in self.evidence)

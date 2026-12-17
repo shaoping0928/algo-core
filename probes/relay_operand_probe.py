@@ -86,9 +86,9 @@ def replay(seed, pairing="off", budget=128):
         mount(model, rows)
         result = model.forecast([q], learn=True)
         snapshot, _, _, trials = model.rules.pending
-        proposed = model.observe_result([q], y)
+        observation = model.observe_result([q], y)
         report = audit(model, snapshot.relays, rows)
-        report.update(terms=model.rules.relay_policy.evaluations, proposed=len(proposed),
+        report.update(terms=model.rules.relay_policy.evaluations, proposed=len(observation.proposed),
                       trials=len(trials), hits=sum(v == y for v in trials.values()),
                       verified=len(model.rules.concepts.roots), correct=result.value == y)
         steps.append(report)
@@ -155,7 +155,7 @@ def validate(seed):
                                              row=rows.index(snapshot.records[record]), hit=value == answer))
                 totals["terms"] += policy.evaluations
                 totals["indexed"] += sum(s["considered"] for s in policy.trace) if mode != "off" else 0
-                totals["proposed"] += len(added)
+                totals["proposed"] += len(added.proposed)
                 totals["online"] += int(pred.value == answer)
             totals["verified"] = int(bool(model.rules.concepts.roots))
             rules = [dict(expression=describe(model.rules.concepts, path.link.root),

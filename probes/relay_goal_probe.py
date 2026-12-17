@@ -62,7 +62,7 @@ def run_arm(mode, budget, training, tests, capture):
             control.config = replace(control.config, goal_order="initial")
             clone.forecast([query], learn=True)
             other = clone.observe_result([query], answer)
-            shadow = dict(trace=control.trace, proposals=[p.link.root for p in other])
+            shadow = dict(trace=control.trace, proposals=[p.link.root for p in other.proposed])
         start = perf_counter()
         result = model.forecast([query], learn=True)
         added = model.observe_result([query], answer)
@@ -71,8 +71,8 @@ def run_arm(mode, budget, training, tests, capture):
         trace = policy.control.trace
         turns = [step["goal"] for step in trace if step.get("goal")]
         history.append(dict(terms=policy.evaluations, switches=sum(a != b for a, b in zip(turns, turns[1:])),
-                            proposals=[describe(model.rules.concepts, p.link.root) for p in added],
-                            revisions=[p.link.root for p in added], fixed_shadow=shadow,
+                            proposals=[describe(model.rules.concepts, p.link.root) for p in added.proposed],
+                            revisions=[p.link.root for p in added.proposed], fixed_shadow=shadow,
                             confirmed=len(model.rules.concepts.roots), correct=result.value == answer,
                             trace=trace if capture else []))
     scores = Counter()

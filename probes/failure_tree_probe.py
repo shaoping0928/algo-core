@@ -141,10 +141,11 @@ def run(seed: int, episodes: int, epochs: int, test_count: int):
         if tree_rule is not None:
             visited[level].append(len(tree.tree.records()))
         if not tree_hit:
-            derived_rule = tree.observe_result(
+            observation = tree.observe_result(
                 context, actual, prediction=tree_choice, rule=tree_rule,
             )
-            if derived_rule is not None:
+            if observation.proposed:
+                derived_rule = observation.proposed[0]
                 derived.append(
                     (derived_rule.query_offset, derived_rule.memory_offset),
                 )

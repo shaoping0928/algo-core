@@ -321,6 +321,33 @@ class FailureDrivenPointerRules:
             self.rules.remove(rule)
 
 
+@dataclass(frozen=True)
+class RuleObservation:
+    """Uniform result of a factual observation update.
+
+    ``proposed`` contains newly derived single-hop rules or multi-hop paths.
+    ``settled`` counts existing rules evaluated against this observation.
+    ``updated`` reports whether any rule evidence or rule table changed.
+    """
+
+    mode: str
+    proposed: tuple = ()
+    settled: int = 0
+    updated: bool = False
+    reason: str = ""
+
+    def __post_init__(self):
+        if self.mode not in ("single", "path"):
+            raise ValueError("mode must be 'single' or 'path'")
+        object.__setattr__(self, "proposed", tuple(self.proposed))
+        if type(self.settled) is not int or self.settled < 0:
+            raise ValueError("settled must be a nonnegative integer")
+        if type(self.updated) is not bool:
+            raise ValueError("updated must be a boolean")
+        if not isinstance(self.reason, str):
+            raise ValueError("reason must be a string")
+
+
 class ReferenceRuleController:
     """One public entry combining tree handles and failure-driven rules.
 
@@ -333,11 +360,15 @@ class ReferenceRuleController:
         runtime: MemoryRuntime | None = None,
         *,
         content: Callable[[MemoryNode], Iterable] | None = None,
-        window: int = 8,
+        window: int | None = None,
         max_rules: int = 8,
         max_named: int = 16,
         path_search: PointerSearchConfig | None = None,
     ):
+        if window is not None and (
+            isinstance(window, bool) or not isinstance(window, int) or window < 1
+        ):
+            raise ValueError("window must be a positive integer or None")
         if runtime is None:
             runtime = MemoryRuntime(
                 1, policy="lru", schema="reference-v1", store=MemoryGraph(),
@@ -346,8 +377,15 @@ class ReferenceRuleController:
         self.tree = ReferenceTreeMemory(
             runtime, content=content, max_named=max_named,
         )
-        self.rules = (FailureDrivenPointerRules(window=window, max_rules=max_rules)
-                      if path_search is None else PointerSearch(path_search, window, max_rules))
+        if path_search is None:
+            effective_window = 8 if window is None else window
+            self.rules = FailureDrivenPointerRules(
+                window=effective_window, max_rules=max_rules,
+            )
+        else:
+            self.rules = PointerSearch(
+                path_search, max_rules=max_rules, window=window,
+            )
 
     def begin_episode(self) -> None:
         if isinstance(self.rules, PointerSearch):
@@ -381,23 +419,58 @@ class ReferenceRuleController:
             raise RuntimeError("forecast requires path_search")
         return self.rules.forecast(self.tree, context, baseline=baseline, learn=learn)
 
-    def observe_failure(self, context, actual):
+    def observe_failure(self, context, actual) -> RuleObservation:
         if isinstance(self.rules, PointerSearch):
             return self.observe_result(context, actual)
-        return self.rules.observe_failure(
+        rule = self.rules.observe_failure(
             context, actual, self.tree.records(),
         )
+        proposed = () if rule is None else (rule,)
+        return RuleObservation(
+            "single", proposed, 0, bool(proposed),
+            "derived" if proposed else "no_match",
+        )
 
-    def observe_result(self, context, actual, *, prediction=None, rule=None):
+    def observe_result(
+        self, context, actual, *, prediction=None, rule=None,
+    ) -> RuleObservation:
         """Settle a path forecast or update the original single-hop learner.
 
         The single-hop learner ignores success. Multi-hop candidates need
         subsequent evidence, even on steps where the baseline was correct.
         """
         if isinstance(self.rules, PointerSearch):
-            return self.rules.settle(context, actual, prediction=prediction, rule=rule)
+            pending = self.rules.pending
+            settled = len(pending[3]) if pending is not None else 0
+            proposed = tuple(self.rules.settle(
+                context, actual, prediction=prediction, rule=rule,
+            ))
+            updated = bool(proposed) or settled > 0
+            if proposed:
+                reason = "proposed"
+            elif settled:
+                reason = "settled"
+            else:
+                reason = "no_proposal"
+            return RuleObservation(
+                "path", proposed, settled, updated, reason,
+            )
         if prediction is not None and prediction == actual:
-            return None
+            return RuleObservation("single", (), 0, False, "matched")
+        rejected = rule is not None and rule in self.rules.rules
         if rule is not None:
             self.rules.reject(rule)
-        return self.observe_failure(context, actual)
+        derived = self.rules.observe_failure(
+            context, actual, self.tree.records(),
+        )
+        proposed = () if derived is None else (derived,)
+        if proposed:
+            reason = "derived"
+        elif rejected:
+            reason = "rejected"
+        else:
+            reason = "no_match"
+        return RuleObservation(
+            "single", proposed, 1 if rule is not None else 0,
+            bool(proposed) or rejected, reason,
+        )

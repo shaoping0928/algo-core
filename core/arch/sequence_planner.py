@@ -991,7 +991,7 @@ class SequenceSearchPlanner:
         chosen_state = State(
             first_state[best],
             info={k: v for k, v in state.info.items()
-                  if k not in ("stage_query", "experience_view")},
+                  if k not in ("stage_query", "stage_query_skip", "experience_view")},
             node_ids=state.node_ids.copy(),
             observed_mask=state.observed_mask.copy(),
             node_values=dict(state.node_values),

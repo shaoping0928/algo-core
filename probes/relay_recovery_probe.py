@@ -85,14 +85,14 @@ def setup(bank, name):
 def step(model, case):
     mount(model, case.rows, case.order)
     result = model.forecast([case.query], learn=True)
-    proposals = model.observe_result([case.query], case.answer)
+    observation = model.observe_result([case.query], case.answer)
     policy = model.rules.relay_policy
     trace = policy.control.trace
     stop = trace[-1] if trace else {}
     probes = [x for x in trace if x.get("action", (None,))[-1] == "diverse"]
     return dict(terms=policy.evaluations, stop=stop.get("stop"), shift=stop.get("shift"),
                 probed=sum(x["terms"] for x in probes), match=any(x["observed"][2] for x in probes),
-                reopened=stop.get("reopened", False), proposed=len(proposals),
+                reopened=stop.get("reopened", False), proposed=len(observation.proposed),
                 verified=len(model.rules.concepts.roots), correct=result.value == case.answer,
                 wrong=result.value is not None and result.value != case.answer)
 

@@ -81,7 +81,7 @@ class RelayControlTests(unittest.TestCase):
         c = FeaturePoint((*range(40, 50), 7, 4))
         mount(model, [(0, a), (b, 1), (c, 2)], range(3))
         model.forecast([0], learn=True)
-        self.assertTrue(model.observe_result([0], 1))
+        self.assertTrue(model.observe_result([0], 1).proposed)
         self.assertLessEqual(model.rules.relay_policy.evaluations, 4)
 
     def test_innovation_uses_prior_searches_and_bounded_history(self):
@@ -137,7 +137,7 @@ class RelayControlTests(unittest.TestCase):
         model = controller(width=2, depth=1)
         mount(model, [(0, a), (b, 1), (b, 2), (c, 3)], range(4))
         model.forecast([0], learn=True)
-        self.assertFalse(model.observe_result([0], 1))
+        self.assertFalse(model.observe_result([0], 1).proposed)
         trace = model.rules.relay_policy.control.trace
         self.assertTrue(any(s["observed"][2] for s in trace if "observed" in s))
         self.assertNotEqual(trace[-1]["stop"], "resolved")

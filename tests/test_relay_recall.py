@@ -61,7 +61,7 @@ class RelayRecallTests(unittest.TestCase):
             stat = rules.structure.candidates[key]
             self.assertFalse(stat.promoted)
             self.assertGreater(2 * stat.support, rules.structure.minimum)
-        added = model.observe_result([case.query], case.answer)
+        added = model.observe_result([case.query], case.answer).proposed
         self.assertIn(index.probe_seed, index.reserve)
         self.assertEqual(set(index.private_seeds) & set(index.reserve), {index.probe_seed})
         self.assertLessEqual(len(index.private_seeds), 3)

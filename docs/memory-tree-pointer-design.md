@@ -115,7 +115,7 @@ flowchart TD
 
 ## 6. 已实现的多跳指针实验
 
-在 [ReferenceRuleController](../core/arch/reference_memory.py) 上显式传入 `path_search=PointerSearchConfig()` 才会启用[多跳搜索](../core/arch/pointer_search.py)。原单跳控制器与外部策略的默认路径均保留。
+在 [ReferenceRuleController](../core/arch/reference_memory.py) 上显式传入 `path_search=PointerSearchConfig()` 才会启用[多跳搜索](../core/arch/pointer_search.py)。原单跳控制器与外部策略的默认路径均保留。`observe_result` 统一返回 `RuleObservation(mode, proposed, settled, updated, reason)`，单跳与多跳不再按内部实现改变返回类型；`PointerSearchConfig.window` 显式控制查询上下文截断，默认 `None` 表示不截断，规则需要的 `query_offset` 超过窗口时会直接报错而不是静默截断。`PointerSearch.settle` 先在局部状态上完成证据更新、规则派生、裁剪和概念图压缩，再一次性提交；派生阶段异常时保持 pending、规则表和已发布概念图不变。
 
 ### 规则如何形成
 
@@ -173,7 +173,7 @@ python -m probes.pointer_search_probe --out results/pointer_search.json
 1. **读前缀。** [ExperienceTree.latest](../core/arch/experience_tree.py) 返回最近一帧、最近阶段、整局及可用的前一阶段。每层包含绝对帧区间、观测均值、平均绝对变化和闭合原因，另有末帧动作及后继。父层均值按帧更新，阶段封存不再累加。换局后首次决策没有上局视图。摘要挂在 `state.info["experience_view"]`，暂未作为新的世界模型输入。
 2. **发起查询。** 有阶段需求和已提交历史时，[StageRecall](../core/arch/stage_recall.py) 在最近两个阶段内最多展开 32 帧，按实际动作建立临时引用索引。同一次决策共用这次展开。默认把当前需求应用到历史帧前后，预测该条件在下一帧是否满足。查询键包含当前各维观测、向量和条件真值。奖励、地址、任务名不参与匹配。动作只用来选择同动作历史。可用 `target="observation"` 复测精确整帧匹配。
 3. **正向读取。** [短程搜索](../core/arch/sequence_planner.py) 只在根节点的第一步，用已验证路径指向的历史后继复核同一阶段条件。候选的物理后继、风险、局部代价和后续模拟仍使用世界模型。既有阶段信用和回报约束继续生效。查无结果、路径冲突或预算超限均沿用原判断。
-4. **提交和验证。** [采集循环](../core/arch/loop.py) 在执行前冻结实际动作的指针预测和世界模型基线。提交后按原需求验证。错误触发倒查，发现当次不给信用。默认最多保留 16 条规则，后续净命中至少 2 次且相对基线有净改善才参与选择。模拟分支不结算。评测每个世界建独立临时经历树，指针规则和训练树保持冻结。
+4. **提交和验证。** [采集循环](../core/arch/loop.py) 在执行前冻结实际动作的指针预测和世界模型基线。提交后按原需求验证。错误触发倒查，发现当次不给信用。默认最多保留 16 条规则，后续净命中至少 2 次且相对基线有净改善才参与选择。模拟分支不结算。评测每个世界建独立临时经历树，指针规则和训练树保持冻结。评测路径只执行 `prepare` 和只读的 `stage_states`，不调用 `begin/settle`；因此评测只覆盖读取和回退路径，规则结算和更新只在 `collect_round` 中验证。观测 mask、维度或当前前缀与经历视图不一致时，`StageRecall.prepare` 不抛异常，而是返回 `None`、记录 `stage_query_skip` 原因并回退默认预测；结算异常同样只写 `audit["skipped"]` 并丢弃 pending。训练出现的 `stage_query_skip` 会写入 transition 的 `stage_recall_skip` 信息。
 
 ### 首轮验证
 
@@ -195,3 +195,41 @@ python -m probes.pointer_search_probe --out results/pointer_search.json
 python -m unittest tests.test_stage_recall
 python -m probes.stage_recall --jobs 9 --out results/stage_recall/paired.json
 ```
+
+## 8. 模糊指针索引与候选合理性（2026-12-17，opt-in）
+
+在精确 `PointerRule/PointerPath` 之外新增了一层显式启用的模糊检索：
+
+```text
+core/arch/fuzzy_pointer.py
+  FuzzyPointerConfig / ContextProfile / Region / PointerCandidate
+  ScoredCandidate / FuzzyPrediction / FuzzyObservation
+  FuzzyReferenceController
+
+core/arch/rationality.py
+  StructuredScore / ExperienceScore / CandidateScore
+  ExperienceEntry / ExperienceTable / RationalityScorer
+```
+
+它的工作方式是：
+
+1. **写入时语境画像**：`FuzzyReferenceController.remember(content, profile)` 把通用 `ContextProfile` 存在节点 metadata 中，包含内容描述通道、写入时语境通道和离散标签；通道名称和描述形式由调用方提供，核心不假设任务字段。`group` 可自动聚合子节点画像，原始节点和内容保持可展开。
+2. **粗范围激活**：查询先遍历当前 focus 子树（受 `max_nodes` / `max_content_items` 预算约束），用 `profile_affinity` 对各摘要节点评分，选出最多 `max_regions` 个区域；没有正分摘要时回退到整个 focus。
+3. **候选生成**：在选中区域中展开叶子元素作为 `PointerCandidate`。每个候选保存 node id、稳定路径、内容、写入时画像、区域得分；原 `ReferenceRuleController` 也可作为强候选来源（`source_kind="exact"`, `exact=True`）。
+4. **结构化合理性**：内容通道、语境通道、标签和区域结构分别计算相容度，只对实际提供的通道取平均；精确指针支持作为强证据。默认不把具体节点 id 或 token 当作距离特征。
+5. **经验表**：`ExperienceTable` 按通用证据模式（来源、是否精确、各结构化分量的分档、画像版本）记录候选事后相对默认预测的增益与正/负结果，支持前缀回退、计数收缩、容量限制和节点级统计。没有经验时，结构化分数作为经验后验先验；有经验后，后验正率和平均增益共同影响采用。
+6. **仲裁**：与 `baseline` 比较；分数不足、冲突或预算溢出回退 `baseline`。经验只在真实结果到达后由 `forecast(..., learn=True)` + `observe_result` 更新；`predict` 和普通 `forecast` 只读，评测不更新表。
+
+当前探针 `probes/fuzzy_pointer_probe.py` 给出两个对照：固定长度上学到的精确 offset 规则在插入填充、值位置偏移后命中 0/12；模糊场景中结构化分数打平时冷启动回退，观察到一次事实结果后经验表区分正确元素与干扰项，后续冻结测试 8/8，仅结构化控制仍为 0/12。连续状态探针 `probes/fuzzy_continuous_probe.py` 在 32 个方向网格、128 个冻结查询上，精确元组查找因查询不在网格点而回退，MSE 0.5；模糊区域与候选评分 MSE 约 0.021（全部 128 次选中），训练只用下一观测 MSE 更新经验表。两个结果只验证机制原型，不代表一般任务收益。默认路径不启用新层。
+
+阶段回忆也增加了 opt-in 模糊回退：
+
+```python
+StageRecallConfig(fuzzy=FuzzyPointerConfig())
+```
+
+启用后 `_Query._load` 为每帧叶子附加通用 `ContextProfile`（当前状态描述和条件真值）及候选目标内容，并聚合出摘要画像；精确 `PointerSearch` 路径仍是优先来源，未解析出精确路径时由共享 `RationalityScorer` 的 `FuzzyReferenceController` 在候选间选择。动作执行前冻结两侧预测，真实后继到达后分别结算；`shadow_only` 和 `evaluate` 仍不更新规则或经验表。由于 StageRecall 的树是每次决策临时重建的，节点级统计关闭（`use_node_experience=False`），只保留跨查询可迁移的证据模式表，避免临时 node id 串扰。受控探针 `probes/fuzzy_stage_recall_probe.py` 在 16 个方向网格、32 个未精确命中的连续查询上：精确 StageRecall 解析 0/32、后继 MSE 0.5；启用模糊回退后 32/32 解析、MSE 约 0.0069。扩展基准 `probes/fuzzy_benchmark.py` 覆盖 5 个种子、描述维度 4/8/16、候选数 2/4/8、连续噪声 0/0.05/0.1/0.2、区域预算 2/4、方向网格 8/16/32 及查询偏移 0/0.25/0.5/0.75。经验表在全部歧义配置上冻结测试均达到 1.0（仅结构化评分全为 0）；连续检索在各噪声档接近扁平最近邻、远优于精确查找；StageRecall 在非中点查询上基本全部解析，精确中点因两侧候选对称会按冲突弃权。
+
+泛化探针 `probes/fuzzy_generalization_probe.py` 进一步检查：同一经验表跨种子/维度/候选数冻结迁移准确率 1.0（冷启动 0）；证据模式反转时出现负迁移（冻结 0），在线约第 5 轮恢复首个正确并最终达到冻结 1.0；画像版本改变时不跨版本回退（新版本冻结 0）；离散标签画像准确率 1.0；缺失通道时完整候选胜出；损失整体乘 100 不改变选择。节点级经验键加入图作用域，避免共享评分器跨独立临时树时 node id 冲突；多通道目前聚合为单一内容分数，若两个候选分别匹配置信/噪声通道且模式签名相同，经验表无法区分并会冲突弃权，这是下一步可改为每通道证据画像的边界。
+
+宏规则层与规则记忆的目标架构、对象模型、提议/执行/信用闭环和分阶段改造路线见 [宏规则与规则记忆架构方案](macro-rule-architecture-2026-12-17.md)。

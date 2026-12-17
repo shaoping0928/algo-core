@@ -675,6 +675,8 @@ class System:
                         info["circuit_values"] = cur_circuit
                     if next_circuit is not None:
                         info["next_circuit_values"] = next_circuit
+                    if recall is not None and "stage_query_skip" in state.info:
+                        info["stage_recall_skip"] = dict(state.info["stage_query_skip"])
                     transition = Transition(
                         obs=obs.copy(),
                         action=action,

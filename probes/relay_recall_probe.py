@@ -47,7 +47,7 @@ def step(model, case, capture=False):
     pred = model.forecast([case.query], learn=True)
     snapshot = rules.pending[0]
     index = snapshot.relays
-    added = model.observe_result([case.query], case.answer)
+    added = model.observe_result([case.query], case.answer).proposed
     retrieved = set(index.private_seeds) - set(index.internal_roots)
     used = any(retrieved.intersection(rules.evidence[p].borrowed) for p in added)
     if index.probe_seed is not None and any(

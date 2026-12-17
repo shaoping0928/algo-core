@@ -1,7 +1,10 @@
 import pickle
 import unittest
+from unittest.mock import patch
 
-from core.arch import PointerPath, PointerSearchConfig, ReferenceRuleController
+from core.arch import (
+    PointerPath, PointerSearchConfig, ReferenceRuleController, RuleObservation,
+)
 
 
 def controller(**kwargs):
@@ -17,7 +20,11 @@ def load(model, *rows):
 
 def teach(model, context, actual, baseline=None):
     result = model.forecast(context, baseline=baseline, learn=True)
-    return model.observe_result(context, actual, prediction=result.value, rule=result.path)
+    observation = model.observe_result(
+        context, actual, prediction=result.value, rule=result.path,
+    )
+    assert observation.mode == "path"
+    return observation.proposed
 
 
 class PointerSearchTests(unittest.TestCase):
@@ -80,7 +87,7 @@ class PointerSearchTests(unittest.TestCase):
             model.forecast([2], learn=True)
         with self.assertRaises(ValueError):
             model.observe_result([2], 3)
-        self.assertEqual(model.observe_result([1], 3), ())
+        self.assertEqual(model.observe_result([1], 3).proposed, ())
         with self.assertRaises(RuntimeError):
             model.observe_result([1], 3)
         model.forecast([1], learn=True)
@@ -127,7 +134,7 @@ class PointerSearchTests(unittest.TestCase):
             model = controller(**limit)
             load(model, (1,2), (1,3))
             self.assertEqual(model.forecast([1], learn=True).reason, "budget")
-            self.assertEqual(model.observe_result([1], 2), ())
+            self.assertEqual(model.observe_result([1], 2).proposed, ())
 
     def test_extra_context_selects_the_applicable_depth_without_a_branch(self):
         from probes.pointer_search_probe import mixed
@@ -163,3 +170,63 @@ class PointerSearchTests(unittest.TestCase):
         load(model, (1,3), (2,3))
         self.assertEqual(len(teach(model, [1,2], 3)), 1)
         self.assertEqual(len(model.rules.evidence), 1)
+
+    def test_observation_contract_reports_settlement_and_proposals(self):
+        model = controller(min_confirmations=1)
+        load(model, (1, 2))
+        result = model.forecast([1], baseline=0, learn=True)
+        observation = model.observe_result(
+            [1], 2, prediction=result.value, rule=result.path,
+        )
+        self.assertIsInstance(observation, RuleObservation)
+        self.assertEqual(observation.mode, "path")
+        self.assertEqual(observation.proposed, (PointerPath(-1, (1,)),))
+        self.assertEqual(observation.settled, 0)
+        self.assertTrue(observation.updated)
+        self.assertEqual(observation.reason, "proposed")
+
+    def test_context_window_is_explicit_and_rules_cannot_outgrow_it(self):
+        with self.assertRaises(ValueError):
+            PointerSearchConfig(window=0)
+        with self.assertRaises(ValueError):
+            controller(window=0)
+        with self.assertRaises(ValueError):
+            ReferenceRuleController(
+                path_search=PointerSearchConfig(window=3), window=5,
+            )
+        model = controller(min_confirmations=1)
+        self.assertIsNone(model.rules.window)
+        load(model, (1, 2))
+        context = (1, 901, 902, 903, 904, 905, 906, 907, 908, 909)
+        model.forecast(context, learn=True)
+        observation = model.observe_result(context, 2, prediction=None)
+        self.assertEqual(observation.proposed, (PointerPath(-10, (1,)),))
+        load(model, (1, "v"))
+        context2 = (1, 801, 802, 803, 804, 805, 806, 807, 808, 809)
+        model.forecast(context2, learn=True)
+        model.observe_result(context2, "v")
+        self.assertEqual(model.predict(context2), "v")
+        model.rules.window = 2
+        with self.assertRaises(ValueError):
+            model.predict(context2)
+
+    def test_settle_rolls_back_on_proposal_failure_and_can_retry(self):
+        model = controller(min_confirmations=1)
+        load(model, (1, 2), (2, 3))
+        model.forecast([1], learn=True)
+        pending = model.rules.pending
+        evidence = pickle.dumps(model.rules.evidence)
+        concepts = pickle.dumps(model.rules.concepts.snapshot([]))
+        credit = pickle.dumps(model.rules.relay_policy.credit)
+        with patch("core.arch.pointer_search._propose",
+                   side_effect=RuntimeError("injected proposal failure")):
+            with self.assertRaises(RuntimeError):
+                model.observe_result([1], 3)
+        self.assertIs(model.rules.pending, pending)
+        self.assertEqual(pickle.dumps(model.rules.evidence), evidence)
+        self.assertEqual(pickle.dumps(model.rules.concepts.snapshot([])), concepts)
+        self.assertEqual(pickle.dumps(model.rules.relay_policy.credit), credit)
+        observation = model.observe_result([1], 3)
+        self.assertIsNone(model.rules.pending)
+        self.assertEqual(observation.mode, "path")
+        self.assertEqual(observation.proposed, (PointerPath(-1, (1, 1)),))

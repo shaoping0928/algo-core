@@ -11,7 +11,7 @@ def episode(model, position=2, seed=2, scenario="near"):
     question, actual, rows = example(rng, rng.sample(range(6), 6), position, scenario, False)
     mount(model, rows)
     model.forecast([question], learn=True)
-    return model.observe_result([question], actual)
+    return model.observe_result([question], actual).proposed
 
 
 class MultiGoalTests(unittest.TestCase):
@@ -55,7 +55,7 @@ class MultiGoalTests(unittest.TestCase):
         mount(model, rows[:3])
         model.forecast([q], learn=True)
         model.focus(model.group([model.tree.focus_id, model.remember_leaf(rows[3])]))
-        self.assertFalse(model.observe_result([q], actual))
+        self.assertFalse(model.observe_result([q], actual).proposed)
         self.assertEqual(len(model.rules.relay_policy.control.trace[-1]["goals"]), 2)
         before = pickle.dumps(model.rules)
         model.forecast([q])
@@ -65,7 +65,7 @@ class MultiGoalTests(unittest.TestCase):
         model = controller("progress", 128)
         mount(model, [(1, 2), (2, 3)])
         model.forecast([1], learn=True)
-        path, = model.observe_result([1], 3)
+        path, = model.observe_result([1], 3).proposed
         self.assertIsNone(path.link)
         self.assertEqual(model.rules.relay_policy.evaluations, 0)
         for options in (dict(goal_limit=0), dict(goal_limit=True), dict(goal_order="unknown")):

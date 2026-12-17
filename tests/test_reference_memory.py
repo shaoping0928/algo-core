@@ -8,6 +8,7 @@ from core.arch import (
     PointerRule,
     ReferenceRuleController,
     ReferenceTreeMemory,
+    RuleObservation,
     resolve_rule,
 )
 
@@ -159,8 +160,12 @@ class FailureDrivenPointerRuleTests(unittest.TestCase):
         leaf_a, leaf_b, leaf_c, group, root = self.make_tree(controller)
         controller.focus(root)
         context = (70, 1, 71, 72)  # anchor token 1 sits at offset -3
-        rule = controller.observe_result(context, 7, prediction=999)
-        self.assertEqual(rule, PointerRule(-3, 2))
+        observation = controller.observe_result(context, 7, prediction=999)
+        self.assertEqual(observation.mode, "single")
+        self.assertEqual(observation.proposed, (PointerRule(-3, 2),))
+        self.assertTrue(observation.updated)
+        self.assertEqual(observation.reason, "derived")
+        rule = observation.proposed[0]
         self.assertEqual(controller.rules.failures, 1)
         self.assertEqual(controller.rules.derived_count, 1)
         self.assertEqual(controller.select(context), (7, rule))
@@ -188,22 +193,42 @@ class FailureDrivenPointerRuleTests(unittest.TestCase):
         leaf = controller.remember_leaf((10, 20, 30, 40))
         controller.focus(leaf)
         context = (10,)
-        rule = controller.observe_result(context, 30, prediction=-1)
-        self.assertEqual(rule, PointerRule(-1, 2))
-        self.assertIsNone(controller.observe_result(
+        observation = controller.observe_result(context, 30, prediction=-1)
+        self.assertEqual(observation.proposed, (PointerRule(-1, 2),))
+        rule = observation.proposed[0]
+        matched = controller.observe_result(
             context, 30, prediction=30, rule=rule,
-        ))
+        )
+        self.assertEqual(matched, RuleObservation("single", (), 0, False, "matched"))
         self.assertEqual(controller.rules.failures, 1)
         self.assertEqual(controller.rules.rules, [rule])
 
-        replacement = controller.observe_result(
+        replaced = controller.observe_result(
             context, 20, prediction=30, rule=rule,
         )
-        self.assertEqual(replacement, PointerRule(-1, 1))
+        self.assertEqual(replaced.proposed, (PointerRule(-1, 1),))
+        self.assertTrue(replaced.updated)
+        replacement = replaced.proposed[0]
         self.assertEqual(controller.rules.rules, [replacement])
         self.assertEqual(controller.rules.failures, 2)
         self.assertEqual(controller.rules.derived_count, 2)
         self.assertEqual(controller.select(context), (20, replacement))
+
+    def test_rule_observation_validates_and_observe_failure_unifies(self):
+        with self.assertRaises(ValueError):
+            RuleObservation("bad")
+        with self.assertRaises(ValueError):
+            RuleObservation("single", (), -1)
+        with self.assertRaises(ValueError):
+            RuleObservation("single", (), 0, updated=1)
+        controller = ReferenceRuleController()
+        leaf = controller.remember_leaf((10, 20, 30, 40))
+        controller.focus(leaf)
+        observation = controller.observe_failure((10,), 20)
+        self.assertEqual(
+            observation,
+            RuleObservation("single", (PointerRule(-1, 1),), 0, True, "derived"),
+        )
 
     def test_rules_abstain_on_conflict_and_bound_rule_table(self):
         rules = FailureDrivenPointerRules(window=2, max_rules=1)

@@ -61,7 +61,7 @@ def train(model, cases, *, block_reuse=False):
         result = model.forecast([case.query], learn=True)
         added = model.observe_result([case.query], case.answer)
         history.append(dict(predicted=result.value, actual=case.answer,
-                            proposed=len(added), verified=len(model.rules.concepts.roots),
+                            proposed=len(added.proposed), verified=len(model.rules.concepts.roots),
                             search=model.rules.relay_policy.trace))
     return history
 

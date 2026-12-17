@@ -49,7 +49,7 @@ def observe(model, case, block=False):
         bank.roots = roots
     new = model.observe_result([case.query], case.answer)
     return dict(terms=rules.relay_policy.evaluations, correct=result.value == case.answer,
-                proposed=len(new), active=len(rules.concepts.roots),
+                proposed=len(new.proposed), active=len(rules.concepts.roots),
                 operands=len(bank.roots) if bank else 0)
 
 

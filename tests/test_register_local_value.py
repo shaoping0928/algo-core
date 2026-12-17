@@ -34,6 +34,12 @@ class LocalValueTests(unittest.TestCase):
         self.assertEqual(len(local.local_residuals), 1)
         self.assertEqual(design_key([0.]), design_key([-0.]))
         np.testing.assert_array_equal(local.q_values(state(2)), shared.q_values(state(2)))
+        report = local.local_value_diagnostics(rows)
+        self.assertEqual(report["groups"], 1)
+        self.assertGreater(report["hits"], 0)
+        self.assertGreater(report["flipped"], 0)
+        self.assertLessEqual(report["hit_rate"], 1.0)
+        self.assertEqual(shared.local_value_diagnostics(rows)["queries"], 0)
         local.fit([r for r in rows if r.action == 0])
         self.assertFalse(local.local_residuals)
 
