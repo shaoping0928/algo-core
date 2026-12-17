@@ -18,10 +18,12 @@ from core.arch import (
     ContextualSymbolModel,
     ContextVectorConfig,
     ContextVectorizer,
+    FeatureComplexity,
     FeatureContentAudit,
     FeatureContentGate,
     FeatureFactorConfig,
     FeatureProfile,
+    FeatureSizePenalty,
     FeatureProposalConfig,
     FeatureProposalEngine,
     FeatureProfiler,
@@ -273,6 +275,87 @@ class ContextFeatureLibraryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FeatureContentGate(min_normalized_entropy=-0.1)
 
+    def test_size_penalty_adjusts_validation_and_complexity(self):
+        penalty = FeatureSizePenalty(per_node=0.01, per_bucket_bit=0.001)
+        self.assertAlmostEqual(
+            penalty.penalty(FeatureComplexity(1, 0, 0, 1, 4, 2.0)),
+            0.012,
+        )
+        with self.assertRaises(ValueError):
+            FeatureSizePenalty(per_node=-0.1)
+        with self.assertRaises(ValueError):
+            FeatureSizePenalty(per_bucket_bit=float("nan"))
+        library = ContextFeatureLibrary(
+            vocab_size=4, size_penalty=penalty, promotion_gain=0.0,
+        )
+        node = library.register(ContextFeatureNode(
+            "off", "symbol_offset", {"offset": 1}, level=2,
+        ))
+        raw_gain = library.record_validation(
+            "off", 1.0, 0.985, 100,
+        )
+        expected_penalty = 0.01 + 0.001 * float(np.log2(5))
+        self.assertAlmostEqual(raw_gain, 0.015)
+        self.assertEqual(node.status, "active")
+        self.assertAlmostEqual(
+            node.evidence.size_penalty_last, expected_penalty,
+        )
+        self.assertAlmostEqual(
+            node.evidence.adjusted_gain_last,
+            0.015 - expected_penalty,
+        )
+        self.assertEqual(
+            node.metadata["complexity"]["bucket_count"], 5,
+        )
+        self.assertAlmostEqual(
+            node.metadata["size_penalty"], expected_penalty,
+        )
+        weak = library.register(ContextFeatureNode(
+            "weak", "symbol_offset", {"offset": 2}, level=2,
+        ))
+        library.record_validation("weak", 1.0, 0.995, 100)
+        self.assertEqual(weak.status, "candidate")
+        self.assertEqual(weak.evidence.rejections, 1)
+        with self.assertRaises(TypeError):
+            ContextFeatureLibrary(size_penalty=object())
+        with self.assertRaises(ValueError):
+            ContextFeatureLibrary(vocab_size=0)
+        no_vocab = ContextFeatureLibrary()
+        segment = no_vocab.register(ContextFeatureNode(
+            "seg", "segment_length", {"buckets": (2, 4)}, level=2,
+        ))
+        self.assertEqual(no_vocab.complexity(segment).bucket_count, 3)
+        self.assertAlmostEqual(
+            no_vocab.complexity(segment).bucket_bits,
+            float(np.log2(3)),
+        )
+        left = library.register(ContextFeatureNode(
+            "left_len", "segment_length", {"buckets": (2,)}, level=2,
+        ))
+        right = library.register(ContextFeatureNode(
+            "right_len", "segment_length", {"buckets": (2, 4)}, level=2,
+        ))
+        pair = library.register(ContextFeatureNode(
+            "pair_len", "pair_compose",
+            {
+                "left": {"feature_id": left.feature_id, "version": 1},
+                "right": {"feature_id": right.feature_id, "version": 1},
+                "max_buckets": 20,
+            },
+            level=3,
+        ))
+        pair_complexity = library.complexity(pair)
+        self.assertEqual(pair_complexity.leaves, 2)
+        self.assertEqual(pair_complexity.compositions, 1)
+        self.assertEqual(pair_complexity.depth, 1)
+        self.assertEqual(pair_complexity.nodes, 3)
+        self.assertEqual(pair_complexity.bucket_count, 6)
+        with self.assertRaises(ValueError):
+            FeatureProfiler(
+                ContextFeatureLibrary(vocab_size=3),
+                ["<UNK>", "a", "b", "c"],
+            )
+
     def test_profiler_buckets_for_all_kinds(self):
         library = ContextFeatureLibrary(max_nodes=8)
         offset = library.register(ContextFeatureNode(
@@ -430,6 +513,12 @@ class FeatureProposalEngineTests(unittest.TestCase):
             self.assertEqual(
                 summary["registered_metadata"], registered.metadata,
             )
+            self.assertAlmostEqual(
+                summary["discovery_score"],
+                summary["raw_discovery_score"] - summary["size_penalty"],
+            )
+            self.assertIsNotNone(summary["complexity"])
+            self.assertIn("size_penalty", registered.metadata)
         for item in proposals:
             if item.selected:
                 continue
@@ -459,6 +548,8 @@ class FeatureProposalEngineTests(unittest.TestCase):
             FeatureProposalConfig(max_offset=0)
         with self.assertRaises(TypeError):
             FeatureProposalEngine(library, object())
+        with self.assertRaises(ValueError):
+            FeatureProposalEngine(library, profiler, vocab_size=99)
 
     def test_composition_records_bucket_budget_skips(self):
         vocab = ["<UNK>", "a", "b", "c"]

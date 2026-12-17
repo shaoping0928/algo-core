@@ -261,6 +261,12 @@ def audit_result(result: dict):
             "bucket_count": node["bucket_count"],
             "expression": node.get("expression"),
             "mean_gain": node["evidence"]["mean_gain"],
+            "mean_adjusted_gain": node["evidence"].get(
+                "mean_adjusted_gain",
+            ),
+            "mean_size_penalty": node["evidence"].get(
+                "mean_size_penalty",
+            ),
             "rejections": node["evidence"]["rejections"],
             "reuse_count": node["metadata"].get("reuse_count"),
             "metadata": node["metadata"],
@@ -271,6 +277,7 @@ def audit_result(result: dict):
         "selected": selected,
         "composition_rounds": rounds,
         "registry": registry,
+        "transition_log": result["discovery"].get("transition_log"),
         "evaluation": result.get("evaluation"),
         "role_breakdown": result.get("role_breakdown"),
     }
@@ -297,7 +304,7 @@ def main():
     output = {
         "data": data_stats,
         "smoothing_sensitivity": smoothing_sensitivity(
-            encoded, vocab, (0.5, 5.0, 50.0, 500.0),
+            encoded, vocab, (0.5, 5.0, 32.0, 50.0, 500.0),
         ),
     }
     data_stats["vocab_size"] = len(data_stats.pop("vocab"))

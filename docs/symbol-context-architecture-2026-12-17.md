@@ -686,3 +686,268 @@ suffix_recency_2 拒绝 top_bucket_collapse
 - 1024 桶折叠组合仍依赖哈希碰撞，`deep_features` 单独仍弱于 `shallow_context`，收益主要来自 `deep + shallow` 叠加；
 - 内容门控目前基于桶分布统计，会拒绝低熵/高集中桶，但也可能拒绝稀疏但有用的特征，需要继续校准；
 - 当前真实数据场景仍是单轮问答，答案知识不在 prompt 上下文中；下一步仍应结合真正依赖上下文的数据评估组合/复用价值。
+
+### 10.8 简单高重复文本课程诊断（2026-12-17，尺寸惩罚前）
+
+新增 `probes/simple_text_curriculum_probe.py`，从最简文本逐步增加复杂度：
+
+```text
+constant_a       "aaaa..."        周期 1
+alternating_ab   "abab..."        周期 2
+cycle_abc        "abcabc..."      周期 3
+run_aaab         "aaab..."        周期 4
+run_aaabbb       "aaabbb..."      周期 6
+repeated_qa_simple  "问：你好\n答：你好\n" 周期 10
+repeated_qa_two     两个短问答模板交替，周期 20
+```
+
+每个水平使用 train 3600 / discovery 800 / val 800 / test 800 token，unigram 概率作为 base logits，同一套 `FeatureProposalEngine`、因子头验证、内容门控、discovery/val 分离流程（`max_offset=24`，默认最多 4 个原语候选、3 个组合候选）。
+
+#### 10.8.1 学习结果
+
+| 水平 | active 原语 | active 组合 | base NLL/Top-1 | deep NLL/Top-1 |
+|---|---|---|---:|---:|
+| `constant_a` | 无（全部 `low_bucket_entropy`） | 无 | 0.0000 / 1.000 | 0.0000 / 1.000 |
+| `alternating_ab` | offset1,2,3,4 | 无 | 0.6931 / 0.501 | 0.00065 / 1.000 |
+| `cycle_abc` | offset1,2,3 | `pair_folded(offset1, offset2)` | 1.0986 / 0.333 | 0.00281 / 0.999 |
+| `run_aaab` | suffix_recency_2, offset3,7,11 | 无 | 0.5627 / 0.750 | 0.00064 / 1.000 |
+| `run_aaabbb` | offset2,5,8,11 | 无 | 0.6931 / 0.501 | 0.00271 / 0.999 |
+| `repeated_qa_simple` | offset4,9,14,19 | `pair_folded(offset4, offset9)` | 1.7474 / 0.200 | 0.00883 / 0.996 |
+| `repeated_qa_two` | offset9,19,4,8 | 3 个组合 active | 2.0250 / 0.200 | 0.00876 / 0.996 |
+
+#### 10.8.2 诊断结论
+
+1. **简单重复文本确实能学会**：只靠代码提供的原始 offset/recency 算子和自动组合，几类周期文本的冻结 Top-1 都达到 0.996–1.000，NLL 从 0.56–2.02 降到 0.0006–0.0088。
+2. **但学到的“规则”是滞后查表别名，不是最小规则**：
+   - `run_aaab` 中 offset3、7、11 都是等价确定性特征（lag ≡ 3 mod 4），全部被晋升 active；
+   - `repeated_qa_simple` 中 offset4、9、14、19 全部是等价确定性滞后，全部 active；
+   - 系统没有偏向最小周期/单一规则，而是把多个冗余滞后特征一起收进库。
+3. **验证指标会把冗余特征/组合误判为有增益**：
+   - `alternating_ab` offset1 首轮 folds `[+0.618, +0.618]` 后，等价 offset2 仍以 `[+0.067, +0.067]` 晋升，offset3 `[+0.0066, +0.0065]`，offset4 `[+0.00064, +0.00060]` 也继续 active；
+   - `cycle_abc` 已有 offset1/2/3 后，组合 `pair_folded(offset1, offset2)` 仍以 folds `[+0.00050, +0.00106]` 晋升；
+   - `repeated_qa_simple` 已有 offset4 后，组合 `pair_folded(offset4, offset9)` 仍以 `[+0.00168, +0.00043]` 晋升；
+   - `repeated_qa_two` 同时晋升 3 个组合（`offset4×offset9`、`offset19×offset4`、`offset8×offset9`）。
+4. **原因**：因子头单独训练且未完全收敛，前一 active 特征留下的拟合残差会被等价滞后特征继续吃分；`promotion_gain=1e-4` 与相对增益门控在 NLL 已接近 0 时仍然放行。当前验证衡量的是“残差还能拟合多少”，不是“是否提供了新的条件信息”。
+5. **`constant_a`**：unigram 已经完美，所有候选特征因单桶低熵被 `FeatureContentGate` 拒绝；这一层系统不需要规则，行为合理，但也说明门控是基于桶形状而非条件增益。
+
+#### 10.8.3 后续修复方向
+
+- 晋升前做等价桶划分 / 冗余检测，避免等价滞后特征重复入库；
+- 验证组合时必须基于当前 active 特征联合重拟合或做条件增益检验，不能用未收敛残差作为新信息；
+- 对简单周期文本引入最小描述偏好（优先单周期规则，而非多个等价别名和冗余组合）；
+- 在简单课程中先确认只学一个最小规则，再增加需要二层组合的课程。
+
+### 10.9 特征尺寸惩罚（2026-12-17）
+
+针对简单课程中“等价滞后特征/冗余组合因残差拟合被晋升”的问题，加入核心尺寸惩罚：
+
+```text
+core/arch/context_feature_library.py
+  FeatureComplexity:
+    leaves / compositions / depth / nodes / bucket_count / bucket_bits
+  FeatureSizePenalty:
+    per_node = 2e-4
+    per_bucket_bit = 1e-5
+    penalty = per_node * nodes + per_bucket_bit * log2(bucket_count)
+```
+
+- `ContextFeatureLibrary` 新增 `FeatureSizePenalty` 配置、`vocab_size` 与 `complexity(node)`；
+- `record_validation` 记录原始 gain、`size_penalty`、`adjusted_gain` 与 `adjusted_relative_gain`，晋升门控使用调整后增益；
+- `ContextFeatureEvidence` 记录新增字段：
+  - `size_penalty_last / size_penalty_sum`
+  - `adjusted_gain_last / adjusted_gain_sum`
+  - `adjusted_relative_gain_last / adjusted_relative_gain_sum`
+- `FeatureProposalEngine._score` 也在发现分数中扣除尺寸惩罚：
+  - `raw_discovery_score`
+  - `size_penalty`
+  - `discovery_score = raw_discovery_score - size_penalty`
+- 节点 metadata 与 proposal summary 记录 `complexity / bucket_count / raw_discovery_score / size_penalty`。
+
+#### 10.9.1 简单重复文本课程变化
+
+修复后同一课程（`simple_text_curriculum_v2`）：
+
+| 水平 | 原组合晋升 | 尺寸惩罚后 |
+|---|---|---|
+| `cycle_abc` | `pair_folded(offset1, offset2)` active | 全部组合拒绝 `validation_gain_below_threshold` |
+| `repeated_qa_simple` | `pair_folded(offset4, offset9)` active | 全部组合拒绝 |
+| `repeated_qa_two` | 3 个组合 active | 仅 `pair_folded(offset4, offset9)` active，其余拒绝 |
+| `constant_a` | 无 | 无 |
+| `alternating_ab` | 无 | 无 |
+| `run_aaab` | 无 | 无 |
+| `run_aaabbb` | 无 | 无 |
+
+冻结 Top-1 仍保持 0.996–1.000，没有因为尺寸惩罚损失简单任务性能；但等价 offset 原语仍全部 active（它们尺寸相同；等价特征去重仍需后续处理）。
+
+例如 `cycle_abc` 组合：
+
+```text
+pair_folded(offset_scan_1, offset_scan_2)
+  folds [+0.00050, +0.00106]
+  size_penalty = 0.00065
+  调整后第一折 = -0.00015
+  -> candidate，validation_gain_below_threshold
+```
+
+#### 10.9.2 真实问答数据验证
+
+真实数据 `feature_discovery_probe_v6` 结果保持不变：
+
+```text
+offset_scan_1  active  raw_score 0.7090  penalty 0.00029 -> 0.7087  folds [+0.03845,+0.03976]
+offset_scan_2  active  raw_score 0.2994  penalty 0.00029 -> 0.2992  folds [+0.01497,+0.01772]
+segment_length active  raw_score 0.2402  penalty 0.00022 -> 0.2400  folds [+0.00406,+0.00390]
+```
+
+组合仍正常晋升：
+
+```text
+pair_folded(offset_scan_2, segment_length)
+  penalty 0.00070, folds [+0.00519, +0.00392]
+  -> active
+
+pair_folded(pair_folded(offset_scan_2, segment_length), offset_scan_1)
+  penalty 0.00110, folds [+0.00497, +0.00535]
+  -> active depth 2
+```
+
+冻结测试不变：
+
+```text
+deep_plus_shallow: NLL 3.1194 / Top-1 0.4020
+```
+
+尺寸惩罚主要压掉小增益、较大表达式的冗余组合，不压掉真实数据上仍有足够边际增益的组合；简单文本上的等价滞后原语去重仍是下一步。
+
+### 10.10 审查后诊断（2026-12-17）
+
+审查当前未提交改动时修复了：
+
+- `core/arch/__init__.py` 重复导出清理；
+- `FeatureProfiler` / `FeatureProposalEngine` 词表长度不一致的显式校验；
+- `feature_complexity` 在无词表时对不依赖词表的原语按真实桶数计算；
+- `simple_text_curriculum_probe` 词表只从 train 构建，消除 test 字符泄漏；
+- `real_data_process_diagnostic` 平滑敏感性补上自适应值 32.0。
+
+进一步诊断确认了四个问题：
+
+1. **等价原语重复晋升**（简单课程 warmup 后桶数组完全相等）：
+   - `alternating_ab`: offset1 == offset3，offset2 == offset4；
+   - `run_aaab`: offset3 == offset7 == offset11；
+   - `run_aaabbb`: offset2 == offset8，offset5 == offset11；
+   - `repeated_qa_simple`: offset4 == offset14，offset9 == offset19。
+2. **残差拟合导致虚假增益**：
+   `alternating_ab` 上 offset1 因子头训练 4/16/64/128/256 epochs 时，offset2 的增量验证增益分别为 0.0672 / 0.0115 / 0.00177 / 0.000827 / 0.000614——收益主要来自前一因子头未收敛，而不是 offset2 提供新信息。
+3. **`selection_budget` 永久封死未验证组合**：
+   真实数据 v6 中 `pair_folded(offset_scan_1, offset_scan_2)` 第 1 轮因 `selection_budget` 未入选，第 2/3 轮都只记录 `already_attempted`，从未进入验证。
+4. **折叠组合碰撞率极高**：
+   真实数据 active 组合 `pair_folded(offset_scan_2, segment_length)` 的 2,401 个观察到的 raw bucket 折叠到 1,022 个桶，**98.88%** 的位置所在折叠桶包含 >1 个不同 raw 值（每桶最多 3 个 raw 值）。
+
+### 10.11 大参数/大数据质量缩放实验（2026-12-17）
+
+在真实问答数据上用 `feature_discovery_probe` 进行缩放对比，默认 `vocab=512, epochs=2`，统一转移内核与发现流程保持不变。
+
+#### 10.11.1 固定 train=1600（同一 val/test 切分）：只放大 hidden
+
+| hidden | train_seconds | baseline NLL/Top-1 | shallow NLL/Top-1 | deep+shallow NLL/Top-1 |
+|---:|---:|---|---|---|
+| 128 | 22.07 | 3.2791 / 0.3687 | 3.1610 / 0.3930 | 3.1194 / 0.4020 |
+| 256 | 37.62 | 3.2624 / 0.3695 | 3.1480 / 0.3941 | 3.1101 / 0.4002 |
+| 512 | 67.84 | 3.2840 / 0.3680 | 3.1594 / 0.3956 | 3.1222 / 0.4025 |
+
+- hidden 128→256：baseline/shallow/deep+shallow NLL 改善约 0.5%/0.4%/0.3%，Top-1 变化只有 ±0.002 左右；
+- hidden 512 相比 128：NLL 基本没有改善（baseline 甚至略差），Top-1 只有零散 +0.001–0.003；
+- 训练耗时按 128→256→512 增长约 1.7x / 3.1x；
+- 发现结果完全一致：active 仍是 offset_scan_1/2、segment_length 与 2 个组合；说明单纯加宽模型没有改变特征发现结构。
+
+#### 10.11.2 固定 hidden=128 vs 256，train=4800（同一 val/test）
+
+| hidden | train_seconds | baseline NLL/Top-1 | shallow NLL/Top-1 | deep+shallow NLL/Top-1 |
+|---:|---:|---|---|---|
+| 128 | 64.05 | 2.9828 / 0.4023 | 2.8244 / 0.4410 | 2.7892 / 0.4435 |
+| 256 | 108.93 | 2.9643 / 0.4004 | 2.8157 / 0.4391 | 2.7816 / 0.4428 |
+
+- train=4800 下 hidden 128→256 仍只有约 0.3%–0.6% NLL 改善，Top-1 反而略低 0.001–0.002；
+- 相对固定 hidden=256 的 train=1600 运行，增大数据后绝对 NLL 明显下降（3.262→2.964），但这组运行的抽样 val/test 切分随 train_pairs 改变，不能直接当作纯数据缩放结论；
+- 所有规模下的发现状态与组合轮次完全一致。
+
+#### 10.11.3 深层特征的增量收益
+
+同一运行中 `deep_plus_shallow` 相对 `shallow_context`：
+
+| 配置 | NLL 增量 | Top-1 增量 |
+|---|---:|---:|
+| h128, d1600 | -0.0416 | +0.0090 |
+| h256, d1600 | -0.0379 | +0.0061 |
+| h512, d1600 | -0.0372 | +0.0070 |
+| h128, d4800 | -0.0352 | +0.0026 |
+| h256, d4800 | -0.0341 | +0.0036 |
+
+结论：模型/数据变强后，深层特征带来的增量收益反而略微缩小（约 0.03–0.04 NLL，Top-1 ≤0.9%）。单纯扩大 hidden 尺寸不能解决语义特征质量；当前更值得投入的是数据/词表/OOV 表示、规则内容质量和独立验证，而不是继续只加参数。
+
+### 10.12 训练轮数与特征验证轮数扫描（2026-12-17）
+
+固定 train=1600、hidden=128、factor_epochs=2，只改变 SymbolWorldModel 训练 epoch：
+
+| 模型 epochs | train_seconds（并行运行，仅参考） | baseline NLL/Top-1 | shallow NLL/Top-1 | deep+shallow NLL/Top-1 |
+|---:|---:|---|---|---|
+| 2 | 22.07 | 3.2791 / 0.3687 | 3.1610 / 0.3930 | 3.1194 / 0.4020 |
+| 4 | 59.95 | 3.2864 / 0.3749 | 3.1560 / 0.4009 | 3.1272 / 0.4069 |
+| 6 | 84.62 | 3.3739 / 0.3722 | 3.1961 / 0.4002 | 3.1734 / 0.4041 |
+
+- epochs 2→4：shallow/deep+shallow Top-1 提升（0.3930→0.4009 / 0.4020→0.4069），但 baseline/shallow/deep+shallow NLL 整体变差；
+- epochs 6：NLL 和 Top-1 同时回退，表现出小数据过拟合/优化漂移；
+- 所有 epoch 配置 active 特征与组合完全一致。
+
+固定 hidden=256 下：
+
+| 模型 epochs | baseline NLL/Top-1 | shallow NLL/Top-1 | deep+shallow NLL/Top-1 |
+|---:|---|---|---|
+| 2 | 3.2624 / 0.3695 | 3.1480 / 0.3941 | 3.1101 / 0.4002 |
+| 4 | 3.3436 / 0.3684 | 3.1834 / 0.3932 | 3.1585 / 0.4038 |
+
+同样 NLL 变差；仅 deep+shallow Top-1 略升。说明当前 1600 对数据不足以支撑更长 epoch 的大模型训练。
+
+固定 hidden=128、epochs=2（base logits 不变），只把特征因子验证 `factor_epochs` 从 2 提到 6：
+
+| factor_epochs | 冻结 deep NLL/Top-1 | 冻结 deep+shallow NLL/Top-1 |
+|---:|---|---|
+| 2 | 3.2048 / 0.3851 | 3.1194 / 0.4020 |
+| 6 | 3.1965 / 0.3863 | 3.1172 / 0.4024 |
+
+- active / candidate 状态完全一致；
+- primitive 验证增益提升（例如 offset_scan_1 folds 0.03845/0.03976 → 0.04869/0.04981）；
+- 组合的边际增益下降（offset_scan_2 × segment_length folds 0.00519/0.00392 → 0.00287/0.00167）；
+- 说明更充分的因子头拟合并未改变发现结构，但减少残差伪增益，并让 deep 特征略微更有效。
+
+结论：在当前小数据规模上，增加训练 epoch 的收益不稳定，容易 NLL 回退；增加 factor epochs 更安全且能略微改善 deep 质量。下一步应把更多数据（如 3200/4800）与更多 epoch/因子轮数组合测试，而不是在 1600 对上继续多跑 epoch。
+
+### 10.13 4800 对数据上的组合参数实验（2026-12-17）
+
+固定 train=4800、hidden=256、vocab=512、因子验证 2 epochs：
+
+| 配置 | baseline NLL/Top-1 | shallow NLL/Top-1 | deep NLL/Top-1 | deep+shallow NLL/Top-1 |
+|---|---|---|---|---|
+| h256 e2 f2 | 2.9643 / 0.4004 | 2.8157 / 0.4391 | 2.8985 / 0.4145 | 2.7816 / 0.4428 |
+| h256 e4 f2 | **2.9374 / 0.4102** | **2.7934 / 0.4451** | **2.8856 / 0.4210** | **2.7669 / 0.4460** |
+| h256 e2 f6 | 2.9643 / 0.4004 | 2.8157 / 0.4391 | 2.9087 / 0.4128 | 2.7860 / 0.4428 |
+| h256 e2 vocab1024 | 3.0879 / 0.4017* | 2.9230 / 0.4433* | 3.0422 / 0.4103* | 2.9000 / 0.4450* |
+
+\* vocab1024 的有效 token 从 16,605 变为 18,970（更多字符不再映射为 UNK），NLL 与其他组不可直接横向比较。
+
+发现：
+
+- 在 4800 对数据上，h256 e4 相比 e2 **所有指标一致改善**：baseline Top-1 +0.0098、shallow Top-1 +0.0060、deep+shallow Top-1 +0.0033，NLL 也全部下降；
+- 与 1600 对时 e4 变差相反，数据量足够后增加训练轮数开始有效，说明之前是数据不足导致过拟合/校准漂移；
+- h256 d4800 e2 f6:
+  - baseline/shallow 不变；
+  - deep 与 deep+shallow 反而略差；
+  - active 组合全部未晋升，`suffix_recency_2` 进入 active；
+  - 说明更高 factor_epochs 改变边际增益判定，但不保证质量提升；
+- vocab1024:
+  - 有效 token 增加（18,970 vs 16,605），deep 特征发现结构变化；
+  - active primitive 变为 offset_scan_2、offset_scan_3、segment_length、segment_dominant；
+  - active 组合为 offset_scan_2 × segment_length 以及 depth2 再组合的 offset_scan_2 × segment_length × segment_dominant；
+  - deep+shallow 相对 shallow 增量约 NLL -0.0231 / Top-1 +0.0017，没有优于 vocab512 e4。
+
+追加实验（h256 d4800 e6 f2、h256 d4800 e4 f6）完成后补充。

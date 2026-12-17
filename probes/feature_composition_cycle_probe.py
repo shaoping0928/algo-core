@@ -58,9 +58,9 @@ def _top1(probs, targets, valid=None):
 def markov_next_probabilities(a, b, c):
     """Return next-token distribution over tokens 1..3 for state (a, b, c)."""
     logits = np.zeros(3, dtype=np.float64)
-    main_weight = 0.65
-    pair_weight = 1.5
-    triple_weight = 1.9
+    main_weight = 0.3
+    pair_weight = 0.6
+    triple_weight = 2.5
     pair_token = (a + b) % 3
     triple_token = (a + 2 * b + 2 * c) % 3
     for previous in (a, b, c):
@@ -148,6 +148,11 @@ def library_registry(library, profiler):
                 "rejections": evidence.rejections,
                 "mean_gain": evidence.mean_gain,
                 "mean_relative_gain": evidence.mean_relative_gain,
+                "mean_size_penalty": evidence.mean_size_penalty,
+                "mean_adjusted_gain": evidence.mean_adjusted_gain,
+                "mean_adjusted_relative_gain": (
+                    evidence.mean_adjusted_relative_gain
+                ),
                 "validated_tokens": evidence.validated_tokens,
             },
             "metadata": dict(node.metadata),

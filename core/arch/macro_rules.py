@@ -496,9 +496,14 @@ class RuleLibrary:
         rule.status = "retired"
         return rule
 
-    def merge_into(self, keep: MacroRule, other: MacroRule):
+    def merge_into(
+        self, keep: MacroRule, other: MacroRule, *,
+        require_equivalent: bool = True,
+    ):
         if not isinstance(keep, MacroRule) or not isinstance(other, MacroRule):
             raise TypeError("merge_into expects two MacroRule objects")
+        if type(require_equivalent) is not bool:
+            raise ValueError("require_equivalent must be a bool")
         if keep.rule_id == other.rule_id and keep.version == other.version:
             raise ValueError("cannot merge a rule with itself")
         keep_key = (keep.rule_id, keep.version)
@@ -509,6 +514,17 @@ class RuleLibrary:
             raise ValueError("cannot merge into a retired rule")
         if other.status == "retired":
             raise ValueError("cannot merge a retired rule")
+        if require_equivalent:
+            try:
+                same = rule_signature(self, keep) == rule_signature(
+                    self, other,
+                )
+            except (KeyError, TypeError) as exc:
+                raise ValueError(
+                    "cannot verify structural equivalence for merge"
+                ) from exc
+            if not same:
+                raise ValueError("cannot merge structurally different rules")
         target = self.evidence[keep_key]
         source = self.evidence[other_key]
         target.tries += source.tries
@@ -560,6 +576,40 @@ class RuleLibrary:
                 and evidence.hits - evidence.misses >= self.min_confirmations
                 and evidence.gain_sum > 0.0):
             rule.status = "active"
+        return rule
+
+    def rollback_registration(self, rule: MacroRule):
+        """Remove a freshly registered macro rule with no observed evidence."""
+        if not isinstance(rule, MacroRule):
+            raise TypeError("rollback_registration expects MacroRule")
+        key = (rule.rule_id, rule.version)
+        if key not in self._macros:
+            raise KeyError(key)
+        if self._macros[key] is not rule:
+            raise ValueError("rule object does not match registration")
+        evidence = self.evidence.get(key)
+        if evidence is not None and any((
+            evidence.tries,
+            evidence.hits,
+            evidence.misses,
+            evidence.zero_gain,
+            evidence.applicability_failures,
+            evidence.execution_failures,
+            evidence.conflicts,
+        )):
+            raise ValueError("cannot rollback a rule with observed evidence")
+        del self._macros[key]
+        self.evidence.pop(key, None)
+        versions = [
+            version for name, version in self._macros
+            if name == rule.rule_id
+        ]
+        if versions:
+            self._latest_macro[rule.rule_id] = max(versions)
+        else:
+            self._latest_macro.pop(rule.rule_id, None)
+            if rule.rule_id not in self._latest_atomic:
+                self._names.discard(rule.rule_id)
         return rule
 
 
@@ -1122,6 +1172,47 @@ def rule_interface(rule):
     raise TypeError("expected AtomicRule or MacroRule")
 
 
+def _condition_signature(condition):
+    if condition is None:
+        return None
+    explicit = getattr(condition, "__rule_condition_signature__", None)
+    if explicit is not None:
+        return ("explicit", explicit)
+    return ("callable", id(condition))
+
+
+def _set_condition_signature(condition, signature):
+    try:
+        setattr(condition, "__rule_condition_signature__", signature)
+    except (AttributeError, TypeError):
+        pass
+    return condition
+
+
+def rule_signature(library: RuleLibrary, rule: MacroRule):
+    """Stable structural signature for macro-rule equivalence checks."""
+    if not isinstance(library, RuleLibrary):
+        raise TypeError("library must be RuleLibrary")
+    if not isinstance(rule, MacroRule):
+        raise TypeError("rule must be MacroRule")
+    steps = []
+    for step in rule.steps:
+        child = library.get_rule(step.rule_id, step.version)
+        steps.append((
+            step.rule_id,
+            child.version,
+            tuple(sorted(step.inputs.items())),
+            tuple(sorted(step.outputs.items())),
+        ))
+    return (
+        tuple((slot.name, slot.kind, slot.required) for slot in rule.slots),
+        tuple(steps),
+        rule.outputs,
+        rule.output_kinds,
+        _condition_signature(rule.condition),
+    )
+
+
 def _and_condition(first, second):
     conditions = [item for item in (first, second) if item is not None]
     if not conditions:
@@ -1132,7 +1223,10 @@ def _and_condition(first, second):
     def combined(binding):
         return all(bool(condition(binding)) for condition in conditions)
 
-    return combined
+    return _set_condition_signature(
+        combined,
+        ("and", tuple(_condition_signature(item) for item in conditions)),
+    )
 
 
 def _split_condition(base, predicate):
@@ -1146,6 +1240,14 @@ def _split_condition(base, predicate):
             return False
         return not bool(predicate(binding))
 
+    base_signature = _condition_signature(base)
+    predicate_signature = _condition_signature(predicate)
+    _set_condition_signature(
+        accepted, ("split_true", base_signature, predicate_signature),
+    )
+    _set_condition_signature(
+        rejected, ("split_false", base_signature, predicate_signature),
+    )
     return accepted, rejected
 
 
@@ -1187,22 +1289,7 @@ class MacroRuleProposer:
         return resolved
 
     def _signature(self, rule: MacroRule):
-        steps = []
-        for step in rule.steps:
-            child = self.library.get_rule(step.rule_id, step.version)
-            steps.append((
-                step.rule_id,
-                child.version,
-                tuple(sorted(step.inputs.items())),
-                tuple(sorted(step.outputs.items())),
-            ))
-        return (
-            tuple((slot.name, slot.kind, slot.required) for slot in rule.slots),
-            tuple(steps),
-            rule.outputs,
-            rule.output_kinds,
-            id(rule.condition) if rule.condition is not None else None,
-        )
+        return rule_signature(self.library, rule)
 
     def _find_equivalent(self, rule: MacroRule):
         signature = self._signature(rule)
@@ -1223,6 +1310,8 @@ class MacroRuleProposer:
             raise ValueError("macro rule exceeds max_steps")
         existing = self._find_equivalent(rule)
         if existing is not None:
+            for context in rule.profile.contexts:
+                existing.profile.add(context)
             return existing
         if len(self.proposals) >= self.max_proposals:
             raise RuntimeError("proposal budget exceeded")
@@ -1654,9 +1743,12 @@ class MacroRuleProposer:
                 if len(self.proposals) > before:
                     created.append(proposal)
         except Exception:
-            created_ids = {id(item) for item in created}
             for proposal in created:
-                proposal.status = "retired"
+                try:
+                    self.library.rollback_registration(proposal)
+                except (KeyError, ValueError, TypeError):
+                    proposal.status = "retired"
+            created_ids = {id(item) for item in created}
             self.proposals = [
                 item for item in self.proposals
                 if id(item) not in created_ids
@@ -1795,7 +1887,9 @@ class MacroRuleProposer:
                 raise ValueError("cannot merge structurally different rules")
         if other.status == "retired":
             raise ValueError("cannot merge a retired rule")
-        return self.library.merge_into(keep, other)
+        return self.library.merge_into(
+            keep, other, require_equivalent=require_equivalent,
+        )
 
     def merge_duplicates(self, *, require_equivalent: bool = True):
         """Merge groups of equivalent non-retired macro rules."""

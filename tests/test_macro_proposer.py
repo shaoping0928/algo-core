@@ -354,6 +354,8 @@ class ProposerEvolutionTests(unittest.TestCase):
         library.register_macro(different)
         with self.assertRaises(ValueError):
             proposer.merge(first, different)
+        with self.assertRaises(ValueError):
+            library.merge_into(first, different)
 
         library2 = build_library()
         advance_rule(library2, rule_id="dup_x")
@@ -363,6 +365,41 @@ class ProposerEvolutionTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         statuses = sorted(rule.status for rule in library2.macro_rules())
         self.assertEqual(statuses, ["active", "retired"])
+
+    def test_equivalent_reproposal_merges_profile_contexts(self):
+        library = build_library()
+        proposer = MacroRuleProposer(library)
+        ctx_a = context((1.0, 0.0))
+        ctx_b = context((0.0, 1.0))
+        existing = proposer.chain(
+            "inc", "double", rule_id="merge_ctx", profile=ctx_a,
+        )
+        again = proposer.chain(
+            "inc", "double", rule_id="merge_ctx", profile=ctx_b,
+        )
+        self.assertIs(existing, again)
+        self.assertEqual(existing.profile.contexts, [ctx_a, ctx_b])
+        self.assertEqual(len(proposer.proposals), 1)
+        self.assertEqual(library.evidence_for("merge_ctx").tries, 0)
+
+    def test_repeated_split_with_same_predicate_reuses_candidates(self):
+        library = build_library()
+        base = advance_rule(library)
+        proposer = MacroRuleProposer(library)
+        predicate = lambda binding: binding.get("x", 0) > 0
+        first_true, first_false = proposer.split(base, predicate)
+        second_true, second_false = proposer.split(base, predicate)
+        self.assertIs(first_true, second_true)
+        self.assertIs(first_false, second_false)
+        self.assertEqual(len(proposer.proposals), 2)
+
+        specialized = proposer.specialize(
+            base, lambda binding: binding.get("x", 0) > -10,
+        )
+        guarded_true, guarded_false = proposer.split(specialized, predicate)
+        guarded_again = proposer.split(specialized, predicate)
+        self.assertIs(guarded_true, guarded_again[0])
+        self.assertIs(guarded_false, guarded_again[1])
 
     def test_library_capacity_counts_versions(self):
         library = RuleLibrary(min_confirmations=1, max_rules=3)

@@ -30,12 +30,19 @@ from core.arch import (  # noqa: E402
     ContextFeatureLibrary,
     ContextualSymbolConfig,
     ContextualSymbolModel,
+    FeatureCompositionTransition,
     FeatureContentGate,
     FeatureFactorConfig,
     FeatureProposalConfig,
     FeatureProposalEngine,
     FeatureProfiler,
+    FeatureRejectionTransition,
+    FeatureScanTransition,
+    FeatureValidationTransition,
     SparseFeatureFactorHead,
+    TransitionKernel,
+    TransitionSession,
+    TransitionState,
     VerifiedMemoryConfig,
     build_symbol_world,
 )
@@ -176,6 +183,13 @@ def library_registry(library, profiler):
                 "rejections": evidence.rejections,
                 "mean_gain": evidence.mean_gain,
                 "mean_relative_gain": evidence.mean_relative_gain,
+                "mean_size_penalty": evidence.mean_size_penalty,
+                "mean_adjusted_gain": evidence.mean_adjusted_gain,
+                "mean_adjusted_relative_gain": (
+                    evidence.mean_adjusted_relative_gain
+                ),
+                "size_penalty_last": evidence.size_penalty_last,
+                "adjusted_gain_last": evidence.adjusted_gain_last,
                 "validation_gain_sum": evidence.validation_gain_sum,
                 "validated_tokens": evidence.validated_tokens,
             },
@@ -334,6 +348,20 @@ def run(
         min_normalized_entropy=min_normalized_entropy,
         max_top_bucket_share=max_top_bucket_share,
     )
+    transition_kernel = TransitionKernel(max_episodes=4096)
+    transition_session = TransitionSession(kernel=transition_kernel)
+    scan_transition = transition_kernel.register(
+        FeatureScanTransition(engine)
+    )
+    validation_transition = transition_kernel.register(
+        FeatureValidationTransition()
+    )
+    rejection_transition = transition_kernel.register(
+        FeatureRejectionTransition()
+    )
+    composition_transition = transition_kernel.register(
+        FeatureCompositionTransition(engine)
+    )
 
     def proposal_record(proposal, audit, role_mi):
         record = proposal.summary()
@@ -363,7 +391,21 @@ def run(
         role_mi = role_mutual_information(buckets_train, train_roles)
         gate_reason = content_gate.check(audit, role_mi)
         if gate_reason is not None:
-            library.record_rejection(node.feature_id, gate_reason)
+            rejection_result = transition_session.run(
+                rejection_transition,
+                TransitionState(
+                    values={
+                        "feature_id": node.feature_id,
+                        "reason": gate_reason,
+                    },
+                    artifacts={"feature_library": library},
+                ),
+            )
+            if not rejection_result.success:
+                raise RuntimeError(
+                    "feature rejection transition failed: "
+                    f"{rejection_result.reason}"
+                )
             proposal.status = "candidate"
             proposal.rejection_reason = gate_reason
             return proposal_record(proposal, audit, role_mi)
@@ -390,9 +432,24 @@ def run(
             nll_after = float(-np.mean(np.log(np.maximum(
                 after_true, 1e-12,
             ))))
-            fold_gains.append(library.record_validation(
-                node.feature_id, nll_before, nll_after, int(len(fold)),
-            ))
+            validation_result = transition_session.run(
+                validation_transition,
+                TransitionState(
+                    values={
+                        "feature_id": node.feature_id,
+                        "nll_before": nll_before,
+                        "nll_after": nll_after,
+                        "tokens": int(len(fold)),
+                    },
+                    artifacts={"feature_library": library},
+                ),
+            )
+            if not validation_result.success:
+                raise RuntimeError(
+                    "feature validation transition failed: "
+                    f"{validation_result.reason}"
+                )
+            fold_gains.append(float(validation_result.outputs["gain"]))
         proposal.validation_gains = fold_gains
         proposal.status = node.status
         if node.status == "active":
@@ -407,7 +464,22 @@ def run(
             proposal.rejection_reason = "validation_gain_below_threshold"
         return proposal_record(proposal, audit, role_mi)
 
-    primitive_proposals = engine.propose_primitives(train, discovery)
+    scan_result = transition_session.run(
+        scan_transition,
+        TransitionState(artifacts={
+            "feature_engine": engine,
+            "feature_library": library,
+            "train_stream": train,
+            "discovery_stream": discovery,
+        }),
+    )
+    if not scan_result.success:
+        raise RuntimeError(
+            f"feature scan transition failed: {scan_result.reason}"
+        )
+    primitive_proposals = list(
+        scan_result.state.artifacts["last_feature_proposals"]
+    )
     primitive_rows = []
     for proposal in primitive_proposals:
         if not proposal.selected:
@@ -420,10 +492,87 @@ def run(
     def validate_composition(proposal, round_index):
         return evaluate_proposal(proposal)
 
-    composition_round_history = engine.run_composition_rounds(
-        train, discovery, validate_composition,
-        max_rounds=composition_rounds,
-    )
+    composition_round_history = []
+    for round_index in range(1, composition_rounds + 1):
+        active_before_nodes = library.active_nodes()
+        keys_before = {node.key for node in active_before_nodes}
+        composition_result = transition_session.run(
+            composition_transition,
+            TransitionState(
+                values={"round_index": round_index},
+                artifacts={
+                    "feature_engine": engine,
+                    "feature_library": library,
+                    "train_stream": train,
+                    "discovery_stream": discovery,
+                    "active_feature_nodes": active_before_nodes,
+                },
+            ),
+        )
+        if not composition_result.success:
+            raise RuntimeError(
+                "feature composition transition failed: "
+                f"{composition_result.reason}"
+            )
+        proposals = list(
+            composition_result.state.artifacts[
+                "last_feature_proposals"
+            ]
+        )
+        assessed = []
+        for proposal in proposals:
+            if proposal.selected and proposal.node is not None:
+                record = validate_composition(proposal, round_index)
+                assessed.append({
+                    "feature_key": proposal.node.key,
+                    "status": proposal.status,
+                    "rejection_reason": proposal.rejection_reason,
+                    "record": record,
+                })
+            else:
+                assessed.append({
+                    "feature_key": (
+                        proposal.node.key
+                        if proposal.node is not None
+                        else f"{proposal.feature_id}@{proposal.version}"
+                    ),
+                    "status": proposal.status,
+                    "rejection_reason": proposal.rejection_reason,
+                    "record": None,
+                })
+        active_after_nodes = library.active_nodes()
+        promoted = [
+            node.key for node in active_after_nodes
+            if node.key not in keys_before
+        ]
+        decisions = [
+            dict(decision)
+            for decision in engine.composition_decisions
+            if decision["round"] == round_index
+        ]
+        stopped_reason = None
+        if not proposals:
+            stopped_reason = "no_new_composition_candidates"
+        elif not promoted:
+            stopped_reason = "no_promoted_compositions"
+        elif round_index == composition_rounds:
+            stopped_reason = "max_rounds_reached"
+        composition_round_history.append({
+            "round": round_index,
+            "active_before": sorted(keys_before),
+            "decisions": decisions,
+            "proposal_summaries": [
+                proposal.summary() for proposal in proposals
+            ],
+            "assessed": assessed,
+            "active_after": sorted(
+                node.key for node in active_after_nodes
+            ),
+            "promoted": promoted,
+            "stopped_reason": stopped_reason,
+        })
+        if stopped_reason is not None:
+            break
     composition_rows = []
     composition_round_rows = []
     for round_record in composition_round_history:
@@ -516,6 +665,38 @@ def run(
     ).astype(np.float32)
 
     roles = roles_for_rows(test_rows)
+    transition_log = {
+        "episode_count": len(transition_kernel.episodes),
+        "episodes": [
+            {
+                "episode_id": episode.episode_id,
+                "transition_id": episode.transition_id,
+                "version": episode.version,
+                "success": episode.result.success,
+                "reason": episode.result.reason,
+                "outputs": dict(episode.result.outputs),
+                "artifact_changes": len(
+                    episode.result.artifact_changes
+                ),
+            }
+            for episode in transition_kernel.episodes
+        ],
+        "stats": {
+            f"{transition.spec.transition_id}@{transition.spec.version}": {
+                "attempts": stats.attempts,
+                "successes": stats.successes,
+                "failures": stats.failures,
+            }
+            for transition in (
+                scan_transition, validation_transition,
+                rejection_transition, composition_transition,
+            )
+            for stats in [transition_kernel.stats(
+                transition.spec.transition_id,
+                transition.spec.version,
+            )]
+        },
+    }
     return {
         "data": str(data),
         "pairs_train": len(train_rows),
@@ -563,6 +744,7 @@ def run(
                 node.feature_id: node.status
                 for node in library.nodes()
             },
+            "transition_log": transition_log,
         },
         "deep_tuning": {"w_deep_context": w_deep_context},
         "evaluation": {

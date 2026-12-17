@@ -18,6 +18,7 @@ from .context_feature_library import (
     ContextFeatureNode,
     FeatureProfiler,
     feature_bucket_count,
+    feature_complexity,
 )
 
 
@@ -94,6 +95,9 @@ class FeatureProposal:
     version: int = 1
     bucket_count: int = 0
     discovery_score: float = 0.0
+    raw_discovery_score: float = 0.0
+    size_penalty: float = 0.0
+    complexity: dict | None = None
     discovery_rank: int = 0
     selected: bool = False
     node: ContextFeatureNode | None = None
@@ -116,6 +120,12 @@ class FeatureProposal:
             "trigger": self.trigger,
             "parents": [list(item) for item in self.parents],
             "discovery_score": self.discovery_score,
+            "raw_discovery_score": self.raw_discovery_score,
+            "size_penalty": self.size_penalty,
+            "complexity": (
+                dict(self.complexity)
+                if self.complexity is not None else None
+            ),
             "discovery_rank": self.discovery_rank,
             "selected": self.selected,
             "validation_gains": list(self.validation_gains),
@@ -143,7 +153,17 @@ class FeatureProposalEngine:
         self.vocab_size = (
             profiler.vocab_size if vocab_size is None else int(vocab_size)
         )
+        if self.vocab_size != profiler.vocab_size:
+            raise ValueError(
+                "vocab_size must match profiler.vocab_size"
+            )
         self.config = config or FeatureProposalConfig()
+        if self.library.vocab_size is None:
+            self.library.vocab_size = self.vocab_size
+        elif self.library.vocab_size != self.vocab_size:
+            raise ValueError(
+                "feature library vocab_size mismatches profiler"
+            )
         self.history: list[FeatureProposal] = []
         self.composition_decisions: list[dict] = []
         self._attempted_pairs: set[tuple[str, str]] = set()
@@ -210,9 +230,15 @@ class FeatureProposalEngine:
             proposal.level = node.level
             proposal.version = node.version
             proposal.bucket_count = self.profiler.bucket_count(node)
-            proposal.discovery_score = self._score(
-                node, stream_train, stream_val,
+            raw_score = self._score(node, stream_train, stream_val)
+            complexity = feature_complexity(
+                node, self.library, self.vocab_size,
             )
+            penalty = self.library.size_penalty.penalty(complexity)
+            proposal.raw_discovery_score = raw_score
+            proposal.size_penalty = penalty
+            proposal.complexity = complexity.to_dict()
+            proposal.discovery_score = raw_score - penalty
             proposal.trigger = trigger
         proposals.sort(
             key=lambda item: (-item.discovery_score, item.feature_id),
@@ -258,6 +284,13 @@ class FeatureProposalEngine:
                 "trigger": proposal.trigger,
                 "parents": [list(item) for item in proposal.parents],
                 "discovery_score": proposal.discovery_score,
+                "raw_discovery_score": proposal.raw_discovery_score,
+                "size_penalty": proposal.size_penalty,
+                "complexity": (
+                    dict(proposal.complexity)
+                    if proposal.complexity is not None else None
+                ),
+                "bucket_count": proposal.bucket_count,
                 "discovery_rank": proposal.discovery_rank,
                 "selection_policy": selection_policy,
             })

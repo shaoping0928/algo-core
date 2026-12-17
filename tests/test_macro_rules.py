@@ -452,11 +452,16 @@ class MacroRuleControllerTests(unittest.TestCase):
                 true_id="branch_true", false_id="branch_false",
             )
         self.assertEqual(proposer.proposals, [])
-        self.assertEqual(
-            library.get_rule("branch_true").status, "retired",
-        )
+        with self.assertRaises(KeyError):
+            library.get_rule("branch_true")
         with self.assertRaises(KeyError):
             library.get_rule("branch_false")
+        self.assertEqual(len(library.evidence), 2)
+        recovered = proposer.specialize(
+            base, lambda binding: True, rule_id="recovered",
+        )
+        self.assertEqual(recovered.status, "candidate")
+        self.assertEqual(len(library.evidence), 3)
 
     def test_library_validation_and_versions(self):
         library = build_library()

@@ -8,7 +8,7 @@ built-in kinds are task-agnostic primitives/compositions over symbol streams.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
+from math import isfinite, log2
 from typing import Mapping
 
 import numpy as np
@@ -121,6 +121,12 @@ class ContextFeatureEvidence:
     validation_gain_last: float = 0.0
     relative_gain_sum: float = 0.0
     relative_gain_last: float = 0.0
+    size_penalty_sum: float = 0.0
+    size_penalty_last: float = 0.0
+    adjusted_gain_sum: float = 0.0
+    adjusted_gain_last: float = 0.0
+    adjusted_relative_gain_sum: float = 0.0
+    adjusted_relative_gain_last: float = 0.0
     validation_nll_before: float = float("nan")
     validation_nll_after: float = float("nan")
     validated_tokens: int = 0
@@ -128,18 +134,37 @@ class ContextFeatureEvidence:
 
     def observe_validation(
         self, nll_before: float, nll_after: float, tokens: int,
+        *, size_penalty: float = 0.0,
     ):
         if not isfinite(nll_before) or not isfinite(nll_after):
             raise ValueError("validation NLL must be finite")
         if type(tokens) is not int or tokens < 0:
             raise ValueError("tokens must be a nonnegative integer")
+        if (
+            isinstance(size_penalty, bool)
+            or not isinstance(size_penalty, (int, float))
+            or not isfinite(size_penalty)
+            or size_penalty < 0.0
+        ):
+            raise ValueError("size_penalty must be nonnegative and finite")
         gain = float(nll_before) - float(nll_after)
         relative_gain = gain / max(abs(float(nll_before)), 1e-12)
+        penalty = float(size_penalty)
+        adjusted_gain = gain - penalty
+        adjusted_relative_gain = adjusted_gain / max(
+            abs(float(nll_before)), 1e-12,
+        )
         self.evaluations += 1
         self.validation_gain_sum += gain
         self.validation_gain_last = gain
         self.relative_gain_sum += relative_gain
         self.relative_gain_last = relative_gain
+        self.size_penalty_sum += penalty
+        self.size_penalty_last = penalty
+        self.adjusted_gain_sum += adjusted_gain
+        self.adjusted_gain_last = adjusted_gain
+        self.adjusted_relative_gain_sum += adjusted_relative_gain
+        self.adjusted_relative_gain_last = adjusted_relative_gain
         self.validation_nll_before = float(nll_before)
         self.validation_nll_after = float(nll_after)
         self.validated_tokens = int(tokens)
@@ -157,6 +182,27 @@ class ContextFeatureEvidence:
     def mean_relative_gain(self) -> float:
         return (
             self.relative_gain_sum / self.evaluations
+            if self.evaluations else 0.0
+        )
+
+    @property
+    def mean_size_penalty(self) -> float:
+        return (
+            self.size_penalty_sum / self.evaluations
+            if self.evaluations else 0.0
+        )
+
+    @property
+    def mean_adjusted_gain(self) -> float:
+        return (
+            self.adjusted_gain_sum / self.evaluations
+            if self.evaluations else 0.0
+        )
+
+    @property
+    def mean_adjusted_relative_gain(self) -> float:
+        return (
+            self.adjusted_relative_gain_sum / self.evaluations
             if self.evaluations else 0.0
         )
 
@@ -251,17 +297,74 @@ class FeatureContentGate:
         return None
 
 
+@dataclass(frozen=True)
+class FeatureComplexity:
+    leaves: int
+    compositions: int
+    depth: int
+    nodes: int
+    bucket_count: int
+    bucket_bits: float
+
+    def to_dict(self) -> dict:
+        return {
+            "leaves": self.leaves,
+            "compositions": self.compositions,
+            "depth": self.depth,
+            "nodes": self.nodes,
+            "bucket_count": self.bucket_count,
+            "bucket_bits": self.bucket_bits,
+        }
+
+
+@dataclass(frozen=True)
+class FeatureSizePenalty:
+    """Penalize expression size and lookup-table width."""
+
+    per_node: float = 2e-4
+    per_bucket_bit: float = 1e-5
+
+    def __post_init__(self):
+        for name in ("per_node", "per_bucket_bit"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(value)
+                or value < 0.0
+            ):
+                raise ValueError(f"{name} must be nonnegative and finite")
+
+    def penalty(self, complexity: FeatureComplexity) -> float:
+        if not isinstance(complexity, FeatureComplexity):
+            raise TypeError("complexity must be FeatureComplexity")
+        return (
+            self.per_node * complexity.nodes
+            + self.per_bucket_bit * complexity.bucket_bits
+        )
+
+
 class ContextFeatureLibrary:
     """Bounded feature registry with versioning and validation lifecycle."""
 
     def __init__(
         self, *, max_nodes: int = 256, promotion_gain: float = 0.0,
         promotion_relative_gain: float = 0.0, min_validations: int = 1,
+        vocab_size: int | None = None,
+        size_penalty: FeatureSizePenalty | None = None,
     ):
         if type(max_nodes) is not int or max_nodes < 1:
             raise ValueError("max_nodes must be a positive integer")
         if type(min_validations) is not int or min_validations < 1:
             raise ValueError("min_validations must be a positive integer")
+        if vocab_size is not None and (
+            type(vocab_size) is not int or vocab_size < 1
+        ):
+            raise ValueError("vocab_size must be a positive integer or None")
+        if size_penalty is not None and not isinstance(
+            size_penalty, FeatureSizePenalty
+        ):
+            raise TypeError("size_penalty must be FeatureSizePenalty or None")
         for name, value in (
             ("promotion_gain", promotion_gain),
             ("promotion_relative_gain", promotion_relative_gain),
@@ -275,6 +378,8 @@ class ContextFeatureLibrary:
         self.promotion_gain = float(promotion_gain)
         self.promotion_relative_gain = float(promotion_relative_gain)
         self.min_validations = min_validations
+        self.vocab_size = vocab_size
+        self.size_penalty = size_penalty or FeatureSizePenalty()
         self._nodes: dict[tuple[str, int], ContextFeatureNode] = {}
         self._latest: dict[str, int] = {}
 
@@ -326,6 +431,9 @@ class ContextFeatureLibrary:
     def nodes_by_status(self, status: str) -> tuple[ContextFeatureNode, ...]:
         return tuple(node for node in self.nodes() if node.status == status)
 
+    def complexity(self, node: ContextFeatureNode) -> FeatureComplexity:
+        return feature_complexity(node, self, self.vocab_size)
+
     def promote(self, feature_id: str, version: int | None = None):
         node = self.get(feature_id, version)
         node.status = "active"
@@ -355,9 +463,13 @@ class ContextFeatureLibrary:
         promote_relative_gain: float | None = None,
     ):
         node = self.get(feature_id, version)
+        complexity = self.complexity(node)
+        penalty = self.size_penalty.penalty(complexity)
         gain = node.evidence.observe_validation(
-            nll_before, nll_after, tokens,
+            nll_before, nll_after, tokens, size_penalty=penalty,
         )
+        node.metadata["complexity"] = complexity.to_dict()
+        node.metadata["size_penalty"] = penalty
         threshold = (
             self.promotion_gain if promote_gain is None
             else float(promote_gain)
@@ -367,18 +479,21 @@ class ContextFeatureLibrary:
             if promote_relative_gain is None
             else float(promote_relative_gain)
         )
-        relative_gain = node.evidence.relative_gain_last
+        adjusted_gain = node.evidence.adjusted_gain_last
+        adjusted_relative = node.evidence.adjusted_relative_gain_last
         if node.status == "candidate":
             passed = (
-                gain > threshold and relative_gain > relative_threshold
+                adjusted_gain > threshold
+                and adjusted_relative > relative_threshold
             )
             if not passed:
                 node.evidence.rejections += 1
             elif (
                 node.evidence.evaluations >= self.min_validations
                 and node.evidence.rejections == 0
-                and node.evidence.mean_gain > threshold
-                and node.evidence.mean_relative_gain > relative_threshold
+                and node.evidence.mean_adjusted_gain > threshold
+                and node.evidence.mean_adjusted_relative_gain
+                > relative_threshold
             ):
                 node.status = "active"
         return gain
@@ -418,6 +533,68 @@ def feature_bucket_count(
     raise ValueError(f"unknown kind: {node.kind!r}")
 
 
+def feature_complexity(
+    node: ContextFeatureNode, library: ContextFeatureLibrary | None = None,
+    vocab_size: int | None = None,
+) -> FeatureComplexity:
+    if not isinstance(node, ContextFeatureNode):
+        raise TypeError("node must be ContextFeatureNode")
+    if vocab_size is None and library is not None:
+        vocab_size = library.vocab_size
+    if node.kind != "pair_compose":
+        if (
+            vocab_size is not None
+            or node.kind in (
+                "segment_length", "symbol_recency",
+                "window_diversity", "suffix_recency",
+            )
+        ):
+            try:
+                bucket_count = feature_bucket_count(
+                    node, 1 if vocab_size is None else vocab_size, library,
+                )
+            except ValueError:
+                bucket_count = int(node.metadata.get("bucket_count", 1))
+        else:
+            bucket_count = int(node.metadata.get("bucket_count", 1))
+        bucket_count = max(int(bucket_count), 1)
+        return FeatureComplexity(
+            leaves=1, compositions=0, depth=0, nodes=1,
+            bucket_count=bucket_count,
+            bucket_bits=log2(bucket_count),
+        )
+    if library is None:
+        raise ValueError("pair_compose complexity requires library")
+    left = library.get(
+        node.params["left"]["feature_id"],
+        node.params["left"]["version"],
+    )
+    right = library.get(
+        node.params["right"]["feature_id"],
+        node.params["right"]["version"],
+    )
+    left_complexity = feature_complexity(left, library, vocab_size)
+    right_complexity = feature_complexity(right, library, vocab_size)
+    if vocab_size is not None:
+        bucket_count = feature_bucket_count(node, vocab_size, library)
+    else:
+        bucket_count = int(node.metadata.get("bucket_count", 1))
+    bucket_count = max(int(bucket_count), 1)
+    leaves = left_complexity.leaves + right_complexity.leaves
+    compositions = (
+        left_complexity.compositions
+        + right_complexity.compositions + 1
+    )
+    return FeatureComplexity(
+        leaves=leaves,
+        compositions=compositions,
+        depth=max(left_complexity.depth, right_complexity.depth) + 1,
+        nodes=leaves + compositions,
+        bucket_count=bucket_count,
+        bucket_bits=log2(bucket_count),
+    )
+
+
 class FeatureProfiler:
     """Convert a symbol stream to categorical buckets for feature nodes."""
 
@@ -429,6 +606,12 @@ class FeatureProfiler:
         if not self.vocab:
             raise ValueError("vocab must be nonempty")
         self.vocab_size = len(self.vocab)
+        if library.vocab_size is None:
+            library.vocab_size = self.vocab_size
+        elif library.vocab_size != self.vocab_size:
+            raise ValueError(
+                "profiler vocab size mismatches feature library vocab_size"
+            )
         self._newline_ids = {
             index for index, symbol in enumerate(self.vocab)
             if "\n" in symbol
