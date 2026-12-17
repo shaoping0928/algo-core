@@ -551,6 +551,42 @@ class FeatureProposalEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FeatureProposalEngine(library, profiler, vocab_size=99)
 
+    def test_include_zero_offset_is_opt_in(self):
+        vocab = ["<UNK>", "a", "b", "c"]
+        library = ContextFeatureLibrary(max_nodes=16)
+        profiler = FeatureProfiler(library, vocab)
+        train = [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]
+        val = [1, 2, 3, 1, 2, 3]
+        default_engine = FeatureProposalEngine(
+            library, profiler,
+            config=FeatureProposalConfig(
+                max_offset=2, max_primitive_proposals=1, windows=(2,),
+            ),
+        )
+        default_ids = [
+            item.feature_id
+            for item in default_engine.propose_primitives(train, val)
+        ]
+        self.assertNotIn("offset_scan_0", default_ids)
+        offset_library = ContextFeatureLibrary(max_nodes=16)
+        offset_profiler = FeatureProfiler(offset_library, vocab)
+        offset_engine = FeatureProposalEngine(
+            offset_library, offset_profiler,
+            config=FeatureProposalConfig(
+                max_offset=2, max_primitive_proposals=1, windows=(2,),
+                include_zero_offset=True,
+            ),
+        )
+        proposals = offset_engine.propose_primitives(train, val)
+        ids = [item.feature_id for item in proposals]
+        self.assertIn("offset_scan_0", ids)
+        zero = next(item for item in proposals if item.feature_id == "offset_scan_0")
+        self.assertEqual(zero.node.params["offset"], 0)
+        buckets = offset_profiler.buckets(train, zero.node)
+        np.testing.assert_array_equal(buckets, np.asarray(train[:-1]) + 1)
+        with self.assertRaises(ValueError):
+            FeatureProposalConfig(include_zero_offset="yes")
+
     def test_composition_records_bucket_budget_skips(self):
         vocab = ["<UNK>", "a", "b", "c"]
         library = ContextFeatureLibrary(max_nodes=8)

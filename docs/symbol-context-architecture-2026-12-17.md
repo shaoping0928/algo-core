@@ -462,7 +462,7 @@ core/arch/feature_proposal.py
 `FeatureProposalEngine` 的职责是：代码只提供原始算子和参数域，系统负责扫描、组合、提议、验证结算、记录、复用和再组合。
 
 1. 自动扫描受限参数域：
-   - `offset_scan`：偏移 1..max_offset；
+   - `offset_scan`：默认偏移 1..max_offset；`include_zero_offset=True`（默认关闭）时加入 offset 0（直接前一 token 上下文）；
    - `window_scan`：窗口 (8,16,32,64)；
    - `structure_scan`：segment_start / segment_length / symbol_recency / segment_dominant / suffix_recency；
 2. 用训练流 bucket→next-token 平滑分布、在验证流计算 next-token 似然增益作为 discovery score（合成机制探针另外拆分了 discovery 与 promotion 验证流）；
@@ -608,6 +608,7 @@ core/arch/feature_proposal.py
 3. `FeatureProposalConfig.reserve_exact_composition=True`：组合选择时优先保留 `raw_bucket_count <= max_bucket_count` 的紧凑精确组合，并在节点 metadata 记录 `selection_policy`；
 4. `feature_discovery_probe` 新增独立 `discovery_pairs=200` 流，discovery score 只在该流上计算，val 300 条只用于多折晋升验证；
 5. `feature_discovery_probe` 接入内容门控和自适应平滑，结果写入 `feature_discovery_probe_v4`。
+6. `FeatureProposalConfig.include_zero_offset`（默认 `False`，opt-in）：简易句子课程探针显式开启以补上 `offset_scan_0` 直接前词上下文；与 `val_combo` 泛化验证流的组合结果见 `docs/simple-sentence-curriculum-design-2026-12-17.md`。
 
 #### 10.7.1 原语发现与验证变化
 
@@ -950,4 +951,37 @@ deep_plus_shallow: NLL 3.1194 / Top-1 0.4020
   - active 组合为 offset_scan_2 × segment_length 以及 depth2 再组合的 offset_scan_2 × segment_length × segment_dominant；
   - deep+shallow 相对 shallow 增量约 NLL -0.0231 / Top-1 +0.0017，没有优于 vocab512 e4。
 
-追加实验（h256 d4800 e6 f2、h256 d4800 e4 f6）完成后补充。
+追加实验：`h256 d4800 e4 f6` 已完成：
+
+```text
+baseline            2.9374 / 0.4102
+shallow_context     2.7934 / 0.4451
+deep_features       2.8939 / 0.4211
+deep_plus_shallow   2.7700 / 0.4472
+
+active:
+  offset_scan_1, offset_scan_2, segment_length, suffix_recency_2
+  （组合均未晋升，组合轮次停在 no_promoted_compositions）
+
+对比 e4 f2:
+  NLL 略差（deep 2.8856→2.8939，deep+shallow 2.7669→2.7700）
+  Top-1 几乎持平/略高（deep+shallow 0.4460→0.4472）
+```
+
+说明在更长 base 训练下继续提高 factor_epochs 仍然会压缩组合边际增益，且没有带来稳定的 NLL 收益；`e4 f2` 仍是当前综合最优。
+
+`h256 d4800 e6 f2` 也已完成：
+
+```text
+baseline            2.9405 / 0.4148
+shallow_context     2.7907 / 0.4469
+deep_features       2.8952 / 0.4252
+deep_plus_shallow   2.7682 / 0.4477
+```
+
+对比 e4 f2：
+
+- NLL 略差（baseline 2.9374→2.9405，deep+shallow 2.7669→2.7682）；
+- Top-1 全部更好（baseline 0.4102→0.4148，shallow 0.4451→0.4469，deep+shallow 0.4460→0.4477）；
+- active 特征和两个组合保持不变，round1/2 仍晋升组合，round3 no_new_composition_candidates；
+- 因此 e4 偏向 NLL/校准，e6 偏向 Top-1；综合当前仍保留 e4 f2 作为默认推荐配置，e6 可作为 Top-1 取向候选。

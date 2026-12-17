@@ -34,6 +34,7 @@ class FeatureProposalConfig:
     max_composition_rounds: int = 3
     adaptive_smoothing: bool = True
     reserve_exact_composition: bool = True
+    include_zero_offset: bool = False
 
     def __post_init__(self):
         for name in (
@@ -61,6 +62,8 @@ class FeatureProposalConfig:
             raise ValueError("adaptive_smoothing must be a bool")
         if type(self.reserve_exact_composition) is not bool:
             raise ValueError("reserve_exact_composition must be a bool")
+        if type(self.include_zero_offset) is not bool:
+            raise ValueError("include_zero_offset must be a bool")
 
 
 def feature_expression(library, node) -> str:
@@ -307,7 +310,8 @@ class FeatureProposalEngine:
 
     def propose_primitives(self, train_stream, val_stream):
         candidates = []
-        for offset in range(1, self.config.max_offset + 1):
+        first_offset = 0 if self.config.include_zero_offset else 1
+        for offset in range(first_offset, self.config.max_offset + 1):
             node = ContextFeatureNode(
                 f"offset_scan_{offset}", "symbol_offset",
                 {"offset": offset}, level=2,
