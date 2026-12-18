@@ -1,6 +1,7 @@
 """Rule discovery can consume a real transition once, never a beam or replay."""
 import pickle
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -38,6 +39,24 @@ def system_for(env=ProductWorld, **kwargs):
 
 
 class WorldRuleTests(unittest.TestCase):
+    def test_learned_ratio_invalid_inputs_fall_back_per_row(self):
+        bank = WorldRuleBank(1)
+        learner, = bank.learners
+        rng = np.random.default_rng(120)
+        for a, b in rng.uniform(.1, 2., size=(96, 2)):
+            learner.predict((float(a), float(b), 0.), 0., learn=True)
+            learner.settle(float(a/b))
+        self.assertIn("div(x0,x1)", learner.active())
+        xs = np.array([[1., 3.], [1., 0.], [1., 1e-300], [-4., 2.], [1e-100, 2e-100]])
+        out = np.full((len(xs), 1), 7.)
+        frozen = pickle.dumps(bank)
+        with np.errstate(all="raise"):
+            bank.apply(xs, np.zeros(len(xs)), out)
+        expected = [learner.predict((*map(float, row), 0.), 7.) for row in xs]
+        np.testing.assert_allclose(out[:, 0], [1./3., 7., 7., -2., .5])
+        np.testing.assert_allclose(out[:, 0], expected)
+        self.assertEqual(frozen, pickle.dumps(bank))
+
     def test_invalid_observation_cancels_all_pending_coordinates(self):
         bank = WorldRuleBank(2)
         x = np.array([[1., 2.]])
@@ -84,6 +103,33 @@ class WorldRuleTests(unittest.TestCase):
         for guard in (("eq", "x0", '$"left"'), ("eq", "x1", "x2")):
             computed = _numeric(("select", guard, "x1", "baseline"), columns, np.zeros(2))
             np.testing.assert_array_equal(computed, [2., 0.])
+
+    def test_hidden_overflow_in_guard_or_unused_arm_only_retries_affected_rows(self):
+        inputs = np.array([[-1., 1e200, 9.], [2., 2., 8.], [-3., 4., 7.]])
+        square = ("mul", "x1", "x1")
+        for expr, expected in (
+            (("select", ("le", "x0", 0.), "x0", square), [9., 4., -3.]),
+            (("select", ("le", square, 4.), "x0", "baseline"), [9., 2., 0.]),
+            (("select", ("eq", square, 4.), "x0", "baseline"), [9., 2., 0.]),
+        ):
+            with self.subTest(expr=expr):
+                bank = WorldRuleBank(1)
+                learner, = bank.learners
+                for term, score in ((expr, 2.), (("copy", "x2"), 1.)):
+                    rule = learner._compile(term)
+                    learner.expressions[rule.rule_id] = term
+                    rule.status = "active"
+                    learner.recent[rule.rule_id].append(score)
+                result = np.zeros((3, 1))
+                with patch.object(learner, "predict", wraps=learner.predict) as retry:
+                    bank.apply(inputs, [0, 0, 0], result)
+                    self.assertEqual(retry.call_count, 1)
+                np.testing.assert_array_equal(result[:, 0], expected)
+                for i, prediction in enumerate(expected):
+                    value = np.zeros((1, 1))
+                    bank.apply(inputs[i:i+1], [0], value, learn=True)
+                    self.assertEqual(value[0, 0], prediction)
+                    bank.cancel()
 
     def test_replay_scores_background_without_giving_it_rule_credit(self):
         system = system_for(online_transition=True)

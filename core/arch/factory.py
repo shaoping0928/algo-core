@@ -429,9 +429,26 @@ def build_search_system(
     path_tie_break: bool = False,
     beam_tie_reserve: int = 0,
     search_monitor: SearchMonitorConfig | None = None,
+    world_rule_review: bool = False,
+    world_rule_affine: bool = False,
+    world_rule_specialization: bool = False,
+    world_rule_sharing: bool = False,
 ) -> System:
-    """Sequence-search stack: history-aware world, forest field, beam search."""
+    """Sequence-search stack: history-aware world, forest field, beam search.
+
+    Conditional retries and cross-target sharing imply world_rule_review.
+    """
     config = config or SystemConfig()
+    if world_rule_review and not residual_rules:
+        raise ValueError("world_rule_review requires residual_rules=True")
+    if world_rule_affine and not residual_rules:
+        raise ValueError("world_rule_affine requires residual_rules=True")
+    if world_rule_specialization and not residual_rules:
+        raise ValueError("world_rule_specialization requires residual_rules=True")
+    if world_rule_sharing:
+        if not residual_rules:
+            raise ValueError("world_rule_sharing requires residual_rules=True")
+        config = replace(config, experience_tree=True)
     if config.monitor_operations and search_monitor is None:
         search_monitor = SearchMonitorConfig()
     if search_monitor is not None and search_monitor.reflection:
@@ -515,7 +532,8 @@ def build_search_system(
     world.concept_lag = lag
     if residual_rules:
         from .world_rules import WorldRuleBank
-        world.rule_bank = WorldRuleBank(encoder.dim)
+        world.rule_bank = WorldRuleBank(encoder.dim, review=world_rule_review, share=world_rule_sharing,
+                                        fit_baseline=world_rule_affine, specialize=world_rule_specialization)
         # Shifting the corrected window must not remove the history features
         # used by the original ridge predictor.
         world.include_memory_features = window and not (concept_growth and lag)

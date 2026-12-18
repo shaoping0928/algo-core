@@ -601,6 +601,9 @@ class RidgeWorldModel:
     def fit(self, transitions: Sequence[StateTransition], *, replay_gate=None) -> None:
         if not transitions:
             return
+        control = getattr(self.rule_bank, "control", None)
+        if control is not None:
+            control.approved_version = None
         if self.residual_bias is not None:
             self.residual_bias.reset()
         self.retained = None
@@ -694,6 +697,11 @@ class RidgeWorldModel:
                 )
             self.signal_reference = (float(signals[:, 0].mean()), float(signals[:, 2].mean()))
             self.signal_version += 1
+        if control is not None:
+            # One version for the full fit, including robust and replay refits.
+            control.version += 1
+        if self.rule_bank is not None:
+            self.rule_bank.refit()
 
     def predict_signal_batch(self, states, actions, histories=None):
         """Predict edge reward and terminal probability without opening a trial.

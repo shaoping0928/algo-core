@@ -18,6 +18,7 @@ from .stage_dynamics import forecast_duration
 from . import trajectory_feedback
 from .types import Transition
 from .frame_store import FrameStore, TreeReplay
+from .rule_history import RuleHistory
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class Frame:
     cut: str | None
     done: bool
     search_feedback: dict | None = None
+    rule_uses: list[dict] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +128,7 @@ class ExperienceTree:
             raise ValueError("frame_window must be a non-negative integer")
         self.frame_window = frame_window
         self.frames = FrameStore(Frame, frame_window) if frame_window else []
+        self._rule_index = RuleHistory()
         self.passages: list[Passage] = []
         self.episodes: list[Summary] = []
         self.transitions = {}
@@ -151,6 +154,27 @@ class ExperienceTree:
 
     def replay_window(self, limit):
         return TreeReplay(self, limit)
+
+    def _record_frame(self, frame):
+        self.frames.append(frame)
+        if frame.rule_uses:
+            self._rule_index.add(len(self.frames) - 1, frame.rule_uses)
+
+    def rule_frames(self, coord, rule_id, version, *, as_source=False, before=None, limit=32):
+        """Newest absolute addresses of a selected rule or its direct derivations.
+
+        The exclusive bound refers to a frame index across all episodes.
+        """
+        return self._rule_index.addresses((coord, rule_id, version), as_source, before, limit)
+
+    def recent_rule_uses(self, *, before=None, limit=32, exclude=(), issued_before=None):
+        """Newest detached formulas before the frame and issuance bounds.
+
+        Both bounds are exclusive. A bank clock requires a recorded issue step.
+        Exclude (coordinate, rule id, version) keys before counting the limit
+        or loading archived frames.
+        """
+        return self._rule_index.recent(self.frames, before, limit, exclude, issued_before)
 
     def latest(self, episode: int) -> ExperienceView | None:
         """Current prefix only. Never fall through to another episode at reset."""
@@ -289,13 +313,17 @@ class ExperienceTree:
         pred = None if prediction is None else np.asarray(prediction, dtype=float).reshape(-1)
         if pred is not None and pred.shape != after.shape:
             raise ValueError("prediction width changed")
+        info = getattr(row, "info", {})
+        selected = info.get("rule_feedback", {}).get("selected", {})
         frame = Frame(
             ep, step, int(row.action), before.tolist(), after.tolist(),
             float(row.signal.dopamine), float(row.signal.pain),
             pred.tolist() if pred is not None else None,
             float(np.linalg.norm(after - pred)) if pred is not None else None,
             local_action, demand, factor, cut, bool(row.signal.done),
-            deepcopy(row.info["search_feedback"]) if "search_feedback" in getattr(row, "info", {}) else None,
+            deepcopy(info.get("search_feedback")),
+            # Preserve the target coordinate across JSON and SQLite round trips.
+            [dict(coord=i, **deepcopy(use)) for i, use in selected.items()] or None,
         )
         if new:
             start = len(self.passages)
@@ -304,7 +332,7 @@ class ExperienceTree:
         if new or self.passages[-1].end:
             self._new_passage(episode, schema)
         p = self.passages[-1]
-        self.frames.append(frame)
+        self._record_frame(frame)
         if self.trajectory is not None:
             trajectory_feedback.observe(self.trajectory, before, after, cut=cut is not None,
                                         done=frame.done, schema=schema, horizon=self.horizon)
@@ -473,6 +501,7 @@ class ExperienceTree:
         """Explicit atomic checkpoint, including open predictions and cursors."""
         path = Path(path)
         state = dict(vars(self), version=1)
+        state.pop("_rule_index")  # Reconstructed from committed frames on load.
         f = NamedTemporaryFile("w", encoding="utf8", dir=path.parent, delete=False)
         tmp = Path(f.name)
         try:
@@ -501,7 +530,7 @@ class ExperienceTree:
         tree = cls(state["horizon"], duration_probe=state.get("duration_probe", False),
                    frame_window=state.get("frame_window", 0))
         for item in state.pop("frames"):
-            tree.frames.append(Frame(**item))
+            tree._record_frame(Frame(**item))
         for name, record in (("passages", Passage), ("episodes", Summary)):
             setattr(tree, name, [record(**item) for item in state[name]])
         for name in ("progress", "transitions", "outcomes", "action_deltas", "_pending"):

@@ -16,7 +16,11 @@ import operator
 from .edges import EdgeBank
 from .macro_rules import (AtomicRule, MacroRule, MacroRuleProposer, RuleLibrary,
                           RuleSlot, RuleStep, StepResult)
-from .rule_selection import modulated_residuals, propose_selection
+from .operand_selection import select_operands
+from .rule_archive import RuleArchive
+from .rule_meeting import MAX_RATIO, arithmetic_meetings, ratio_meetings
+from .rule_selection import boolean_terms, modulated_residuals, propose_selection
+from .rule_specialization import RuleSpecialization
 from .transition_adapters import RuleTransition
 from .transition_kernel import TransitionKernel, TransitionState
 from .transition_runtime import TransitionSession
@@ -50,7 +54,7 @@ def _links(tree):
     return links
 
 
-_BINARY = {"add": operator.add, "sub": operator.sub, "mul": operator.mul,
+_BINARY = {"add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.truediv,
            "xor": operator.xor, "and": operator.and_, "or": operator.or_}
 _CONTEXT = {"le": ("a", "b"), "eq": ("a", "b"), "select": ("a", "b", "c")}
 
@@ -62,6 +66,8 @@ def _apply(op, args, links):
         return links.get(args[0])
     if op == "copy":
         return args[0]
+    if op == "not":
+        return not args[0] if isinstance(args[0], bool) else None
     if op == "select":
         if not isinstance(args[0], bool):
             return None
@@ -69,12 +75,18 @@ def _apply(op, args, links):
     if op == "le":
         return bool(args[0] <= args[1]) if all(map(_number, args)) else None
     if op == "eq":
-        return type(args[0]) is type(args[1]) and args[0] == args[1]
+        return type(args[0]) is type(args[1]) and bool(args[0] == args[1])
     if op in ("xor", "and", "or"):
         if not all(isinstance(x, bool) for x in args):
             return None
     elif not all(_number(x) for x in args):
         return None
+    if op == "div":
+        a, b = map(float, args)
+        if not b or not (isfinite(a) and isfinite(b)):
+            return None
+        quotient = a / b
+        return quotient if abs(quotient) <= MAX_RATIO else None
     result = _BINARY[op](*args)
     return result if isfinite(result) else None
 
@@ -137,6 +149,10 @@ def _required(op, target, right, links):
         return {target - right}
     if op == "sub":
         return {target + right}
+    if op == "div":
+        return {target * right} if right and abs(target) <= MAX_RATIO else set()
+    if op != "mul":
+        raise ValueError(f"no inverse for {op}")
     if right == 0:
         return None if target == 0 else set()
     return {target / right}
@@ -147,7 +163,7 @@ class ResidualRuleSearch:
 
     def __init__(self, *, target="next", window=32, width=32, trials=4,
                  confirmations=6, interval=16, capacity=24, memory_hops=4, loss=_loss,
-                 context_selection=False):
+                 context_selection=False, fit_baseline=False, specialize=False):
         if any(type(n) is not int or n < 1 for n in
                (window, width, trials, confirmations, interval, capacity, memory_hops)):
             raise ValueError("positive search budgets required")
@@ -157,13 +173,17 @@ class ResidualRuleSearch:
             raise ValueError("memory_hops exceeds the macro step budget")
         self.memory_hops = memory_hops
         self.loss = loss
-        self.context_selection = context_selection
+        self.context_selection = context_selection or specialize
+        self.specialization = RuleSpecialization(window, capacity) if specialize else None
+        self.fit_baseline = fit_baseline
         self.branch_gains = {}
         self.history = deque(maxlen=window)
         self.events = deque(maxlen=256)
         self.session = TransitionSession(kernel=TransitionKernel(
             max_episodes=max(512, capacity), max_feedback=max(512, capacity)))
-        operators = ("copy", "read", *_BINARY, *(_CONTEXT if context_selection else ()))
+        operators = ("copy", "read", *_BINARY, "not", "le", "eq")
+        if self.context_selection:
+            operators += ("select",)
         self.library = RuleLibrary(min_confirmations=confirmations, max_rules=capacity+len(operators)+1)
         for name in operators:
             self.library.register_atomic(AtomicRule(name, _arguments(name), ("out",), partial(_step, name)))
@@ -173,12 +193,37 @@ class ResidualRuleSearch:
         self.pending = None
         self.clock = 0
         self._interaction_round = 0
+        self._operand_turn = 0
+        # Expiry is measured in settled facts. The macro itself stays retired:
+        # it may supply a pinned operand, never a standalone forecast or credit.
+        self._dormant = {}
+        self.archive = RuleArchive(2 * capacity)
         self.serial = 0
         self.expressions = {}
         self.seen = deque(maxlen=capacity * 2)
         self.recent = defaultdict(partial(deque, maxlen=window))
         self.increment = defaultdict(partial(deque, maxlen=2 * window))
         self.feedback_count = 0
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_dormant", {})
+        self.__dict__.setdefault("_operand_turn", 0)
+        self.__dict__.setdefault("fit_baseline", False)
+        self.__dict__.setdefault("specialization", None)
+        if not hasattr(self, "archive"):
+            self.archive = RuleArchive(2 * self.capacity)
+            if self.history:
+                for rule in self.library.macro_rules():
+                    if rule.status == "active" or (rule.rule_id, rule.version) in self._dormant:
+                        self._remember(rule, self.history[-1])
+        # Keep the same macro budget on snapshots from before standalone
+        # predicates. Existing pinned steps and their evidence are untouched.
+        present = {rule.rule_id for rule in self.library.atomic_rules()}
+        for name in ("not", "le", "eq", "div"):
+            if name not in present:
+                self.library.max_rules += 1
+                self.library.register_atomic(AtomicRule(name, _arguments(name), ("out",), partial(_step, name)))
 
     def bind_associations(self, bank, node_ids, target_node):
         """Read-only graph hints, never a source of confirmation credit."""
@@ -216,11 +261,25 @@ class ResidualRuleSearch:
                 break
         return {f"x{i}": scores.get(n, 0.) for i, n in enumerate(ids)}
 
+    def _operands(self):
+        """Resolve by version. A live definition supersedes its old operand."""
+        known = {}
+        for rid, version in self._dormant:
+            known[self.expressions[rid]] = self.library.get_rule(rid, version)
+        for rule in self.library.macro_rules():
+            if rule.status == "active":
+                known[self.expressions[rule.rule_id]] = rule
+        return known
+
+    def _remember(self, rule, fact):
+        rule.metadata["verified_step"] = self.clock
+        rule.metadata["verified_revision"] = self.archive.revision
+        self.archive.remember(rule, self.expressions[rule.rule_id], self.clock, fact)
+
     def _compile(self, expr, *, output_kind="value"):
         """Compile the meeting path. Reuse a promoted subexpression as one step."""
         steps, slots, cache = [], {}, {}
-        known = {self.expressions[r.rule_id]: r for r in self.library.macro_rules()
-                 if r.status == "active"}
+        known = self._operands()
 
         def emit(term):
             if isinstance(term, float):
@@ -230,19 +289,23 @@ class ResidualRuleSearch:
                 return term
             if term in cache:
                 return cache[term]
-            if term in known:
+            # Revalidating an entire expression must not add an identity
+            # wrapper around the previous trial on every change of context.
+            if term != expr and term in known:
                 child = known[term]
                 for slot in child.slots:
                     slots[slot.name] = slot
                 operation = child.rule_id
+                version = child.version
                 inputs = {slot.name: slot.name for slot in child.slots}
                 output = child.outputs[0]
             else:
+                version = None
                 operation, *args = term
                 inputs = {key: emit(arg) for key, arg in zip(_arguments(operation), args)}
                 output = "out"
             name = f"_v{len(steps)}"
-            steps.append(RuleStep(name, operation, inputs, {output: name}))
+            steps.append(RuleStep(name, operation, inputs, {output: name}, version))
             cache[term] = name
             return name
 
@@ -253,7 +316,7 @@ class ResidualRuleSearch:
                          output_kinds=(output_kind,))
         return self.proposer.propose(rule)
 
-    def _search(self):
+    def _search(self, shared=None):
         # Expire rejections by factual time, even when no other expressions
         # have appeared. A missing branch in one cohort can reappear later.
         while self.seen and self.seen[0][0] <= self.clock:
@@ -264,16 +327,17 @@ class ResidualRuleSearch:
         baseline = [self.loss(r.baseline, r.actual) for r in rows]
         inputs = {key: [r.inputs[key] for r in rows] for key in rows[0].inputs}
         available = inputs.copy()
-        for r in self.library.macro_rules():
-            if r.status == "active":
-                expr = self.expressions[r.rule_id]
-                available[expr] = [self._evaluate(expr, f) for f in rows]
+        known = self._operands()
+        for expr in known:
+            available[expr] = [self._evaluate(expr, f) for f in rows]
+        live = {self.expressions[r.rule_id] for r in self.library.macro_rules()
+                if r.status in ("candidate", "active")}
         # Pruning operands must never lower the admission threshold. A
         # missing forecast contributes zero improvement on that fact.
         active_gains = {
             key: sum(b - self.loss(v, y) for b, v, y in zip(baseline, values, target)
                      if v is not None) / len(rows)
-            for key, values in available.items() if isinstance(key, tuple)
+            for key, values in available.items() if key in known and known[key].status == "active"
         }
         best_active = max(active_gains.values(), default=0.)
         # Graph hints rank operands only under a binding budget. Actual
@@ -285,13 +349,15 @@ class ResidualRuleSearch:
                 vals = available[key]
                 return (-related.get(key, 0.), sum(self.loss(v, y) for v, y in zip(vals, target)))
             ranked.sort(key=affinity)
-        keys = ranked[:self.width]
-        if active_gains and not any(k in active_gains for k in keys):
-            # Preserve one verified operand even when all raw inputs have
-            # graph support. Replace its own copy before losing a new input.
-            parent = max(active_gains, key=active_gains.get)
-            slot = keys.index(parent[1]) if parent[0] == "copy" and parent[1] in keys else -1
-            keys[slot] = parent
+        protected = [max(active_gains, key=active_gains.get)] if active_gains else []
+        dormant = [expr for expr, rule in known.items() if rule.status == "retired"]
+        if dormant and len(protected) + 1 < self.width:
+            protected.append(dormant[self._operand_turn % len(dormant)])
+        # Do not spend two slots on a verified copy and its input.
+        aliases = {expr[1] for expr in protected if expr[0] == "copy"}
+        pool = [key for key in ranked if key not in aliases]
+        keys = select_operands(pool, self.width, self._operand_turn, protected=protected)
+        self._operand_turn += 1
         columns = {k: available[k] for k in keys}
         ops = ["copy"]
         if any(r.links for r in rows):
@@ -301,6 +367,9 @@ class ResidualRuleSearch:
         if all(isinstance(v, bool) for v in target):
             ops.extend(("xor", "and", "or"))
 
+        forecasts = [row.baseline for row in rows]
+        correctable = ("add" in ops and all(map(_number, forecasts)) and any(forecasts)
+                       and forecasts not in columns.values())
         # Propagate a numeric residual through an existing concept. Fit
         # only on past observations; parameters become pinned input slots.
         fitted = []
@@ -310,10 +379,15 @@ class ResidualRuleSearch:
             # frontier slot can then refine an active parent using a raw input.
             parents = [k for k in sorted(active_gains, key=active_gains.get, reverse=True)
                        if all(map(_number, available[k]))][:self.width]
+            if self.fit_baseline and correctable and not parents:
+                # A cold learner has no verified parent yet. The background
+                # is already an issued estimate, so fit its error directly.
+                available["baseline"] = forecasts
+                parents.append("baseline")
             regressors = [key for key in ranked if key in numeric][:self.width]
             for parent in parents:
                 residual = [t - est for t, est in zip(target, available[parent])]
-                if self.context_selection:
+                if self.context_selection and parent != "baseline":
                     fitted.extend(modulated_residuals(parent, numeric, residual,
                                                       width=self.width, turn=self._interaction_round))
                 avg = sum(residual) / len(rows)
@@ -329,7 +403,7 @@ class ResidualRuleSearch:
                         continue
                     fitted.append(("add", parent, ("add", float(intercept),
                                                     ("mul", float(slope), key))))
-            if self.context_selection and parents and numeric:
+            if self.context_selection and active_gains and numeric:
                 self._interaction_round += 1
 
         # Each demand is a vector of possible predecessors, one per fact.
@@ -340,6 +414,14 @@ class ResidualRuleSearch:
                 needs = [_required(op, y, b, f.links) for y, b, f in zip(target, right, rows)]
                 if any(needs):
                     demands.append((op, rhs, needs))
+
+        # Keep the issued forecast read-only. Search for a correction alongside
+        # whole replacements without displacing a raw input in the frontier.
+        if correctable:
+            for op in ("add", "sub", "mul"):
+                needs = [{b - y} if op == "sub" else _required(op, y, b, {})
+                         for y, b in zip(target, forecasts)]
+                demands.append((op, "baseline", needs))
 
         # Propagate demands beyond a two-hop meeting, even when none of
         # the intermediate results is itself a useful prediction.
@@ -397,13 +479,15 @@ class ResidualRuleSearch:
         # ties in a limited proposal budget. No label from a future step.
         evidence = defaultdict(list)
         for rule in self.library.macro_rules():
+            if rule.status == "retired" or "specialization" in rule.metadata:
+                continue
             ev = self.library.evidence_for(rule.rule_id)
             if ev.tries:
                 evidence[self.expressions[rule.rule_id][0]].append(ev.mean_gain)
         def consider(expr):
             if _show(expr).count("read(") > self.memory_hops:
                 return
-            if expr in best or expr in cooling or expr in self.expressions.values():
+            if expr in best or expr in cooling or expr in live:
                 return
             if _show(expr).count("(") > 8:
                 return
@@ -412,6 +496,8 @@ class ResidualRuleSearch:
             if gain > 0:
                 best[expr] = gain
 
+        for expr in dormant:
+            consider(expr)
         for expr in fitted:
             consider(expr)
         for op, rhs, needs in demands:
@@ -425,20 +511,60 @@ class ResidualRuleSearch:
                     continue
                 if op in ("or", "and") and lhs == rhs:
                     continue
-                expr = (op, lhs) if rhs is None else (op, lhs, rhs)
+                if rhs == "baseline":
+                    expr = (op, rhs, lhs)
+                else:
+                    expr = (op, lhs) if rhs is None else (op, lhs, rhs)
                 consider(lhs if op == "copy" and isinstance(lhs, tuple) else expr)
 
+        if "add" in ops and max(best.values(), default=best_active) < sum(baseline) / len(rows):
+            for expr in arithmetic_meetings(columns, frontier, target, limit=self.width,
+                                             baseline=forecasts if correctable else None):
+                consider(expr)
+            for expr in ratio_meetings(columns, target, limit=self.width):
+                consider(expr)
+
+        if "xor" in ops:
+            for expr in boolean_terms(columns, frontier):
+                consider(expr)
         if self.context_selection:
             route = propose_selection(
-                columns, alternatives, width=self.width,
+                columns, alternatives, width=self.width, frontier=frontier, measure=measure,
                 minimum=max(2, self.library.min_confirmations // 2),
                 incumbent=sum(b - r.error for b, r in zip(baseline, rows)))
             if route is not None:
                 consider(route)
 
+        # Restore syntax, not a live library entry. Direct rediscoveries
+        # already in best are not reported as a successful archive lookup.
+        recalled = {}
+        def recall(past):
+            for item in past:
+                if item.term not in best:
+                    consider(item.term)
+                    if item.term in best:
+                        recalled[item.term] = item.trace("restore", self.archive.revision)
+            if (past and "add" in ops and self.loss is _loss
+                    and max(best.values(), default=best_active) < sum(baseline) / len(rows)):
+                edit = self.archive.adaptation(past, rows, columns, self.width,
+                                               self._operand_turn - 1, self._evaluate)
+                if edit is not None and edit[0] not in best:
+                    expr, origin = edit
+                    consider(expr)
+                    if expr in best:
+                        recalled[expr] = origin
+
+        if self.archive.entries:
+            recall(list(self.archive.compatible(rows, live | set(known) | cooling)))
+
+        def uses_operand(expr):
+            return isinstance(expr, tuple) and (
+                expr in known or any(uses_operand(child) for child in expr[1:]))
+
         def rank(expr):
             prior = evidence[expr[0]]
-            return (-best[expr], -sum(prior) / (1 + len(prior)), len(_show(expr)), _show(expr))
+            reuse = bool(known) and uses_operand(expr)
+            return (-best[expr], not reuse, -sum(prior) / (1 + len(prior)), len(_show(expr)), _show(expr))
 
         # Screen against current knowledge on identical prefixes. Do not
         # spend multiple trials on empirically identical paths.
@@ -446,22 +572,97 @@ class ResidualRuleSearch:
             return tuple(round(v, 12) if _number(v) else v
                          for v in (self._evaluate(expr, f) for f in rows))
 
-        signatures = {signature(expr) for expr in self.expressions.values()}
-        count = 0
-        for expr in sorted(best, key=rank):
+        signatures = {signature(expr) for expr in live}
+
+        def eligible(expr):
             sig = signature(expr)
             if sig in signatures or best[expr] <= best_active + 1e-15:
-                continue
+                return False
             signatures.add(sig)
-            if count == self.trials:
-                break
-            count += 1
-            if len(self.expressions) >= self.capacity:
-                break
+            return True
+
+        def issue(expr, source=None):
             rule = self._compile(expr)
             self.expressions[rule.rule_id] = expr
-            self.events.append(dict(step=self.clock, action="propose", target=self.target,
-                                    expression=_show(expr), discovery_gain=best[expr]))
+            event = dict(step=self.clock, action="propose", target=self.target,
+                         expression=_show(expr), discovery_gain=best[expr])
+            if expr in recalled:
+                rule.metadata["recall"] = recalled[expr]
+                event["recall"] = recalled[expr].copy()
+            if source is not None:
+                rule.metadata["specialization"] = source
+                event["specialization"] = source.copy()
+            self.events.append(event)
+
+        # Plan the local cohort before cross-target discovery. Keep the
+        # ordinary leader, any local recall and the separate retry budget.
+        retry = self.specialization
+        reserve = retry is not None and retry.reserve_trial and self.trials > 1
+        budget = min(self.trials, self.capacity - len(self.expressions))
+        slots = min(self.trials - int(reserve), budget)
+        planned = []
+        borrowed = False
+        for expr in sorted(best, key=rank):
+            if len(planned) >= slots:
+                break
+            if borrowed and expr in recalled:
+                continue
+            if eligible(expr):
+                planned.append(expr)
+                borrowed |= expr in recalled
+        if (shared is not None and not borrowed and (len(planned) < slots or slots > 1)
+                and max(best.values(), default=best_active) < sum(baseline) / len(rows)):
+            local = set(recalled)
+            recall(list(shared.borrow(self)))
+            extra = recalled.keys() - local
+            deferred = None
+            for expr in sorted(extra, key=rank):
+                if len(planned) == slots:
+                    # A better mean alone can destroy a useful local lineage.
+                    # Replace the last trial only on pointwise dominance over
+                    # it and a strict mean improvement over the best local fit.
+                    if best[expr] <= best[planned[-1]]:
+                        break
+                    leader = best[expr] > best[planned[0]]
+                    dominates = (expr in alternatives and planned[-1] in alternatives
+                                 and all(a >= b for a, b in zip(alternatives[expr],
+                                                                alternatives[planned[-1]])))
+                    if not leader or not dominates:
+                        if deferred is None and signature(expr) not in signatures:
+                            deferred = dict(step=self.clock, action="defer", target=self.target,
+                                            expression=_show(expr), term=expr, recall=recalled[expr].copy(),
+                                            discovery_gain=best[expr], beats_leader=leader,
+                                            dominates_last=dominates)
+                        continue
+                if eligible(expr):
+                    if len(planned) == slots:
+                        signatures.remove(signature(planned.pop()))
+                    planned.append(expr)
+                    break
+            if deferred is not None:
+                self.events.append(deferred)
+            # A declined loan must not block an independent local retry.
+            for expr in extra.difference(planned):
+                del best[expr], recalled[expr]
+        for expr in planned:
+            issue(expr)
+        if retry is None:
+            return
+        if len(planned) >= budget:
+            retry.rejected.clear()
+            return
+        repairs = {}
+        minimum = max(2, self.library.min_confirmations // 2)
+        for expr, source in retry.proposals(columns, minimum, self._evaluate):
+            if expr in best:
+                continue
+            consider(expr)
+            if expr in best:
+                repairs[expr] = source
+        for expr, source in sorted(repairs.items(), key=lambda pair: -pair[1]["margin"]):
+            if eligible(expr):
+                issue(expr, source)
+                break
 
     def _evaluate(self, term, fact):
         if isinstance(term, float):
@@ -573,6 +774,8 @@ class ResidualRuleSearch:
         _, _, _, _, winner, _ = self.pending
         self.pending = None
         self.clock += 1
+        if self.specialization is not None:
+            self.specialization.rows.append(fact)
         # Compare challengers on the same facts as the incumbent. Wait for
         # two disjoint blocks so a single lucky run cannot promote a rule.
         promotions = []
@@ -607,14 +810,24 @@ class ResidualRuleSearch:
                     supported = all(min(sum(s[:self.window]), sum(s[self.window:])) > 0
                                     and sum(x > 0 for x in s) >= self.library.min_confirmations
                                     for s in comparisons)
-                    if (supported and improves
+                    source = rule.metadata.get("specialization")
+                    same_fit = source is None or source["revision"] == self.specialization.revision
+                    recall = rule.metadata.get("recall")
+                    if recall is not None:
+                        same_fit &= recall["revision"] == self.archive.revision
+                    if (same_fit and supported and improves
                             and ev.hits - ev.misses >= self.library.min_confirmations
                             and delta > 3 * standard_error):
                         promotions.append((delta, rule))
                     else:
                         self.library.retire(rule.rule_id)
+                        if self.specialization is not None and source is None:
+                            self.specialization.remember(rule, self.expressions[rule.rule_id], gains)
             elif sum(self.recent[rule.rule_id]) < 0:
                 self.library.retire(rule.rule_id)
+                if self.capacity > 1:
+                    self._dormant[rule.rule_id, rule.version] = (
+                        self.clock + max(self.interval, 2 * self.window))
             if rule.status != before:
                 self.events.append(dict(step=self.clock, action=rule.status, target=self.target,
                                         expression=rule.metadata["expression"], gain=ev.mean_gain))
@@ -623,6 +836,8 @@ class ResidualRuleSearch:
             _, chosen = max(promotions, key=lambda item: item[0])
             for delta, rule in promotions:
                 rule.status = "active" if rule is chosen else "retired"
+                if rule is chosen:
+                    self._remember(rule, fact)
                 self.events.append(dict(step=self.clock, action=rule.status,
                                         target=self.target, expression=rule.metadata["expression"],
                                         paired_gain=delta))
@@ -635,23 +850,42 @@ class ResidualRuleSearch:
                 and any(row.error > 1e-15 for row in self.history)
                 and len(self.expressions) < self.capacity)
 
-    def _discover(self):
+    def _discover(self, shared=None):
         # Discovery happens strictly after scoring all outstanding trials.
         if self.discovery_due():
-            self._search()
+            self._search(shared)
 
     def _collect(self):
         """Recycle retired rules only after their last live dependent is gone."""
-        for rule in reversed(self.library.macro_rules()):
-            if rule.status != "retired":
+        for key, expiry in tuple(self._dormant.items()):
+            if self.clock > expiry:
+                del self._dormant[key]
+        while len(self._dormant) > min(self.width, self.capacity - 1):
+            del self._dormant[next(iter(self._dormant))]
+        # Parents are always registered after their dependencies. Release
+        # parents first, including across numeric ID boundaries (9 -> 10).
+        for rule in reversed(tuple(self.proposer.proposals)):
+            if rule.status != "retired" or (rule.rule_id, rule.version) in self._dormant:
                 continue
-            if not self.library.discard_retired(rule):
-                continue
-            self.recent.pop(rule.rule_id, None)
-            self.increment.pop(rule.rule_id, None)
-            self.branch_gains.pop(rule.rule_id, None)
-            self.proposer.proposals.remove(rule)
-            self.seen.append((self.clock + 2 * self.window, self.expressions.pop(rule.rule_id)))
+            self._discard(rule)
+        # Leave room for a new trial even in a small library.
+        if len(self.expressions) >= self.capacity:
+            for key in tuple(self._dormant):
+                if self._discard(self.library.get_rule(*key)):
+                    del self._dormant[key]
+                    break
+
+    def _discard(self, rule):
+        if not self.library.discard_retired(rule):
+            return False
+        self.recent.pop(rule.rule_id, None)
+        self.increment.pop(rule.rule_id, None)
+        self.branch_gains.pop(rule.rule_id, None)
+        self.proposer.proposals.remove(rule)
+        expr = self.expressions.pop(rule.rule_id)
+        if "verified_step" not in rule.metadata:
+            self.seen.append((self.clock + 2 * self.window, expr))
+        return True
 
     def active(self):
         return [r.metadata["expression"] for r in self.library.macro_rules()

@@ -265,7 +265,7 @@ class System:
         self.objective = objective
         self.config = config or SystemConfig()
         self._reset_operation_monitors()
-        if self._reflection() is not None:
+        if self._reflection() is not None or self._world_rule_control() is not None:
             from .control_review import ReviewWorlds
             self._review_worlds = ReviewWorlds(self.config.seed)
         self.node_bank = node_bank
@@ -530,6 +530,9 @@ class System:
         monitor = getattr(self._search_planner(), "search_monitor", None)
         return getattr(monitor, "reflection", None)
 
+    def _world_rule_control(self):
+        return getattr(getattr(self.world, "rule_bank", None), "control", None)
+
     def collect_round(self, steps: int | None = None, *,
                       register_observer=None, register_slots=8, register_trace=None) -> List[Transition]:
         budget = int(steps if steps is not None else self.config.steps_per_round)
@@ -545,6 +548,9 @@ class System:
         reflection = self._reflection()
         if reflection is not None:
             reflection.approved_version = None
+        control = self._world_rule_control()
+        if control is not None:
+            control.approved_version = None
         if monitor is not None:
             monitor.collecting = True
         recall = getattr(search, "stage_recall", None)
@@ -566,8 +572,9 @@ class System:
                     self._episode_counter = max(self._episode_counter, tree.next_episode)
                 episode = self._episode_counter
                 seed = self.config.seed + episode
-                if reflection is not None:
+                if hasattr(self, "_review_worlds"):
                     seed = self._review_worlds.training_seed(episode)
+                if reflection is not None:
                     reflection.refresh(monitor, operations, beam)
                 registers = self._register_model()
                 session = (registers.episode(episode, seed=[self.config.seed, episode])
@@ -684,7 +691,10 @@ class System:
                         if done and self.world.drop_terminal:
                             rules.cancel()
                         else:
-                            rule_feedback = rules.settle(observed_next)
+                            if getattr(rules, "share", False):
+                                rule_feedback = rules.settle(observed_next, tree=tree)
+                            else:
+                                rule_feedback = rules.settle(observed_next)
                     patches = getattr(self.world, "patches", None)
                     if patches is not None and predicted is not None:
                         if baseline is None:
@@ -1165,6 +1175,9 @@ class System:
         reflection = self._reflection()
         if reflection is not None:
             reflection.approved_version = None
+        control = self._world_rule_control()
+        if control is not None:
+            control.approved_version = None
         refresh_edges = bool(
             self.config.edge_refresh
             and self.local_learner is None
@@ -1339,6 +1352,19 @@ class System:
         return encoded
 
     # ---- evaluation --------------------------------------------------------
+    def review_world_rule_control(self, *, seed_base: int, pairs_per_window: int = 8,
+                                  confidence: float = 2.):
+        """Compare the frozen background and rule-corrected planner on fresh worlds."""
+        control = self._world_rule_control()
+        if control is None:
+            raise ValueError("requires world_rule_review=True")
+
+        def run_world(seed):
+            return self._evaluate(1, seed, False, review=True, rule_review=control)
+
+        return control.review(self.world.rule_bank.learners, self._review_worlds, run_world,
+                              seed_base=seed_base, pairs_per_window=pairs_per_window, confidence=confidence)
+
     def review_search_control(self, *, seed_base: int, pairs_per_window: int = 8, confidence: float = 2.):
         """Explicit validation on fresh worlds, separate from ordinary evaluation."""
         reflection = self._reflection()
@@ -1361,14 +1387,13 @@ class System:
         that later succeed or time out. Returns sum dopamine as before.
         Net returns subtract all pain, including values below the threshold.
         """
-        reflection = self._reflection()
-        if reflection is not None:
+        if hasattr(self, "_review_worlds"):
             self._review_worlds.evaluate(seed_base, worlds)
         return self._evaluate(worlds, seed_base, details, register_observer=register_observer,
                               register_slots=register_slots, register_trace=register_trace)
 
     def _evaluate(self, worlds, seed_base, details, *, register_observer=None, register_slots=8,
-                  register_trace=None, review=False):
+                  register_trace=None, review=False, rule_review=None):
         success = 0
         timeout = 0
         lengths = []
@@ -1413,11 +1438,17 @@ class System:
                             register_trace(decision)
                     query = (recall.prepare(scratch, world, state, self.stage_bridge.demand)
                              if recall else None)
+                    if rule_review is not None:
+                        # Only predictions inside this plan count. The ordinary
+                        # post-action forecast can also query the rule bank.
+                        rule_review.intervened = False
+                        self.policy.last_plan = None
                     action = int(self.policy.act(state, history=history))
                     if review:
                         plan = getattr(self.policy, "last_plan", None)
                         if plan is not None and plan.first_action == action:
-                            controlled += int(plan.components.get("monitor_controlled", 0))
+                            controlled += int(rule_review.intervened if rule_review is not None
+                                              else plan.components.get("monitor_controlled", 0))
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
@@ -1559,6 +1590,9 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
         """Reset per-run learner state so ``run()`` can be called again."""
+        control = self._world_rule_control()
+        if control is not None:
+            control.approved_version = None
         monitor = getattr(self._search_planner(), "search_monitor", None)
         if monitor is not None:
             monitor.reset()
