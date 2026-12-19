@@ -541,6 +541,26 @@ class TestMemoryTreeQKV(unittest.TestCase):
         self.assertEqual(len(gen), 10)
         self.assertTrue(all(1 <= t < len(vocab) for t in gen))
 
+    def test_symbol_world_fit_documents_cpu_and_gpu_parity(self):
+        from core.arch import build_symbol_world
+
+        vocab = ["<UNK>", "a", "b", "c", "d", "e", "."]
+        docs = [
+            [1, 2, 3, 6, 4, 5, 1, 2, 3],
+            [4, 5, 6, 1, 2, 3, 4, 5, 6, 1, 2],
+            [2, 3, 4, 5, 6, 1, 2, 3],
+        ] * 4
+        m_cpu = build_symbol_world(vocab, hidden_dim=16, batch_size=16, seed=5, propagation="conditional", use_gpu=False)
+        m_cpu.fit_documents(docs, epochs=2, group_size=4, window_steps=8)
+        expected_toks = sum(len(d) - 1 for d in docs) * 2
+        self.assertEqual(m_cpu.total_tokens_trained, expected_toks)
+        self.assertTrue(np.isfinite(m_cpu.last_loss))
+
+        m_gpu = build_symbol_world(vocab, hidden_dim=16, batch_size=16, seed=5, propagation="conditional", use_gpu=True)
+        m_gpu.fit_documents(docs, epochs=2, group_size=4, window_steps=8)
+        self.assertEqual(m_gpu.total_tokens_trained, expected_toks)
+        self.assertLess(abs(m_gpu.last_loss - m_cpu.last_loss), 5e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
