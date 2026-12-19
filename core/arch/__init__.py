@@ -24,6 +24,15 @@ from .context_gate import (
     ContextGateModel,
     build_gate_features,
 )
+from .context_copy import (
+    ContextCopyConfig,
+    ContextCopyHead,
+    PointerCopyRule,
+    anchor_slot_pointers,
+    anchor_slot_step,
+    suffix_match_pointers,
+    suffix_match_step,
+)
 from .context_feature_library import (
     ContextFeatureEvidence,
     ContextFeatureLibrary,
@@ -608,6 +617,13 @@ __all__ = [
     "ContextGateHead",
     "ContextGateModel",
     "build_gate_features",
+    "ContextCopyConfig",
+    "ContextCopyHead",
+    "PointerCopyRule",
+    "anchor_slot_pointers",
+    "anchor_slot_step",
+    "suffix_match_pointers",
+    "suffix_match_step",
     "ContextFeatureEvidence",
     "ContextFeatureLibrary",
     "ContextFeatureNode",

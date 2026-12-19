@@ -18,6 +18,8 @@ import time
 import numpy as np
 
 from core.arch import (
+    ContextCopyConfig,
+    ContextCopyHead,
     ContextFeatureConfig,
     ContextFeatureLibrary,
     ContextualSymbolConfig,
@@ -230,6 +232,7 @@ def _generate_with_factors(
     profiler: FeatureProfiler | None = None,
     nodes: list | None = None,
     factors: list | None = None,
+    copy_head: ContextCopyHead | None = None,
     shallow_weight: float = 0.0,
     length: int = 80,
     temperature: float = 0.7,
@@ -261,6 +264,8 @@ def _generate_with_factors(
                 np.asarray(seq, dtype=np.int64), len(seq) - 1,
             )
             probs = (1.0 - shallow_weight) * probs + shallow_weight * c_probs
+        if copy_head is not None and copy_head.active_rules:
+            probs = copy_head.apply_step_probs(seq, probs, from_logits=False)
         if len(probs) > 1:
             probs[0] = 0.0
             s = float(probs.sum())
@@ -397,38 +402,77 @@ def main() -> None:
         nll = _eval_probs((1.0 - w) * new_va_p + w * va_ctx, val[1:])["nll"]
         if nll < best_nll2:
             best_w2, best_nll2 = w, nll
-    combined_test = _eval_probs((1.0 - best_w2) * new_te_p + best_w2 * te_ctx, test[1:])
+    combined_va_p = (1.0 - best_w2) * new_va_p + best_w2 * va_ctx
+    combined_te_p = (1.0 - best_w2) * new_te_p + best_w2 * te_ctx
+    combined_test = _eval_probs(combined_te_p, test[1:])
     print(f"[new_p0_p1+shal  ] (w={best_w2:.2f}) test={combined_test}", flush=True)
 
-    # Extract 5 real held-out prompts from test_text lines
-    test_lines = [ln.strip() for ln in test_text.splitlines() if len(ln.strip()) >= 16]
-    prompts = [ln[:18] for ln in test_lines[:5]]
+    # Fit content-agnostic ContextCopyHead (suffix-match + anchor-pointer copy)
+    t_copy = time.perf_counter()
+    base_copy = ContextCopyHead(
+        vocab,
+        ContextCopyConfig(suffix_orders=(1, 2, 3, 4), max_window=256, include_anchor_copy=True, max_anchors=4),
+    )
+    base_copy.fit_and_validate(train, tr_logits, [(val, va_logits)], validation_folds=2, from_logits=True)
+    base_copy.freeze()
+    base_copy_te_p = base_copy.apply_stream_probs(test, base_te_p, from_logits=False)
+    base_copy_test = _eval_probs(base_copy_te_p, test[1:])
+    print(
+        f"[base+copy_head  ] ({time.perf_counter()-t_copy:.1f}s) test={base_copy_test} "
+        f"active={[(r.rule_id, r.summary()['max_lambda']) for r in base_copy.active_rules]}",
+        flush=True,
+    )
+
+    # Full stack: new_p0_p1 + shallow + ContextCopyHead
+    new_tr_logits = tr_logits.copy()
+    for f, n in zip(new_arm["factors"], new_arm["nodes"]):
+        new_tr_logits = new_tr_logits + f.W[new_arm["profiler"].buckets(train, n)]
+    tr_ctx = wrapper.context_features.probabilities(train)
+    combined_tr_p = (1.0 - best_w2) * _softmax(new_tr_logits) + best_w2 * tr_ctx
+    full_copy = ContextCopyHead(
+        vocab,
+        ContextCopyConfig(suffix_orders=(1, 2, 3, 4), max_window=256, include_anchor_copy=True, max_anchors=4),
+    )
+    full_copy_summaries = full_copy.fit_and_validate(
+        train, combined_tr_p, [(val, combined_va_p)], validation_folds=2, from_logits=False,
+    )
+    full_copy.freeze()
+    full_copy_te_p = full_copy.apply_stream_probs(test, combined_te_p, from_logits=False)
+    full_copy_test = _eval_probs(full_copy_te_p, test[1:])
+    print(
+        f"[full+copy_head  ] test={full_copy_test} "
+        f"active={[(r.rule_id, r.summary()['max_lambda']) for r in full_copy.active_rules]}",
+        flush=True,
+    )
+
+    # Extract 5 real held-out prompts (longer 48-char prefix so live context has entities to copy!)
+    test_lines = [ln.strip() for ln in test_text.splitlines() if len(ln.strip()) >= 60]
+    prompts = [ln[:48] for ln in test_lines[:5]]
     generations = []
     print("\n=== Open-Loop Continuations on Held-Out Prompts (80 chars) ===", flush=True)
     for idx, prompt in enumerate(prompts):
         g_base = _generate_with_factors(wrapper, vocab, prompt, seed=100 + idx)
-        g_new = _generate_with_factors(
+        g_copy = _generate_with_factors(
             wrapper, vocab, prompt,
-            profiler=new_arm["profiler"], nodes=new_arm["nodes"], factors=new_arm["factors"],
-            shallow_weight=0.0, seed=100 + idx,
+            copy_head=base_copy, seed=100 + idx,
         )
         g_full = _generate_with_factors(
             wrapper, vocab, prompt,
             profiler=new_arm["profiler"], nodes=new_arm["nodes"], factors=new_arm["factors"],
-            shallow_weight=best_w2, seed=100 + idx,
+            copy_head=full_copy, shallow_weight=best_w2, seed=100 + idx,
         )
         generations.append({
             "prompt": prompt,
-            "ground_truth": test_lines[idx][18:98],
+            "ground_truth": test_lines[idx][48:128],
             "base_symbol": g_base,
-            "new_p0_p1": g_new,
-            "new_p0_p1_plus_shallow": g_full,
+            "base_plus_copy": g_copy,
+            "full_plus_copy": g_full,
         })
         print(f"\n[Prompt {idx+1}] {prompt}", flush=True)
-        print(f"  [真实原文] {test_lines[idx][18:78]}", flush=True)
-        print(f"  [base   ] {g_base[:60]}", flush=True)
-        print(f"  [p0_p1  ] {g_new[:60]}", flush=True)
-        print(f"  [+shall ] {g_full[:60]}", flush=True)
+        print(f"  [真实原文 ] {test_lines[idx][48:108]}", flush=True)
+        print(f"  [base    ] {g_base[:60]}", flush=True)
+        print(f"  [+copy   ] {g_copy[:60]}", flush=True)
+        print(f"  [full+cp ] {g_full[:60]}", flush=True)
 
     report = {
         "corpus": str(args.corpus),
@@ -445,10 +489,20 @@ def main() -> None:
         "unsupervised_anchors_top8": [vocab[a] for a in anchors],
         "metrics": {
             "base_symbol": base_test,
+            "base_plus_copy_head": {
+                "active": [r.summary() for r in base_copy.active_rules],
+                **base_copy_test,
+            },
             "shallow_context": {"weight": best_w, **shallow_test},
             "legacy_discovery": {"active": legacy["active"], **legacy["test"]},
             "new_p0_p1": {"active": new_arm["active"], **new_arm["test"]},
             "new_p0_p1_plus_shallow": {"weight": best_w2, **combined_test},
+            "full_plus_copy_head": {
+                "weight": best_w2,
+                "active": [r.summary() for r in full_copy.active_rules],
+                "all_copy_candidates": full_copy_summaries,
+                **full_copy_test,
+            },
         },
         "generations": generations,
     }
