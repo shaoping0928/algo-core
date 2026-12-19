@@ -1825,7 +1825,11 @@ class MemoryTreeQKV:
         return probs, cache
 
     def _backward_document(
-        self, cache: Dict[str, Any],
+        self,
+        cache: Dict[str, Any],
+        *,
+        out_grads: Optional[Dict[str, np.ndarray]] = None,
+        sum_loss: bool = False,
     ) -> Tuple[float, Dict[str, np.ndarray]]:
         p = self.params
         cfg = self.config
@@ -1838,8 +1842,9 @@ class MemoryTreeQKV:
         scale = dt(1.0 / np.sqrt(float(dk)))
         zero = dt(0.0)
         one = dt(1.0)
+        denom = 1.0 if sum_loss else float(n_q)
 
-        grads = {name: np.zeros_like(arr) for name, arr in p.items()}
+        grads = {name: np.zeros_like(arr) for name, arr in p.items()} if out_grads is None else out_grads
         probs = cache["probs"]
         p_vocab = cache["p_vocab"]
         s_final = cache["s_final"]
@@ -1882,17 +1887,18 @@ class MemoryTreeQKV:
 
                 d_vlogits = p_vocab.copy()
                 d_vlogits[rows, y] -= one
-                d_vlogits /= dt(n_q)
+                if denom != 1.0:
+                    d_vlogits /= dt(denom)
                 if active_res is not None:
                     d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
                 grads["W_out"] += s_final.T @ d_vlogits
                 grads["b_out"] += d_vlogits.sum(axis=0)
                 ds += d_vlogits @ p["W_out"].T
 
-                coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (float(n_q) * p_c_true), 0.0).astype(dt)
+                coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (denom * p_c_true), 0.0).astype(dt)
                 dw = (coeff[:, None] * hit_mask).reshape(n_q, n_s, max_l)
             else:
-                inv_n_pt = (-1.0 / (float(n_q) * p_true)).astype(dt)
+                inv_n_pt = (-1.0 / (denom * p_true)).astype(dt)
                 pv_y = p_vocab[rows, y]
                 if not cfg.pointer_only:
                     d_pv_y = inv_n_pt * (one - ptr_gate)
@@ -1946,7 +1952,8 @@ class MemoryTreeQKV:
         else:
             d_vlogits = p_vocab.copy()
             d_vlogits[rows, y] -= one
-            d_vlogits /= dt(n_q)
+            if denom != 1.0:
+                d_vlogits /= dt(denom)
             if active_res is not None:
                 d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
             grads["W_out"] += s_final.T @ d_vlogits
@@ -2207,12 +2214,29 @@ class MemoryTreeQKV:
         history: List[float] = []
         step_size = max(int(docs_per_step), 1)
         workers = max(int(num_workers), 1)
+        param_names = list(self.params.keys())
 
-        def _doc_grad(bi: int) -> Tuple[int, float, Dict[str, np.ndarray]]:
-            doc = prepared[bi]
-            _, cache = self._forward_document(doc)
-            loss_d, g_d = self._backward_document(cache)
-            return doc["N"], loss_d, g_d
+        # Pre-allocate one reusable gradient dict per worker (eliminates per-doc malloc/free!)
+        worker_bufs: List[Dict[str, np.ndarray]] = [
+            {name: np.zeros_like(self.params[name]) for name in param_names}
+            for _ in range(workers)
+        ]
+
+        def _shard_grad(args_w: Tuple[int, List[int]]) -> Tuple[int, float]:
+            w_id, shard_idx = args_w
+            g_buf = worker_bufs[w_id]
+            for name in param_names:
+                g_buf[name].fill(0)
+            s_toks = 0
+            s_loss = 0.0
+            for bi in shard_idx:
+                doc = prepared[bi]
+                _, cache = self._forward_document(doc)
+                loss_d, _ = self._backward_document(cache, out_grads=g_buf, sum_loss=True)
+                n_t = doc["N"]
+                s_toks += n_t
+                s_loss += loss_d * float(n_t)
+            return s_toks, s_loss
 
         pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
         try:
@@ -2225,23 +2249,24 @@ class MemoryTreeQKV:
                 ep_losses = []
                 for start in range(0, len(order), step_size):
                     batch_idx = [int(i) for i in order[start : start + step_size]]
-                    if pool is not None and len(batch_idx) > 1:
-                        results_b = list(pool.map(_doc_grad, batch_idx))
+                    n_active = min(workers, len(batch_idx))
+                    if pool is not None and n_active > 1:
+                        shards = [(w, batch_idx[w::n_active]) for w in range(n_active)]
+                        results_w = list(pool.map(_shard_grad, shards))
                     else:
-                        results_b = [_doc_grad(bi) for bi in batch_idx]
-                    acc_grads = {name: np.zeros_like(arr) for name, arr in self.params.items()}
-                    tot_toks = 0
-                    tot_loss = 0.0
-                    for n_toks, loss_d, g_d in results_b:
-                        w_n = self._dtype(n_toks)
-                        tot_toks += n_toks
-                        tot_loss += loss_d * float(n_toks)
-                        for k in acc_grads:
-                            acc_grads[k] += g_d[k] * w_n
+                        n_active = 1
+                        results_w = [_shard_grad((0, batch_idx))]
+                    tot_toks = sum(r[0] for r in results_w)
+                    tot_loss = sum(r[1] for r in results_w)
                     if tot_toks > 0:
+                        acc_grads = worker_bufs[0]
+                        for w in range(1, n_active):
+                            wb = worker_bufs[w]
+                            for name in param_names:
+                                acc_grads[name] += wb[name]
                         inv_t = self._dtype(1.0 / float(tot_toks))
-                        for k in acc_grads:
-                            acc_grads[k] *= inv_t
+                        for name in param_names:
+                            acc_grads[name] *= inv_t
                         self._adam_step(acc_grads, lr_scale=lr_scale)
                         ep_losses.append(tot_loss / float(tot_toks))
                 if ep_losses:
@@ -2425,10 +2450,11 @@ class MemoryTreeQKV:
         temperature: float = 0.8,
         top_p: float = 0.9,
         repetition_penalty: float = 1.2,
+        bigram_penalty: float = 0.0,
         ban_zero: bool = True,
         rng: Optional[np.random.Generator] = None,
     ) -> int:
-        """Sample next token cleanly with temperature, top-p nucleus, and repetition penalty."""
+        """Sample next token cleanly with temperature, top-p nucleus, unigram & bigram repetition guards."""
         p = np.asarray(probs, dtype=np.float64).copy().reshape(-1)
         if ban_zero and len(p) > 1:
             p[0] = 0.0
@@ -2436,6 +2462,22 @@ class MemoryTreeQKV:
             for tok in set(int(t) for t in recent_tokens):
                 if 0 <= tok < len(p):
                     p[tok] /= float(repetition_penalty)
+        if bigram_penalty > 1.0 and len(recent_tokens) >= 2:
+            rt = [int(t) for t in recent_tokens]
+            last_t = rt[-1]
+            bi_followers = {rt[i + 1] for i in range(len(rt) - 1) if rt[i] == last_t}
+            for tok in bi_followers:
+                if 0 <= tok < len(p):
+                    p[tok] /= float(bigram_penalty)
+            if len(rt) >= 3:
+                prev_t = rt[-2]
+                tri_followers = {
+                    rt[i + 2] for i in range(len(rt) - 2)
+                    if rt[i] == prev_t and rt[i + 1] == last_t
+                }
+                for tok in tri_followers:
+                    if 0 <= tok < len(p):
+                        p[tok] /= float(bigram_penalty)
         s = float(p.sum())
         if s <= 1e-12:
             return 1 if len(p) > 1 else 0

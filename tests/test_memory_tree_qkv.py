@@ -217,12 +217,17 @@ class TestMemoryTreeQKV(unittest.TestCase):
                 np.allclose(m1.params[k], m4.params[k], atol=1e-6),
                 f"Worker determinism mismatch on {k}",
             )
-        # Verify sampler helper
+        # Verify sampler helper (including bigram/trigram repetition guard)
         tok = MemoryTreeQKV.sample_next_token(
             np.array([0.8, 0.1, 0.1]), recent_tokens=[1], temperature=0.8, top_p=0.9,
             repetition_penalty=1.5, ban_zero=True, rng=np.random.default_rng(7),
         )
         self.assertIn(tok, (1, 2))
+        tok_bi = MemoryTreeQKV.sample_next_token(
+            np.array([0.0, 0.0, 0.65, 0.35]), recent_tokens=[1, 2, 3, 1],
+            temperature=0.0, repetition_penalty=1.0, bigram_penalty=3.0, ban_zero=True,
+        )
+        self.assertEqual(tok_bi, 3)
 
     def test_numerical_gradients_prev_passage_link(self):
         examples, targets = self._sample_batch()
