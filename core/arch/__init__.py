@@ -58,6 +58,7 @@ from .feature_proposal import (
 )
 from .transition_memory import RecallConfig, TransitionMemory
 from .memory_tree_qkv import MemoryTreeQKV, MemoryTreeQKVConfig, segment_token_stream
+from .symbol_chunker import ChunkerConfig, UnsupervisedSymbolChunker
 from .virtual_nodes import (
     BidirectionalVirtualNodeDAG,
     VirtualBridgeAdvisor,
@@ -707,6 +708,8 @@ __all__ = [
     "MemoryTreeQKV",
     "MemoryTreeQKVConfig",
     "segment_token_stream",
+    "ChunkerConfig",
+    "UnsupervisedSymbolChunker",
     "ConceptGraph",
     "StageMemory",
     "StagePassage",

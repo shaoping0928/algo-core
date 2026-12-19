@@ -10,6 +10,7 @@ from core.arch.memory_tree_qkv import (
     MemoryTreeQKVConfig,
     segment_token_stream,
 )
+from core.arch.symbol_chunker import ChunkerConfig, UnsupervisedSymbolChunker
 
 
 def _check_gradients(
@@ -145,6 +146,23 @@ class TestMemoryTreeQKV(unittest.TestCase):
             for g in grads.values():
                 self.assertTrue(np.all(np.isfinite(g)))
 
+    def test_numerical_gradients_prev_passage_link(self):
+        examples, targets = self._sample_batch()
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            enable_prev_link=True, symmetric_qk=True, enable_pointer=True,
+            pointer_only=True, seed=29,
+        )
+        model = MemoryTreeQKV(vocab_size=14, config=cfg)
+        max_rel = _check_gradients(model, examples, targets)
+        self.assertLess(max_rel, 2e-4)
+        graph = model.build_memory_graph(examples[0][0])
+        passage_nodes = [n for n in graph.nodes if n.kind == "passage"]
+        self.assertEqual(len(passage_nodes), 3)
+        self.assertEqual(passage_nodes[0].links, [])
+        self.assertEqual(passage_nodes[1].links, [("previous", passage_nodes[0].id)])
+        self.assertEqual(passage_nodes[2].links, [("previous", passage_nodes[1].id)])
+
     def test_numerical_gradients_symmetric_and_mean_modes(self):
         examples, targets = self._sample_batch()
         for sym, mode in ((True, "structured"), (False, "mean")):
@@ -234,6 +252,87 @@ class TestMemoryTreeQKV(unittest.TestCase):
         ))
         self.assertLess(acc1, 0.60, f"1-hop model should not solve strict 2-hop: {acc1:.3f}")
         self.assertGreater(acc2 - acc1, 0.40, f"2-hop advantage too small: {acc2:.3f} vs {acc1:.3f}")
+
+    def test_document_shared_kv_matches_batch_and_gradients(self):
+        # Verify exact numerical equivalence between shared-KV document rollout and
+        # per-position _forward_batch, plus exact analytic gradients with base_logits + prev_link + pointer!
+        doc_tokens = [1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 2, 9, 1, 4, 5]
+        rng = np.random.default_rng(31)
+        base_logits = rng.normal(0.0, 0.5, (len(doc_tokens) - 1, 12))
+
+        for enable_ptr, aux_w in ((False, 0.0), (True, 0.0), (True, 0.5)):
+            cfg = MemoryTreeQKVConfig(
+                dim=8, num_heads=2, num_hops=2, boundary_ids=(9,),
+                max_segment_len=8, passage_mode="structured",
+                enable_prev_link=True, symmetric_qk=True,
+                enable_pointer=enable_ptr, pointer_aux_weight=aux_w,
+                residual_zero_init=False, seed=31,
+            )
+            m = MemoryTreeQKV(vocab_size=12, config=cfg)
+            doc = m._prepare_document(doc_tokens, base_logits=None)
+            assert doc is not None
+            doc_probs, _ = m._forward_document(doc)
+
+            # Build per-position examples via _forward_batch and assert exact agreement
+            segs = segment_token_stream(doc_tokens, boundary_ids=(9,))
+            per_pos_ex = []
+            for p_idx, seg in enumerate(segs):
+                prior = [s.tolist() for s in segs[:p_idx]]
+                for loc in range(len(seg)):
+                    if p_idx == len(segs) - 1 and loc == len(seg) - 1:
+                        continue
+                    per_pos_ex.append((prior, seg[: loc + 1].tolist()))
+            batch_probs = m.predict_examples(per_pos_ex)
+            self.assertTrue(
+                np.allclose(doc_probs, batch_probs, atol=1e-10),
+                f"Shared-KV mismatch (ptr={enable_ptr}): max_diff={np.max(np.abs(doc_probs - batch_probs))}",
+            )
+
+            # Numerical gradient check WITH residual base_logits!
+            doc_res = m._prepare_document(doc_tokens, base_logits=base_logits)
+            assert doc_res is not None
+            _, cache = m._forward_document(doc_res)
+            _, grads = m._backward_document(cache)
+            eps = 1e-5
+            for name in ("E", "W_prev_u", "W_prev_gc", "Wq_0", "W_out", "Wq_tree", "Wq_ptr"):
+                if name not in m.params:
+                    continue
+                fp = m.params[name].reshape(-1)
+                fg = grads[name].reshape(-1)
+                for idx in (0, min(5, len(fp) - 1)):
+                    orig = fp[idx]
+                    fp[idx] = orig + eps
+                    _, cp = m._forward_document(doc_res)
+                    lp, _ = m._backward_document(cp)
+                    fp[idx] = orig - eps
+                    _, cm = m._forward_document(doc_res)
+                    lm, _ = m._backward_document(cm)
+                    fp[idx] = orig
+                    num_g = (lp - lm) / (2.0 * eps)
+                    ana_g = float(fg[idx])
+                    if abs(num_g - ana_g) > 1e-6:
+                        rel = abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6)
+                        self.assertLess(rel, 2e-4, f"Doc grad mismatch on {name}[{idx}] (ptr={enable_ptr}, aux={aux_w}): {ana_g} vs {num_g}")
+
+    def test_unsupervised_symbol_chunker_roundtrip_and_compression(self):
+        # Repeated pattern [1, 2, 3] and [4, 5] should merge deterministically and decode losslessly
+        streams = [
+            [1, 2, 3, 6, 4, 5, 7, 1, 2, 3, 4, 5, 6] * 3,
+            [4, 5, 1, 2, 3, 8, 4, 5, 1, 2, 3] * 3,
+        ]
+        chunker = UnsupervisedSymbolChunker(
+            base_vocab_size=10,
+            config=ChunkerConfig(max_merges=8, min_pair_count=4, max_chunk_len=3, stop_ids=(6, 7)),
+        ).fit(streams).freeze()
+        self.assertGreater(chunker.vocab_size, 10)
+        encoded = chunker.encode(streams[0])
+        self.assertLess(len(encoded), len(streams[0]))
+        decoded = chunker.decode(encoded)
+        self.assertEqual(decoded.tolist(), streams[0])
+        # Stop IDs never merge with neighbors
+        for cid in range(10, chunker.vocab_size):
+            self.assertNotIn(6, chunker.id_to_atoms[cid])
+            self.assertNotIn(7, chunker.id_to_atoms[cid])
 
 
 if __name__ == "__main__":
