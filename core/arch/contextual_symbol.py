@@ -15,9 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import isfinite
 
+from typing import Optional
+
 import numpy as np
 
+from .context_copy import ContextCopyHead
 from .context_features import ContextFeatureConfig, ContextFeatureModel
+from .memory_tree_qkv import MemoryTreeQKV
 from .symbol_world import SymbolWorldModel, _softmax
 from .verified_memory import VerifiedLongRangeMemory, VerifiedMemoryConfig
 
@@ -44,6 +48,9 @@ class ContextualSymbolModel:
     def __init__(
         self, model: SymbolWorldModel,
         config: ContextualSymbolConfig | None = None,
+        *,
+        memory_tree: Optional[MemoryTreeQKV] = None,
+        copy_head: Optional[ContextCopyHead] = None,
     ):
         if not isinstance(model, SymbolWorldModel):
             raise TypeError("model must be a SymbolWorldModel")
@@ -55,6 +62,8 @@ class ContextualSymbolModel:
             self.vocab, self.config.context,
         )
         self.memory = VerifiedLongRangeMemory(self.config.memory)
+        self.memory_tree: Optional[MemoryTreeQKV] = memory_tree
+        self.copy_head: Optional[ContextCopyHead] = copy_head
 
     def reconfigure(self, config: ContextualSymbolConfig):
         if not isinstance(config, ContextualSymbolConfig):
@@ -185,12 +194,20 @@ class ContextualSymbolModel:
     def predict_stream(
         self, tokens, *, use_context: bool = True,
         use_memory: bool = True,
+        use_memory_tree: bool = True,
+        use_copy_head: bool = True,
     ) -> np.ndarray:
         arr = self.model.encoder.normalize_ids(tokens)
-        base, hidden = self._sequence_probs_hidden(arr)
-        if len(base) == 0:
-            return base
-        probs = base.astype(np.float64)
+        base_logits, hidden = self.sequence_logits_hidden(arr)
+        if len(base_logits) == 0:
+            return np.zeros((0, self.vocab_size), dtype=np.float32)
+        probs = _softmax(base_logits).astype(np.float64)
+        if use_memory_tree and self.memory_tree is not None:
+            tree_probs, q_pos = self.memory_tree.predict_document_probs(
+                arr, base_logits=base_logits,
+            )
+            if len(q_pos) > 0:
+                probs[q_pos] = tree_probs.astype(np.float64)
         if use_context and self.config.context_weight > 0.0:
             context_probs = self.context_features.probabilities(arr)
             probs = (
@@ -208,15 +225,20 @@ class ContextualSymbolModel:
                     (1.0 - weight) * probs[active]
                     + weight * memory_probs[active].astype(np.float64)
                 )
+        if use_copy_head and self.copy_head is not None and self.copy_head.active_rules:
+            probs = self.copy_head.apply_stream_probs(arr, probs).astype(np.float64)
         return probs.astype(np.float32)
 
     def evaluate_stream(
         self, tokens, *, use_context: bool = True,
         use_memory: bool = True,
+        use_memory_tree: bool = True,
+        use_copy_head: bool = True,
     ) -> dict:
         arr = self.model.encoder.normalize_ids(tokens)
         probs = self.predict_stream(
             arr, use_context=use_context, use_memory=use_memory,
+            use_memory_tree=use_memory_tree, use_copy_head=use_copy_head,
         )
         targets = arr[1:1 + len(probs)]
         valid = targets > 0
@@ -246,6 +268,7 @@ class ContextualSymbolModel:
         temperature: float = 0.7, top_k: int = 16,
         rep_penalty: float = 1.25, seed: int = 0,
         use_context: bool = True, use_memory: bool = True,
+        use_memory_tree: bool = True, use_copy_head: bool = True,
     ):
         rng = np.random.default_rng(seed)
         seq = [self.model.encoder.symbol_id(token) for token in prompt_tokens]
@@ -260,7 +283,12 @@ class ContextualSymbolModel:
             logits, hidden = self.model._batch_logits(
                 feature, return_hidden=True,
             )
-            probs = _softmax(logits[0]).astype(np.float64)
+            if use_memory_tree and self.memory_tree is not None:
+                probs = self.memory_tree.predict_next_probs(
+                    seq, base_logits=logits[0],
+                )
+            else:
+                probs = _softmax(logits[0]).astype(np.float64)
             if use_context and seq and self.config.context_weight > 0.0:
                 context_probs = self.context_features.distribution(
                     np.asarray(seq, dtype=np.int64), len(seq) - 1,
@@ -277,6 +305,8 @@ class ContextualSymbolModel:
                         (1.0 - weight) * probs
                         + weight * memory_probs[0].astype(np.float64)
                     )
+            if use_copy_head and self.copy_head is not None and self.copy_head.active_rules:
+                probs = self.copy_head.apply_step_probs(seq, probs)
             if len(probs) > 1:
                 probs[0] = 0.0
                 total = float(probs.sum())

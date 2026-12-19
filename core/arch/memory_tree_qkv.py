@@ -25,7 +25,8 @@ hardcoded semantic roles appear anywhere in this module.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -48,10 +49,11 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
 def _layernorm_fwd(
     x: np.ndarray, gamma: np.ndarray, beta: np.ndarray, eps: float = 1e-5,
 ) -> Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+    dt = x.dtype
     mean = x.mean(axis=-1, keepdims=True)
     diff = x - mean
     var = (diff * diff).mean(axis=-1, keepdims=True)
-    inv_std = 1.0 / np.sqrt(var + eps)
+    inv_std = (np.asarray(1.0, dtype=dt) / np.sqrt(var + np.asarray(eps, dtype=dt))).astype(dt, copy=False)
     x_hat = diff * inv_std
     out = x_hat * gamma + beta
     return out, (x_hat, inv_std)
@@ -63,17 +65,18 @@ def _layernorm_bwd(
     gamma: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     x_hat, inv_std = cache
+    dt = x_hat.dtype
     axes = tuple(range(dout.ndim - 1))
-    dgamma = np.sum(dout * x_hat, axis=axes)
-    dbeta = np.sum(dout, axis=axes)
+    dgamma = np.sum(dout * x_hat, axis=axes).astype(dt, copy=False)
+    dbeta = np.sum(dout, axis=axes).astype(dt, copy=False)
     dx_hat = dout * gamma
-    d = x_hat.shape[-1]
+    d = np.asarray(x_hat.shape[-1], dtype=dt)
     dx = (inv_std / d) * (
         d * dx_hat
         - np.sum(dx_hat, axis=-1, keepdims=True)
         - x_hat * np.sum(dx_hat * x_hat, axis=-1, keepdims=True)
     )
-    return dx, dgamma, dbeta
+    return dx.astype(dt, copy=False), dgamma, dbeta
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,7 @@ class MemoryTreeQKVConfig:
     chunk_size: int = 12
     passage_mode: str = "structured"  # "structured" | "mean"
     enable_prev_link: bool = False
+    enable_local_attn: bool = False  # unified within-passage causal leaves + cross-passage tree
     symmetric_qk: bool = False
     shared_tree_kv: bool = False
     enable_pointer: bool = False
@@ -101,6 +105,7 @@ class MemoryTreeQKVConfig:
     section_prior: float = 0.5
     chunk_vocab_size: int = 0  # >0 enables strictly causal chunk-augmented embeddings
     parent_prior: float = 1.0
+    dtype: str = "float64"  # "float64" | "float32" (fast AVX SGEMM training)
     lr: float = 0.004
     weight_decay: float = 1e-3
     grad_clip: float = 5.0
@@ -127,6 +132,8 @@ class MemoryTreeQKVConfig:
             raise ValueError("section_k must be >= 0")
         if type(self.chunk_vocab_size) is not int or self.chunk_vocab_size < 0:
             raise ValueError("chunk_vocab_size must be >= 0")
+        if self.dtype not in ("float64", "float32"):
+            raise ValueError("dtype must be 'float64' or 'float32'")
         if not isfinite(self.lr) or self.lr <= 0.0:
             raise ValueError("lr must be positive and finite")
         if not isfinite(self.weight_decay) or self.weight_decay < 0.0:
@@ -182,6 +189,7 @@ class MemoryTreeQKV:
             raise ValueError("vocab_size must be an integer >= 2")
         self.vocab_size = int(vocab_size)
         self.config = config or MemoryTreeQKVConfig()
+        self._dtype = np.float32 if self.config.dtype == "float32" else np.float64
         self.params: Dict[str, np.ndarray] = {}
         self._m: Dict[str, np.ndarray] = {}
         self._v: Dict[str, np.ndarray] = {}
@@ -246,6 +254,8 @@ class MemoryTreeQKV:
             p[f"Wo_{r}"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
             p[f"bo_{r}"] = np.zeros(d, dtype=np.float64)
             p[f"rec_{r}"] = np.zeros(h, dtype=np.float64)
+            if cfg.enable_local_attn:
+                p[f"loc_rec_{r}"] = np.zeros(h, dtype=np.float64)
             p[f"null_{r}"] = np.zeros(h, dtype=np.float64)
             p[f"ln1_g_{r}"] = np.ones(d, dtype=np.float64)
             p[f"ln1_b_{r}"] = np.zeros(d, dtype=np.float64)
@@ -274,9 +284,10 @@ class MemoryTreeQKV:
             p["w_ptr_gate"] = np.zeros(d, dtype=np.float64)
             p["b_ptr_gate"] = np.array([-0.5], dtype=np.float64)
 
-        for name, arr in p.items():
-            self._m[name] = np.zeros_like(arr)
-            self._v[name] = np.zeros_like(arr)
+        for name, arr in list(p.items()):
+            p[name] = arr.astype(self._dtype, copy=False)
+            self._m[name] = np.zeros_like(p[name])
+            self._v[name] = np.zeros_like(p[name])
 
     def _encode_segments_fwd(
         self,
@@ -299,41 +310,44 @@ class MemoryTreeQKV:
         else:
             c_idx = None
 
+        dt = self._dtype
         mask = (np.arange(max_l)[None, :] < lengths[:, None])  # (N, L)
-        h_all = np.zeros((n, max_l, d), dtype=np.float64)
-        h_prev_all = np.zeros((n, max_l, d), dtype=np.float64)
-        u_all = np.zeros((n, max_l, d), dtype=np.float64)
-        g_all = np.zeros((n, max_l, d), dtype=np.float64)
+        h_all = np.zeros((n, max_l, d), dtype=dt)
+        h_prev_all = np.zeros((n, max_l, d), dtype=dt)
+        u_all = np.zeros((n, max_l, d), dtype=dt)
+        g_all = np.zeros((n, max_l, d), dtype=dt)
 
         # Precompute input projections across all timesteps at once
         xe_u = x_emb @ p["W_ue"] + p["b_u"]  # (N, L, d)
         xe_g = x_emb @ p["W_ge"] + p["b_g"]  # (N, L, d)
 
-        h_cur = np.zeros((n, d), dtype=np.float64)
+        one = dt(1.0)
+        zero = dt(0.0)
+        h_cur = np.zeros((n, d), dtype=dt)
         for t in range(max_l):
             m_t = mask[:, t : t + 1]  # (N, 1)
             h_prev_all[:, t, :] = h_cur
             u_t = np.tanh(xe_u[:, t, :] + h_cur @ p["W_uh"])
-            g_t = _sigmoid(xe_g[:, t, :] + h_cur @ p["W_gh"])
-            h_next = (1.0 - g_t) * h_cur + g_t * (x_emb[:, t, :] + u_t)
+            g_t = _sigmoid(xe_g[:, t, :] + h_cur @ p["W_gh"]).astype(dt, copy=False)
+            h_next = (one - g_t) * h_cur + g_t * (x_emb[:, t, :] + u_t)
             h_cur = np.where(m_t, h_next, h_cur)
             u_all[:, t, :] = u_t
             g_all[:, t, :] = g_t
-            h_all[:, t, :] = np.where(m_t, h_cur, 0.0)
+            h_all[:, t, :] = np.where(m_t, h_cur, zero)
 
         h_end = h_cur  # (N, d), last valid token state per segment
 
         if cfg.passage_mode == "mean":
-            inv_len = 1.0 / np.maximum(lengths[:, None].astype(np.float64), 1.0)
+            inv_len = (one / np.maximum(lengths[:, None].astype(dt), one))
             c_vec = h_all.sum(axis=1) * inv_len
             sal_alpha = None
             sal_pool = None
             c_nonlin = None
         else:
-            sal_logits = np.einsum("nld,d->nl", h_all, p["w_sal"])  # (N, L)
-            sal_logits = np.where(mask, sal_logits, -1e9)
-            sal_alpha = _softmax(sal_logits, axis=1) * mask.astype(np.float64)
-            sal_pool = np.einsum("nl,nld->nd", sal_alpha, h_all)  # (N, d)
+            sal_logits = h_all @ p["w_sal"]  # (N, L)
+            sal_logits = np.where(mask, sal_logits, dt(-1e9))
+            sal_alpha = (_softmax(sal_logits, axis=1) * mask.astype(dt)).astype(dt, copy=False)
+            sal_pool = np.matmul(sal_alpha[:, None, :], h_all).squeeze(1)  # (N, d)
             c_nonlin = np.tanh(h_end @ p["W_cend"] + sal_pool @ p["W_csal"] + p["b_c"])
             c_vec = h_end + sal_pool + c_nonlin
 
@@ -378,34 +392,38 @@ class MemoryTreeQKV:
         h_end = cache["h_end"]
         n, max_l, d = h_all.shape
 
+        dt = self._dtype
+        one = dt(1.0)
+        zero = dt(0.0)
         dh_all = (
             np.zeros_like(h_all)
             if dh_all_ext is None
             else dh_all_ext * mask[:, :, None]
         )
-        dh_end = np.zeros((n, d), dtype=np.float64) if dh_end_ext is None else dh_end_ext.copy()
+        dh_end = np.zeros((n, d), dtype=dt) if dh_end_ext is None else dh_end_ext.astype(dt, copy=True)
 
         if dc_vec is not None:
+            dc_v = dc_vec.astype(dt, copy=False)
             if cfg.passage_mode == "mean":
-                inv_len = 1.0 / np.maximum(lengths[:, None].astype(np.float64), 1.0)
-                dh_all += (dc_vec * inv_len)[:, None, :] * mask[:, :, None]
+                inv_len = one / np.maximum(lengths[:, None].astype(dt), one)
+                dh_all += (dc_v * inv_len)[:, None, :] * mask[:, :, None]
             else:
                 c_nonlin = cache["c_nonlin"]
                 sal_alpha = cache["sal_alpha"]
                 sal_pool = cache["sal_pool"]
-                dc_pre = dc_vec * (1.0 - c_nonlin * c_nonlin)  # (N, d)
+                dc_pre = dc_v * (one - c_nonlin * c_nonlin)  # (N, d)
                 grads["W_cend"] += h_end.T @ dc_pre
                 grads["W_csal"] += sal_pool.T @ dc_pre
                 grads["b_c"] += dc_pre.sum(axis=0)
-                dh_end += dc_vec + dc_pre @ p["W_cend"].T
-                dsal_pool = dc_vec + dc_pre @ p["W_csal"].T  # (N, d)
+                dh_end += dc_v + dc_pre @ p["W_cend"].T
+                dsal_pool = dc_v + dc_pre @ p["W_csal"].T  # (N, d)
 
                 # Backprop through salience pooling
                 dh_all += sal_alpha[:, :, None] * dsal_pool[:, None, :]
-                dsal_alpha = np.einsum("nd,nld->nl", dsal_pool, h_all)  # (N, L)
+                dsal_alpha = np.matmul(h_all, dsal_pool[:, :, None]).squeeze(-1)  # (N, L)
                 dot = np.sum(dsal_alpha * sal_alpha, axis=1, keepdims=True)
                 dsal_logits = sal_alpha * (dsal_alpha - dot) * mask  # (N, L)
-                grads["w_sal"] += np.einsum("nl,nld->d", dsal_logits, h_all)
+                grads["w_sal"] += (dsal_logits.reshape(-1) @ h_all.reshape(-1, d))
                 dh_all += dsal_logits[:, :, None] * p["w_sal"][None, None, :]
 
         # Backprop through gated causal recurrence
@@ -413,10 +431,10 @@ class MemoryTreeQKV:
         dh_all[np.arange(n), last_idx, :] += dh_end
 
         dx_emb = np.zeros_like(x_emb)
-        dh_next = np.zeros((n, d), dtype=np.float64)
+        dh_next = np.zeros((n, d), dtype=dt)
         for t in range(max_l - 1, -1, -1):
             m_t = mask[:, t : t + 1]  # (N, 1)
-            dh_t = np.where(m_t, dh_all[:, t, :] + dh_next, 0.0)
+            dh_t = np.where(m_t, dh_all[:, t, :] + dh_next, zero)
             u_t = u_all[:, t, :]
             g_t = g_all[:, t, :]
             hp_t = h_prev_all[:, t, :]
@@ -424,8 +442,8 @@ class MemoryTreeQKV:
 
             du_t = dh_t * g_t
             dg_t = dh_t * (xe_t + u_t - hp_t)
-            da_t = du_t * (1.0 - u_t * u_t)
-            dz_t = dg_t * g_t * (1.0 - g_t)
+            da_t = du_t * (one - u_t * u_t)
+            dz_t = dg_t * g_t * (one - g_t)
 
             grads["W_ue"] += xe_t.T @ da_t
             grads["W_uh"] += hp_t.T @ da_t
@@ -435,7 +453,7 @@ class MemoryTreeQKV:
             grads["b_g"] += dz_t.sum(axis=0)
 
             dx_emb[:, t, :] = dh_t * g_t + da_t @ p["W_ue"].T + dz_t @ p["W_ge"].T
-            dh_prev_active = dh_t * (1.0 - g_t) + da_t @ p["W_uh"].T + dz_t @ p["W_gh"].T
+            dh_prev_active = dh_t * (one - g_t) + da_t @ p["W_uh"].T + dz_t @ p["W_gh"].T
             dh_next = np.where(m_t, dh_prev_active, dh_next)
 
         # Scatter gradients back to token, chunk & position embeddings
@@ -457,6 +475,7 @@ class MemoryTreeQKV:
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         """Compress contiguous passages into Level-2 Section nodes ``(B, G, d)``."""
         p = self.params
+        dt = self._dtype
         m = self.config.section_size
         b, n_p, d = c_mat.shape
         n_g = (n_p + m - 1) // m
@@ -470,15 +489,15 @@ class MemoryTreeQKV:
         c_grp = c_pad.reshape(b, n_g, m, d)
         g_mask = m_pad.reshape(b, n_g, m)  # (B, G, M)
         sec_valid = g_mask.any(axis=2)  # (B, G)
-        inv_sqrt_cnt = 1.0 / np.sqrt(np.maximum(g_mask.sum(axis=2, keepdims=True).astype(np.float64), 1.0))
+        inv_sqrt_cnt = (dt(1.0) / np.sqrt(np.maximum(g_mask.sum(axis=2, keepdims=True).astype(dt), dt(1.0)))).astype(dt)
         sec_sum = np.sum(c_grp * g_mask[:, :, :, None], axis=2) * inv_sqrt_cnt  # (B, G, d)
 
-        sal_logits = np.einsum("bgmd,d->bgm", c_grp, p["w_sec_sal"])
-        sal_logits = np.where(g_mask, sal_logits, -1e9)
-        sal_alpha = _softmax(sal_logits, axis=2) * g_mask.astype(np.float64)
-        sal_pool = np.einsum("bgm,bgmd->bgd", sal_alpha, c_grp)
+        sal_logits = c_grp @ p["w_sec_sal"]
+        sal_logits = np.where(g_mask, sal_logits, dt(-1e9))
+        sal_alpha = (_softmax(sal_logits, axis=2) * g_mask.astype(dt)).astype(dt, copy=False)
+        sal_pool = np.matmul(sal_alpha[:, :, None, :], c_grp).squeeze(2)
         sec_nl = np.tanh(sal_pool @ p["W_sec"] + p["b_sec"])
-        sec_raw = np.where(sec_valid[:, :, None], sec_sum + sec_nl, 0.0)
+        sec_raw = np.where(sec_valid[:, :, None], sec_sum + sec_nl, dt(0.0))
         sec_mat, ln_sec_cache = _layernorm_fwd(sec_raw, p["ln_sec_g"], p["ln_sec_b"])
 
         cache = {
@@ -1107,23 +1126,26 @@ class MemoryTreeQKV:
         self, grads: Dict[str, np.ndarray], *, lr_scale: float = 1.0,
     ) -> None:
         cfg = self.config
+        dt = self._dtype
         self._step += 1
         t = self._step
-        b1, b2, eps = 0.9, 0.999, 1e-6
-        total_sq = sum(float(np.sum(g * g)) for g in grads.values())
+        b1, b2, eps = dt(0.9), dt(0.999), dt(1e-6)
+        one = dt(1.0)
+        total_sq = sum(float(np.sum(g.astype(np.float64) ** 2)) for g in grads.values())
         norm = float(np.sqrt(total_sq))
-        clip_scale = min(1.0, cfg.grad_clip / max(norm, 1e-12))
-        lr_t = (cfg.lr * float(lr_scale)) * np.sqrt(1.0 - b2 ** t) / (1.0 - b1 ** t)
+        clip_scale = dt(min(1.0, cfg.grad_clip / max(norm, 1e-12)))
+        lr_t = dt((cfg.lr * float(lr_scale)) * np.sqrt(1.0 - 0.999 ** t) / (1.0 - 0.9 ** t))
+        wd = dt(cfg.weight_decay)
 
         for name, param in self.params.items():
-            g = grads[name] * clip_scale
+            g = grads[name].astype(dt, copy=False) * clip_scale
             if cfg.weight_decay > 0.0 and param.ndim >= 2:
-                g = g + cfg.weight_decay * param
+                g = g + wd * param
             m = self._m[name]
             v = self._v[name]
-            m[:] = b1 * m + (1.0 - b1) * g
-            v[:] = b2 * v + (1.0 - b2) * (g * g)
-            param -= lr_t * m / (np.sqrt(v) + eps)
+            m[:] = b1 * m + (one - b1) * g
+            v[:] = b2 * v + (one - b2) * (g * g)
+            param -= (lr_t * m / (np.sqrt(v) + eps)).astype(dt, copy=False)
 
     def fit_examples(
         self,
@@ -1409,8 +1431,15 @@ class MemoryTreeQKV:
 
         b_slice = None
         if base_logits is not None:
-            b_arr = np.asarray(base_logits, dtype=np.float64)
+            b_arr = np.asarray(base_logits, dtype=self._dtype)
             b_slice = b_arr[q_pos_arr]
+
+        # Precompute strictly causal within-passage leaf mask & recency
+        loc_idx = np.arange(max_l, dtype=np.int64)[None, :]
+        local_mask = loc_idx <= q_loc_arr[:, None]  # (N, L)
+        local_rec = np.where(
+            local_mask, np.log(1.0 + np.maximum(q_loc_arr[:, None] - loc_idx, 0.0)), 0.0,
+        ).astype(self._dtype)
 
         return {
             "S": n_s,
@@ -1424,21 +1453,26 @@ class MemoryTreeQKV:
             "q_pos": q_pos_arr,
             "q_tgt": q_tgt_arr,
             "causal_mask": causal_mask,
-            "rec_mat": rec_mat,
+            "rec_mat": rec_mat.astype(self._dtype),
+            "local_mask": local_mask,
+            "local_rec": local_rec,
             "base_logits": b_slice,
         }
 
     def _forward_document(
         self, doc: Dict[str, Any],
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """Single-encode shared-KV forward pass over all valid positions of one document."""
+        """Single-encode shared-KV forward pass with optional local leaf QKV & 3-level sections."""
         p = self.params
         cfg = self.config
+        dt = self._dtype
         n_s, max_l, n_q = doc["S"], doc["L"], doc["N"]
         d = cfg.dim
         h = cfg.num_heads
         dk = d // h
-        scale = 1.0 / np.sqrt(float(dk))
+        scale = dt(1.0 / np.sqrt(float(dk)))
+        neg_inf = dt(-1e9)
+        zero = dt(0.0)
 
         # 1. Encode all S segments ONCE!
         h_all, c_raw, seg_enc_cache = self._encode_segments_fwd(
@@ -1453,7 +1487,7 @@ class MemoryTreeQKV:
                 c_prev[1:] = c_raw[:-1]
                 has_prev[1:] = True
             u_prev = np.tanh(c_prev @ p["W_prev_u"] + p["b_prev_u"])
-            g_prev = _sigmoid(c_raw @ p["W_prev_gc"] + c_prev @ p["W_prev_gp"] + p["b_prev_g"])
+            g_prev = _sigmoid(c_raw @ p["W_prev_gc"] + c_prev @ p["W_prev_gp"] + p["b_prev_g"]).astype(dt, copy=False)
             c_linked = np.where(has_prev[:, None], c_raw + g_prev * u_prev, c_raw)
             prev_cache = {
                 "c_raw": c_raw,
@@ -1467,12 +1501,40 @@ class MemoryTreeQKV:
 
         c_mat, ln_c_cache = _layernorm_fwd(c_linked, p["ln_c_g"], p["ln_c_b"])  # (S, d)
 
+        # Optional strictly causal Level-2 Section compression (g < q_seg // M only!)
+        sec_mat: Optional[np.ndarray] = None
+        sec_cache: Optional[Dict[str, Any]] = None
+        p_to_g: Optional[np.ndarray] = None
+        sec_causal_mask: Optional[np.ndarray] = None
+        has_sec_prior: Optional[np.ndarray] = None
+        sec_rec: Optional[np.ndarray] = None
+        if cfg.section_size > 0:
+            sec_mat_3d, _, sec_cache = self._build_sections_fwd(
+                c_mat[None, :, :], np.ones((1, n_s), dtype=bool),
+            )
+            sec_mat = sec_mat_3d[0]  # (G, d)
+            n_g = sec_mat.shape[0]
+            m_sec = cfg.section_size
+            p_to_g = np.arange(n_s, dtype=np.int64) // m_sec
+            q_sec = doc["q_seg"] // m_sec
+            g_idx = np.arange(n_g, dtype=np.int64)[None, :]
+            # Strictly completed prior sections only (never peeks inside query's current section!)
+            sec_causal_mask = g_idx < q_sec[:, None]  # (N, G)
+            has_sec_prior = doc["causal_mask"] & sec_causal_mask[:, p_to_g]  # (N, S)
+            # Distance from query passage to end of section g
+            sec_end_p = np.minimum((g_idx + 1) * m_sec - 1, n_s - 1)
+            sec_diff = np.maximum(doc["q_seg"][:, None] - sec_end_p, 0)
+            sec_rec = np.where(sec_causal_mask, np.log(1.0 + sec_diff.astype(np.float64)), 0.0).astype(dt)
+
         # 2. Gather strictly causal local states for all N query positions
-        s = h_all[doc["q_seg"], doc["q_loc"]].copy()  # (N, d)
+        q_seg = doc["q_seg"]
+        s = h_all[q_seg, doc["q_loc"]].copy()  # (N, d)
         causal_mask = doc["causal_mask"]  # (N, S)
         rec_mat = doc["rec_mat"]  # (N, S)
+        local_mask = doc["local_mask"]  # (N, L)
+        local_rec = doc["local_rec"]  # (N, L)
 
-        # 3. Multi-hop shared-KV attention over c_mat (precomputed ONCE per hop!)
+        # 3. Multi-hop unified BLAS QKV (Prior Passages + optional Level-2 Sections + optional Local Leaves)
         hop_caches: List[Dict[str, Any]] = []
         for r in range(cfg.num_hops):
             wq = p[f"Wq_{r}"]
@@ -1488,13 +1550,36 @@ class MemoryTreeQKV:
 
             s_norm1, ln1_cache = _layernorm_fwd(s, p[f"ln1_g_{r}"], p[f"ln1_b_{r}"])
             q_proj = (s_norm1 @ wq).reshape(n_q, h, dk)  # (N, H, dk)
+            q_hnd = q_proj.transpose(1, 0, 2)  # (H, N, dk)
             k_all = (c_mat @ wk).reshape(n_s, h, dk).transpose(1, 0, 2)  # (H, S, dk)
             v_all = (c_mat @ wv).reshape(n_s, h, dk).transpose(1, 0, 2)  # (H, S, dk)
 
-            raw_scores = np.einsum("nhd,hsd->nhs", q_proj, k_all) * scale  # (N, H, S)
+            # Fast batched BLAS GEMM: (H, N, dk) @ (H, dk, S) -> (H, N, S) -> (N, H, S)
+            raw_scores = (np.matmul(q_hnd, k_all.swapaxes(-1, -2)) * scale).transpose(1, 0, 2)
             scores = raw_scores - rec_w[None, :, None] * rec_mat[:, None, :]
             active_mask = np.broadcast_to(causal_mask[:, None, :], (n_q, h, n_s)).copy()
-            scores = np.where(active_mask, scores, -1e9)
+
+            k_sec_r = None
+            if cfg.section_size > 0 and sec_mat is not None and sec_causal_mask is not None and has_sec_prior is not None and p_to_g is not None and sec_rec is not None:
+                n_g = sec_mat.shape[0]
+                k_sec_r = (sec_mat @ wk).reshape(n_g, h, dk).transpose(1, 0, 2)  # (H, G, dk)
+                sec_scores = (np.matmul(q_hnd, k_sec_r.swapaxes(-1, -2)) * scale).transpose(1, 0, 2)
+                sec_scores = sec_scores - rec_w[None, :, None] * sec_rec[:, None, :]
+                sec_scores = np.where(sec_causal_mask[:, None, :], sec_scores, neg_inf)
+                if cfg.section_k > 0 and n_g > cfg.section_k:
+                    top_g = np.argpartition(-sec_scores, cfg.section_k - 1, axis=-1)[..., : cfg.section_k]
+                    keep_g = np.zeros((n_q, h, n_g), dtype=bool)
+                    n_ix = np.arange(n_q)[:, None, None]
+                    h_ix = np.arange(h)[None, :, None]
+                    keep_g[n_ix, h_ix, top_g] = True
+                    # Always keep passages in the current incomplete section (not in sec_causal_mask)
+                    in_completed = sec_causal_mask[:, p_to_g][:, None, :]
+                    active_mask = active_mask & ((~in_completed) | keep_g[:, :, p_to_g])
+                scores = scores + np.where(
+                    has_sec_prior[:, None, :], dt(cfg.section_prior) * sec_scores[:, :, p_to_g], zero,
+                )
+
+            scores = np.where(active_mask, scores, neg_inf)
 
             if cfg.coarse_k > 0 and n_s > cfg.coarse_k:
                 topk_idx = np.argpartition(-scores, cfg.coarse_k - 1, axis=-1)[..., : cfg.coarse_k]
@@ -1503,14 +1588,39 @@ class MemoryTreeQKV:
                 h_ix = np.arange(h)[None, :, None]
                 pruned[n_ix, h_ix, topk_idx] = True
                 active_mask = active_mask & pruned
-                scores = np.where(active_mask, scores, -1e9)
+                scores = np.where(active_mask, scores, neg_inf)
 
             null_col = np.broadcast_to(null_b[None, :, None], (n_q, h, 1))
-            full_logits = np.concatenate([scores, null_col], axis=-1)  # (N, H, S+1)
-            full_attn = _softmax(full_logits, axis=-1)
-            attn_p = full_attn[:, :, :n_s]  # (N, H, S)
 
-            m_heads = np.einsum("nhs,hsd->nhd", attn_p, v_all)  # (N, H, dk)
+            # Optional within-passage causal leaf attention unified in the SAME softmax!
+            k_loc_all = None
+            v_loc_all = None
+            attn_loc = None
+            if cfg.enable_local_attn:
+                loc_rec_w = p[f"loc_rec_{r}"]
+                k_loc_all = (h_all @ wk).reshape(n_s, max_l, h, dk).transpose(0, 2, 1, 3)  # (S, H, L, dk)
+                v_loc_all = (h_all @ wv).reshape(n_s, max_l, h, dk).transpose(0, 2, 1, 3)  # (S, H, L, dk)
+                k_loc_q = k_loc_all[q_seg]  # (N, H, L, dk)
+                loc_raw = np.matmul(q_proj[:, :, None, :], k_loc_q.swapaxes(-1, -2)).squeeze(-2) * scale  # (N, H, L)
+                loc_scores = np.where(
+                    local_mask[:, None, :],
+                    loc_raw - loc_rec_w[None, :, None] * local_rec[:, None, :],
+                    neg_inf,
+                )
+                full_logits = np.concatenate([scores, loc_scores, null_col], axis=-1)  # (N, H, S+L+1)
+                full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
+                attn_p = full_attn[:, :, :n_s]
+                attn_loc = full_attn[:, :, n_s : n_s + max_l]
+                m_pass = np.matmul(attn_p.transpose(1, 0, 2), v_all).transpose(1, 0, 2)  # (N, H, dk)
+                v_loc_q = v_loc_all[q_seg]  # (N, H, L, dk)
+                m_loc = np.matmul(attn_loc[:, :, None, :], v_loc_q).squeeze(-2)  # (N, H, dk)
+                m_heads = m_pass + m_loc
+            else:
+                full_logits = np.concatenate([scores, null_col], axis=-1)  # (N, H, S+1)
+                full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
+                attn_p = full_attn[:, :, :n_s]
+                m_heads = np.matmul(attn_p.transpose(1, 0, 2), v_all).transpose(1, 0, 2)  # (N, H, dk)
+
             m_flat = m_heads.reshape(n_q, d)
             u_hop = m_flat @ wo + bo
 
@@ -1523,11 +1633,16 @@ class MemoryTreeQKV:
             hop_caches.append({
                 "s_norm1": s_norm1,
                 "q_proj": q_proj,
+                "q_hnd": q_hnd,
                 "k_all": k_all,
                 "v_all": v_all,
+                "k_sec_r": k_sec_r,
+                "k_loc_all": k_loc_all,
+                "v_loc_all": v_loc_all,
                 "active_mask": active_mask,
                 "full_attn": full_attn,
                 "attn_p": attn_p,
+                "attn_loc": attn_loc,
                 "m_flat": m_flat,
                 "ln1_cache": ln1_cache,
                 "s_norm2": s_norm2,
@@ -1540,47 +1655,48 @@ class MemoryTreeQKV:
         s_out, ln_out_cache = _layernorm_fwd(s, p["ln_out_g"], p["ln_out_b"])
         tree_logits = s_out @ p["W_out"] + p["b_out"]
         total_logits = tree_logits if doc["base_logits"] is None else (doc["base_logits"] + tree_logits)
-        p_vocab = _softmax(total_logits, axis=-1)
+        p_vocab = _softmax(total_logits, axis=-1).astype(dt, copy=False)
 
         ptr_cache: Optional[Dict[str, Any]] = None
         if cfg.enable_pointer:
-            inv_sqrt_d = 1.0 / np.sqrt(float(d))
+            inv_sqrt_d = dt(1.0 / np.sqrt(float(d)))
             wk_tp = p["Wq_tree"] if cfg.symmetric_qk else p["Wk_tree_ptr"]
             q_tree = s_out @ p["Wq_tree"]  # (N, d)
             k_tree = c_mat @ wk_tp  # (S, d)
             tree_scores = (q_tree @ k_tree.T) * inv_sqrt_d - p["rec_tree"][0] * rec_mat
             tree_mask = causal_mask.copy()
             if cfg.coarse_k > 0 and n_s > cfg.coarse_k:
-                topk_p = np.argpartition(-np.where(tree_mask, tree_scores, -1e9), cfg.coarse_k - 1, axis=-1)[:, : cfg.coarse_k]
+                topk_p = np.argpartition(-np.where(tree_mask, tree_scores, neg_inf), cfg.coarse_k - 1, axis=-1)[:, : cfg.coarse_k]
                 pruned_p = np.zeros((n_q, n_s), dtype=bool)
                 pruned_p[np.arange(n_q)[:, None], topk_p] = True
                 tree_mask = tree_mask & pruned_p
             has_any_p = tree_mask.any(axis=-1)
-            a_tree = _softmax(np.where(tree_mask, tree_scores, -1e9), axis=-1) * tree_mask.astype(np.float64)
+            a_tree = (_softmax(np.where(tree_mask, tree_scores, neg_inf), axis=-1) * tree_mask.astype(dt)).astype(dt, copy=False)
 
             seg_tok_mask = np.arange(max_l)[None, :] < doc["seg_lens"][:, None]  # (S, L)
             leaf_mask = tree_mask[:, :, None] & seg_tok_mask[None, :, :]  # (N, S, L)
             q_ptr = s_out @ p["Wq_ptr"]  # (N, d)
             k_leaf = h_all @ p["Wk_ptr"]  # (S, L, d)
-            leaf_scores = np.einsum("nd,sld->nsl", q_ptr, k_leaf) * inv_sqrt_d
-            a_local = _softmax(np.where(leaf_mask, leaf_scores, -1e9), axis=-1) * leaf_mask.astype(np.float64)
+            # Fast BLAS matmul: (N, d) @ (d, S*L) -> (N, S, L)
+            leaf_scores = (q_ptr @ k_leaf.reshape(n_s * max_l, d).T).reshape(n_q, n_s, max_l) * inv_sqrt_d
+            a_local = (_softmax(np.where(leaf_mask, leaf_scores, neg_inf), axis=-1) * leaf_mask.astype(dt)).astype(dt, copy=False)
 
             joint_w = a_tree[:, :, None] * a_local  # (N, S, L)
             joint_flat = joint_w.reshape(n_q, n_s * max_l)
 
             gate_raw = s_out @ p["w_ptr_gate"] + p["b_ptr_gate"][0]
             if cfg.pointer_only:
-                ptr_gate = np.where(has_any_p, 1.0, 0.0)
+                ptr_gate = np.where(has_any_p, dt(1.0), zero)
             else:
-                ptr_gate = np.where(has_any_p, _sigmoid(gate_raw), 0.0)
+                ptr_gate = np.where(has_any_p, _sigmoid(gate_raw).astype(dt, copy=False), zero)
 
-            p_copy = np.zeros((n_q, self.vocab_size), dtype=np.float64)
+            p_copy = np.zeros((n_q, self.vocab_size), dtype=dt)
             flat_toks = doc["seg_toks"].reshape(n_s * max_l)
             row_idx = np.broadcast_to(np.arange(n_q)[:, None], (n_q, n_s * max_l))
             col_idx = np.broadcast_to(flat_toks[None, :], (n_q, n_s * max_l))
             np.add.at(p_copy, (row_idx, col_idx), joint_flat)
 
-            probs = (1.0 - ptr_gate[:, None]) * p_vocab + ptr_gate[:, None] * p_copy
+            probs = (dt(1.0) - ptr_gate[:, None]) * p_vocab + ptr_gate[:, None] * p_copy
             ptr_cache = {
                 "tree_mask": tree_mask,
                 "q_tree": q_tree,
@@ -1605,6 +1721,11 @@ class MemoryTreeQKV:
             "c_mat": c_mat,
             "ln_c_cache": ln_c_cache,
             "prev_cache": prev_cache,
+            "sec_mat": sec_mat,
+            "sec_cache": sec_cache,
+            "p_to_g": p_to_g,
+            "has_sec_prior": has_sec_prior,
+            "sec_rec": sec_rec,
             "hop_caches": hop_caches,
             "s_final": s_out,
             "ln_out_cache": ln_out_cache,
@@ -1619,12 +1740,15 @@ class MemoryTreeQKV:
     ) -> Tuple[float, Dict[str, np.ndarray]]:
         p = self.params
         cfg = self.config
+        dt = self._dtype
         doc = cache["doc"]
         n_s, max_l, n_q = doc["S"], doc["L"], doc["N"]
         d = cfg.dim
         h = cfg.num_heads
         dk = d // h
-        scale = 1.0 / np.sqrt(float(dk))
+        scale = dt(1.0 / np.sqrt(float(dk)))
+        zero = dt(0.0)
+        one = dt(1.0)
 
         grads = {name: np.zeros_like(arr) for name, arr in p.items()}
         probs = cache["probs"]
@@ -1633,10 +1757,13 @@ class MemoryTreeQKV:
         c_mat = cache["c_mat"]
         h_all = cache["h_all"]
         rec_mat = doc["rec_mat"]
+        q_seg = doc["q_seg"]
+        local_mask = doc["local_mask"]
+        local_rec = doc["local_rec"]
 
         rows = np.arange(n_q)
         y = doc["q_tgt"]
-        p_true = np.maximum(probs[rows, y], 1e-12)
+        p_true = np.maximum(probs[rows, y].astype(np.float64), 1e-12)
         loss = float(-np.mean(np.log(p_true)))
 
         ds = np.zeros_like(s_final)
@@ -1648,30 +1775,30 @@ class MemoryTreeQKV:
             ptr_gate = pc["ptr_gate"]
             p_copy = pc["p_copy"]
             flat_toks = pc["flat_toks"]  # (S*L,)
-            hit_mask = (flat_toks[None, :] == y[:, None]).astype(np.float64)  # (N, S*L)
+            hit_mask = (flat_toks[None, :] == y[:, None]).astype(dt)  # (N, S*L)
 
             if cfg.pointer_aux_weight > 0.0 and not cfg.pointer_only:
-                p_v_true = np.maximum(p_vocab[rows, y], 1e-12)
+                p_v_true = np.maximum(p_vocab[rows, y].astype(np.float64), 1e-12)
                 has_hit = (hit_mask.sum(axis=-1) > 0) & pc["has_any_leaf"]
-                p_c_true = np.maximum(p_copy[rows, y], 1e-12)
+                p_c_true = np.maximum(p_copy[rows, y].astype(np.float64), 1e-12)
                 l_vocab = float(-np.mean(np.log(p_v_true)))
                 l_copy = float(-np.mean(np.where(has_hit, np.log(p_c_true), 0.0)))
                 loss = l_vocab + float(cfg.pointer_aux_weight) * l_copy
 
                 d_vlogits = p_vocab.copy()
-                d_vlogits[rows, y] -= 1.0
-                d_vlogits /= float(n_q)
+                d_vlogits[rows, y] -= one
+                d_vlogits /= dt(n_q)
                 grads["W_out"] += s_final.T @ d_vlogits
                 grads["b_out"] += d_vlogits.sum(axis=0)
                 ds += d_vlogits @ p["W_out"].T
 
-                coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (float(n_q) * p_c_true), 0.0)
+                coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (float(n_q) * p_c_true), 0.0).astype(dt)
                 dw = (coeff[:, None] * hit_mask).reshape(n_q, n_s, max_l)
             else:
-                inv_n_pt = -1.0 / (float(n_q) * p_true)
+                inv_n_pt = (-1.0 / (float(n_q) * p_true)).astype(dt)
                 pv_y = p_vocab[rows, y]
                 if not cfg.pointer_only:
-                    d_pv_y = inv_n_pt * (1.0 - ptr_gate)
+                    d_pv_y = inv_n_pt * (one - ptr_gate)
                     d_vlogits = -(d_pv_y * pv_y)[:, None] * p_vocab
                     d_vlogits[rows, y] += d_pv_y * pv_y
                     grads["W_out"] += s_final.T @ d_vlogits
@@ -1680,22 +1807,22 @@ class MemoryTreeQKV:
 
                     d_gate = inv_n_pt * (p_copy[rows, y] - pv_y)
                     d_gate_raw = np.where(
-                        pc["has_any_leaf"], d_gate * ptr_gate * (1.0 - ptr_gate), 0.0,
+                        pc["has_any_leaf"], d_gate * ptr_gate * (one - ptr_gate), zero,
                     )
                     grads["w_ptr_gate"] += s_final.T @ d_gate_raw
-                    grads["b_ptr_gate"][0] += float(d_gate_raw.sum())
+                    grads["b_ptr_gate"][0] += dt(d_gate_raw.sum())
                     ds += d_gate_raw[:, None] * p["w_ptr_gate"][None, :]
 
                 dw = ((inv_n_pt * ptr_gate)[:, None] * hit_mask).reshape(n_q, n_s, max_l)
 
             a_tree = pc["a_tree"]
             a_local = pc["a_local"]
-            inv_sqrt_d = 1.0 / np.sqrt(float(d))
+            inv_sqrt_d = dt(1.0 / np.sqrt(float(d)))
 
             d_a_tree = np.sum(dw * a_local, axis=-1)
             dot_tree = np.sum(d_a_tree * a_tree, axis=-1, keepdims=True)
-            d_tree_scores = np.where(pc["tree_mask"], a_tree * (d_a_tree - dot_tree), 0.0)
-            grads["rec_tree"][0] += float(np.sum(-d_tree_scores * rec_mat))
+            d_tree_scores = np.where(pc["tree_mask"], a_tree * (d_a_tree - dot_tree), zero)
+            grads["rec_tree"][0] += dt(np.sum(-d_tree_scores * rec_mat))
             d_q_tree = (d_tree_scores @ pc["k_tree"]) * inv_sqrt_d  # (N, d)
             d_k_tree = (d_tree_scores.T @ pc["q_tree"]) * inv_sqrt_d  # (S, d)
             wk_tp = p["Wq_tree"] if cfg.symmetric_qk else p["Wk_tree_ptr"]
@@ -1709,17 +1836,18 @@ class MemoryTreeQKV:
 
             d_a_local = dw * a_tree[:, :, None]
             dot_local = np.sum(d_a_local * a_local, axis=-1, keepdims=True)
-            d_leaf_scores = np.where(pc["leaf_mask"], a_local * (d_a_local - dot_local), 0.0)
-            d_q_ptr = np.einsum("nsl,sld->nd", d_leaf_scores, pc["k_leaf"]) * inv_sqrt_d
-            d_k_leaf = np.einsum("nsl,nd->sld", d_leaf_scores, pc["q_ptr"]) * inv_sqrt_d
+            d_leaf_scores = np.where(pc["leaf_mask"], a_local * (d_a_local - dot_local), zero)
+            d_ls_flat = d_leaf_scores.reshape(n_q, n_s * max_l)
+            d_q_ptr = (d_ls_flat @ pc["k_leaf"].reshape(n_s * max_l, d)) * inv_sqrt_d
+            d_k_leaf = (d_ls_flat.T @ pc["q_ptr"]).reshape(n_s, max_l, d) * inv_sqrt_d
             grads["Wq_ptr"] += s_final.T @ d_q_ptr
             ds += d_q_ptr @ p["Wq_ptr"].T
-            grads["Wk_ptr"] += np.einsum("sld,sle->de", h_all, d_k_leaf)
-            dh_all_ext += np.einsum("sld,ed->sle", d_k_leaf, p["Wk_ptr"])
+            grads["Wk_ptr"] += h_all.reshape(n_s * max_l, d).T @ d_k_leaf.reshape(n_s * max_l, d)
+            dh_all_ext += (d_k_leaf.reshape(n_s * max_l, d) @ p["Wk_ptr"].T).reshape(n_s, max_l, d)
         else:
             d_vlogits = p_vocab.copy()
-            d_vlogits[rows, y] -= 1.0
-            d_vlogits /= float(n_q)
+            d_vlogits[rows, y] -= one
+            d_vlogits /= dt(n_q)
             grads["W_out"] += s_final.T @ d_vlogits
             grads["b_out"] += d_vlogits.sum(axis=0)
             ds += d_vlogits @ p["W_out"].T
@@ -1728,15 +1856,23 @@ class MemoryTreeQKV:
         grads["ln_out_g"] += dg_out
         grads["ln_out_b"] += db_out
 
-        # Multi-hop shared-KV backward
+        # Multi-hop shared-KV + optional Section + optional Local Leaf backward
+        sec_mat = cache.get("sec_mat")
+        dsec_mat = None if sec_mat is None else np.zeros_like(sec_mat)
+        p_to_g = cache.get("p_to_g")
+        has_sec_prior = cache.get("has_sec_prior")
+        sec_rec = cache.get("sec_rec")
+
         for r in range(cfg.num_hops - 1, -1, -1):
             hc = cache["hop_caches"][r]
             s_norm1 = hc["s_norm1"]
             q_proj = hc["q_proj"]
+            q_hnd = hc["q_hnd"]
             k_all = hc["k_all"]
             v_all = hc["v_all"]
             full_attn = hc["full_attn"]
             attn_p = hc["attn_p"]
+            attn_loc = hc["attn_loc"]
             m_flat = hc["m_flat"]
             s_norm2 = hc["s_norm2"]
             ff_h = hc["ff_h"]
@@ -1752,7 +1888,7 @@ class MemoryTreeQKV:
             grads[f"W2_{r}"] += ff_h.T @ ds
             grads[f"b2_{r}"] += ds.sum(axis=0)
             dff_h = ds @ p[f"W2_{r}"].T
-            dff_pre = dff_h * (1.0 - ff_h * ff_h)
+            dff_pre = dff_h * (one - ff_h * ff_h)
             grads[f"W1_{r}"] += s_norm2.T @ dff_pre
             grads[f"b1_{r}"] += dff_pre.sum(axis=0)
             ds_norm2 = dff_pre @ p[f"W1_{r}"].T
@@ -1764,19 +1900,75 @@ class MemoryTreeQKV:
             grads[f"Wo_{r}"] += m_flat.T @ ds_mid
             grads[f"bo_{r}"] += ds_mid.sum(axis=0)
             dm_heads = (ds_mid @ wo.T).reshape(n_q, h, dk)
+            dm_hnd = dm_heads.transpose(1, 0, 2)  # (H, N, dk)
 
-            d_attn_p = np.einsum("nhd,hsd->nhs", dm_heads, v_all)
-            dv_all = np.einsum("nhs,nhd->hsd", attn_p, dm_heads)
+            # Fast batched BLAS backward for prior passages
+            d_attn_p = np.matmul(dm_hnd, v_all.swapaxes(-1, -2)).transpose(1, 0, 2)  # (N, H, S)
+            dv_all = np.matmul(attn_p.transpose(1, 2, 0), dm_hnd)  # (H, S, dk)
 
             dot = np.sum(d_attn_p * attn_p, axis=-1, keepdims=True)
-            d_scores = np.where(hc["active_mask"], attn_p * (d_attn_p - dot), 0.0)
-            d_null = full_attn[:, :, n_s : n_s + 1] * (0.0 - dot)
+            d_attn_loc = None
+            if cfg.enable_local_attn and attn_loc is not None and hc["v_loc_all"] is not None:
+                v_loc_q = hc["v_loc_all"][q_seg]  # (N, H, L, dk)
+                d_attn_loc = np.matmul(dm_heads[:, :, None, :], v_loc_q.swapaxes(-1, -2)).squeeze(-2)  # (N, H, L)
+                dot = dot + np.sum(d_attn_loc * attn_loc, axis=-1, keepdims=True)
+
+            d_scores = np.where(hc["active_mask"], attn_p * (d_attn_p - dot), zero)
+            d_null = full_attn[:, :, -1:] * (zero - dot)
 
             grads[f"null_{r}"] += d_null.sum(axis=(0, 2))
             grads[f"rec_{r}"] += np.sum(-d_scores * rec_mat[:, None, :], axis=(0, 2))
 
-            dq_proj = np.einsum("nhs,hsd->nhd", d_scores, k_all) * scale
-            dk_all = np.einsum("nhs,nhd->hsd", d_scores, q_proj) * scale
+            ds_hns = d_scores.transpose(1, 0, 2)  # (H, N, S)
+            dq_proj = (np.matmul(ds_hns, k_all) * scale).transpose(1, 0, 2)  # (N, H, dk)
+            dk_all = np.matmul(ds_hns.swapaxes(-1, -2), q_hnd) * scale  # (H, S, dk)
+
+            # Level-2 Section prior backward
+            k_sec_r = hc.get("k_sec_r")
+            if k_sec_r is not None and sec_mat is not None and dsec_mat is not None and p_to_g is not None and has_sec_prior is not None and sec_rec is not None:
+                n_g = sec_mat.shape[0]
+                d_sp_masked = np.where(has_sec_prior[:, None, :], dt(cfg.section_prior) * d_scores, zero)
+                d_sec_scores = np.zeros((n_q, h, n_g), dtype=dt)
+                np.add.at(d_sec_scores, (slice(None), slice(None), p_to_g), d_sp_masked)
+                grads[f"rec_{r}"] += np.sum(-d_sec_scores * sec_rec[:, None, :], axis=(0, 2))
+                ds_hng = d_sec_scores.transpose(1, 0, 2)  # (H, N, G)
+                dq_proj += (np.matmul(ds_hng, k_sec_r) * scale).transpose(1, 0, 2)
+                dk_sec = np.matmul(ds_hng.swapaxes(-1, -2), q_hnd) * scale  # (H, G, dk)
+                dk_sec_flat = dk_sec.transpose(1, 0, 2).reshape(n_g, d)
+                if cfg.symmetric_qk:
+                    grads[f"Wq_{r}"] += sec_mat.T @ dk_sec_flat
+                elif cfg.shared_tree_kv:
+                    grads["Wk_tree"] += sec_mat.T @ dk_sec_flat
+                else:
+                    grads[f"Wk_{r}"] += sec_mat.T @ dk_sec_flat
+                dsec_mat += dk_sec_flat @ wk.T
+
+            # Within-passage causal leaf backward
+            if cfg.enable_local_attn and attn_loc is not None and d_attn_loc is not None and hc["k_loc_all"] is not None:
+                d_loc_scores = np.where(local_mask[:, None, :], attn_loc * (d_attn_loc - dot), zero)
+                grads[f"loc_rec_{r}"] += np.sum(-d_loc_scores * local_rec[:, None, :], axis=(0, 2))
+                k_loc_q = hc["k_loc_all"][q_seg]  # (N, H, L, dk)
+                dq_proj += np.matmul(d_loc_scores[:, :, None, :], k_loc_q).squeeze(-2) * scale
+                dk_loc_q = (d_loc_scores[:, :, :, None] * q_proj[:, :, None, :]) * scale  # (N, H, L, dk)
+                dv_loc_q = attn_loc[:, :, :, None] * dm_heads[:, :, None, :]  # (N, H, L, dk)
+                dk_loc_all = np.zeros((n_s, max_l, d), dtype=dt)
+                dv_loc_all = np.zeros((n_s, max_l, d), dtype=dt)
+                np.add.at(dk_loc_all, q_seg, dk_loc_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
+                np.add.at(dv_loc_all, q_seg, dv_loc_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
+                h_flat = h_all.reshape(n_s * max_l, d)
+                dkl_flat = dk_loc_all.reshape(n_s * max_l, d)
+                dvl_flat = dv_loc_all.reshape(n_s * max_l, d)
+                if cfg.symmetric_qk:
+                    grads[f"Wq_{r}"] += h_flat.T @ dkl_flat
+                elif cfg.shared_tree_kv:
+                    grads["Wk_tree"] += h_flat.T @ dkl_flat
+                else:
+                    grads[f"Wk_{r}"] += h_flat.T @ dkl_flat
+                if cfg.shared_tree_kv:
+                    grads["Wv_tree"] += h_flat.T @ dvl_flat
+                else:
+                    grads[f"Wv_{r}"] += h_flat.T @ dvl_flat
+                dh_all_ext += (dkl_flat @ wk.T + dvl_flat @ wv.T).reshape(n_s, max_l, d)
 
             dq_flat = dq_proj.reshape(n_q, d)
             dk_flat = dk_all.transpose(1, 0, 2).reshape(n_s, d)
@@ -1801,6 +1993,10 @@ class MemoryTreeQKV:
             grads[f"ln1_b_{r}"] += db1
             ds = ds_mid + ds_ln1
 
+        # Backprop from Level-2 Sections into c_mat
+        if dsec_mat is not None and cache.get("sec_cache") is not None:
+            dc_mat += self._build_sections_bwd(dsec_mat[None, :, :], cache["sec_cache"], grads)[0]
+
         # Backprop through passage LayerNorm & optional prev_passage link
         dc_linked, dg_c, db_c = _layernorm_bwd(dc_mat, cache["ln_c_cache"], p["ln_c_g"])
         grads["ln_c_g"] += dg_c
@@ -1808,13 +2004,13 @@ class MemoryTreeQKV:
 
         if cfg.enable_prev_link and cache["prev_cache"] is not None:
             pvc = cache["prev_cache"]
-            dc_act = np.where(pvc["has_prev"][:, None], dc_linked, 0.0)
+            dc_act = np.where(pvc["has_prev"][:, None], dc_linked, zero)
             u_prev = pvc["u_prev"]
             g_prev = pvc["g_prev"]
             du_prev = dc_act * g_prev
             dg_prev = dc_act * u_prev
-            da_prev = du_prev * (1.0 - u_prev * u_prev)
-            dz_prev = dg_prev * g_prev * (1.0 - g_prev)
+            da_prev = du_prev * (one - u_prev * u_prev)
+            dz_prev = dg_prev * g_prev * (one - g_prev)
 
             grads["W_prev_u"] += pvc["c_prev"].T @ da_prev
             grads["b_prev_u"] += da_prev.sum(axis=0)
@@ -1830,7 +2026,7 @@ class MemoryTreeQKV:
             dc_raw = dc_linked
 
         # Scatter query initial-state gradients back into shared leaf encoder h_all!
-        np.add.at(dh_all_ext, (doc["q_seg"], doc["q_loc"]), ds)
+        np.add.at(dh_all_ext, (q_seg, doc["q_loc"]), ds)
         self._encode_segments_bwd(dh_all_ext, dc_raw, None, cache["seg_enc_cache"], grads)
         return loss, grads
 
@@ -1842,10 +2038,11 @@ class MemoryTreeQKV:
         chunk_ids_list: Optional[Sequence[Sequence[int]]] = None,
         epochs: int = 8,
         docs_per_step: int = 8,
+        num_workers: int = 1,
         seed: Optional[int] = None,
         cosine_lr: bool = True,
     ) -> List[float]:
-        """Train directly on full documents via shared-KV encoding (10x-30x faster)."""
+        """Train directly on full documents via shared-KV encoding + optional no-GIL threads."""
         prepared = []
         for i, d_toks in enumerate(docs):
             b_log = None if base_logits_list is None else base_logits_list[i]
@@ -1858,35 +2055,49 @@ class MemoryTreeQKV:
         rng = np.random.default_rng(self.config.seed if seed is None else seed)
         history: List[float] = []
         step_size = max(int(docs_per_step), 1)
-        for ep in range(epochs):
-            if cosine_lr and epochs > 1:
-                lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
-            else:
-                lr_scale = 1.0
-            order = rng.permutation(len(prepared))
-            ep_losses = []
-            for start in range(0, len(order), step_size):
-                batch_idx = order[start : start + step_size]
-                acc_grads = {name: np.zeros_like(arr) for name, arr in self.params.items()}
-                tot_toks = 0
-                tot_loss = 0.0
-                for bi in batch_idx:
-                    doc = prepared[int(bi)]
-                    _, cache = self._forward_document(doc)
-                    loss_d, g_d = self._backward_document(cache)
-                    w_n = float(doc["N"])
-                    tot_toks += doc["N"]
-                    tot_loss += loss_d * w_n
-                    for k in acc_grads:
-                        acc_grads[k] += g_d[k] * w_n
-                if tot_toks > 0:
-                    inv_t = 1.0 / float(tot_toks)
-                    for k in acc_grads:
-                        acc_grads[k] *= inv_t
-                    self._adam_step(acc_grads, lr_scale=lr_scale)
-                    ep_losses.append(tot_loss * inv_t)
-            if ep_losses:
-                history.append(float(np.mean(ep_losses)))
+        workers = max(int(num_workers), 1)
+
+        def _doc_grad(bi: int) -> Tuple[int, float, Dict[str, np.ndarray]]:
+            doc = prepared[bi]
+            _, cache = self._forward_document(doc)
+            loss_d, g_d = self._backward_document(cache)
+            return doc["N"], loss_d, g_d
+
+        pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        try:
+            for ep in range(epochs):
+                if cosine_lr and epochs > 1:
+                    lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
+                else:
+                    lr_scale = 1.0
+                order = rng.permutation(len(prepared))
+                ep_losses = []
+                for start in range(0, len(order), step_size):
+                    batch_idx = [int(i) for i in order[start : start + step_size]]
+                    if pool is not None and len(batch_idx) > 1:
+                        results_b = list(pool.map(_doc_grad, batch_idx))
+                    else:
+                        results_b = [_doc_grad(bi) for bi in batch_idx]
+                    acc_grads = {name: np.zeros_like(arr) for name, arr in self.params.items()}
+                    tot_toks = 0
+                    tot_loss = 0.0
+                    for n_toks, loss_d, g_d in results_b:
+                        w_n = self._dtype(n_toks)
+                        tot_toks += n_toks
+                        tot_loss += loss_d * float(n_toks)
+                        for k in acc_grads:
+                            acc_grads[k] += g_d[k] * w_n
+                    if tot_toks > 0:
+                        inv_t = self._dtype(1.0 / float(tot_toks))
+                        for k in acc_grads:
+                            acc_grads[k] *= inv_t
+                        self._adam_step(acc_grads, lr_scale=lr_scale)
+                        ep_losses.append(tot_loss / float(tot_toks))
+                if ep_losses:
+                    history.append(float(np.mean(ep_losses)))
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         return history
 
     def predict_document_probs(
@@ -1896,17 +2107,156 @@ class MemoryTreeQKV:
         base_logits: Optional[np.ndarray] = None,
         chunk_ids: Optional[Sequence[int]] = None,
         coarse_k: Optional[int] = None,
+        section_k: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(probs[N, V], q_pos[N])`` over all valid causal positions in one document."""
         doc = self._prepare_document(doc_tokens, base_logits=base_logits, chunk_ids=chunk_ids)
         if doc is None:
-            return np.zeros((0, self.vocab_size), dtype=np.float64), np.zeros(0, dtype=np.int64)
+            return np.zeros((0, self.vocab_size), dtype=self._dtype), np.zeros(0, dtype=np.int64)
         orig_cfg = self.config
-        if coarse_k is not None:
-            from dataclasses import replace
-            self.config = replace(orig_cfg, coarse_k=int(coarse_k))
+        if coarse_k is not None or section_k is not None:
+            self.config = replace(
+                orig_cfg,
+                coarse_k=orig_cfg.coarse_k if coarse_k is None else int(coarse_k),
+                section_k=orig_cfg.section_k if section_k is None else int(section_k),
+            )
         try:
             probs, _ = self._forward_document(doc)
             return probs, doc["q_pos"]
         finally:
             self.config = orig_cfg
+
+    def predict_next_probs(
+        self,
+        prefix_tokens: Sequence[int],
+        *,
+        base_logits: Optional[np.ndarray] = None,
+        chunk_ids: Optional[Sequence[int]] = None,
+        coarse_k: Optional[int] = None,
+        section_k: Optional[int] = None,
+    ) -> np.ndarray:
+        """Return next-token probability vector ``(V,)`` at the end of ``prefix_tokens``.
+
+        Strictly causal and O(1) query cost: segments ``prefix_tokens`` once and
+        runs multi-hop tree attention + pointer only at the final token position.
+        """
+        cfg = self.config
+        arr = np.asarray(prefix_tokens, dtype=np.int64).reshape(-1)
+        t_len = len(arr)
+        if t_len == 0:
+            if base_logits is not None:
+                b = np.asarray(base_logits, dtype=np.float64).reshape(-1)
+                return _softmax(b[None, :])[0]
+            return np.full(self.vocab_size, 1.0 / float(self.vocab_size), dtype=np.float64)
+        c_arr = None if chunk_ids is None else np.asarray(chunk_ids, dtype=np.int64).reshape(-1)
+        if c_arr is not None and len(c_arr) != t_len:
+            raise ValueError("chunk_ids length must match prefix_tokens length")
+        raw_segs = segment_token_stream(
+            arr, boundary_ids=cfg.boundary_ids, chunk_size=cfg.chunk_size,
+        )
+        segs: List[np.ndarray] = []
+        for s in raw_segs:
+            for st in range(0, len(s), cfg.max_segment_len):
+                segs.append(s[st : st + cfg.max_segment_len])
+        n_s = len(segs)
+        max_l = max(len(s) for s in segs)
+        seg_toks = np.zeros((n_s, max_l), dtype=np.int64)
+        seg_chunks = np.zeros((n_s, max_l), dtype=np.int64) if c_arr is not None else None
+        seg_lens = np.zeros(n_s, dtype=np.int64)
+        pos = 0
+        for p_idx, s in enumerate(segs):
+            slen = len(s)
+            seg_toks[p_idx, :slen] = np.clip(s, 0, self.vocab_size - 1)
+            if seg_chunks is not None and c_arr is not None:
+                seg_chunks[p_idx, :slen] = c_arr[pos : pos + slen]
+            seg_lens[p_idx] = slen
+            pos += slen
+
+        q_seg_arr = np.array([n_s - 1], dtype=np.int64)
+        q_loc_arr = np.array([seg_lens[n_s - 1] - 1], dtype=np.int64)
+        q_pos_arr = np.array([t_len - 1], dtype=np.int64)
+        q_tgt_arr = np.array([1], dtype=np.int64)
+        diff = q_seg_arr[:, None] - np.arange(n_s, dtype=np.int64)[None, :]
+        causal_mask = (diff > 0) & (diff <= cfg.max_prior_passages)
+        rec_mat = np.where(causal_mask, np.log(1.0 + np.maximum(diff, 0.0)), 0.0)
+
+        b_slice = None
+        if base_logits is not None:
+            b_vec = np.asarray(base_logits, dtype=self._dtype).reshape(1, self.vocab_size)
+            b_slice = b_vec
+
+        loc_idx = np.arange(max_l, dtype=np.int64)[None, :]
+        local_mask = loc_idx <= q_loc_arr[:, None]
+        local_rec = np.where(
+            local_mask, np.log(1.0 + np.maximum(q_loc_arr[:, None] - loc_idx, 0.0)), 0.0,
+        )
+        doc = {
+            "S": n_s,
+            "L": max_l,
+            "N": 1,
+            "seg_toks": seg_toks,
+            "seg_chunks": seg_chunks,
+            "seg_lens": seg_lens,
+            "q_seg": q_seg_arr,
+            "q_loc": q_loc_arr,
+            "q_pos": q_pos_arr,
+            "q_tgt": q_tgt_arr,
+            "causal_mask": causal_mask,
+            "rec_mat": rec_mat.astype(self._dtype, copy=False),
+            "local_mask": local_mask,
+            "local_rec": local_rec.astype(self._dtype, copy=False),
+            "base_logits": b_slice,
+        }
+        orig_cfg = self.config
+        if coarse_k is not None or section_k is not None:
+            self.config = replace(
+                orig_cfg,
+                coarse_k=orig_cfg.coarse_k if coarse_k is None else int(coarse_k),
+                section_k=orig_cfg.section_k if section_k is None else int(section_k),
+            )
+        try:
+            probs, _ = self._forward_document(doc)
+            return probs[0].astype(np.float64)
+        finally:
+            self.config = orig_cfg
+
+    @staticmethod
+    def sample_next_token(
+        probs: np.ndarray,
+        *,
+        recent_tokens: Sequence[int] = (),
+        temperature: float = 0.8,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.2,
+        ban_zero: bool = True,
+        rng: Optional[np.random.Generator] = None,
+    ) -> int:
+        """Sample next token cleanly with temperature, top-p nucleus, and repetition penalty."""
+        p = np.asarray(probs, dtype=np.float64).copy().reshape(-1)
+        if ban_zero and len(p) > 1:
+            p[0] = 0.0
+        if repetition_penalty > 1.0 and len(recent_tokens) > 0:
+            for tok in set(int(t) for t in recent_tokens):
+                if 0 <= tok < len(p):
+                    p[tok] /= float(repetition_penalty)
+        s = float(p.sum())
+        if s <= 1e-12:
+            return 1 if len(p) > 1 else 0
+        p /= s
+        if temperature <= 1e-6:
+            return int(np.argmax(p))
+        logits = np.log(np.maximum(p, 1e-12)) / float(temperature)
+        logits -= logits.max()
+        p = np.exp(np.clip(logits, -30.0, 0.0))
+        p /= max(float(p.sum()), 1e-12)
+        if 0.0 < top_p < 1.0:
+            order = np.argsort(-p)
+            csum = np.cumsum(p[order])
+            cut = int(np.searchsorted(csum, top_p)) + 1
+            keep = order[: max(cut, 1)]
+            sub = p[keep]
+            sub /= max(float(sub.sum()), 1e-12)
+            gen = rng or np.random.default_rng()
+            return int(keep[int(gen.choice(len(keep), p=sub))])
+        gen = rng or np.random.default_rng()
+        return int(gen.choice(len(p), p=p))

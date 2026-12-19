@@ -146,6 +146,84 @@ class TestMemoryTreeQKV(unittest.TestCase):
             for g in grads.values():
                 self.assertTrue(np.all(np.isfinite(g)))
 
+    def test_document_local_attn_and_3level_section_gradients_and_causality(self):
+        doc_tokens = [1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 2, 9, 1, 4, 5, 9, 3, 6, 7]
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, boundary_ids=(9,),
+            max_segment_len=8, enable_prev_link=True, enable_local_attn=True,
+            symmetric_qk=True, enable_pointer=True, section_size=2,
+            section_prior=0.5, seed=43,
+        )
+        m = MemoryTreeQKV(vocab_size=12, config=cfg)
+        doc = m._prepare_document(doc_tokens)
+        assert doc is not None
+        probs_a, cache = m._forward_document(doc)
+        _, grads = m._backward_document(cache)
+
+        # Strict causality: mutating future tokens (t >= 10) NEVER changes probs for t < 10
+        doc_mut = list(doc_tokens)
+        doc_mut[10:] = [8, 9, 7, 7, 7, 9, 8, 8, 8]
+        probs_b, _ = m.predict_document_probs(doc_mut)
+        self.assertTrue(
+            np.allclose(probs_a[:10], probs_b[:10], atol=1e-12),
+            f"Causality leak in document local+3level mode: max_diff={np.max(np.abs(probs_a[:10]-probs_b[:10]))}",
+        )
+
+        # Numerical gradient check across all new paths (local_attn + 3-level section + prev_link + pointer)
+        eps = 1e-5
+        for name in ("E", "Wq_0", "Wv_0", "loc_rec_0", "rec_0", "W_sec", "w_sec_sal", "W_prev_u", "Wq_tree"):
+            fp = m.params[name].reshape(-1)
+            fg = grads[name].reshape(-1)
+            for idx in (0, min(3, len(fp) - 1)):
+                orig = fp[idx]
+                fp[idx] = orig + eps
+                _, cp = m._forward_document(doc)
+                lp, _ = m._backward_document(cp)
+                fp[idx] = orig - eps
+                _, cm = m._forward_document(doc)
+                lm, _ = m._backward_document(cm)
+                fp[idx] = orig
+                num_g = (lp - lm) / (2.0 * eps)
+                ana_g = float(fg[idx])
+                if abs(num_g - ana_g) > 1e-6:
+                    rel = abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6)
+                    self.assertLess(rel, 2e-4, f"Grad mismatch on {name}[{idx}]: {ana_g} vs {num_g}")
+
+        # Verify section_k hard pruning at inference returns valid probabilities
+        probs_sk, _ = m.predict_document_probs(doc_tokens, section_k=1)
+        self.assertTrue(np.allclose(probs_sk.sum(axis=-1), 1.0, atol=1e-6))
+
+    def test_float32_and_multithreaded_fit_documents_determinism(self):
+        docs = [
+            [1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 2, 9, 1, 4, 5],
+            [2, 3, 4, 9, 5, 6, 7, 9, 1, 2, 3, 9, 6, 7, 8],
+            [3, 4, 5, 9, 6, 7, 8, 9, 2, 3, 4, 9, 1, 5, 6],
+            [4, 5, 6, 9, 7, 8, 1, 9, 3, 4, 5, 9, 2, 6, 7],
+        ]
+        cfg = MemoryTreeQKVConfig(
+            dim=16, num_heads=2, num_hops=2, boundary_ids=(9,),
+            max_segment_len=8, enable_prev_link=True, enable_local_attn=True,
+            symmetric_qk=True, enable_pointer=True, section_size=2,
+            dtype="float32", seed=51,
+        )
+        m1 = MemoryTreeQKV(vocab_size=12, config=cfg)
+        m4 = MemoryTreeQKV(vocab_size=12, config=cfg)
+        h1 = m1.fit_documents(docs, epochs=3, docs_per_step=4, num_workers=1, seed=51)
+        h4 = m4.fit_documents(docs, epochs=3, docs_per_step=4, num_workers=4, seed=51)
+        self.assertEqual(m1.params["E"].dtype, np.float32)
+        self.assertTrue(np.allclose(h1, h4, atol=1e-6))
+        for k in m1.params:
+            self.assertTrue(
+                np.allclose(m1.params[k], m4.params[k], atol=1e-6),
+                f"Worker determinism mismatch on {k}",
+            )
+        # Verify sampler helper
+        tok = MemoryTreeQKV.sample_next_token(
+            np.array([0.8, 0.1, 0.1]), recent_tokens=[1], temperature=0.8, top_p=0.9,
+            repetition_penalty=1.5, ban_zero=True, rng=np.random.default_rng(7),
+        )
+        self.assertIn(tok, (1, 2))
+
     def test_numerical_gradients_prev_passage_link(self):
         examples, targets = self._sample_batch()
         cfg = MemoryTreeQKVConfig(
@@ -401,6 +479,67 @@ class TestMemoryTreeQKV(unittest.TestCase):
             ana_g = float(fg[idx])
             if abs(num_g - ana_g) > 1e-6:
                 self.assertLess(abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6), 2e-4)
+
+    def test_contextual_symbol_full_integration_with_rc_tree_and_copy(self):
+        from core.arch import build_symbol_world
+        from core.arch.context_copy import ContextCopyConfig, ContextCopyHead
+        from core.arch.context_features import ContextFeatureConfig
+        from core.arch.contextual_symbol import ContextualSymbolConfig, ContextualSymbolModel
+        from core.arch.verified_memory import VerifiedMemoryConfig
+
+        vocab = ["<UNK>", "a", "b", "c", "d", "e", "."]
+        doc = [1, 2, 3, 6, 4, 5, 1, 6, 2, 3, 4, 6, 1, 2, 5, 6, 3, 4, 5]
+        rc = build_symbol_world(vocab, hidden_dim=16, batch_size=8, seed=3, propagation="conditional")
+        rc.fit_stream(doc * 6, epochs=1, stream_chunks=2, window_steps=32)
+
+        tree_cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, boundary_ids=(6,),
+            max_segment_len=6, chunk_size=6, enable_prev_link=True,
+            enable_local_attn=True, section_size=2, section_prior=0.5,
+            enable_pointer=True, residual_zero_init=False, seed=11,
+        )
+        tree = MemoryTreeQKV(len(vocab), config=tree_cfg)
+        base_logits = np.random.default_rng(11).normal(0.0, 0.3, (len(doc) - 1, len(vocab)))
+        doc_probs, q_pos = tree.predict_document_probs(doc, base_logits=base_logits)
+        for pos in (0, 3, 7, 11, len(doc) - 2):
+            idx = int(np.where(q_pos == pos)[0][0])
+            step_p = tree.predict_next_probs(doc[: pos + 1], base_logits=base_logits[pos])
+            self.assertTrue(
+                np.allclose(step_p, doc_probs[idx], atol=1e-11),
+                f"predict_next_probs mismatch at pos={pos}: max diff={np.max(np.abs(step_p - doc_probs[idx]))}",
+            )
+
+        copy_head = ContextCopyHead(
+            vocab, ContextCopyConfig(suffix_orders=(1, 2), max_window=32, include_anchor_copy=False),
+        )
+        base_wrapper = ContextualSymbolModel(
+            rc,
+            ContextualSymbolConfig(
+                context=ContextFeatureConfig(orders=(2, 3), boundary_ids=(6,)),
+                memory=VerifiedMemoryConfig(weight=0.0),
+                context_weight=0.25,
+            ),
+        )
+        base_wrapper.context_features.fit(doc * 4)
+        base_p = base_wrapper.predict_stream(doc)
+
+        full_wrapper = ContextualSymbolModel(
+            rc,
+            base_wrapper.config,
+            memory_tree=tree,
+            copy_head=copy_head,
+        )
+        full_wrapper.context_features = base_wrapper.context_features
+        # Disabling tree & copy must match legacy wrapper bit-for-bit
+        legacy_p = full_wrapper.predict_stream(doc, use_memory_tree=False, use_copy_head=False)
+        self.assertTrue(np.allclose(legacy_p, base_p, atol=1e-7))
+
+        # Full integrated stream evaluation & autoregressive generation work cleanly
+        full_metrics = full_wrapper.evaluate_stream(doc)
+        self.assertTrue(np.isfinite(full_metrics["nll"]))
+        gen = full_wrapper.generate(doc[:8], length=10, temperature=0.8, seed=7)
+        self.assertEqual(len(gen), 10)
+        self.assertTrue(all(1 <= t < len(vocab) for t in gen))
 
 
 if __name__ == "__main__":
