@@ -149,3 +149,85 @@ class SparseFeatureFactorHead:
         index = self._validate(buckets, len(residual))
         residual += (float(scale) * self.W[index]).astype(residual.dtype)
         return residual
+
+
+def joint_fit_factors(
+    base_logits,
+    factors: list[SparseFeatureFactorHead],
+    buckets_list: list[np.ndarray],
+    targets,
+    config: FeatureFactorConfig | None = None,
+) -> list[SparseFeatureFactorHead]:
+    """Jointly optimize multiple additive sparse factor heads from zero."""
+    base = np.asarray(base_logits, dtype=np.float32)
+    if len(factors) != len(buckets_list):
+        raise ValueError("factors and buckets_list length mismatch")
+    if not factors:
+        return factors
+    vocab_size = factors[0].vocab_size
+    if base.ndim != 2 or base.shape[1] != vocab_size:
+        raise ValueError("base_logits shape mismatch")
+    target_array = np.asarray(targets, dtype=np.int64).reshape(-1)
+    if len(target_array) != len(base):
+        raise ValueError("target length mismatch")
+    valid_indices = np.nonzero(
+        (target_array > 0) & (target_array < vocab_size)
+    )[0]
+    if len(valid_indices) == 0:
+        return factors
+    validated_buckets = [
+        factor._validate(buckets, len(base))
+        for factor, buckets in zip(factors, buckets_list)
+    ]
+    cfg = config or factors[0].config
+    for factor in factors:
+        factor.W.fill(0.0)
+        factor._mW.fill(0.0)
+        factor._vW.fill(0.0)
+        factor._step = 0
+    rng = np.random.default_rng(cfg.seed)
+    b1, b2, eps = 0.9, 0.999, 1e-8
+    batch_size = cfg.batch_size
+    for _ in range(cfg.epochs):
+        order = rng.permutation(valid_indices)
+        losses = []
+        for start in range(0, len(order), batch_size):
+            idx = order[start:start + batch_size]
+            logits = base[idx].copy()
+            batch_buckets = []
+            for factor, b_all in zip(factors, validated_buckets):
+                bb = b_all[idx]
+                batch_buckets.append(bb)
+                logits += factor.W[bb]
+            shifted = logits - logits.max(axis=1, keepdims=True)
+            exp = np.exp(np.clip(shifted, -30.0, 0.0))
+            probs = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
+            rows = np.arange(len(idx))
+            y = target_array[idx]
+            losses.append(float(-np.mean(np.log(np.maximum(probs[rows, y], 1e-12)))))
+            dlogits = probs
+            dlogits[rows, y] -= 1.0
+            dlogits /= float(len(idx))
+            for factor, bb in zip(factors, batch_buckets):
+                unique, inverse = np.unique(bb, return_inverse=True)
+                grad_unique = np.zeros((len(unique), vocab_size), dtype=np.float32)
+                np.add.at(grad_unique, inverse, dlogits)
+                current_W = factor.W[unique]
+                grad_unique += cfg.weight_decay * current_W
+                factor._step += 1
+                t = factor._step
+                bc1 = 1.0 - b1 ** t
+                bc2 = 1.0 - b2 ** t
+                current_m = b1 * factor._mW[unique] + (1.0 - b1) * grad_unique
+                current_v = b2 * factor._vW[unique] + (1.0 - b2) * (grad_unique * grad_unique)
+                update = (
+                    cfg.lr * (current_m / bc1) / (np.sqrt(current_v / bc2) + eps)
+                ).astype(np.float32)
+                factor.W[unique] = current_W - update
+                factor._mW[unique] = current_m
+                factor._vW[unique] = current_v
+        if losses:
+            mean_loss = float(np.mean(losses))
+            for factor in factors:
+                factor.last_loss = mean_loss
+    return factors

@@ -15,6 +15,9 @@ import numpy as np
 
 SUPPORTED_FEATURE_KINDS = (
     "symbol_offset",
+    "symbol_class_offset",
+    "anchor_distance",
+    "anchor_slot",
     "segment_start",
     "segment_length",
     "symbol_recency",
@@ -52,6 +55,39 @@ def _validate_kind_params(kind: str, params: Mapping) -> dict:
         offset = params.get("offset")
         if type(offset) is not int or offset < 0:
             raise ValueError("symbol_offset requires nonnegative integer offset")
+    elif kind == "symbol_class_offset":
+        offset = params.get("offset")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("symbol_class_offset requires nonnegative integer offset")
+        cmap = params.get("class_map")
+        if not isinstance(cmap, (tuple, list)) or not cmap or any(type(v) is not int or v < 0 for v in cmap):
+            raise ValueError("symbol_class_offset requires nonnegative integer class_map")
+        cmap = tuple(cmap)
+        num_classes = params.get("num_classes", max(cmap) + 1)
+        if type(num_classes) is not int or num_classes <= max(cmap):
+            raise ValueError("symbol_class_offset num_classes must exceed max(class_map)")
+        params["class_map"] = cmap
+        params["num_classes"] = num_classes
+    elif kind == "anchor_distance":
+        anchor = params.get("anchor")
+        if type(anchor) is not int or anchor < 1:
+            raise ValueError("anchor_distance requires positive integer anchor")
+        max_distance = params.get("max_distance", 16)
+        if type(max_distance) is not int or max_distance < 1:
+            raise ValueError("anchor_distance requires positive integer max_distance")
+        params["max_distance"] = max_distance
+    elif kind == "anchor_slot":
+        anchor = params.get("anchor")
+        if type(anchor) is not int or anchor < 1:
+            raise ValueError("anchor_slot requires positive integer anchor")
+        occurrence = params.get("occurrence", 1)
+        if type(occurrence) is not int or occurrence < 1:
+            raise ValueError("anchor_slot requires positive integer occurrence")
+        slot_offset = params.get("slot_offset", 1)
+        if type(slot_offset) is not int:
+            raise ValueError("anchor_slot requires integer slot_offset")
+        params["occurrence"] = occurrence
+        params["slot_offset"] = slot_offset
     elif kind == "segment_start":
         pass
     elif kind == "segment_length":
@@ -501,8 +537,12 @@ def feature_bucket_count(
     node: ContextFeatureNode, vocab_size: int,
     library: ContextFeatureLibrary | None = None,
 ) -> int:
-    if node.kind in ("symbol_offset", "segment_start", "segment_dominant"):
+    if node.kind in ("symbol_offset", "anchor_slot", "segment_start", "segment_dominant"):
         return vocab_size + 1
+    if node.kind == "symbol_class_offset":
+        return int(node.params["num_classes"]) + 1
+    if node.kind == "anchor_distance":
+        return int(node.params["max_distance"]) + 2
     if node.kind in ("segment_length", "symbol_recency", "suffix_recency"):
         return len(node.params["buckets"]) + 1
     if node.kind == "window_diversity":
@@ -543,6 +583,7 @@ def feature_complexity(
         if (
             vocab_size is not None
             or node.kind in (
+                "symbol_class_offset", "anchor_distance",
                 "segment_length", "symbol_recency",
                 "window_diversity", "suffix_recency",
             )
@@ -632,6 +673,44 @@ class FeatureProfiler:
             indices = positions - offset
             valid = indices >= 0
             out[valid] = safe[indices[valid]] + 1
+            return out
+        if node.kind == "symbol_class_offset":
+            offset = node.params["offset"]
+            cmap = np.asarray(node.params["class_map"], dtype=np.int64)
+            out = np.zeros(n, dtype=np.int64)
+            positions = np.arange(n)
+            indices = positions - offset
+            valid = indices >= 0
+            toks = np.clip(safe[indices[valid]], 0, len(cmap) - 1)
+            out[valid] = cmap[toks] + 1
+            return out
+        if node.kind == "anchor_distance":
+            anchor = int(node.params["anchor"])
+            max_distance = int(node.params["max_distance"])
+            missing = max_distance + 1
+            out = np.full(n, missing, dtype=np.int64)
+            last_pos = -1
+            for position in range(n):
+                if int(safe[position]) == anchor:
+                    last_pos = position
+                if last_pos >= 0:
+                    dist = position - last_pos
+                    out[position] = dist if dist <= max_distance else max_distance
+            return out
+        if node.kind == "anchor_slot":
+            anchor = int(node.params["anchor"])
+            occurrence = int(node.params["occurrence"])
+            slot_offset = int(node.params["slot_offset"])
+            out = np.zeros(n, dtype=np.int64)
+            anchor_positions: list[int] = []
+            for position in range(n):
+                if int(safe[position]) == anchor:
+                    anchor_positions.append(position)
+                if len(anchor_positions) >= occurrence:
+                    target_idx = anchor_positions[-occurrence] + slot_offset
+                    # Strictly causal: never read past the current prediction position.
+                    if 0 <= target_idx <= position:
+                        out[position] = int(safe[target_idx]) + 1
             return out
         if node.kind == "segment_start":
             out = np.zeros(n, dtype=np.int64)
@@ -827,3 +906,120 @@ class FeatureProfiler:
             array = self.buckets(tokens, node)
             values[node.key] = int(array[position])
         return FeatureProfile(values)
+
+
+def discover_symbol_classes(
+    stream,
+    vocab_size: int,
+    *,
+    min_similarity: float = 0.82,
+    min_count: int = 5,
+) -> tuple[tuple[int, ...], int]:
+    """Unsupervised distributional equivalence classes from a symbol stream.
+
+    Groups symbols with highly similar predecessor and successor distributions
+    via deterministic complete-linkage clustering on Bhattacharyya similarity
+    (zero semantic labels; token 0 and rare tokens remain in class 0).
+    """
+    if type(vocab_size) is not int or vocab_size < 1:
+        raise ValueError("vocab_size must be a positive integer")
+    if (isinstance(min_similarity, bool)
+            or not isinstance(min_similarity, (int, float))
+            or not isfinite(min_similarity)
+            or not 0.0 <= float(min_similarity) <= 1.0):
+        raise ValueError("min_similarity must be in [0, 1]")
+    if type(min_count) is not int or min_count < 1:
+        raise ValueError("min_count must be a positive integer")
+    tokens = np.asarray(stream, dtype=np.int64).reshape(-1)
+    if len(tokens) < 3 or vocab_size <= 1:
+        return tuple(0 for _ in range(vocab_size)), 1
+    safe = np.clip(tokens, 0, vocab_size - 1)
+    prev_counts = np.zeros((vocab_size, vocab_size), dtype=np.float64)
+    next_counts = np.zeros((vocab_size, vocab_size), dtype=np.float64)
+    np.add.at(next_counts, (safe[:-1], safe[1:]), 1.0)
+    np.add.at(prev_counts, (safe[1:], safe[:-1]), 1.0)
+    totals = np.maximum(prev_counts.sum(axis=1), next_counts.sum(axis=1))
+    active = [t for t in range(1, vocab_size) if totals[t] >= min_count]
+    if not active:
+        return tuple(0 for _ in range(vocab_size)), 1
+    p_prev = prev_counts[active] / np.maximum(prev_counts[active].sum(axis=1, keepdims=True), 1.0)
+    p_next = next_counts[active] / np.maximum(next_counts[active].sum(axis=1, keepdims=True), 1.0)
+    emb = np.concatenate([np.sqrt(p_prev), np.sqrt(p_next)], axis=1) * (0.5 ** 0.5)
+    sim = np.clip(emb @ emb.T, 0.0, 1.0)
+    clusters: list[list[int]] = [[i] for i in range(len(active))]
+    while len(clusters) > 1:
+        best_sim = -1.0
+        best_pair: tuple[int, int] | None = None
+        for i in range(len(clusters)):
+            ci = clusters[i]
+            for j in range(i + 1, len(clusters)):
+                cj = clusters[j]
+                s = float(sim[np.ix_(ci, cj)].min())
+                if s > best_sim + 1e-12:
+                    best_sim = s
+                    best_pair = (i, j)
+        if best_pair is None or best_sim < float(min_similarity):
+            break
+        i, j = best_pair
+        clusters[i] = sorted(clusters[i] + clusters[j])
+        clusters.pop(j)
+    # Deterministic class ordering by smallest member token ID.
+    ordered = sorted(
+        ([active[idx] for idx in cluster] for cluster in clusters),
+        key=lambda members: members[0],
+    )
+    class_map = [0] * vocab_size
+    for cid, members in enumerate(ordered, start=1):
+        for tok in members:
+            class_map[tok] = cid
+    return tuple(class_map), len(ordered) + 1
+
+
+def discover_anchor_tokens(
+    stream,
+    vocab_size: int,
+    *,
+    max_anchors: int = 4,
+    min_share: float = 0.04,
+    min_entropy_bits: float = 1.0,
+) -> tuple[int, ...]:
+    """Unsupervised discovery of recurring structural anchor tokens.
+
+    Selects frequent tokens surrounded by diverse predecessor/successor contexts
+    (high share and high boundary entropy) strictly from the training stream.
+    """
+    if type(vocab_size) is not int or vocab_size < 1:
+        raise ValueError("vocab_size must be a positive integer")
+    if type(max_anchors) is not int or max_anchors < 1:
+        raise ValueError("max_anchors must be a positive integer")
+    tokens = np.asarray(stream, dtype=np.int64).reshape(-1)
+    n = len(tokens)
+    if n < 4 or vocab_size <= 1:
+        return ()
+    safe = np.clip(tokens, 0, vocab_size - 1)
+    prev_counts = np.zeros((vocab_size, vocab_size), dtype=np.float64)
+    next_counts = np.zeros((vocab_size, vocab_size), dtype=np.float64)
+    np.add.at(next_counts, (safe[:-1], safe[1:]), 1.0)
+    np.add.at(prev_counts, (safe[1:], safe[:-1]), 1.0)
+    counts = np.bincount(safe, minlength=vocab_size).astype(np.float64)
+    ranked = []
+    for tok in range(1, vocab_size):
+        share = float(counts[tok] / n)
+        if share < float(min_share):
+            continue
+        hp = _row_entropy_bits(prev_counts[tok])
+        hn = _row_entropy_bits(next_counts[tok])
+        if max(hp, hn) < float(min_entropy_bits):
+            continue
+        score = share * (0.5 * hp + 0.5 * hn)
+        ranked.append((-score, tok))
+    ranked.sort()
+    return tuple(tok for _, tok in ranked[:max_anchors])
+
+
+def _row_entropy_bits(counts: np.ndarray) -> float:
+    total = float(counts.sum())
+    if total <= 0.0:
+        return 0.0
+    p = counts[counts > 0.0] / total
+    return float(-np.sum(p * np.log2(p)))

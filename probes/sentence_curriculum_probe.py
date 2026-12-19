@@ -45,6 +45,7 @@ from core.arch import (  # noqa: E402
     TransitionSession,
     TransitionState,
     feature_expression,
+    joint_fit_factors,
 )
 
 SUBJECTS = ("猫", "狗", "鸟", "鱼")
@@ -276,7 +277,21 @@ def _render_shared_subject(pair):
     return text, roles
 
 
-def build_tiers(seed: int = 7):
+def _render_variable_shared_subject(pair):
+    first, second = pair
+    subject = first[0]
+    m1 = first[5] or ""
+    m2 = second[5] or ""
+    text = (
+        f"{subject}在{first[1]}{first[2]}{first[3]}{m1}{first[4]}{END}"
+        f"{subject}又在{second[1]}{second[2]}{second[3]}{m2}{second[4]}{END}"
+    )
+    r1 = ["S", "在", "P", "L", "V"] + (["Mod"] if m1 else []) + ["O", "punct"]
+    r2 = ["S", "又", "在", "P", "L", "V"] + (["Mod"] if m2 else []) + ["O", "punct"]
+    return text, r1 + r2
+
+
+def build_tiers(seed: int = 7, *, include_variable_shared: bool = False):
     tiers = []
 
     # T0: 4 fixed shortest SV sentences.
@@ -474,6 +489,58 @@ def build_tiers(seed: int = 7):
             len(values) for values in t6_val_by_s.values()
         ),
     })
+
+    if include_variable_shared:
+        # T6b: variable-length cross-sentence shared subject (optional modifier
+        # in both sentences breaks every fixed-offset lag shortcut!).
+        var_clause_all = [
+            (s, p, loc, v, o, mod)
+            for s in SUBJECTS for p in PLACES for loc in LOCATIVES
+            for v in VERBS for o in OBJECTS for mod in (None, *MODIFIERS)
+        ]
+        t6b_allowed_by_s = {}
+        t6b_holdout_by_s = {}
+        t6b_val_by_s = {}
+        for index, subject in enumerate(SUBJECTS):
+            sub = [c for c in var_clause_all if c[0] == subject]
+            allowed_s, holdout_s = _split_holdout(
+                sub, 0.2, seed + 500 + index,
+                lambda c: f"{c[0]}在{c[1]}{c[2]}{c[3]}{c[5] or ''}{c[4]}{END}",
+            )
+            val_s, test_s = _split_reserved(holdout_s, 0.35, seed + 600 + index)
+            t6b_allowed_by_s[subject] = allowed_s
+            t6b_holdout_by_s[subject] = test_s
+            t6b_val_by_s[subject] = val_s
+
+        def _pick_var(rng, pool):
+            with_mod = [c for c in pool if c[5] is not None]
+            no_mod = [c for c in pool if c[5] is None]
+            if with_mod and no_mod:
+                return rng.choice(with_mod if rng.random() < 0.5 else no_mod)
+            return rng.choice(pool)
+
+        def sample_variable_shared(rng, pool_name):
+            subject = rng.choice(SUBJECTS)
+            if pool_name == "val_combo":
+                pool = t6b_val_by_s[subject] or t6b_allowed_by_s[subject]
+            elif pool_name == "test_combo":
+                pool = t6b_holdout_by_s[subject] or t6b_allowed_by_s[subject]
+            else:
+                pool = t6b_allowed_by_s[subject]
+            return (_pick_var(rng, pool), _pick_var(rng, pool))
+
+        tiers.append({
+            "name": "t6b_variable_shared_subject",
+            "description": "variable-length two sentences sharing the same subject",
+            "allowed": [c for s in SUBJECTS for c in t6b_allowed_by_s[s]],
+            "holdout": [c for s in SUBJECTS for c in t6b_holdout_by_s[s]],
+            "val_holdout": [c for s in SUBJECTS for c in t6b_val_by_s[s]],
+            "render": _render_variable_shared_subject,
+            "weights_fn": None,
+            "sample_fn": sample_variable_shared,
+            "holdout_clause_count": sum(len(v) for v in t6b_holdout_by_s.values()),
+            "val_holdout_clause_count": sum(len(v) for v in t6b_val_by_s.values()),
+        })
     return tiers
 
 
@@ -580,6 +647,11 @@ def run_tier(
     factor_epochs: int = 4, factor_batch: int = 512,
     validation_folds: int = 2, include_zero_offset: bool = True,
     retrain_rounds: int = 0,
+    include_symbol_classes: bool = False,
+    include_anchor_features: bool = False,
+    residual_scan: bool = False,
+    joint_refit: bool = False,
+    dedup_nmi: float | None = None,
 ):
     if type(retrain_rounds) is not int or retrain_rounds < 0:
         raise ValueError("retrain_rounds must be a nonnegative integer")
@@ -662,12 +734,16 @@ def run_tier(
             composition_mode="folded",
             max_composition_rounds=composition_rounds,
             include_zero_offset=include_zero_offset,
+            include_symbol_classes=include_symbol_classes,
+            include_anchor_features=include_anchor_features,
         ),
     )
     content_gate = FeatureContentGate()
     current_train_logits = train_logits.copy()
+    current_discovery_logits = np.tile(log_prior, (max(len(discovery) - 1, 0), 1))
     accepted_factors = {}
     accepted_ids = []
+    accepted_train_buckets = {}
     train_roles = splits["train"]["roles"]
     transition_kernel = TransitionKernel(max_episodes=4096)
     transition_session = TransitionSession(kernel=transition_kernel)
@@ -699,8 +775,38 @@ def run_tier(
             )
         return record
 
+    def _recompute_active_logits():
+        nonlocal current_train_logits, current_discovery_logits
+        active_nodes = [
+            node for node in library.nodes() if node.key in accepted_factors
+        ]
+        if joint_refit and len(active_nodes) >= 2:
+            factors = [accepted_factors[n.key] for n in active_nodes]
+            b_list = [accepted_train_buckets[n.key] for n in active_nodes]
+            joint_fit_factors(
+                train_logits, factors, b_list, train_targets,
+                FeatureFactorConfig(
+                    lr=0.05, weight_decay=1e-4, epochs=factor_epochs,
+                    batch_size=factor_batch, seed=7,
+                ),
+            )
+        current_train_logits = train_logits.copy()
+        current_discovery_logits = np.tile(log_prior, (max(len(discovery) - 1, 0), 1))
+        for data in validation_data.values():
+            data["logits"] = np.tile(log_prior, (len(data["targets"]), 1))
+        for node in active_nodes:
+            factor = accepted_factors[node.key]
+            current_train_logits = current_train_logits + factor.W[accepted_train_buckets[node.key]]
+            current_discovery_logits = (
+                current_discovery_logits + factor.W[profiler.buckets(discovery, node)]
+            )
+            for data in validation_data.values():
+                data["logits"] = data["logits"] + factor.W[profiler.buckets(data["stream"], node)]
+        for data in validation_data.values():
+            data["probs"] = _softmax(data["logits"])
+
     def evaluate_proposal(proposal):
-        nonlocal current_train_logits
+        nonlocal current_train_logits, current_discovery_logits
         node = proposal.node
         buckets_train = profiler.buckets(train, node)
         audit = profiler.audit(train, node)
@@ -709,6 +815,14 @@ def run_tier(
             train_roles[1:1 + len(buckets_train)],
         )
         gate_reason = content_gate.check(audit, None)
+        if gate_reason is None and dedup_nmi is not None and accepted_train_buckets:
+            cand_bc = profiler.bucket_count(node)
+            for active_key, active_b in accepted_train_buckets.items():
+                active_node = library.get(*active_key.split("@")[0:1], int(active_key.split("@")[1]))
+                if profiler.bucket_count(active_node) <= cand_bc:
+                    if _partition_nmi(buckets_train, active_b) >= float(dedup_nmi):
+                        gate_reason = "redundant_partition"
+                        break
         if gate_reason is not None:
             rejection_result = transition_session.run(
                 rejection_transition,
@@ -791,57 +905,102 @@ def run_tier(
         if node.status == "active":
             accepted_factors[node.key] = factor
             accepted_ids.append(node.feature_id)
-            current_train_logits = (
-                current_train_logits + factor.W[buckets_train]
-            )
-            for split_name, data in validation_data.items():
-                data["logits"], data["probs"] = candidate_states[
-                    split_name
-                ]
+            accepted_train_buckets[node.key] = buckets_train
+            if joint_refit and len(accepted_factors) >= 2:
+                _recompute_active_logits()
+            else:
+                current_train_logits = (
+                    current_train_logits + factor.W[buckets_train]
+                )
+                current_discovery_logits = (
+                    current_discovery_logits
+                    + factor.W[profiler.buckets(discovery, node)]
+                )
+                for split_name, data in validation_data.items():
+                    data["logits"], data["probs"] = candidate_states[
+                        split_name
+                    ]
         else:
             proposal.rejection_reason = "validation_gain_below_threshold"
         record = proposal_record(proposal, audit, role_mi)
         record["validation_split_gains"] = split_gains
         return record
 
-    scan_result = transition_session.run(
-        scan_transition,
-        TransitionState(artifacts={
-            "feature_engine": engine,
-            "feature_library": library,
-            "train_stream": train,
-            "discovery_stream": discovery,
-        }),
-    )
-    if not scan_result.success:
-        raise RuntimeError(
-            f"feature scan transition failed: {scan_result.reason}"
-        )
-    primitive_proposals = list(
-        scan_result.state.artifacts["last_feature_proposals"]
-    )
+    primitive_proposals = []
     primitive_rows = []
-    for proposal in primitive_proposals:
-        if not proposal.selected:
-            primitive_rows.append(proposal.summary())
-        else:
-            primitive_rows.append(evaluate_proposal(proposal))
+    if residual_scan:
+        # Iterative conditional residual scan: pick the top 1 conditional
+        # primitive against the current active model logits at each step.
+        for _ in range(max_primitive_proposals):
+            scan_result = transition_session.run(
+                scan_transition,
+                TransitionState(
+                    values={"top_k": 1},
+                    artifacts={
+                        "feature_engine": engine,
+                        "feature_library": library,
+                        "train_stream": train,
+                        "discovery_stream": discovery,
+                        "base_train_logits": current_train_logits,
+                        "base_val_logits": current_discovery_logits,
+                    },
+                ),
+            )
+            if not scan_result.success:
+                raise RuntimeError(
+                    f"feature scan transition failed: {scan_result.reason}"
+                )
+            step_props = [
+                p for p in scan_result.state.artifacts["last_feature_proposals"]
+                if p.selected
+            ]
+            if not step_props:
+                break
+            for proposal in step_props:
+                primitive_proposals.append(proposal)
+                primitive_rows.append(evaluate_proposal(proposal))
+    else:
+        scan_result = transition_session.run(
+            scan_transition,
+            TransitionState(artifacts={
+                "feature_engine": engine,
+                "feature_library": library,
+                "train_stream": train,
+                "discovery_stream": discovery,
+            }),
+        )
+        if not scan_result.success:
+            raise RuntimeError(
+                f"feature scan transition failed: {scan_result.reason}"
+            )
+        primitive_proposals = list(
+            scan_result.state.artifacts["last_feature_proposals"]
+        )
+        for proposal in primitive_proposals:
+            if not proposal.selected:
+                primitive_rows.append(proposal.summary())
+            else:
+                primitive_rows.append(evaluate_proposal(proposal))
 
     composition_round_history = []
     for round_index in range(1, composition_rounds + 1):
         active_before_nodes = library.active_nodes()
         keys_before = {node.key for node in active_before_nodes}
+        comp_artifacts = {
+            "feature_engine": engine,
+            "feature_library": library,
+            "train_stream": train,
+            "discovery_stream": discovery,
+            "active_feature_nodes": active_before_nodes,
+        }
+        if residual_scan:
+            comp_artifacts["base_train_logits"] = current_train_logits
+            comp_artifacts["base_val_logits"] = current_discovery_logits
         composition_result = transition_session.run(
             composition_transition,
             TransitionState(
                 values={"round_index": round_index},
-                artifacts={
-                    "feature_engine": engine,
-                    "feature_library": library,
-                    "train_stream": train,
-                    "discovery_stream": discovery,
-                    "active_feature_nodes": active_before_nodes,
-                },
+                artifacts=comp_artifacts,
             ),
         )
         if not composition_result.success:

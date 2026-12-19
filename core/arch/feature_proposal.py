@@ -18,6 +18,8 @@ from .context_feature_library import (
     ContextFeatureLibrary,
     ContextFeatureNode,
     FeatureProfiler,
+    discover_anchor_tokens,
+    discover_symbol_classes,
     feature_bucket_count,
     feature_complexity,
 )
@@ -36,12 +38,21 @@ class FeatureProposalConfig:
     adaptive_smoothing: bool = True
     reserve_exact_composition: bool = True
     include_zero_offset: bool = False
+    include_symbol_classes: bool = False
+    class_min_similarity: float = 0.82
+    class_max_offset: int = 4
+    include_anchor_features: bool = False
+    max_anchors: int = 4
+    anchor_max_distance: int = 16
+    anchor_occurrences: tuple[int, ...] = (1, 2)
+    anchor_slot_offsets: tuple[int, ...] = (-1, 1)
 
     def __post_init__(self):
         for name in (
             "max_offset", "max_primitive_proposals",
             "max_compositions", "max_bucket_count",
-            "max_composition_rounds",
+            "max_composition_rounds", "class_max_offset",
+            "max_anchors", "anchor_max_distance",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -52,19 +63,33 @@ class FeatureProposalConfig:
                 or list(windows) != sorted(set(windows))):
             raise ValueError("windows must be increasing positive integers")
         object.__setattr__(self, "windows", windows)
+        anchor_occ = tuple(self.anchor_occurrences)
+        if not anchor_occ or any(type(item) is not int or item < 1 for item in anchor_occ):
+            raise ValueError("anchor_occurrences must be positive integers")
+        object.__setattr__(self, "anchor_occurrences", anchor_occ)
+        anchor_off = tuple(self.anchor_slot_offsets)
+        if not anchor_off or any(type(item) is not int for item in anchor_off):
+            raise ValueError("anchor_slot_offsets must be integers")
+        object.__setattr__(self, "anchor_slot_offsets", anchor_off)
         if (isinstance(self.smoothing, bool)
                 or not isinstance(self.smoothing, (int, float))
                 or not isfinite(self.smoothing)
                 or self.smoothing <= 0):
             raise ValueError("smoothing must be positive and finite")
+        if (isinstance(self.class_min_similarity, bool)
+                or not isinstance(self.class_min_similarity, (int, float))
+                or not isfinite(self.class_min_similarity)
+                or not 0.0 <= float(self.class_min_similarity) <= 1.0):
+            raise ValueError("class_min_similarity must be in [0, 1]")
         if self.composition_mode not in ("product", "folded"):
             raise ValueError("composition_mode must be product or folded")
-        if type(self.adaptive_smoothing) is not bool:
-            raise ValueError("adaptive_smoothing must be a bool")
-        if type(self.reserve_exact_composition) is not bool:
-            raise ValueError("reserve_exact_composition must be a bool")
-        if type(self.include_zero_offset) is not bool:
-            raise ValueError("include_zero_offset must be a bool")
+        for flag in (
+            "adaptive_smoothing", "reserve_exact_composition",
+            "include_zero_offset", "include_symbol_classes",
+            "include_anchor_features",
+        ):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"{flag} must be a bool")
 
 
 def feature_expression(library, node) -> str:
@@ -172,7 +197,39 @@ class FeatureProposalEngine:
         self.composition_decisions: list[dict] = []
         self._attempted_pairs: set[tuple[str, str]] = set()
 
-    def _score(self, node: ContextFeatureNode, train, val) -> float:
+    def _precompute_base(self, train, val, base_train_logits, base_val_logits):
+        if base_train_logits is None or base_val_logits is None:
+            return None
+        train = np.asarray(train, dtype=np.int64).reshape(-1)
+        val = np.asarray(val, dtype=np.int64).reshape(-1)
+        n_tr = max(len(train) - 1, 0)
+        n_va = max(len(val) - 1, 0)
+        targets_train = train[1:1 + n_tr]
+        targets_val = val[1:1 + n_va]
+        valid_train = (targets_train > 0) & (targets_train < self.vocab_size)
+        valid_val = (targets_val > 0) & (targets_val < self.vocab_size)
+        if not np.any(valid_train) or not np.any(valid_val):
+            return None
+        train_idx = np.nonzero(valid_train)[0]
+        val_idx = np.nonzero(valid_val)[0]
+        b_tr = np.asarray(base_train_logits, dtype=np.float32)[train_idx]
+        b_va = np.asarray(base_val_logits, dtype=np.float32)[val_idx]
+        sh_tr = b_tr - b_tr.max(axis=1, keepdims=True)
+        exp_tr = np.exp(np.clip(sh_tr, -30.0, 0.0))
+        p_tr = exp_tr / np.maximum(exp_tr.sum(axis=1, keepdims=True), 1e-12)
+        sh_va = b_va - b_va.max(axis=1, keepdims=True)
+        exp_va = np.exp(np.clip(sh_va, -30.0, 0.0))
+        p_va = exp_va / np.maximum(exp_va.sum(axis=1, keepdims=True), 1e-12)
+        val_targets = targets_val[val_idx]
+        rows_va = np.arange(len(val_idx))
+        base_nll = float(-np.mean(np.log(np.maximum(p_va[rows_va, val_targets], 1e-12))))
+        return (train_idx, val_idx, p_tr, b_va, base_nll)
+
+    def _score(
+        self, node: ContextFeatureNode, train, val, *,
+        base_train_logits=None, base_val_logits=None,
+        _base_cache=None,
+    ) -> float:
         train = np.asarray(train, dtype=np.int64).reshape(-1)
         val = np.asarray(val, dtype=np.int64).reshape(-1)
         buckets_train = self.profiler.buckets(train, node)
@@ -201,8 +258,10 @@ class FeatureProposalEngine:
         if global_total <= 0:
             return 0.0
         global_prior = global_counts / global_total
-        counts = np.zeros((bucket_count, vocab), dtype=np.float32)
-        np.add.at(counts, (train_buckets, train_targets), 1.0)
+        flat_idx = train_buckets.astype(np.int64) * vocab + train_targets.astype(np.int64)
+        counts = np.bincount(
+            flat_idx, minlength=bucket_count * vocab,
+        ).reshape(bucket_count, vocab).astype(np.float64)
         counts[:, 0] = 0.0
         bucket_totals = counts.sum(axis=1, dtype=np.float64)
         smoothing = self.config.smoothing
@@ -213,8 +272,36 @@ class FeatureProposalEngine:
             # prior strength with the vocabulary so high-cardinality raw
             # operators can be compared fairly with low-cardinality ones.
             smoothing *= max(1.0, float(vocab) / 8.0)
+        if _base_cache is not None or (base_train_logits is not None and base_val_logits is not None):
+            if _base_cache is None:
+                _base_cache = self._precompute_base(
+                    train, val, base_train_logits, base_val_logits,
+                )
+            if _base_cache is None:
+                return 0.0
+            _, _, p_tr, b_va, base_nll = _base_cache
+            # Exact vectorized group-sum via sort + reduceat (avoids slow scalar add.at).
+            order = np.argsort(train_buckets, kind="mergesort")
+            sorted_b = train_buckets[order]
+            unique_b, start_idx = np.unique(sorted_b, return_index=True)
+            expected = np.zeros((bucket_count, vocab), dtype=np.float64)
+            expected[unique_b] = np.add.reduceat(p_tr[order], start_idx, axis=0)
+            prior_mass = smoothing * global_prior[None, :]
+            delta = np.log(
+                (counts + prior_mass + 1e-12)
+                / (expected + prior_mass + 1e-12)
+            ).astype(np.float32)
+            delta[:, 0] = 0.0
+            delta[bucket_totals <= 0] = 0.0
+            rows_va = np.arange(len(val_idx))
+            cand_va = b_va + delta[val_buckets]
+            sh_c = cand_va - cand_va.max(axis=1, keepdims=True)
+            exp_c = np.exp(np.clip(sh_c, -30.0, 0.0))
+            p_c = exp_c / np.maximum(exp_c.sum(axis=1, keepdims=True), 1e-12)
+            cand_nll = float(-np.mean(np.log(np.maximum(p_c[rows_va, val_targets], 1e-12))))
+            return base_nll - cand_nll
         probabilities = (
-            counts.astype(np.float64)
+            counts
             + smoothing * global_prior[None, :]
         ) / (bucket_totals[:, None] + smoothing)
         # Unseen buckets back off to the global prior.
@@ -226,7 +313,13 @@ class FeatureProposalEngine:
         model_nll = float(-np.mean(np.log(np.maximum(chosen, 1e-12))))
         return baseline_nll - model_nll
 
-    def _rank(self, proposals, stream_train, stream_val, top_k: int, trigger):
+    def _rank(
+        self, proposals, stream_train, stream_val, top_k: int, trigger, *,
+        base_train_logits=None, base_val_logits=None,
+    ):
+        base_cache = self._precompute_base(
+            stream_train, stream_val, base_train_logits, base_val_logits,
+        )
         for proposal in proposals:
             node = proposal.node
             if node is None:
@@ -234,7 +327,12 @@ class FeatureProposalEngine:
             proposal.level = node.level
             proposal.version = node.version
             proposal.bucket_count = self.profiler.bucket_count(node)
-            raw_score = self._score(node, stream_train, stream_val)
+            raw_score = self._score(
+                node, stream_train, stream_val,
+                base_train_logits=base_train_logits,
+                base_val_logits=base_val_logits,
+                _base_cache=base_cache,
+            )
             complexity = feature_complexity(
                 node, self.library, self.vocab_size,
             )
@@ -314,7 +412,11 @@ class FeatureProposalEngine:
         self.history.extend(proposals)
         return proposals
 
-    def propose_primitives(self, train_stream, val_stream):
+    def propose_primitives(
+        self, train_stream, val_stream, *,
+        base_train_logits=None, base_val_logits=None,
+        top_k: int | None = None,
+    ):
         candidates = []
         first_offset = 0 if self.config.include_zero_offset else 1
         for offset in range(first_offset, self.config.max_offset + 1):
@@ -326,6 +428,61 @@ class FeatureProposalEngine:
                 node.feature_id, node.kind, dict(node.params),
                 operator="offset_scan", trigger="context_scan", node=node,
             ))
+        if self.config.include_symbol_classes:
+            class_map, num_classes = discover_symbol_classes(
+                train_stream, self.vocab_size,
+                min_similarity=self.config.class_min_similarity,
+            )
+            if num_classes > 1:
+                class_end = min(self.config.class_max_offset, self.config.max_offset)
+                for offset in range(first_offset, class_end + 1):
+                    params = {
+                        "offset": offset,
+                        "class_map": class_map,
+                        "num_classes": num_classes,
+                    }
+                    node = ContextFeatureNode(
+                        f"class_offset_{offset}", "symbol_class_offset",
+                        params, level=2,
+                    )
+                    candidates.append(FeatureProposal(
+                        node.feature_id, node.kind, dict(node.params),
+                        operator="class_scan", trigger="context_scan", node=node,
+                    ))
+        if self.config.include_anchor_features:
+            anchors = discover_anchor_tokens(
+                train_stream, self.vocab_size,
+                max_anchors=self.config.max_anchors,
+            )
+            for anchor in anchors:
+                dist_params = {
+                    "anchor": int(anchor),
+                    "max_distance": int(self.config.anchor_max_distance),
+                }
+                dist_node = ContextFeatureNode(
+                    f"anchor_dist_{anchor}", "anchor_distance",
+                    dist_params, level=2,
+                )
+                candidates.append(FeatureProposal(
+                    dist_node.feature_id, dist_node.kind, dict(dist_node.params),
+                    operator="anchor_scan", trigger="context_scan", node=dist_node,
+                ))
+                for occ in self.config.anchor_occurrences:
+                    for slot_off in self.config.anchor_slot_offsets:
+                        tag = f"p{slot_off}" if slot_off >= 0 else f"m{abs(slot_off)}"
+                        slot_params = {
+                            "anchor": int(anchor),
+                            "occurrence": int(occ),
+                            "slot_offset": int(slot_off),
+                        }
+                        slot_node = ContextFeatureNode(
+                            f"anchor_slot_{anchor}_o{occ}_{tag}", "anchor_slot",
+                            slot_params, level=2,
+                        )
+                        candidates.append(FeatureProposal(
+                            slot_node.feature_id, slot_node.kind, dict(slot_node.params),
+                            operator="anchor_scan", trigger="context_scan", node=slot_node,
+                        ))
         for window in self.config.windows:
             fractions = (0.125, 0.25, 0.375, 0.5, 0.75, 1.0)
             buckets = tuple(sorted({
@@ -372,12 +529,16 @@ class FeatureProposalEngine:
                       if self.library.next_version(candidate.feature_id) == 1]
         return self._rank(
             candidates, train_stream, val_stream,
-            self.config.max_primitive_proposals, trigger="context_scan",
+            self.config.max_primitive_proposals if top_k is None else int(top_k),
+            trigger="context_scan",
+            base_train_logits=base_train_logits,
+            base_val_logits=base_val_logits,
         )
 
     def propose_compositions(
         self, active_nodes, train_stream, val_stream, *,
         round_index: int = 1,
+        base_train_logits=None, base_val_logits=None,
     ):
         if type(round_index) is not int or round_index < 1:
             raise ValueError("round_index must be a positive integer")
@@ -517,6 +678,8 @@ class FeatureProposalEngine:
         ranked = self._rank(
             eligible, train_stream, val_stream,
             self.config.max_compositions, trigger="active_composition",
+            base_train_logits=base_train_logits,
+            base_val_logits=base_val_logits,
         )
         for item in ranked:
             if not item.selected:

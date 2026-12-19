@@ -117,7 +117,12 @@ class FeatureScanTransition:
         before_library = _feature_library_snapshot(engine.library)
         before_engine = _feature_engine_snapshot(engine)
         try:
-            proposals = engine.propose_primitives(train, discovery)
+            proposals = engine.propose_primitives(
+                train, discovery,
+                base_train_logits=state.artifacts.get("base_train_logits"),
+                base_val_logits=state.artifacts.get("base_val_logits"),
+                top_k=state.values.get("top_k"),
+            )
         except Exception as exc:
             return _failure(
                 state, f"proposal_failed:{type(exc).__name__}:{exc}",
@@ -260,6 +265,8 @@ class FeatureCompositionTransition:
             proposals = engine.propose_compositions(
                 tuple(active_nodes), train, discovery,
                 round_index=round_index,
+                base_train_logits=state.artifacts.get("base_train_logits"),
+                base_val_logits=state.artifacts.get("base_val_logits"),
             )
         except Exception as exc:
             return _failure(

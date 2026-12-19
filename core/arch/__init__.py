@@ -35,10 +35,12 @@ from .context_feature_library import (
     FeatureProfiler,
     FeatureSizePenalty,
     SUPPORTED_FEATURE_KINDS,
+    discover_anchor_tokens,
+    discover_symbol_classes,
     feature_bucket_count,
     feature_complexity,
 )
-from .feature_factors import FeatureFactorConfig, SparseFeatureFactorHead
+from .feature_factors import FeatureFactorConfig, SparseFeatureFactorHead, joint_fit_factors
 from .feature_proposal import (
     FeatureProposal,
     FeatureProposalConfig,
@@ -615,11 +617,14 @@ __all__ = [
     "FeatureProfile",
     "FeatureProfiler",
     "FeatureSizePenalty",
+    "discover_anchor_tokens",
+    "discover_symbol_classes",
     "feature_bucket_count",
     "feature_complexity",
     "SUPPORTED_FEATURE_KINDS",
     "FeatureFactorConfig",
     "SparseFeatureFactorHead",
+    "joint_fit_factors",
     "FeatureProposal",
     "FeatureProposalConfig",
     "FeatureProposalEngine",
