@@ -729,6 +729,70 @@ class TestMemoryTreeQKV(unittest.TestCase):
                         f"deep_local grad mismatch on {pname}[{idx}]: num={num_g} ana={ana_g}",
                     )
 
+    def test_memory_tree_gpu_trainer_exact_cpu_parity(self):
+        import copy
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+
+        trainer = get_memory_tree_gpu_trainer()
+        if trainer is None:
+            self.skipTest("OpenCL GPU not available")
+
+        docs = [
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+            [5, 4, 3, 2, 1, 6, 7, 8, 9, 10, 11, 12],
+            [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+        ]
+        variants = [
+            ("bare_0hop", dict(num_hops=0, enable_local_attn=False, section_size=0, enable_prev_link=False)),
+            ("1hop_prevlink", dict(num_hops=1, enable_local_attn=False, section_size=0, enable_prev_link=True)),
+            ("1hop_sec", dict(num_hops=1, enable_local_attn=False, section_size=2, enable_prev_link=False)),
+            (
+                "full_3hop_deep_all",
+                dict(
+                    num_hops=3, enable_local_attn=True, include_prev_leaves=True,
+                    deep_local_layers=True, section_size=2, enable_prev_link=True,
+                    shared_tree_kv=True,
+                ),
+            ),
+            (
+                "full_3hop_sym",
+                dict(
+                    num_hops=3, enable_local_attn=True, include_prev_leaves=True,
+                    deep_local_layers=True, section_size=2, enable_prev_link=True,
+                    symmetric_qk=True,
+                ),
+            ),
+            (
+                "full_2hop_pointer",
+                dict(
+                    num_hops=2, enable_local_attn=True, include_prev_leaves=True,
+                    deep_local_layers=True, section_size=2, enable_prev_link=True,
+                    enable_pointer=True, symmetric_qk=False,
+                ),
+            ),
+        ]
+        for label, kw in variants:
+            cfg = MemoryTreeQKVConfig(
+                dim=16, num_heads=2, max_segment_len=4,
+                enable_pointer=kw.pop("enable_pointer", False),
+                weight_decay=0.0, lr=0.002, grad_clip=100.0, seed=42, **kw,
+            )
+            m_cpu = MemoryTreeQKV(vocab_size=32, config=cfg)
+            m_gpu = copy.deepcopy(m_cpu)
+            h_cpu = m_cpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=False, use_gpu=False)
+            h_gpu = m_gpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=False, use_gpu=True)
+            self.assertLess(
+                abs(h_cpu[0] - h_gpu[0]), 1e-5,
+                f"GPU loss mismatch on {label}: cpu={h_cpu[0]} gpu={h_gpu[0]}",
+            )
+            for pname in m_cpu.params:
+                # After 1 Adam step from zero state, _m[k] = 0.1 * grad[k]
+                grad_diff = float(np.max(np.abs(m_cpu._m[pname] - m_gpu._m[pname]))) * 10.0
+                self.assertLess(
+                    grad_diff, 1e-4,
+                    f"GPU grad mismatch on {label}.{pname}: max_diff={grad_diff:.3e}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

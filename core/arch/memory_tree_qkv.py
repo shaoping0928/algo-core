@@ -2199,8 +2199,28 @@ class MemoryTreeQKV:
         num_workers: int = 1,
         seed: Optional[int] = None,
         cosine_lr: bool = True,
+        use_gpu: bool = False,
+        log_every: int = 0,
     ) -> List[float]:
-        """Train directly on full documents via shared-KV encoding + optional no-GIL threads."""
+        """Train directly on full documents via shared-KV encoding + optional GPU / no-GIL threads."""
+        if use_gpu:
+            if base_logits_list is not None or chunk_ids_list is not None:
+                raise NotImplementedError("use_gpu=True does not yet support base_logits_list or chunk_ids_list")
+            from .memory_tree_gpu import get_memory_tree_gpu_trainer
+
+            trainer = get_memory_tree_gpu_trainer()
+            if trainer is None:
+                raise RuntimeError("use_gpu=True requested but no OpenCL GPU accelerator is available")
+            return trainer.fit_documents_gpu(
+                self,
+                docs,
+                epochs=epochs,
+                docs_per_step=docs_per_step,
+                seed=seed,
+                cosine_lr=cosine_lr,
+                log_every=log_every,
+            )
+
         prepared = []
         for i, d_toks in enumerate(docs):
             b_log = None if base_logits_list is None else base_logits_list[i]
