@@ -98,6 +98,7 @@ class MemoryTreeQKVConfig:
     pointer_only: bool = False
     pointer_aux_weight: float = 0.0
     residual_zero_init: bool = False
+    bypass_empty_memory: bool = False  # zero residual delta on queries with no prior passages
     max_prior_passages: int = 16
     coarse_k: int = 0  # 0 = attend all prior passages; >0 = top-k coarse tree pruning
     section_size: int = 0  # 0 = 2-level tree; >0 = 3-level Section(level=2)->Passage->Frame
@@ -1654,7 +1655,18 @@ class MemoryTreeQKV:
         # 4. Final readout (optional residual over frozen base_logits!)
         s_out, ln_out_cache = _layernorm_fwd(s, p["ln_out_g"], p["ln_out_b"])
         tree_logits = s_out @ p["W_out"] + p["b_out"]
-        total_logits = tree_logits if doc["base_logits"] is None else (doc["base_logits"] + tree_logits)
+        use_res_mask = bool(
+            cfg.bypass_empty_memory
+            and doc["base_logits"] is not None
+            and not cfg.enable_local_attn
+        )
+        active_res = causal_mask.any(axis=-1) if use_res_mask else None
+        if doc["base_logits"] is None:
+            total_logits = tree_logits
+        elif active_res is not None:
+            total_logits = doc["base_logits"] + np.where(active_res[:, None], tree_logits, zero)
+        else:
+            total_logits = doc["base_logits"] + tree_logits
         p_vocab = _softmax(total_logits, axis=-1).astype(dt, copy=False)
 
         ptr_cache: Optional[Dict[str, Any]] = None
@@ -1730,6 +1742,7 @@ class MemoryTreeQKV:
             "s_final": s_out,
             "ln_out_cache": ln_out_cache,
             "p_vocab": p_vocab,
+            "active_res": active_res,
             "probs": probs,
             "ptr_cache": ptr_cache,
         }
@@ -1770,6 +1783,7 @@ class MemoryTreeQKV:
         dc_mat = np.zeros_like(c_mat)  # (S, d)
         dh_all_ext = np.zeros_like(h_all)  # (S, L, d)
 
+        active_res = cache.get("active_res")
         if cfg.enable_pointer and cache["ptr_cache"] is not None:
             pc = cache["ptr_cache"]
             ptr_gate = pc["ptr_gate"]
@@ -1788,6 +1802,8 @@ class MemoryTreeQKV:
                 d_vlogits = p_vocab.copy()
                 d_vlogits[rows, y] -= one
                 d_vlogits /= dt(n_q)
+                if active_res is not None:
+                    d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
                 grads["W_out"] += s_final.T @ d_vlogits
                 grads["b_out"] += d_vlogits.sum(axis=0)
                 ds += d_vlogits @ p["W_out"].T
@@ -1801,6 +1817,8 @@ class MemoryTreeQKV:
                     d_pv_y = inv_n_pt * (one - ptr_gate)
                     d_vlogits = -(d_pv_y * pv_y)[:, None] * p_vocab
                     d_vlogits[rows, y] += d_pv_y * pv_y
+                    if active_res is not None:
+                        d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
                     grads["W_out"] += s_final.T @ d_vlogits
                     grads["b_out"] += d_vlogits.sum(axis=0)
                     ds += d_vlogits @ p["W_out"].T
@@ -1848,6 +1866,8 @@ class MemoryTreeQKV:
             d_vlogits = p_vocab.copy()
             d_vlogits[rows, y] -= one
             d_vlogits /= dt(n_q)
+            if active_res is not None:
+                d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
             grads["W_out"] += s_final.T @ d_vlogits
             grads["b_out"] += d_vlogits.sum(axis=0)
             ds += d_vlogits @ p["W_out"].T

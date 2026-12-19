@@ -561,6 +561,112 @@ class TestMemoryTreeQKV(unittest.TestCase):
         self.assertEqual(m_gpu.total_tokens_trained, expected_toks)
         self.assertLess(abs(m_gpu.last_loss - m_cpu.last_loss), 5e-2)
 
+    def test_symbol_world_fit_documents_mixed_shuffle_pool(self):
+        from core.arch import build_symbol_world
+
+        vocab = ["<UNK>", "a", "b", "c", "d", "e", "."]
+        # Heterogeneous document lengths (short 5-char + long 30-char)
+        short_docs = [[1, 2, 3, 4, 6], [4, 5, 1, 2, 6]] * 8
+        long_docs = [[1, 2, 3, 6, 4, 5, 1, 6, 2, 3, 4, 6, 5, 1, 2, 6, 3, 4, 5, 6, 1, 2, 3, 6, 4, 5]] * 4
+        docs = short_docs + long_docs
+        expected_toks = sum(len(d) - 1 for d in docs) * 2
+
+        for use_gpu in (False, True):
+            m = build_symbol_world(
+                vocab, hidden_dim=16, batch_size=16, seed=9,
+                propagation="conditional", use_gpu=use_gpu,
+            )
+            m.fit_documents(
+                docs, epochs=2, group_size=4, window_steps=8,
+                shuffle_pool=64, interleave_groups=4,
+            )
+            self.assertEqual(m.total_tokens_trained, expected_toks)
+            self.assertTrue(np.isfinite(m.last_loss))
+
+    def test_memory_tree_bypass_empty_memory_zero_delta_and_gradients(self):
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, boundary_ids=(6,),
+            max_segment_len=8, chunk_size=8, enable_prev_link=True,
+            enable_local_attn=False, symmetric_qk=True, enable_pointer=True,
+            bypass_empty_memory=True, seed=19,
+        )
+        m = MemoryTreeQKV(vocab_size=8, config=cfg)
+        # Non-zero W_out / b_out so any leak would immediately show up!
+        rng = np.random.default_rng(19)
+        m.params["W_out"] = rng.normal(0.0, 0.5, m.params["W_out"].shape)
+        m.params["b_out"] = rng.normal(0.0, 0.5, m.params["b_out"].shape)
+
+        # 1. Single-passage document: zero prior passages -> exact softmax(base_logits)
+        single = [1, 2, 3, 4, 5]
+        base_single = rng.normal(0.0, 0.4, (len(single) - 1, 8))
+        p_single, q_pos = m.predict_document_probs(single, base_logits=base_single)
+        exp_b = np.exp(base_single - base_single.max(axis=-1, keepdims=True))
+        expected = exp_b / exp_b.sum(axis=-1, keepdims=True)
+        self.assertTrue(np.allclose(p_single, expected[q_pos], atol=1e-12))
+
+        # 2. Multi-passage document: first passage exact bypass, later passages exact gradients
+        multi = [1, 2, 3, 6, 4, 5, 1, 6, 2, 3, 4]
+        base_multi = rng.normal(0.0, 0.4, (len(multi) - 1, 8))
+        doc = m._prepare_document(multi, base_logits=base_multi)
+        assert doc is not None
+        probs, cache = m._forward_document(doc)
+        loss, grads = m._backward_document(cache)
+        self.assertTrue(np.isfinite(loss))
+        # First 4 positions belong to segment 0 -> exact base softmax
+        seg0 = doc["q_seg"] == 0
+        exp_m = np.exp(base_multi - base_multi.max(axis=-1, keepdims=True))
+        exp_m /= exp_m.sum(axis=-1, keepdims=True)
+        self.assertTrue(np.allclose(probs[seg0], exp_m[doc["q_pos"][seg0]], atol=1e-12))
+
+        eps = 1e-5
+        for pname in ("W_out", "b_out", "Wq_0", "Wq_tree", "w_ptr_gate"):
+            arr = m.params[pname].reshape(-1)
+            g_arr = grads[pname].reshape(-1)
+            for idx in range(min(3, len(arr))):
+                orig = arr[idx]
+                arr[idx] = orig + eps
+                _, cp = m._forward_document(doc)
+                lp, _ = m._backward_document(cp)
+                arr[idx] = orig - eps
+                _, cm = m._forward_document(doc)
+                lm, _ = m._backward_document(cm)
+                arr[idx] = orig
+                num_g = (lp - lm) / (2.0 * eps)
+                ana_g = float(g_arr[idx])
+                if abs(num_g - ana_g) > 1e-6:
+                    self.assertLess(
+                        abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6),
+                        2e-4,
+                        f"grad mismatch on {pname}[{idx}]: num={num_g} ana={ana_g}",
+                    )
+
+    def test_contextual_symbol_entropy_gated_context(self):
+        from core.arch import build_symbol_world
+        from core.arch.context_features import ContextFeatureConfig
+        from core.arch.contextual_symbol import ContextualSymbolConfig, ContextualSymbolModel
+        from core.arch.verified_memory import VerifiedMemoryConfig
+
+        vocab = ["<UNK>", "a", "b", "c", "d", "."]
+        doc = [1, 2, 3, 5, 4, 1, 2, 5, 3, 4, 1]
+        rc = build_symbol_world(vocab, hidden_dim=12, batch_size=8, seed=3, propagation="conditional")
+        rc.fit_stream(doc * 6, epochs=1, stream_chunks=2, window_steps=16)
+
+        w_gated = ContextualSymbolModel(
+            rc,
+            ContextualSymbolConfig(
+                context=ContextFeatureConfig(orders=(2, 3), boundary_ids=(5,)),
+                memory=VerifiedMemoryConfig(weight=0.0),
+                context_weight=0.35,
+                context_entropy_scale=2.0,
+            ),
+        )
+        w_gated.context_features.fit(doc * 4)
+        p_stream = w_gated.predict_stream(doc)
+        self.assertEqual(p_stream.shape, (len(doc) - 1, len(vocab)))
+        self.assertTrue(np.allclose(p_stream.sum(axis=-1), 1.0, atol=1e-5))
+        gen = w_gated.generate(doc[:5], length=8, temperature=0.8, seed=4)
+        self.assertEqual(len(gen), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

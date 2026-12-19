@@ -31,6 +31,7 @@ class ContextualSymbolConfig:
     context: ContextFeatureConfig = field(default_factory=ContextFeatureConfig)
     memory: VerifiedMemoryConfig = field(default_factory=VerifiedMemoryConfig)
     context_weight: float = 0.3
+    context_entropy_scale: float = 0.0  # >0 gates context_weight by base entropy H / scale in [0, 1]
 
     def __post_init__(self):
         if not isinstance(self.context, ContextFeatureConfig):
@@ -42,6 +43,11 @@ class ContextualSymbolConfig:
                 or not isfinite(self.context_weight)
                 or not 0.0 <= self.context_weight <= 1.0):
             raise ValueError("context_weight must be in [0, 1]")
+        if (isinstance(self.context_entropy_scale, bool)
+                or not isinstance(self.context_entropy_scale, (int, float))
+                or not isfinite(self.context_entropy_scale)
+                or self.context_entropy_scale < 0.0):
+            raise ValueError("context_entropy_scale must be >= 0")
 
 
 class ContextualSymbolModel:
@@ -209,11 +215,14 @@ class ContextualSymbolModel:
             if len(q_pos) > 0:
                 probs[q_pos] = tree_probs.astype(np.float64)
         if use_context and self.config.context_weight > 0.0:
-            context_probs = self.context_features.probabilities(arr)
-            probs = (
-                (1.0 - self.config.context_weight) * probs
-                + self.config.context_weight * context_probs.astype(np.float64)
-            )
+            context_probs = self.context_features.probabilities(arr).astype(np.float64)
+            scale = float(getattr(self.config, "context_entropy_scale", 0.0))
+            if scale > 0.0:
+                ent = -np.sum(probs * np.log(np.maximum(probs, 1e-12)), axis=-1, keepdims=True)
+                w = self.config.context_weight * np.clip(ent / scale, 0.0, 1.0)
+            else:
+                w = self.config.context_weight
+            probs = (1.0 - w) * probs + w * context_probs
         if use_memory and self.memory.size > 0:
             memory_probs, similarity, _, confidence = self.memory.retrieve(
                 hidden,
@@ -293,7 +302,12 @@ class ContextualSymbolModel:
                 context_probs = self.context_features.distribution(
                     np.asarray(seq, dtype=np.int64), len(seq) - 1,
                 )
-                weight = self.config.context_weight
+                scale = float(getattr(self.config, "context_entropy_scale", 0.0))
+                if scale > 0.0:
+                    ent = float(-np.sum(probs * np.log(np.maximum(probs, 1e-12))))
+                    weight = self.config.context_weight * min(max(ent / scale, 0.0), 1.0)
+                else:
+                    weight = self.config.context_weight
                 probs = (1.0 - weight) * probs + weight * context_probs
             if use_memory and seq and self.memory.size > 0:
                 memory_probs, similarity, _, confidence = (

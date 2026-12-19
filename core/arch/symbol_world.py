@@ -38,12 +38,40 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
 class _WindowBatches:
     """Shuffle inside each window and carry at most one partial batch per epoch."""
 
-    def __init__(self, size, width, rng):
+    def __init__(self, size, width, rng, *, pool_size: int = 0):
         self.size = size
+        self.pool_size = max(int(pool_size), int(size))
         self.rng = rng
-        self.x = np.empty((size, width), dtype=np.float32)
-        self.y = np.empty(size, dtype=np.int32)
+        self.x = np.empty((self.pool_size, width), dtype=np.float32)
+        self.y = np.empty(self.pool_size, dtype=np.int32)
         self.used = 0
+
+    def _flush_pool(self, *, final: bool):
+        if self.used == 0:
+            return
+        if self.pool_size > self.size:
+            perm = self.rng.permutation(self.used)
+            n_full = (self.used // self.size) * self.size
+            for start in range(0, n_full, self.size):
+                idx = perm[start : start + self.size]
+                yield self.x[idx], self.y[idx]
+            rem = self.used - n_full
+            if rem > 0:
+                if final:
+                    idx = perm[n_full:]
+                    self.used = 0
+                    yield self.x[idx], self.y[idx]
+                else:
+                    idx = perm[n_full:]
+                    self.x[:rem] = self.x[idx]
+                    self.y[:rem] = self.y[idx]
+                    self.used = rem
+            else:
+                self.used = 0
+        elif final:
+            n = self.used
+            self.used = 0
+            yield self.x[:n], self.y[:n]
 
     def add(self, features, targets, *, final):
         x = features.reshape(-1, features.shape[-1])
@@ -51,22 +79,25 @@ class _WindowBatches:
         order = self.rng.permutation(np.flatnonzero(y > 0))
         pos = 0
         while pos < len(order):
-            count = min(self.size - self.used, len(order) - pos)
+            cap = self.pool_size if self.pool_size > self.size else self.size
+            count = min(cap - self.used, len(order) - pos)
             idx = order[pos:pos + count]
             pos += count
-            if count == self.size:
+            if self.pool_size <= self.size and count == self.size and self.used == 0:
                 yield x[idx], y[idx]
                 continue
             end = self.used + count
             self.x[self.used:end] = x[idx]
             self.y[self.used:end] = y[idx]
             self.used = end
-            if self.used == self.size:
-                self.used = 0
-                yield self.x, self.y
+            if self.used == cap:
+                if self.pool_size <= self.size:
+                    self.used = 0
+                    yield self.x, self.y
+                else:
+                    yield from self._flush_pool(final=False)
         if final and self.used:
-            yield self.x[:self.used], self.y[:self.used]
-            self.used = 0
+            yield from self._flush_pool(final=True)
 
 
 class SymbolEncoder:
@@ -976,15 +1007,20 @@ class SymbolWorldModel:
         epochs: int = 3,
         group_size: int = 48,
         window_steps: int = 64,
+        shuffle_pool: int = 0,
+        interleave_groups: int = 8,
         log_every: int = 0,
     ) -> "SymbolWorldModel":
         """Fit ``EdgeBank``, ``NodeCircuitField`` R/C, and readout with exact per-document zero reset.
 
         Unlike ``fit_stream`` (which concatenates streams continuously), each
         document starts from a fresh zero circuit state (matching ``train_docs``
-        and single-document evaluation). When OpenCL GPU is enabled, circuit
-        rollout runs vectorized on CPU while all heavy SGEMM / Softmax / AdamW
-        steps execute resident on GPU.
+        and single-document evaluation). When ``shuffle_pool > batch_size``,
+        multiple randomly ordered length groups are rolled out round-robin into
+        a reservoir buffer so every mini-batch mixes short and long documents
+        (eliminating length/topic-homogeneous gradient oscillation). When
+        OpenCL GPU is enabled, circuit rollout runs vectorized on CPU while all
+        heavy SGEMM / Softmax / AdamW steps execute resident on GPU.
         """
         norm_docs: List[np.ndarray] = []
         for doc in documents:
@@ -1018,13 +1054,13 @@ class SymbolWorldModel:
         gsize = max(int(group_size), 1)
         groups = [order[i : i + gsize] for i in range(0, len(norm_docs), gsize)]
         wstep = max(int(window_steps), 1)
+        pool_sz = int(shuffle_pool)
+        interleave_k = max(int(interleave_groups), 1) if pool_sz > bs else 1
         step_idx = 0
 
-        if self.gpu is None:
-            for ep in range(int(epochs)):
-                ep_losses: List[float] = []
-                batches = _WindowBatches(bs, self.snapshot_dim, rng)
-                rng.shuffle(groups)
+        def _iter_epoch_windows():
+            rng.shuffle(groups)
+            if interleave_k <= 1:
                 for j, g in enumerate(groups):
                     width = max(len(norm_docs[i]) for i in g)
                     matrix = np.zeros((len(g), width), dtype=np.int32)
@@ -1037,18 +1073,71 @@ class SymbolWorldModel:
                             matrix[:, start:end], state,
                         )
                         is_final = (j == len(groups) - 1) and (end == width - 1)
-                        for xb, yb in batches.add(
-                            x_win, matrix[:, start + 1 : end + 1], final=is_final,
-                        ):
-                            loss = self._cpu_train_step(xb, yb, step_idx, total_steps)
-                            ep_losses.append(loss)
-                            step_idx += 1
-                            if log_every > 0 and step_idx % log_every == 0:
-                                print(
-                                    f"  [SymbolWorldModel/Docs-CPU] ep={ep+1}/{epochs} "
-                                    f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
-                                    flush=True,
-                                )
+                        yield x_win, matrix[:, start + 1 : end + 1], is_final
+                return
+
+            # Round-robin across K active shuffled length-groups so short and long
+            # documents interleave into the reservoir pool on every single step.
+            next_g = 0
+            active: List[Dict[str, object]] = []
+
+            def _refill() -> None:
+                nonlocal next_g
+                while len(active) < interleave_k and next_g < len(groups):
+                    g = groups[next_g]
+                    next_g += 1
+                    width = max(len(norm_docs[i]) for i in g)
+                    matrix = np.zeros((len(g), width), dtype=np.int32)
+                    for r, i in enumerate(g):
+                        matrix[r, : len(norm_docs[i])] = norm_docs[i]
+                    active.append({
+                        "matrix": matrix,
+                        "width": width,
+                        "start": 0,
+                        "state": None,
+                    })
+
+            _refill()
+            while active:
+                still_active: List[Dict[str, object]] = []
+                for idx_a, slot in enumerate(active):
+                    mat = slot["matrix"]
+                    width = int(slot["width"])
+                    start = int(slot["start"])
+                    end = min(width - 1, start + wstep)
+                    x_win, new_state = self._rollout_circuit_window_cpu(
+                        mat[:, start:end], slot["state"],
+                    )
+                    slot["state"] = new_state
+                    slot["start"] = end
+                    done_slot = end >= width - 1
+                    if not done_slot:
+                        still_active.append(slot)
+                    is_last = (
+                        done_slot
+                        and next_g >= len(groups)
+                        and len(still_active) == 0
+                        and idx_a == len(active) - 1
+                    )
+                    yield x_win, mat[:, start + 1 : end + 1], is_last
+                active = still_active
+                _refill()
+
+        if self.gpu is None:
+            for ep in range(int(epochs)):
+                ep_losses: List[float] = []
+                batches = _WindowBatches(bs, self.snapshot_dim, rng, pool_size=pool_sz)
+                for x_win, tgt_win, is_final in _iter_epoch_windows():
+                    for xb, yb in batches.add(x_win, tgt_win, final=is_final):
+                        loss = self._cpu_train_step(xb, yb, step_idx, total_steps)
+                        ep_losses.append(loss)
+                        step_idx += 1
+                        if log_every > 0 and step_idx % log_every == 0:
+                            print(
+                                f"  [SymbolWorldModel/Docs-CPU] ep={ep+1}/{epochs} "
+                                f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
+                                flush=True,
+                            )
             return self
 
         # GPU-resident readout training with exact per-document zero-reset CPU circuit rollout
@@ -1117,90 +1206,76 @@ class SymbolWorldModel:
 
             for ep in range(int(epochs)):
                 ep_losses = []
-                batches = _WindowBatches(bs, self.snapshot_dim, rng)
-                rng.shuffle(groups)
-                for j, g in enumerate(groups):
-                    width = max(len(norm_docs[i]) for i in g)
-                    matrix = np.zeros((len(g), width), dtype=np.int32)
-                    for r, i in enumerate(g):
-                        matrix[r, : len(norm_docs[i])] = norm_docs[i]
-                    state = None
-                    for start in range(0, width - 1, wstep):
-                        end = min(width - 1, start + wstep)
-                        x_win, state = self._rollout_circuit_window_cpu(
-                            matrix[:, start:end], state,
+                batches = _WindowBatches(bs, self.snapshot_dim, rng, pool_size=pool_sz)
+                for x_win, tgt_win, is_final in _iter_epoch_windows():
+                    for xb, yb in batches.add(x_win, tgt_win, final=is_final):
+                        m = len(yb)
+                        gpu.write_buffer(b_xb, np.ascontiguousarray(xb[:, :F]))
+                        gpu.write_buffer(b_yb, yb)
+
+                        gpu.launch_sgemm(m, H, F, b_xb, b_W1, b_hpre)
+                        gpu.read_buffer(b_hpre, h_pre[:m])
+                        h, hidden_tape = self._hidden(xb, h_pre[:m] + b1_host)
+                        gpu.write_buffer(b_h, h)
+
+                        gpu.launch_sgemm(m, V, H, b_h, b_W2, b_logits)
+                        if self.edge_readout is not None:
+                            gpu.read_buffer(b_logits, edge_buffer[:m])
+                            tape = self.edge_readout.forward(xb, h, edge_buffer[:m])
+                            gpu.write_buffer(b_logits, edge_buffer[:m])
+                        gpu.launch_softmax_ce_grad(
+                            m, V, b_b2, b_yb, b_logits, b_losses, mask_zero=False,
                         )
-                        is_final = (j == len(groups) - 1) and (end == width - 1)
-                        for xb, yb in batches.add(
-                            x_win, matrix[:, start + 1 : end + 1], final=is_final,
-                        ):
-                            m = len(yb)
-                            gpu.write_buffer(b_xb, np.ascontiguousarray(xb[:, :F]))
-                            gpu.write_buffer(b_yb, yb)
 
-                            gpu.launch_sgemm(m, H, F, b_xb, b_W1, b_hpre)
-                            gpu.read_buffer(b_hpre, h_pre[:m])
-                            h, hidden_tape = self._hidden(xb, h_pre[:m] + b1_host)
-                            gpu.write_buffer(b_h, h)
+                        gpu.launch_sgemm(H, V, m, b_h, b_logits, b_gW2, transA=True)
+                        gpu.launch_col_sum(m, V, b_logits, b_gb2)
+                        gpu.launch_sgemm(m, H, V, b_logits, b_W2, b_dh, transB=True)
+                        gpu.read_buffer(b_dh, dh_raw[:m])
+                        if self.edge_readout is not None:
+                            gpu.read_buffer(b_logits, edge_buffer[:m])
+                            self.edge_readout.update(tape, h, edge_buffer[:m], dh_raw[:m])
+                        dh, trace_grads = self._hidden_backward(hidden_tape, h, dh_raw[:m])
+                        gpu.write_buffer(b_dh, dh)
+                        gpu.launch_sgemm(F, H, m, b_xb, b_dh, b_gW1, transA=True)
+                        gpu.launch_col_sum(m, H, b_dh, b_gb1)
 
-                            gpu.launch_sgemm(m, V, H, b_h, b_W2, b_logits)
-                            if self.edge_readout is not None:
-                                gpu.read_buffer(b_logits, edge_buffer[:m])
-                                tape = self.edge_readout.forward(xb, h, edge_buffer[:m])
-                                gpu.write_buffer(b_logits, edge_buffer[:m])
-                            gpu.launch_softmax_ce_grad(
-                                m, V, b_b2, b_yb, b_logits, b_losses, mask_zero=False,
+                        gpu.launch_clip_grad(F * H, self.grad_clip, b_gW1)
+                        gpu.launch_clip_grad(H, self.grad_clip, b_gb1)
+                        gpu.launch_clip_grad(H * V, self.grad_clip, b_gW2)
+                        gpu.launch_clip_grad(V, self.grad_clip, b_gb2)
+
+                        frac = min(float(step_idx) / float(total_steps), 1.0)
+                        lr_cur = self.lr * (
+                            self.min_lr_ratio
+                            + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac))
+                        )
+                        if trace_grads:
+                            self._adam_update(trace_grads, float(lr_cur))
+                        else:
+                            self._opt_step += 1
+                        bc1 = 1.0 - 0.9 ** self._opt_step
+                        bc2 = 1.0 - 0.999 ** self._opt_step
+                        lr_step = float(lr_cur * np.sqrt(bc2) / bc1)
+                        wd_scale = float(max(0.0, 1.0 - lr_cur * self.weight_decay))
+
+                        gpu.launch_adamw_update(F * H, lr_step, wd_scale, b_W1, b_gW1, b_mW1, b_vW1)
+                        gpu.launch_adamw_update(H, lr_step, 1.0, b_b1, b_gb1, b_mb1, b_vb1)
+                        gpu.launch_adamw_update(H * V, lr_step, wd_scale, b_W2, b_gW2, b_mW2, b_vW2)
+                        gpu.launch_adamw_update(V, lr_step, 1.0, b_b2, b_gb2, b_mb2, b_vb2)
+
+                        gpu.read_buffer(b_losses, row_losses[:m])
+                        gpu.read_buffer(b_b1, b1_host)
+                        loss = float(np.mean(row_losses[:m]))
+                        ep_losses.append(loss)
+                        self.total_tokens_trained += m
+                        self.last_loss = loss
+                        step_idx += 1
+                        if log_every > 0 and step_idx % log_every == 0:
+                            print(
+                                f"  [SymbolWorldModel/Docs-GPU] ep={ep+1}/{epochs} "
+                                f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
+                                flush=True,
                             )
-
-                            gpu.launch_sgemm(H, V, m, b_h, b_logits, b_gW2, transA=True)
-                            gpu.launch_col_sum(m, V, b_logits, b_gb2)
-                            gpu.launch_sgemm(m, H, V, b_logits, b_W2, b_dh, transB=True)
-                            gpu.read_buffer(b_dh, dh_raw[:m])
-                            if self.edge_readout is not None:
-                                gpu.read_buffer(b_logits, edge_buffer[:m])
-                                self.edge_readout.update(tape, h, edge_buffer[:m], dh_raw[:m])
-                            dh, trace_grads = self._hidden_backward(hidden_tape, h, dh_raw[:m])
-                            gpu.write_buffer(b_dh, dh)
-                            gpu.launch_sgemm(F, H, m, b_xb, b_dh, b_gW1, transA=True)
-                            gpu.launch_col_sum(m, H, b_dh, b_gb1)
-
-                            gpu.launch_clip_grad(F * H, self.grad_clip, b_gW1)
-                            gpu.launch_clip_grad(H, self.grad_clip, b_gb1)
-                            gpu.launch_clip_grad(H * V, self.grad_clip, b_gW2)
-                            gpu.launch_clip_grad(V, self.grad_clip, b_gb2)
-
-                            frac = min(float(step_idx) / float(total_steps), 1.0)
-                            lr_cur = self.lr * (
-                                self.min_lr_ratio
-                                + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + np.cos(np.pi * frac))
-                            )
-                            if trace_grads:
-                                self._adam_update(trace_grads, float(lr_cur))
-                            else:
-                                self._opt_step += 1
-                            bc1 = 1.0 - 0.9 ** self._opt_step
-                            bc2 = 1.0 - 0.999 ** self._opt_step
-                            lr_step = float(lr_cur * np.sqrt(bc2) / bc1)
-                            wd_scale = float(max(0.0, 1.0 - lr_cur * self.weight_decay))
-
-                            gpu.launch_adamw_update(F * H, lr_step, wd_scale, b_W1, b_gW1, b_mW1, b_vW1)
-                            gpu.launch_adamw_update(H, lr_step, 1.0, b_b1, b_gb1, b_mb1, b_vb1)
-                            gpu.launch_adamw_update(H * V, lr_step, wd_scale, b_W2, b_gW2, b_mW2, b_vW2)
-                            gpu.launch_adamw_update(V, lr_step, 1.0, b_b2, b_gb2, b_mb2, b_vb2)
-
-                            gpu.read_buffer(b_losses, row_losses[:m])
-                            gpu.read_buffer(b_b1, b1_host)
-                            loss = float(np.mean(row_losses[:m]))
-                            ep_losses.append(loss)
-                            self.total_tokens_trained += m
-                            self.last_loss = loss
-                            step_idx += 1
-                            if log_every > 0 and step_idx % log_every == 0:
-                                print(
-                                    f"  [SymbolWorldModel/Docs-GPU] ep={ep+1}/{epochs} "
-                                    f"step={step_idx}/{total_steps} loss={float(np.mean(ep_losses[-log_every:])):.4f}",
-                                    flush=True,
-                                )
 
             gpu.finish()
             gpu.read_buffer(b_W1, self.W1)
