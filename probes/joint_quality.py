@@ -149,8 +149,10 @@ def run(job):
     settings["evaluation_cap"] = s.config.max_episode_steps
     reviews = {}
     if arm in ("integrated", "full"):
-        for i, method in enumerate((s.review_stage_progress_control, s.review_world_rule_control,
-                                    s.review_search_control)):
+        methods = [s.review_stage_progress_control, s.review_world_rule_control, s.review_search_control]
+        if s.value.fast_risk_control_review and s.value.fast_risk_head is not None:
+            methods.append(s.review_fast_risk_control)
+        for i, method in enumerate(methods):
             check = method(seed_base=args.review_base + 100_000*i + seed,
                            pairs_per_window=args.pairs)
             reviews[method.__name__] = {k: v for k, v in check.items() if k != "active"}

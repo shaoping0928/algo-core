@@ -1,4 +1,4 @@
-"""Rerun the joint R6 protocol, observing live gates without granting permissions."""
+"""Rerun R6 with separate prediction calibration and frozen action reviews."""
 from argparse import ArgumentParser, Namespace
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -9,7 +9,8 @@ from unittest.mock import patch
 from probes import joint_quality as joint
 from probes.joint_switch_diagnosis import reference
 
-OUT = joint.ROOT / "joint_p0_review"
+PREVIOUS = joint.ROOT / "joint_p0_review"
+OUT = joint.ROOT / "joint_p0_repaired"
 
 
 def run(job):
@@ -18,6 +19,7 @@ def run(job):
                         test_base=9_300_000, pairs=4, worlds=24, trial=False)
     create, evaluate = joint.build_search_system, joint.evaluate
     history, gates, details = [], [], Counter()
+
     def build(*args, **kw):
         if arm == "no_risk":
             kw["fast_risk"] = False
@@ -34,11 +36,13 @@ def run(job):
             v.fast_risk_head.update = record
 
         def trace(rows, **kwargs):
+            evidence = dict(gate=v.fast_risk_gate_value, advantage=v.fast_risk_advantage,
+                            positive=v.fast_risk_positive_steps)
             result = fit(rows, **kwargs)
             credits = list(b.passage_credit.values())
             history.append(dict(steps=len(gates), open_updates=sum(g > 0 for g in gates),
-                                max_gate=max(gates, default=0.), gate=v.fast_risk_gate_value,
-                                advantage=v.fast_risk_advantage, positive=v.fast_risk_positive_steps,
+                                max_gate=max(gates, default=0.), **evidence,
+                                refit_gate=v.fast_risk_gate_value,
                                 attempts=sum(c.attempts for c in credits), routes=len(credits),
                                 revalidations=b.credit_revalidations))
             gates.clear()
@@ -49,10 +53,11 @@ def run(job):
 
     def frozen(s, *args, **kw):
         act, b = s.policy.act, s.stage_bridge
+
         def trace(state, history):
             d = b.demand
             if d is not None:
-                details.update(issued=1, guarded=int(b._low_return(d.stage_signal)),
+                details.update(issued=1, guarded=int(b._low_return(d.stage_signal, d.source_stage)),
                                credited=int(b._credit_weight(d) > 0.), priced=int(b.demand_price() > 0.))
             return act(state, history=history)
         with patch.object(s.policy, "act", trace):
@@ -66,6 +71,7 @@ def run(job):
     assert result["train"][0]["digest"] == old["train"][0]["digest"]
     result.update(variant=arm, risk_and_credit=history, demand_details=details)
     result["settings"]["options"]["fast_risk"] = arm != "no_risk"
+    result["settings"]["options"]["fast_risk_control_review"] = arm != "no_risk"
     path = OUT / f"{task}_{seed}_{arm}.json"
     path.write_text(json.dumps(result, default=joint.encode, allow_nan=False, indent=2), encoding="utf8")
     print(path.name, result["evaluation"]["mean_steps"], dict(details), history[-1], flush=True)
@@ -75,12 +81,13 @@ def summarize(tasks):
     report = {}
     for task in tasks:
         seeds = [seed+offset for offset in (0, 830000) for t, seed in joint.CASES if t == task]
-        scores = {name: [] for name in ("recent", "before", "after", "no_risk")}
+        scores = {name: [] for name in ("recent", "before", "after", "previous_no_risk")}
         pairs = []
         for seed in seeds:
-            models = dict(recent=reference(task, seed, "recent"), before=reference(task, seed, "full"))
-            for name, arm in (("after", "full"), ("no_risk", "no_risk")):
-                path = OUT / f"{task}_{seed}_{arm}.json"
+            models = dict(recent=reference(task, seed, "recent"))
+            for name, arm, root in (("after", "full", OUT), ("previous_no_risk", "no_risk", PREVIOUS),
+                                    ("before", "full", PREVIOUS)):
+                path = root / f"{task}_{seed}_{arm}.json"
                 models[name] = json.loads(path.read_text(encoding="utf8"))
                 assert models[name]["variant"] == arm and models[name]["seed"] == seed
             assert len({m["train"][0]["digest"] for m in models.values()}) == 1
@@ -91,18 +98,20 @@ def summarize(tasks):
             current = models["after"]
             trace = current["risk_and_credit"]
             assert sum(r["steps"] for r in trace) == 2304
-            comparable = models["no_risk"]
+            comparable = models["previous_no_risk"]
+            risk = current["reviews"]["review_fast_risk_control"]
             pairs.append(dict(seed=seed, means={name: mean(a[-24:]) for name, a in scores.items()},
+                              calibration=risk["calibration"], risk_windows=risk["windows"],
                               open_steps=sum(r["open_updates"] for r in trace),
                               credit=trace[-1], decisions=current["evaluation"]["counts"],
                               demands=current["demand_details"],
-                              no_risk_same_rounds=[a["digest"] == b["digest"] for a, b in
+                              previous_no_risk_same_rounds=[a["digest"] == b["digest"] for a, b in
                                                    zip(current["train"], comparable["train"])],
                               approved={name: val["approved"] for name, val in current["reviews"].items()}))
         summary = {name: dict(mean=mean(x), median=median(x), longest=max(x),
                               caps=x.count(500 if task == "DelayedCartPole" else 2000))
                    for name, x in scores.items()}
-        for name in ("recent", "before", "no_risk"):
+        for name in ("recent", "before", "previous_no_risk"):
             diff = [x-y for x,y in zip(scores["after"], scores[name])]
             summary[name]["after_wtl"] = [sum(d>0 for d in diff), diff.count(0), sum(d<0 for d in diff)]
         totals = {}
@@ -120,7 +129,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--summarize", action="store_true")
-    parser.add_argument("--arms", nargs="+", choices=("full", "no_risk"), default=["full", "no_risk"])
+    parser.add_argument("--arms", nargs="+", choices=("full", "no_risk"), default=["full"])
     parser.add_argument("--tasks", nargs="+", default=["Flappy", "DelayedCartPole"])
     args = parser.parse_args()
     if args.summarize:

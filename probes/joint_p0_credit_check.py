@@ -3,7 +3,7 @@
 Run with python -m probes.joint_p0_credit_check. The inputs are synthetic.
 Only fixture assumptions are asserted. All measurements are printed as JSON.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 
 import numpy as np
@@ -91,12 +91,23 @@ def probe(case):
         return dict(**asdict(item), weight=item.weight(edge.success_prob, b.min_factor_support))
 
     before = evidence(new)
-    count = b._revalidate_credit(trajectories)
+    initial = b.passage_credit.copy()
+    b._revalidate_credit(trajectories)
     b.begin_episode(np.array([0., 0.]))
+    # A separate candidate under a changed partition sees no validation
+    # labels at proposal time. Repeat this pattern at fresh episode IDs.
+    review, _, _, _, _, _ = fixture(case)
+    review._jump_thresholds[0] = .6
+    original = review.passage_credit.copy()
+    fresh = tuple(replace(t, origin=(8+i, 0)) for i, t in enumerate(trajectories))
+    hints = [review._revalidate_credit(batch) for batch in (trajectories, fresh, fresh)]
     return dict(eligible_at_positive_entry=eligible, online_matches=matches.tolist(),
                 offline_hit=None if replay is None else bool(replay), live_credit=asdict(live_credit),
                 same_schema=old.schema == new.schema, old=evidence(old), new_before=before,
-                new_after=evidence(new), transfers=count, price_at_zero=b.demand_price())
+                new_after=evidence(new), transfers=sum(initial.get(k) != v
+                                                        for k, v in b.passage_credit.items()),
+                price_at_zero=b.demand_price(), cross_partition_hints=hints,
+                cross_partition_credit_changed=original != review.passage_credit)
 
 
 if __name__ == "__main__":

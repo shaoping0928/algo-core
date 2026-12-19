@@ -883,7 +883,7 @@ class SequenceSearchPlanner:
             vb_w = float(getattr(self, "virtual_bridge_weight", 0.0))
             if vb is not None and vb_w > 0.0:
                 vb_scores = vb.score_batch(state.as_array(), cand_states)
-                vb_bonus = np.where(cand_max_pain < 0.99, vb_w * vb_scores, 0.0)
+                vb_bonus = np.where(cand_max_pain < 0.25, vb_w * vb_scores, 0.0)
                 cand_cost = cand_cost - vb_bonus
                 cand_local = cand_local - vb_bonus
             if self.audit_sink is not None:

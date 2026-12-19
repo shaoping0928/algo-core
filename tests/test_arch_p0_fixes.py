@@ -152,53 +152,82 @@ class P0FixesTests(unittest.TestCase):
         self.assertGreater(bridge.demand_price(), 0.0)
         self.assertGreater(bridge.stage_bonus(target[None])[0], 0.0)
 
-    def test_partition_change_revalidates_consistent_credit_and_rejects_mismatch(self) -> None:
+    def test_partition_change_validates_hint_on_later_passages_without_granting_credit(self) -> None:
         bridge = StageBridge(demand_review=True, split_credit=True, min_support=3)
         bridge._obs_dim = bridge._ext_dim = 2
         bridge._medians = np.zeros(2)
         bridge._jump_thresholds = np.full(2, 0.5)
         bridge.admitted = {"jump_0": 1.0}
-
-        # Old verified route used threshold 0.20 on factor 0.
-        old_key = bridge._route("start", "jump_0", 0, True, False, 0.20)
-        bridge.passage_credit[old_key] = PassageCredit(attempts=6, realized=6, arrivals=6)
-
-        # After partition shift, threshold moved to 0.25 (schema changed too).
+        old = bridge._route("start", "jump_0", 0, True, False, 0.20)
+        bridge.passage_credit[old] = PassageCredit(6, 6, 6)
         bridge._jump_thresholds[0] = 0.6
-        new_edge = StageMacroEdge("start", "jump_0", 0, 0.25, True, 3.0, 0.5, 4,
-                                  source_support=8, safe_support=4,
-                                  arrival=ArrivalValue(4, 3.0, 3.0))
-        bridge._stage_edges["start"] = [new_edge]
-        new_key = bridge._route("start", "jump_0", 0, True, False, 0.25)
+        edge = StageMacroEdge("start", "jump_0", 0, 0.25, True, 3.0, 0.5, 4,
+                              source_support=8, safe_support=4,
+                              arrival=ArrivalValue(4, 3.0, 3.0))
+        bridge._stage_edges["start"] = [edge]
+        new = bridge._route("start", "jump_0", 0, True, False, 0.25)
+        self.assertNotEqual(old.schema, new.schema)
 
-        # Build 4 reaching passages where x0=0.40 (satisfies both 0.20 and 0.25)
-        # and 4 non-reaching passages where x0=0.0 (satisfies neither).
-        trajs = tuple(
-            Trajectory((
-                StageStep(((0, 0.40), (1, 0.0)), ()),
-                StageStep(((0, 0.40), (1, 0.0)), ("jump_0",)),
-                StageStep(((0, 0.40), (1, 0.0)), (), "terminal"),
-            )) for _ in range(4)
-        ) + tuple(
-            Trajectory((
-                StageStep(((0, 0.0), (1, 0.0)), ()),
-                StageStep(((0, 0.0), (1, 0.0)), (), "terminal"),
-            )) for _ in range(4)
-        )
-        bridge.memory = build_passage_memory(trajs, bridge.admitted, (0,))
-        count = bridge._revalidate_credit(trajs)
-        self.assertEqual(count, 1)
-        self.assertIn(new_key, bridge.passage_credit)
-        self.assertGreater(bridge.passage_credit[new_key].weight(0.5, bridge.min_factor_support), 0.0)
+        def review(first):
+            start = ((0, 0.), (1, 0.))
+            end = ((0, 0.8), (1, 0.))
+            trajectories = tuple(Trajectory((
+                StageStep(start, ("jump_0",), next_readings=end),
+                StageStep(end, (), "terminal"),
+            ), (first + i, 0)) for i in range(4))
+            bridge.memory = build_passage_memory(trajectories, bridge.admitted, (0, 1))
+            return bridge._revalidate_credit(trajectories)
 
-        # Unrelated predicate (factor 1 >= 0.5 never agrees with old factor 0) must NOT steal credit.
-        bad_edge = StageMacroEdge("start", "jump_0", 1, 0.5, True, 3.0, 0.5, 4,
-                                  source_support=8, safe_support=4,
-                                  arrival=ArrivalValue(4, 3.0, 3.0))
-        bridge._stage_edges["start"] = [bad_edge]
-        bad_key = bridge._route("start", "jump_0", 1, True, False, 0.5)
-        self.assertEqual(bridge._revalidate_credit(trajs), 0)
-        self.assertNotIn(bad_key, bridge.passage_credit)
+        self.assertEqual(review(0), 0)  # Propose, then do not count the same episodes.
+        self.assertEqual(review(0), 0)
+        self.assertEqual(review(4), 1)
+        self.assertEqual(bridge.credit_hints[old, new].arrivals, 4)
+        self.assertEqual(review(4), 0)
+        self.assertEqual(bridge.credit_hints[old, new].arrivals, 4)
+        self.assertNotIn(new, bridge.passage_credit)
+        bridge.begin_episode(np.zeros(2))
+        self.assertEqual(bridge.demand_price(), 0.)
+
+        # The new version still has to earn its own committed attempts.
+        entry, target = np.zeros(2), np.array([.8, 0.])
+        for _ in range(3):
+            bridge.begin_episode(entry)
+            bridge.record_decision(entry, 1, {1: target})
+            bridge.observe_step(entry, target, Signal(dopamine=1.), False, action=1)
+        self.assertEqual(bridge.passage_credit[new], PassageCredit(3, 3, 3))
+        bridge.begin_episode(entry)
+        self.assertGreater(bridge.demand_price(), 0.)
+
+    def test_diagnostics_arrival_returns_blocked_is_independent_of_current_stage(self) -> None:
+        from core.arch.stage_values import MatchedArrival
+
+        bridge = StageBridge(demand_review=True, guard_stage_return=True,
+                             value_mode="validated", min_support=3)
+        bridge._arrival_stats = {"jump_0": (4, 1.0), "jump_1": (4, -1.0)}
+        bridge._matched_arrivals = {("start", "jump_0"): MatchedArrival(1.0, 4, 4, True)}
+        bridge._current_stage = "other_stage"
+        arr = bridge.diagnostics()["arrival_returns"]
+        self.assertFalse(arr["jump_0"]["blocked"])
+        self.assertTrue(arr["jump_1"]["blocked"])
+
+    def test_virtual_bridge_ignores_dense_uniform_survival_reward(self) -> None:
+        from core.arch.types import StateTransition
+        from core.arch.virtual_nodes import VirtualBridgeAdvisor
+
+        rng = np.random.default_rng(3)
+        rows = []
+        for ep in range(6):
+            for step in range(20):
+                s = rng.uniform(-1.0, 1.0, size=2)
+                ns = rng.uniform(-1.0, 1.0, size=2)
+                done = step == 19
+                sig = Signal(dopamine=0.0 if done else 1.0, pain=1.0 if done else 0.0, done=done)
+                rows.append(StateTransition(State(s), 0, State(ns), sig, episode=ep, step=step))
+        advisor = VirtualBridgeAdvisor(n_bins=5, min_trigger_count=2, min_pair_count=1)
+        advisor.fit(rows)
+        self.assertEqual(advisor._goal_syms, [])
+        scores = advisor.score_batch(np.zeros(2), np.array([[0.0, 0.0], [0.5, -0.5]]))
+        np.testing.assert_allclose(scores, [0.0, 0.0])
 
 
 if __name__ == "__main__":

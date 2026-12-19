@@ -45,6 +45,7 @@ from .stage_dynamics import exit_conditions, exit_counts, motion_split
 from .passage_transfer import PassageTransfer
 from .stage_returns import StageReturns
 from .stage_rule_memory import StageRuleMemory
+from .stage_credit_review import StageCreditReview, segment_hit
 from .stage_partition import StagePartitionMemory, intact_episodes
 from .stage_values import ArrivalValue, arrival_values
 from .stage_rank import TransitionCase, factor_lift
@@ -248,6 +249,8 @@ class StageBridge:
         # Separate from arrival belief. A matched forecast is not a return estimate.
         self.action_evidence = {}
         self.passage_credit: dict[tuple, PassageCredit] = {}
+        self._credit_review = StageCreditReview()
+        self.legacy_passage_credit = {}
         self.credit_revalidations: int = 0
         # The public belief remains a latest-value diagnostic view. Planning
         # and learning look up the exact route, including its predicate.
@@ -263,6 +266,7 @@ class StageBridge:
         self.reward_mode = reward_mode
         self.demand_met = False
         self._arrival_stats: dict[str, tuple[int, float]] = {}
+        self._matched_arrivals = None
         self._predicates: dict[tuple[int, int], tuple[bool, bool]] = {}
         self._jump_thresholds: np.ndarray | None = None
         self._lead_proj: np.ndarray | None = None
@@ -284,8 +288,24 @@ class StageBridge:
         self.value_abs_error: float = 0.0
         self.value_bias: float = 0.0
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_matched_arrivals", None)
+        self.__dict__.setdefault("passage_credit", {})
+        self.__dict__.setdefault("legacy_passage_credit", {})
+        self.__dict__.setdefault("credit_revalidations", 0)
+        if "_credit_review" not in state:
+            # Older refits wrote inferred and executed votes into the same
+            # counters. A positive transfer count cannot identify which ones.
+            if self.credit_revalidations > 0:
+                self.legacy_passage_credit, self.passage_credit = self.passage_credit, {}
+                self.credit_revalidations = 0
+            self._credit_review = StageCreditReview()
+
     def reset_stream(self):
         """A run that reuses episode numbers cannot validate an old trial."""
+        self._credit_review = StageCreditReview()
+        self._matched_arrivals = None
         self.review_proposal = None
         self.review_evidence.clear()
         if self.partition_memory is not None:
@@ -735,6 +755,10 @@ class StageBridge:
             self.transfer.censor()
             self.transfer.fit(self.cut_schema(), self.memory.segments, self._obs_dim, partial)
         self._measure_arrivals(ret_list, trajs)
+        self._matched_arrivals = None
+        if self.guard_stage_return and self.value_mode == "validated":
+            from .stage_values import matched_arrivals
+            self._matched_arrivals = matched_arrivals(self.memory, trajs, ret_list, self.min_support)
         medians = np.median(E_all, axis=0)
         cases: list[TransitionCase] = []
         arrivals, defaults = arrival_values(self.memory, trajs, self.stage_gamma)
@@ -949,9 +973,16 @@ class StageBridge:
             for name, episodes in by_stage.items()
         }
 
-    def _low_return(self, name: str) -> bool:
+    def _low_return(self, name: str, source: str | None = None) -> bool:
+        if not self.guard_stage_return:
+            return False
+        matched = getattr(self, "_matched_arrivals", None)
+        if self.value_mode == "validated" and matched is not None:
+            src = self._current_stage if source is None else source
+            comparison = matched.get((src, name))
+            return comparison is None or not comparison.eligible
         support, gain = self._arrival_stats.get(name, (0, 0.0))
-        return self.guard_stage_return and support >= self.min_support and gain < 0.0
+        return support >= self.min_support and gain < 0.0
 
     def _regime_factor_allowed(self, col: int, excluded: set[int]) -> bool:
         """A regime demand may only use a channel the actions can move."""
@@ -1057,119 +1088,21 @@ class StageBridge:
             graph = self._continuations if col is None else self._stage_edges
             graph.setdefault(src, []).append(edge)
 
-    def _eval_readings(self, readings: dict[int, float], terms) -> bool | None:
-        for col, above, magnitude, threshold in terms:
-            if col not in readings:
-                return None
-            val = abs(readings[col]) if magnitude else readings[col]
-            if not (val >= threshold if above else val <= threshold):
-                return False
-        return True
+    @property
+    def credit_hints(self):
+        """Cross-version predicate evidence. Never used to price an action."""
+        return self._credit_review.hints
 
     def _segment_hit(self, segment, trajs, terms, *, pre_exit: bool) -> bool | None:
-        steps = trajs[segment.trajectory_index].steps[segment.start:segment.stop]
-        if not steps:
-            return None
-        if pre_exit:
-            return self._eval_readings(dict(steps[-1].readings), terms)
-        saw_valid = False
-        for step in steps:
-            hit = self._eval_readings(dict(step.readings), terms)
-            if hit is True:
-                return True
-            if hit is False:
-                saw_valid = True
-        return False if saw_valid else None
+        return segment_hit(self, segment, trajs, terms, pre_exit=pre_exit)
 
     def _revalidate_credit(self, trajs: tuple[Trajectory, ...]) -> int:
-        """Re-validate previously earned passage credit on new trajectories after refit.
-
-        Never blindly copies old credit across a partition change: requires an
-        already-verified old route for the same (src, dst), observable predicate
-        agreement on the newly fitted passages, and confirmed conditional arrival
-        lift above the new edge baseline.
-        """
-        if not self.passage_credit or not self.memory.segments:
+        """Only real, committed decisions can write passage_credit."""
+        if self.read_only or self.memory is None:
             return 0
-        sources = sorted(set(self._stage_edges) | set(self._continuations))
-        by_src: dict[str, list] = {}
-        for seg in self.memory.segments:
-            by_src.setdefault(seg.source, []).append(seg)
-        revalidated = 0
-        for src in sources:
-            segments = by_src.get(src)
-            if not segments:
-                continue
-            for edge in self._entry_edges(src, None):
-                if edge.factor_id is None:
-                    continue
-                new_key = self._route(
-                    edge.src_stage, edge.dst_stage, edge.factor_id,
-                    edge.above, edge.magnitude, edge.threshold,
-                    edge.pre_exit, edge.condition,
-                )
-                existing = self.passage_credit.get(new_key)
-                if existing is not None and existing.attempts >= self.min_factor_support:
-                    continue
-                new_terms = (
-                    edge.condition.terms if edge.condition is not None
-                    else ((int(edge.factor_id), bool(edge.above),
-                           bool(edge.magnitude), float(edge.threshold)),)
-                )
-                old_candidates = [
-                    (k, v) for k, v in list(self.passage_credit.items())
-                    if k != new_key
-                    and k.source == edge.src_stage
-                    and k.target == edge.dst_stage
-                    and not k.projection
-                    and not k.expression
-                    and 0 <= int(k.factor) < self._obs_dim
-                    and v.attempts >= self.min_factor_support
-                    and v.weight(edge.success_prob, self.min_factor_support) > 0.0
-                ]
-                if not old_candidates:
-                    continue
-                best_credit = None
-                best_score = 0.0
-                for old_key, old_credit in old_candidates:
-                    old_terms = ((int(old_key.factor), bool(old_key.above),
-                                  bool(old_key.magnitude), float(old_key.threshold)),)
-                    new_hits = 0
-                    new_arrivals = 0
-                    both_hits = 0
-                    union_hits = 0
-                    for seg in segments:
-                        n_hit = self._segment_hit(seg, trajs, new_terms, pre_exit=edge.pre_exit)
-                        o_hit = self._segment_hit(seg, trajs, old_terms, pre_exit=old_key.pre_exit)
-                        if n_hit is None or o_hit is None:
-                            continue
-                        if n_hit:
-                            new_hits += 1
-                            if seg.reached and seg.key_signal == edge.dst_stage:
-                                new_arrivals += 1
-                        if n_hit and o_hit:
-                            both_hits += 1
-                        if n_hit or o_hit:
-                            union_hits += 1
-                    if new_hits < self.min_support or union_hits == 0:
-                        continue
-                    overlap = both_hits / union_hits
-                    new_cond = new_arrivals / new_hits
-                    if overlap < 0.5 or new_cond <= edge.success_prob:
-                        continue
-                    attempts = min(old_credit.attempts, new_hits)
-                    conservative_rate = min(old_credit.conditional_arrival, new_cond)
-                    arrivals = int(round(conservative_rate * attempts))
-                    candidate = PassageCredit(attempts, attempts, arrivals)
-                    weight = candidate.weight(edge.success_prob, self.min_factor_support)
-                    if weight > best_score:
-                        best_score = weight
-                        best_credit = candidate
-                if best_credit is not None:
-                    self.passage_credit[new_key] = best_credit
-                    self.credit_revalidations += 1
-                    revalidated += 1
-        return revalidated
+        count = self._credit_review.review(self, trajs)
+        self.credit_revalidations += count
+        return count
 
     def _entry_edges(self, source, observation):
         """Only request a change on an observed first hop from this source."""
@@ -1344,7 +1277,7 @@ class StageBridge:
                     # Keep that probability consistent with the source ledger.
                     price = prior.utility * prior.confidence
                     candidate = replace(candidate, utility=price / candidate.confidence)
-                if self._low_return(candidate.stage_signal):
+                if self._low_return(candidate.stage_signal, candidate.source_stage):
                     # Keep low-return routes eligible for epistemic credit
                     # accumulation while demand_price() still blocks bonus.
                     if epistemic is None:
@@ -1520,11 +1453,19 @@ class StageBridge:
     def demand_price(self):
         """Price of a verified hit before frame-level cost conversion."""
         if (self.demand is None or self.demand.confidence < self.min_stage_confidence
-                or self._low_return(self.demand.stage_signal)):
+                or self._low_return(self.demand.stage_signal, self.demand.source_stage)):
             return 0.
         weight = self._credit_weight(self.demand)
-        return (max(0., self._demand_value() * self.demand.confidence * weight)
-                if weight > 0. else 0.)
+        if weight <= 0.:
+            return 0.
+        utility = self._demand_value()
+        matched = getattr(self, "_matched_arrivals", None)
+        if self.guard_stage_return and self.value_mode == "validated" and matched is not None:
+            # Limit the first hop by its observed incremental value. Adding
+            # this contrast to the path value would count the same tail twice.
+            comparison = matched[self._current_stage, self.demand.stage_signal]
+            utility = min(utility, self.bonus_scale * comparison.gain)
+        return max(0., utility * self.demand.confidence * weight)
 
     def stage_bonus(self, states: np.ndarray) -> np.ndarray:
         """Apply either legacy credit or observed realization times arrival lift.
@@ -1629,9 +1570,21 @@ class StageBridge:
                 for items in graph.values() for e in items if e.arrival is not None
             ],
             "guard_stage_return": self.guard_stage_return,
+            "matched_returns": [
+                dict(source=src, target=dst, support=estimate.support, peers=estimate.peers,
+                     gain=estimate.gain, eligible=estimate.eligible)
+                for (src, dst), estimate in sorted((getattr(self, "_matched_arrivals", None) or {}).items())
+            ],
             "credit_revalidations": int(self.credit_revalidations),
+            "credit_hints": len(self.credit_hints),
+            "credit_trials": len(self._credit_review.trials),
+            "legacy_credit_routes": len(self.legacy_passage_credit),
             "arrival_returns": {
-                name: {"episodes": n, "relative_return": gain, "blocked": self._low_return(name)}
+                name: {
+                    "episodes": n,
+                    "relative_return": gain,
+                    "blocked": bool(self.guard_stage_return and n >= self.min_support and gain < 0.0),
+                }
                 for name, (n, gain) in self._arrival_stats.items()
             },
             "n_stage_names": len(self._stage_ids),

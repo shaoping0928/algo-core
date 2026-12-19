@@ -581,11 +581,17 @@ class VirtualBridgeAdvisor:
             ],
             dtype=bool,
         )
-        if np.any(pos_mask):
+        pos_rate = float(np.mean(pos_mask)) if pos_mask.size else 0.0
+        if 0.0 < pos_rate <= 0.5:
             goal_arr = dst_syms[pos_mask]
         elif float(np.ptp(scores)) > 1e-6:
+            # In dense-survival tasks where most steps have identical positive
+            # dopamine, only treat states strictly above the median as goals.
             thresh = float(np.percentile(scores, 90))
-            goal_arr = dst_syms[scores >= thresh]
+            if thresh > float(np.median(scores)) + 1e-6:
+                goal_arr = dst_syms[scores >= thresh]
+            else:
+                goal_arr = np.empty(0, dtype=np.int64)
         else:
             goal_arr = np.empty(0, dtype=np.int64)
         uniq_goals, g_counts = np.unique(goal_arr, return_counts=True)

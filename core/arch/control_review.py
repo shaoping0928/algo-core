@@ -41,22 +41,28 @@ def window_passed(window):
             and window["lower_bound"] is not None and window["lower_bound"] > 0.)
 
 
-def reference_action(system, state, history, cursor, *, world_rule):
+def reference_action(system, state, history, cursor, *, world_rule, fast_risk=False, signal=None):
     """Plan once with only the reviewed permission removed. Do not act or settle."""
     view = system._stage_review_view(planning_only=True)
     planner = view._search_planner()
     for key, value in cursor.items():
         setattr(planner, key, value)
-    if world_rule:
+    if fast_risk:
+        view.value.fast_risk_trial_version = view.value.fast_risk_approved_version = None
+    elif world_rule:
         world = view.world = view.policy.world = copy(system.world)
         bank = world.rule_bank = copy(world.rule_bank)
         gate = bank.control = copy(bank.control)
     else:
         monitor = planner.search_monitor = copy(planner.search_monitor)
         gate = monitor.reflection = copy(monitor.reflection)
-    gate.trial_version = gate.approved_version = None
+    if not fast_risk:
+        gate.trial_version = gate.approved_version = None
     root = copy(state)
     root.info = state.info.copy()
+    if fast_risk:
+        root.node_values = state.node_values.copy()
+        root = view.value.annotate_state(root, signal=signal)
     query = root.info.get("stage_query")
     if query is not None:
         # The original beam may have cached or recorded a different recall.
@@ -100,6 +106,16 @@ def _bound(gains, confidence):
     return mean * scale, se * scale, lower if isfinite(lower) else None
 
 
+def validate_review_args(seed_base, pairs_per_window, confidence):
+    if type(seed_base) is not int or seed_base < 0:
+        raise ValueError("seed_base must be a nonnegative integer")
+    if type(pairs_per_window) is not int or pairs_per_window < 2:
+        raise ValueError("each window requires at least two pairs")
+    if (isinstance(confidence, bool) or not isinstance(confidence, Real)
+            or not isfinite(confidence) or confidence < 0):
+        raise ValueError("confidence must be finite and nonnegative")
+
+
 def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confidence: float = 2.,
                    reserve=None) -> dict:
     """Compare complete episodes by assigned arm, including non-interventions.
@@ -110,13 +126,7 @@ def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confid
     """
     if not callable(rollout):
         raise TypeError("rollout must be callable")
-    if type(seed_base) is not int or seed_base < 0:
-        raise ValueError("seed_base must be a nonnegative integer")
-    if type(pairs_per_window) is not int or pairs_per_window < 2:
-        raise ValueError("each window requires at least two pairs")
-    if (isinstance(confidence, bool) or not isinstance(confidence, Real)
-            or not isfinite(confidence) or confidence < 0):
-        raise ValueError("confidence must be finite and nonnegative")
+    validate_review_args(seed_base, pairs_per_window, confidence)
     confidence = float(confidence)
     if reserve is not None:
         reserve(seed_base, 4 * pairs_per_window)

@@ -48,8 +48,8 @@ def compare(seed, worlds=8):
             observed[len(features)] = (features.copy(), pred[0].copy())
         return pred
 
-    def batch(bank, features, *, count):
-        out = predict(bank, features, count=count)
+    def batch(bank, features, **kwargs):
+        out = predict(bank, features, **kwargs)
         if bank is not value:
             return out
         n = len(features)

@@ -265,6 +265,7 @@ class System:
         self._training_round = 0
         self._reset_operation_monitors()
         if (self._reflection() is not None or self._world_rule_control() is not None
+                or getattr(value, "fast_risk_control_review", False)
                 or getattr(stage_bridge, "progress", None) is not None):
             from .control_review import ReviewWorlds
             self._review_worlds = ReviewWorlds(self.config.seed)
@@ -1445,6 +1446,12 @@ class System:
         return encoded
 
     # ---- evaluation --------------------------------------------------------
+    def review_fast_risk_control(self, *, seed_base: int, pairs_per_window: int = 8,
+                                 confidence: float = 2., calibration_worlds: int = 4):
+        """Calibrate a frozen risk predictor separately from testing action authority."""
+        from .risk_control import review_fast_risk
+        return review_fast_risk(self, seed_base, pairs_per_window, confidence, calibration_worlds)
+
     def review_world_rule_control(self, *, seed_base: int, pairs_per_window: int = 8,
                                   confidence: float = 2.):
         """Compare the frozen background and rule-corrected planner on fresh worlds."""
@@ -1560,7 +1567,8 @@ class System:
                               register_slots=register_slots, register_trace=register_trace)
 
     def _evaluate(self, worlds, seed_base, details, *, register_observer=None, register_slots=8,
-                  register_trace=None, review=False, rule_review=None, stage_review=False):
+                  register_trace=None, review=False, rule_review=None, stage_review=False,
+                  risk_review=False, risk_calibration=False):
         success = 0
         timeout = 0
         lengths = []
@@ -1595,7 +1603,11 @@ class System:
                 steps = 0
                 controlled = interventions = 0
                 compare = False
-                if review and not stage_review:
+                calibration = self.value.arrival_feedback(calibrate=True) if risk_calibration else None
+                if risk_review:
+                    compare = self.value.fast_risk_trial_version is not None
+                    search = self._search_planner()
+                elif review and not stage_review and not risk_calibration:
                     gate = rule_review if rule_review is not None else self._reflection()
                     compare = gate is not None and gate.trial_version is not None
                     search = self._search_planner()
@@ -1604,6 +1616,8 @@ class System:
                 net_return = 0.0
                 world_pain = False
                 for _ in range(self.config.max_episode_steps):
+                    if risk_review:
+                        self.value.fast_risk_intervened = False
                     state = self.state(obs, history, signal=last_signal)
                     if observer is not None:
                         observer.observe(state)
@@ -1631,12 +1645,14 @@ class System:
                                 changed = bool(plan.components.get("stage_progress_change", False))
                                 interventions += int(plan.components.get("stage_progress_applied", changed))
                                 controlled += int(changed)
-                            elif compare and (rule_review.intervened if rule_review is not None
+                            elif compare and (self.value.fast_risk_intervened if risk_review
+                                              else rule_review.intervened if rule_review is not None
                                               else plan.components.get("monitor_controlled", 0)):
                                 from .control_review import reference_action
                                 interventions += 1
                                 reference = reference_action(self, state, history, cursor,
-                                                             world_rule=rule_review is not None)
+                                                             world_rule=rule_review is not None,
+                                                             fast_risk=risk_review, signal=last_signal)
                                 controlled += int(reference != action)
                     if query is not None:
                         state.info.pop("stage_query", None)
@@ -1710,6 +1726,12 @@ class System:
                     self._observe_world_residual(observed_next, predicted)
                     # Advance transient potentials without fitting R/C on eval data.
                     self._step_node_circuit(next_obs)
+                    if calibration is not None:
+                        arrival = self._compose(observed_next)
+                        snapshot = getattr(self.node_bank, "circuit_snapshot", None)
+                        if snapshot is not None:
+                            arrival.info["circuit"] = snapshot()
+                        calibration.observe(arrival, signal)
                     history = next_history
                     obs = next_obs
                     if done:
