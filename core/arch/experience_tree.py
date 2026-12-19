@@ -39,6 +39,7 @@ class Frame:
     done: bool
     search_feedback: dict | None = None
     rule_uses: list[dict] | None = None
+    stage_outcomes: list[dict] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +167,11 @@ class ExperienceTree:
         The exclusive bound refers to a frame index across all episodes.
         """
         return self._rule_index.addresses((coord, rule_id, version), as_source, before, limit)
+
+    def property_frames(self, key, *, concept=False, before=None, limit=32):
+        """Selected factual forecasts by property link or exact concept revision."""
+        return self._rule_index.addresses(("concept" if concept else "key", key),
+                                          False, before, limit, properties=True)
 
     def recent_rule_uses(self, *, before=None, limit=32, exclude=(), issued_before=None):
         """Newest detached formulas before the frame and issuance bounds.
@@ -324,6 +330,7 @@ class ExperienceTree:
             deepcopy(info.get("search_feedback")),
             # Preserve the target coordinate across JSON and SQLite round trips.
             [dict(coord=i, **deepcopy(use)) for i, use in selected.items()] or None,
+            deepcopy(info.get("stage_outcomes")),
         )
         if new:
             start = len(self.passages)
@@ -369,7 +376,7 @@ class ExperienceTree:
             forecast_growth(self, p)
         return True
 
-    def index_duration_spans(self, schema, segments, rows):
+    def index_duration_spans(self, schema, segments, rows, *, episode_ids=None):
         """Index adjacent passages re-cut by the current bridge, without
         rewriting historical predictions, exit counts or decision credit.
         Only frame offsets are cached, never returns or planning labels.
@@ -380,6 +387,7 @@ class ExperienceTree:
         for row in rows:
             by_episode.setdefault(row.episode, []).append(row.step)
         ids = sorted(by_episode)
+        sources = ids if episode_ids is None else episode_ids
         starts = {}
         for ep in reversed(self.episodes):
             if not ids or ep.episode < ids[0]:
@@ -390,7 +398,9 @@ class ExperienceTree:
         for p, nxt in zip(segments, segments[1:]):
             if p.trajectory_index != nxt.trajectory_index or p.stop != nxt.start:
                 continue
-            ep = ids[p.trajectory_index]
+            if not 0 <= p.trajectory_index < len(sources):
+                continue
+            ep = sources[p.trajectory_index]
             if ep not in starts or nxt.stop > len(by_episode[ep]):
                 continue
             offset = starts[ep]

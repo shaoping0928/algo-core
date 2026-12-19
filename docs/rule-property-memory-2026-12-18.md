@@ -4,7 +4,9 @@
 
 这和证明中的引理有相似之处。可由算子定义推出的恒等关系，在定义域内可以直接使用。由有限经历学到的规律只在已有证据范围内成立。需要记录已知适用条件、反例和仍然未知的部分。
 
-## 当前接线
+下文记录基线、独立探针和[第一版正式接线](#正式接线与复测)。当前版本已增加概念检索、残差检索及临时试算名额，见[第二版接线与验收](rule-property-diagnosis-2026-12-18.md#第二版接线与验收)。
+
+## 改造前的接线
 
 - [ConceptGraph](../core/arch/concepts.py)已经区分结构身份与参数版本。[NodeBank](../core/arch/nodes.py)给可观测根固定列，列满后停止注册。结构一致、阈值不同的两个概念可以共享检索线索，预测证据应绑定到精确版本。
 - [世界规则](../core/arch/reference.py)收到当前观测、可选历史和动作。高层概念可以影响背景预测，但规则检索没有直接收到这些根的身份。[本地档案与经历反查](rule-sharing-2026-12-18.md)主要按近期使用取公式，再按当前残差筛选。
@@ -33,7 +35,7 @@
 
 **保留并列解释的净增益只来自两个种子。** 首批额外试算 7 条，种子 12101 到第 57 步出现分歧，多命中 48 次。追加组额外试算 11 条，种子 13101 到第 94 步出现分歧，多命中 60 次。种子 12701 到第 139 步才出现分歧，原有验证在第 96 步已经结束，仍错过 40 次。这些是相关环境间的早期样本效率结果。只有一个源扩展可供检索，尚未隔离大库中性质索引本身的收益。
 
-## 下一步的正式结构
+## 设计目标
 
 | 记忆节点或关联 | 保留内容 | 更新依据 |
 | --- | --- | --- |
@@ -46,7 +48,7 @@
 
 运动中的状态与阶段摘要都可以提出性质，检索也可以由预测残差反向触发。结构相似只负责找到候选，具体验证决定预测信用，控制权再由独立审核决定。长期索引使用带类型、布局与版本的稳定键。短期派生列号、内存图的数组位置都不能充当跨检查点身份。历史回放只能用当时已经形成的摘要。
 
-## 复测
+## 独立探针复测
 
 输入和输出位于 `results/feedback_integrity/rule_context`。以下假定前一轮的 `upgrade_base` 和 `new_transfer_facts` 在本地，追加组用单独的 `property_fresh`。缺失的回放可用 `probes.rule_upgrade_audit --record` 指定新目录、任务和种子重建。实验选择的角色与操作数变换都在探针内，未写入正式学习器。
 
@@ -59,4 +61,48 @@ $env:OMP_NUM_THREADS = '1'
 & $py -B -m probes.rule_property_memory --out "$out/property_ties.json"
 $seeds = 13101,13301,13501,13701,13901,14101,14301,14501,14701,14901
 & $py -B -m probes.rule_property_memory --directory "$out/property_fresh" --tasks RegimePointMass --seeds @seeds --out "$out/property_ties_fresh.json"
+```
+
+## 正式接线与复测
+
+在 `build_search_system` 中同时打开 `residual_rules=True` 和 `world_rule_properties=True`。后者默认关闭，开启时使用经历树和独立的世界规则控制审核。只开本地学习也会积累性质。跨系统复用需要显式调用 `system.world.rule_bank.import_properties(source.world.rule_bank.properties.library)`。可用 `PropertyLibrary.restore(snapshot)` 还原导出的库，再走同一导入接口。
+
+1. [性质库](../core/arch/property_library.py)在规则通过真实验证后存储公式、布局、版本和事实时钟。同一目标上，已独立验证的公式恰好是另一个公式的直接子式时，按操作数位置建立关联。两种入库顺序都支持。执行池淘汰与知识存储独立，库最多保留 256 个公式版本，超限按入库顺序回收。跨系统仅传递可按本坐标、历史滞后和动作重绑的完整算术关联，预测信用与控制权限留在原系统。
+2. [检索与扩展](../core/arch/property_memory.py)在每 32 个已结算事实上检查子式。它须同时优于背景和实际选用的预测，扩展还须优于子式。保留子式，尝试原公式或改造另一操作数。已验证的帧、阶段概念可提供数值操作数，布尔概念可以决定何时使用扩展。成功的本地概念绑定保留精确版本，离开活动特征池后仍可取回。当前库只导出由 `copy/add/sub/mul` 组成的算术关系，条件路由和本地绑定尚不能跨系统迁移。
+3. [规则验证](../core/arch/residual_search.py)保留原有 12 个本地名额，另给最多 3 个性质候选。历史拟合只决定提议。随后两个互不重叠的 32 步窗口内，每步先预测再接收事实，独立比较背景、当时采用的预测和原子式。相对前两者须两窗都改善，相对子式须两窗均不退化且至少一窗改善。沿用原有置信和版本检查。同一批中独立过关且 64 步输出完全相同的解释可并存。近期收益优先，同分时优先本地规则，性质候选间再比较接收方累计平均收益。
+4. [经历反查](../core/arch/experience_tree.py)用 `tree.property_frames(link_key)` 查询实际选用该关联的帧，用 `tree.property_frames(revision, concept=True)` 查询具体概念版本。外来版本不会冒充本地经历。候选提议、分歧与晋升可查 `bank.properties.events`，最近保留 512 项。影子预测通过后仍须单独审核控制权。
+
+### 迁移后的实际轨迹
+
+从 PointMassGoal 种子 7301 的 1,075 条事实自动生成库，只有上文的一个可迁移关联。对照双方都继续本地发现，逐步接收相同的输入、动作、背景预测和事实。以下统计第 97–256 步，精确命中要求绝对误差小于 `1e-9`。
+
+| 目标 | 坐标范围 | 本地学习 | 增加性质记忆 |
+| --- | --- | ---: | ---: |
+| PointMassGoal，5 个新种子 | 全部 | 555/800 | 800/800 |
+| RegimePointMass，首批 5 个种子 | 全部 | 1,134/1,600 | 1,578/1,600 |
+| RegimePointMass，追加 10 个种子 | 全部 | 2,540/3,200 | 3,105/3,200 |
+| RegimePointMass，两批合计 | 仅第 0 坐标 | 1,390/2,400 | 2,399/2,400 |
+
+种子 12701 在第 32 步提出三种解释，第 96 步三者都已独立通过验证。直到第 139 步，原公式预测 1.01，两个带不同输入调制的公式都预测 1.03。实际为 1.03，本步仍记一次错误。第 140 步改用其中一个调制式，预测 1.06。第 223 步近期分数再次相同，接收方的历史分歧证据保住了正确选择。第 140–256 步这个坐标全部命中。两个调制式仍未被事实区分，无法据此认定哪个输入是真正原因。
+
+DelayedCartPole 和 Flappy 的外来提议均未晋升，预测未变。额外试算有成本，例如 Flappy 的第 1–256 步合计试算从 24,960 增至 27,552。这个对照衡量的是开启整套机制的收益，尚未排除额外预算、单一来源和任务相似性的影响。
+
+### 遗忘与控制
+
+- **本地恢复**。10 个种子都没有导入外部库，也没有查询经历树。在 256 步预热后插入 384 步合成干扰，确认原式已离开活动池、暂存池及单槽短期档案。恢复后第 32 步重新提议，第 96 步晋升，第 97 步开始使用。恢复第 96 步冻结后，在每组 128 个留出位置上合计从 276/1,280 提升到 1,280/1,280。本地基线到第 160 步也追平。恢复期完整 192 步在线均方误差下降约 5.8%。
+- **实际控制**。四个任务各 5 个训练种子，四轮每轮 384 步，每个模型用 16 个冻结世界验收。20 个模型的审核结果、审核前与审核后的回报序列，逐项与未开启性质记忆的对照一致。两版都仅有一个模型通过审核。此次证据支持更快恢复和学习相近转移，尚未观察到额外控制收益。
+
+后续已完成候选名额、控制时机和高层概念的[分项诊断](rule-property-diagnosis-2026-12-18.md)。多来源干扰与更大规模的检索仍待验证。
+
+### 正式复测命令
+
+沿用上文的 `$py`、`$out` 和单线程环境变量。首次复测可先在空目录记录恢复实验所需的 10 个源种子。已有这些轨迹时跳过第一行，录制器会拒绝覆盖。迁移脚本仅补录缺失的轨迹，本次另用 `--check-local` 与旧探针的本地组交叉检查。
+
+```powershell
+& $py -B -m probes.rule_upgrade_audit --record --tasks PointMassGoal --directory "$out/upgrade_base"
+& $py -B -m probes.property_transfer_audit --record-missing --jobs 5 --out "$out/property_transfer_final.json"
+& $py -B -m probes.property_retention_audit --jobs 4 --out "$out/property_retention_final.json"
+& $py -B -m probes.rule_control_audit --jobs 7 --out "$out/upgrade_control_batch.json"
+& $py -B -m probes.rule_control_audit --jobs 7 --property-library "$out/property_transfer_final.json" --out "$out/property_control.json"
+& $py -B -m unittest tests.test_property_library tests.test_world_rule_properties tests.test_property_retention_audit
 ```

@@ -741,8 +741,10 @@ class SearchStackTests(unittest.TestCase):
         rows = []
         for ep in range(8):
             good = ep % 2 == 0
-            # Two recurring passages per episode; jump on dim 0 marks passage cut
-            for step in range(8):
+            # Successful episodes actually complete the second crossing
+            # before termination. Reset coordinates never witness a jump.
+            stop = 8 if good else 7
+            for step in range(stop + 1):
                 x0 = float(step % 4)
                 x1 = 1.0 if good else -1.0
                 obs = np.asarray([x0, x1], dtype=float)
@@ -750,7 +752,7 @@ class SearchStackTests(unittest.TestCase):
                 nobs = np.asarray([nxt_x0, x1], dtype=float)
                 is_cut = step % 4 == 3
                 pain = 1.0 if (is_cut and not good and step == 7) else 0.0
-                done = step == 7
+                done = step == stop
                 rows.append(Transition(
                     obs=obs,
                     action=1 if good else 0,
@@ -799,7 +801,7 @@ class SearchStackTests(unittest.TestCase):
             {0: np.asarray([0.0, -1.0]), 1: np.asarray([0.0, 1.0])},
         )
         bridge.observe_step(
-            np.asarray([3.0, -1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), True,
+            np.asarray([3.0, -1.0]), np.asarray([0.0, 1.0]), Signal(dopamine=1.0), False,
         )
         self.assertEqual(bridge.settlements, 2)
 

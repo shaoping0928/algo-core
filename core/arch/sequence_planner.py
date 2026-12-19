@@ -20,6 +20,7 @@ import numpy as np
 from .beam_trace import BeamTraceBuilder
 from .score_policy import ScorePolicy
 from .search_monitor import ACTION
+from .stage_progress import ProgressFrontier
 from .types import Plan, State
 
 
@@ -71,6 +72,22 @@ def _predict_batch_states(
         hist = np.zeros(0, dtype=float) if histories is None else histories[idx]
         out[idx] = world.predict(st, int(actions[idx]), hist).as_array()
     return out
+
+
+def _beam_path(ancestry, n_actions, index, end_frame, *, read_only=False):
+    """Recover one survivor in physical frame order, including its terminal frame."""
+    stop = end_frame[index] if end_frame is not None else 0
+    reverse = []
+    for survivors, controls, snapshots in reversed(ancestry):
+        child = index if isinstance(survivors, slice) else int(survivors[index])
+        for predicted, risks in reversed(snapshots):
+            state = predicted[child].copy()
+            if read_only:
+                state.setflags(write=False)
+            reverse.append((int(controls[child]), state, float(risks[child])))
+        index = child // n_actions
+    path = tuple(reversed(reverse))
+    return path[:stop] if stop else path
 
 
 class ActionContrast(NamedTuple):
@@ -203,6 +220,8 @@ class SequenceSearchPlanner:
         self.fine_steps = None if fine_steps is None else max(int(fine_steps), 1)
         self.audit_sink = None
         self.selected_path_sink = None
+        self.record_shadow_path = False
+        self.record_shadow_branches = False
         self.continuation_demands = ()
         self.stage_action_sink = None
         self.novelty_model = novelty_model
@@ -358,7 +377,7 @@ class SequenceSearchPlanner:
         # Preserve the local winner of an exact tie when consulting a stage.
         pending = set(actions)
         result = []
-        for idx in np.lexsort((*(tie_keys or (first_action,)), local_cost)):
+        for idx in np.lexsort((*tie_keys, local_cost)):
             act = int(first_action[idx])
             if act in pending:
                 pending.remove(act)
@@ -588,6 +607,19 @@ class SequenceSearchPlanner:
         # Fitted arrival advantages are in return units, like the value head.
         # Legacy direct bonuses are already in cost units.
         fitted = getattr(demand, "utility", None) is not None
+        # The fitted contrast already prices the future from the crossing.
+        # Equal crossings inside the beam need no additional race incentive.
+        flat_hit = fitted and getattr(self.stage_bridge, "value_mode", "legacy") != "legacy"
+        progress = None
+        if (flat_hit and score_stage and not (_shadow or delayed_guard or self.stage_tie_break
+                                              or self.stage_veto)
+                and getattr(self.stage_bridge, "progress", None) is not None
+                and getattr(self, "entry_advisor", None) is None
+                and not getattr(self, "training_selector", None)
+                and not (self.exploring and self.decision_noise > 0.)):
+            progress = ProgressFrontier(self.stage_bridge, states, self.value_gamma)
+            trace_hit = True
+            first_hit = np.zeros(1, dtype=int)
         curio = np.zeros(1, dtype=float)
         cost = np.zeros(1, dtype=float)
         local_cost = np.zeros(1, dtype=float)
@@ -633,7 +665,7 @@ class SequenceSearchPlanner:
         frame = 0
         step_idx = 0
         # Optional diagnostic. Keep ancestry through pruning, including all
-        # physical frames of a stride. Only emit the final selected branch.
+        # physical frames of a stride. Inspect survivors after the decision.
         advisor = getattr(self, "entry_advisor", None) if self.stage_bridge is not None else None
         if advisor is not None and (not advisor.active or _local_retry or self.stage_tie_break
                                     or self.stage_veto or cooldown_active):
@@ -641,8 +673,10 @@ class SequenceSearchPlanner:
         forecasts = getattr(self, "stage_forecasts", None) if demand is not None else None
         if forecasts is not None and not forecasts.collecting:
             forecasts = None
-        capture = self.selected_path_sink is not None or forecasts is not None
-        ancestry = [] if capture or advisor is not None else None
+        record_path = getattr(self, "record_shadow_path", False) and not _shadow
+        record_branches = getattr(self, "record_shadow_branches", False) and not _shadow
+        emit_path = self.selected_path_sink is not None or forecasts is not None
+        ancestry = [] if emit_path or record_path or record_branches or advisor is not None else None
         trace = None
         if observation is not None and monitor.collecting and monitor.operations and not _shadow:
             trace = BeamTraceBuilder(actions, state.observed_mask, self.value_gamma)
@@ -669,6 +703,8 @@ class SequenceSearchPlanner:
             cand_sum_disc = np.repeat(sum_disc, n_actions)
             cand_last_val = np.repeat(last_val, n_actions)
             cand_stage = np.repeat(stage_bonus, n_actions)
+            if progress is not None:
+                progress.closed = np.repeat(progress.closed, n_actions)
             if pre_exit:
                 cand_closed = np.repeat(closed, n_actions)
             if trace_hit:
@@ -692,7 +728,7 @@ class SequenceSearchPlanner:
                     reward, done = world.predict_signal_batch(
                         cand_states, cand_actions, cand_hist if hist_dim else None,
                     )
-                if pre_exit or aggregate_path:
+                if pre_exit or aggregate_path or progress is not None:
                     before = cand_states
                 if use_curiosity:
                     prev_snapshot = cand_states.copy()
@@ -785,8 +821,11 @@ class SequenceSearchPlanner:
                     if aggregate_path:
                         reached &= ~stopped
                     cand_hit[(cand_hit == 0) & reached] = frame + 1
+                if progress is not None:
+                    met = reached if frame < self.horizon else self.stage_bridge.factor_satisfied(cand_states)
+                    progress.advance(before, cand_states, cand_first_action, v, frame, met)
                 if score_stage and frame < self.horizon:
-                    bonus = disc * self.stage_bridge.stage_bonus(stage_states)
+                    bonus = (1. if flat_hit else disc) * self.stage_bridge.stage_bonus(stage_states)
                     if pre_exit:
                         bonus[~active] = 0.
                     if aggregate_path:
@@ -824,6 +863,7 @@ class SequenceSearchPlanner:
                     value_aggregation=self.value_aggregation,
                     value_blend=self.value_blend,
                     stage_bonus_weight=self.stage_bonus_weight,
+                    stage_risk_guard=getattr(self, "stage_risk_guard", 0.),
                     curiosity_weight=self.curiosity_weight,
                 )
             else:
@@ -898,6 +938,8 @@ class SequenceSearchPlanner:
                     end_frame = cand_end[keep]
             curio = cand_curio[keep]
             stage_bonus = cand_stage[keep]
+            if progress is not None:
+                progress.closed = progress.closed[keep]
             if pre_exit:
                 closed = cand_closed[keep]
             if trace_hit:
@@ -972,6 +1014,7 @@ class SequenceSearchPlanner:
                 _shadow=True,
             )
         saved_noise = None
+        decision_rank = rank
         if self.exploring and self.decision_noise > 0.0 and len(rank) > 1:
             if scored or baseline is not None:
                 saved_noise = deepcopy(self._noise_rng.bit_generator.state)
@@ -983,36 +1026,44 @@ class SequenceSearchPlanner:
                 0.0, sigma, size=len(rank),
             )
             best = int(np.argmin(noisy))
+            decision_rank = noisy
         before_override = best
         # A separate, read-only parent forecast. Re-rank the actual survivors
         # once, keeping the unmodified local winner for attribution. Never
         # bypass a delayed veto or combine with another active intervention.
         exposure = stage_exposure = None
-        if (directions and not guided and not delayed_guard and entry_update is None
-                and not (self.exploring and self.decision_noise > 0.)
-                and max_pain[best] < .99):
+        continuation_applied = False
+        if directions:
             from .continuation_demand import continuation_cost
             exposure, stage_exposure = continuation_cost(directions, states, frontier_parent[keep])
-            if exposure[best] > 0.:
-                adjustment = self.stage_bonus_weight * exposure
+            if (not guided and not delayed_guard and entry_update is None
+                    and not (self.exploring and self.decision_noise > 0.)
+                    and max_pain[best] < .99 and exposure[best] > 0.):
                 # No extra immediate risk may be traded for a distant estimate.
                 eligible_path = ((max_pain <= max_pain[best]) & (sum_pain <= sum_pain[best]))
-                rank = rank + adjustment
-                cost = cost + adjustment
-                best = winner(np.where(eligible_path, rank, np.inf))
-        continuation_change = (exposure is not None and first_action[best] != first_action[before_override])
-        if guided and self.stage_tie_break:
-            tied = self._tie_break_choice(
-                local_cost, stage_bonus, first_action, actions, tie_keys,
-            )
-            if tied is not None:
-                best = tied
-        elif guided and self.stage_veto:
-            vetoed = self._veto_choice(
-                local_cost, stage_bonus, first_action, actions, tie_keys,
-            )
-            if vetoed is not None:
-                best = vetoed
+                if q_map is not None:
+                    eligible_path &= risk_term <= risk_term[best]
+                guard = getattr(policy, "stage_risk_guard", 0.)
+                if guard > 0.:
+                    eligible_path &= cand_risk[keep] - cand_risk.min() <= guard
+                if eligible_path[best] and np.any(eligible_path & (exposure < exposure[best])):
+                    continuation_applied = True
+                    adjustment = self.stage_bonus_weight * exposure
+                    rank = rank + adjustment
+                    cost = cost + adjustment
+                    best = winner(np.where(eligible_path, rank, np.inf))
+        if guided and (self.stage_tie_break or self.stage_veto):
+            # Reuse exactly the weighted, risk-filtered stage term from the
+            # full frontier. A raw hit is not permission to override a guard.
+            effective = local_cost - cost
+            if q_map is not None:
+                effective = np.where(risk_term <= risk_term[best], effective, 0.)
+            if np.any(effective > 0.):
+                choose = self._tie_break_choice if self.stage_tie_break else self._veto_choice
+                override = choose(decision_rank, effective, first_action, actions, tie_keys)
+                if override is not None:
+                    best = override
+        guided_action = int(first_action[best])
         # A temporary bonus can prune the best local path before expiring.
         # Do not change the action if the winner carries no actual guidance.
         entry_supported = (
@@ -1032,22 +1083,37 @@ class SequenceSearchPlanner:
                 self._noise_rng.bit_generator.state = saved_noise
             return SequenceSearchPlanner.plan(self, state, world, value, objective, original_actions, history,
                                               _local_retry=True, _shadow=_shadow)
+        # A partial approach is considered only after the ordinary search
+        # and only if no beam ever met the condition. It earns no hit credit.
+        if progress is not None:
+            progress.finish(states, frame, end_frame if aggregate_path else None)
+            # Record both forecasts on the executed path. Charge at most
+            # one, even when the displacement term did not flip the winner.
+            adjustment = None if continuation_applied else progress.adjustment(
+                best, max_pain, sum_pain, self.stage_bonus_weight * policy.value_weight,
+                getattr(policy, "stage_risk_guard", 0.), cand_risk[keep],
+                risk_term if q_map is not None else None, risk_floor=cand_risk.min())
+            if adjustment is not None:
+                prior_action = int(first_action[best])
+                rank = rank - adjustment
+                cost = cost - adjustment
+                best = winner(rank)
+                progress.changed = int(first_action[best]) != prior_action
         # A training experiment may explore a retained path. Select it before
         # recording the decision so credit follows the actually executed path.
         selector = getattr(self, "training_selector", None)
         if (selector is not None and self.exploring and self.stage_bridge is not None
                 and not self.stage_bridge.read_only):
             best = selector(rank, first_action, best)
+        override_executed = (int(first_action[best]) == guided_action
+                             and guided_action != int(first_action[before_override]))
+        continuation_change = continuation_applied and override_executed
         if self.stage_tie_break:
             self.tie_break_decisions += 1
-            self.tie_break_changes += int(
-                int(first_action[best]) != int(first_action[before_override])
-            )
+            self.tie_break_changes += int(override_executed)
         elif self.stage_veto:
             self.veto_decisions += 1
-            self.veto_changes += int(
-                int(first_action[best]) != int(first_action[before_override])
-            )
+            self.veto_changes += int(override_executed)
         self.stage_decisions += 1
         local_action = int(first_action[before_override])
         local_reference = float(local_cost[before_override])
@@ -1091,6 +1157,8 @@ class SequenceSearchPlanner:
             if horizon_by_action:
                 extra = {}
                 chosen = int(first_action[best])
+                if progress is not None:
+                    extra["progress"] = progress.forecast(best, chosen, first_hit[best])
                 if compare and chosen in hit_steps:
                     index = int(best)
                     reverse = []
@@ -1107,17 +1175,24 @@ class SequenceSearchPlanner:
                 )
         if entry_update is not None:
             advisor.record(rank, entry_update, first_action, best, blocked=max_pain >= .99)
-        if capture:
-            index = int(best)
-            reverse = []
-            for survivors, controls, snapshots in reversed(ancestry):
-                child = index if isinstance(survivors, slice) else int(survivors[index])
-                for predicted, risks in reversed(snapshots):
-                    reverse.append((int(controls[child]), predicted[child].copy(), float(risks[child])))
-                index = child // n_actions
-            path = tuple(reversed(reverse))
-            if aggregate_path and end_frame[best]:
-                path = path[:end_frame[best]]
+        branches = ()
+        if record_branches:
+            # Exploration or an override can choose a different survivor of
+            # the same first action. Keep it even when its rank is worse.
+            picks = {int(first_action[best]): int(best)}
+            for idx in np.lexsort((*tie_keys, rank)):
+                picks.setdefault(int(first_action[idx]), int(idx))
+                if len(picks) == n_actions:
+                    break
+            branches = tuple(
+                _beam_path(ancestry, n_actions, pick, end_frame if aggregate_path else None,
+                           read_only=True)
+                for pick in picks.values()
+            )
+        if emit_path or record_path:
+            # Existing sinks keep their own writable copies.
+            path = (branches[0] if branches and not emit_path else
+                    _beam_path(ancestry, n_actions, int(best), end_frame if aggregate_path else None))
             if forecasts is not None:
                 forecasts.path = path
             if self.selected_path_sink is not None:
@@ -1157,9 +1232,15 @@ class SequenceSearchPlanner:
             "stage_bonus": float(stage_bonus[best]),
             "continuation_exposure": float(exposure[before_override]) if exposure is not None else 0.,
             "stage_exposure": float(stage_exposure[before_override]) if stage_exposure is not None else 0.,
+            "continuation_applied": int(continuation_applied),
             "continuation_change": int(continuation_change),
             "all_doomed": 1.0 if all_doomed else 0.0,
         }
+        if progress is not None:
+            components.update(stage_progress=float(progress.fraction[best]),
+                              stage_progress_applied=int(adjustment is not None),
+                              stage_progress_change=int(progress.changed),
+                              stage_progress_weight=float(progress.weight))
         if use_path:
             components.update(
                 path_value=float(path_value[best]),
@@ -1173,6 +1254,19 @@ class SequenceSearchPlanner:
                               monitor_done_mode=observation.modes[1],
                               monitor_tied_actions=int(np.unique(first_action[rank == rank.min()]).size),
                               monitor_controlled=int(controlled))
+        preview = state.info.get("stage_preview")
+        if preview is not None:
+            # Report what the root action predicts. No forecast here has a
+            # validated return advantage, so none may rewrite the beam.
+            components["stage_event_horizons"] = len(preview["events"])
+            for h, forecasts_by_view in preview["events"].items():
+                for name, probabilities in forecasts_by_view.items():
+                    components[f"stage_event_{name}_{h}"] = float(probabilities[2])
+            for h, item in preview["outcomes"].items():
+                chosen = item["by_action"][int(first_action[best])]
+                components[f"stage_terminal_{h}"] = chosen[2]
+                if item["delta"] is not None:
+                    components[f"stage_switch_{h}"] = chosen[1]
         for name in ("pain", "value", "risk"):
             if name in root_inputs:
                 components["input_%s" % name] = float(root_inputs[name])
@@ -1182,4 +1276,6 @@ class SequenceSearchPlanner:
             cost=float(cost[best]),
             components=components,
             search_observation=observation,
+            shadow_path=tuple((a, p) for a, _, p in path) if record_path else (),
+            shadow_branches=branches,
         )

@@ -8,6 +8,7 @@ optional online head is updated from the TD error of every realized decision.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import pickle
 import time
@@ -72,11 +73,8 @@ def train_stream(args) -> dict:
         curiosity_weight=float(getattr(args, "curiosity_weight", 0.0)),
         circuit_memory=getattr(args, "circuit_memory", "off") == "on",
     )
-    online = (
-        system.value
-        if args.online_head == "on" and hasattr(system.value, "observe_transition")
-        else None
-    )
+    feedback = system.value.arrival_feedback()
+    online = system.value if feedback is not None else None
 
     replay_size = int(getattr(system.config, "replay_size", 4000))
     fail_replay = (
@@ -111,7 +109,7 @@ def train_stream(args) -> dict:
     novelty = getattr(system, "novelty", None)
     if novelty is not None:
         novelty.observe(obs)
-    planner = getattr(system.policy, "planner", None)
+    planner = system._search_planner()
     saved_exploring = (
         bool(getattr(planner, "exploring", False))
         if planner is not None else False
@@ -142,7 +140,9 @@ def train_stream(args) -> dict:
         if planner is not None and base_curiosity > 0.0:
             planner.curiosity_weight = base_curiosity * (curio_decay ** round_index)
         state = system.state(obs, history)
+        snapshot = system._replay_snapshot()
         action = int(system.behavior.act(state, history=history))
+        prediction = system._feedback_prediction(state, action, history)
         next_obs, signal, done = env.step(action)
         signal, done = _with_terminal_signal(signal, done)
         next_obs = np.asarray(next_obs, dtype=float)
@@ -150,9 +150,7 @@ def train_stream(args) -> dict:
             history, action, int(system.config.max_history),
         )
         system.memory.update(next_obs, signal)
-        system._step_node_circuit(
-            next_obs, state=state, action=action, history=history,
-        )
+        system._step_node_circuit(next_obs, predicted=prediction)
         next_circuit = (
             system.node_bank.circuit_snapshot()
             if system.node_bank is not None and hasattr(system.node_bank, "circuit_snapshot")
@@ -162,7 +160,7 @@ def train_stream(args) -> dict:
         if advance is not None:
             advance(next_obs)
         next_state = system.state(next_obs, next_history)
-        tr_info = {"input_values": dict(state.node_values)}
+        tr_info = dict(snapshot, input_values=dict(state.node_values))
         cur_circuit = state.info.get("circuit")
         if cur_circuit is not None:
             tr_info["circuit_values"] = cur_circuit
@@ -180,14 +178,12 @@ def train_stream(args) -> dict:
         )
         system.encoder.observe(transition)
         pending.append(transition)
-        if online is not None:
-            online_errors.append(
-                float(online.observe_transition(state, next_state, signal)),
-            )
+        if feedback is not None:
+            online_errors.append(float(feedback.observe(next_state, signal)))
         if novelty is not None:
             novelty.observe(next_obs)
         step_in_episode += 1
-        terminal = bool(done or float(signal.pain) > 0.5)
+        terminal = bool(done)
         if terminal:
             if (
                 online is not None
@@ -200,6 +196,7 @@ def train_stream(args) -> dict:
             system.encoder.reset()
             system.memory.reset()
             system.memory.update(obs)
+            system._reset_node_circuit(obs)
             if novelty is not None:
                 novelty.observe(obs)
             if begin is not None:
@@ -217,7 +214,13 @@ def train_stream(args) -> dict:
                 recent.extend(pending)
                 recent = recent[-replay_size:]
                 replay = recent
-            system.fit(replay)
+            # Replay encoding resets its memory. Keep the live episode intact.
+            live = system.memory
+            system.memory = copy.deepcopy(live)
+            try:
+                system.fit(replay)
+            finally:
+                system.memory = live
             pending = []
             fit_index = step // fit_every
             record = {
@@ -239,7 +242,7 @@ def train_stream(args) -> dict:
                 % (
                     args.task, step, fit_index, episode_index, len(replay),
                     (" online_w=%.3f" % online.stats()["weight_norm"])
-                    if online is not None else "",
+                    if online is not None and online.fast_head is not None else "",
                 ),
                 flush=True,
             )
@@ -291,6 +294,10 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--online-head", default="on", choices=("on", "off"))
+    parser.add_argument("--fast-risk", default="off", choices=("on", "off"))
+    parser.add_argument("--circuit-memory", default="off", choices=("on", "off"))
+    parser.add_argument("--curiosity-weight", type=float, default=0.)
+    parser.add_argument("--curiosity-decay", type=float, default=1.)
     parser.add_argument("--feature-map", default="node", choices=("none", "node"))
     parser.add_argument("--node-rbf-centers", type=int, default=64)
     parser.add_argument("--node-include-edges", default="on", choices=("on", "off"))

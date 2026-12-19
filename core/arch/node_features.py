@@ -5,7 +5,7 @@ node-aware ``State`` into a fixed-width design matrix:
 
   - raw value coordinates of each node;
   - activation of the node's local regions (fixed slots);
-  - aggregate support/weight/uncertainty/outcome of the node's outgoing edges;
+  - activation of related nodes and interactions along supported edges;
   - a bias column.
 
 The map is fixed-width even when regions are born/pruned, so it can feed the
@@ -136,46 +136,54 @@ class NodeFeatureMap:
             width = float(np.sqrt(np.median(values)))
             self._sigma[node.id] = max(width, 1e-3)
 
-    def _edge_stats(self, node: Node) -> List[float]:
-        if (
-            not getattr(node, "active", True)
-            or self.edge_bank is None
-            or not self.include_edges
-        ):
-            return [0.0] * self.edge_features
-        cached = self._edge_cache.get(int(node.id))
-        if cached is not None:
-            return cached
-        edges = self.edge_bank.edges_of(source=int(node.id))
-        if not edges:
-            cached = [0.0] * self.edge_features
-            self._edge_cache[int(node.id)] = cached
-            return cached
-        support = float(sum(edge.support for edge in edges))
-        weight = float(np.mean([edge.weight for edge in edges]))
-        uncertainty = float(np.mean([edge.uncertainty for edge in edges]))
-        pain = float(np.mean([
-            float(edge.outcome.get("pain", 0.0)) for edge in edges
-        ]))
-        dopamine = float(np.mean([
-            float(edge.outcome.get("dopamine", 0.0)) for edge in edges
-        ]))
-        delta = float(np.mean([
-            float(np.mean(np.abs(edge.mean_delta)))
-            if edge.mean_delta is not None else 0.0
-            for edge in edges
-        ]))
-        cached = [
-            float(len(edges)),
-            float(np.log1p(support)),
-            weight,
-            uncertainty,
-            pain,
-            dopamine,
-            delta,
-        ]
-        self._edge_cache[int(node.id)] = cached
-        return cached
+    def _edge_layout(self, nodes, training=None):
+        """Freeze structural coefficients at fit, with no outcome labels."""
+        sources = {node.id: i for i, node in enumerate(nodes) if node.active}
+        targets = dict(sources)
+        extra = self.input_nodes if self.include_input_edges else ()
+        targets.update((node.id, len(nodes) + i) for i, node in enumerate(extra))
+        shape = (len(nodes), len(nodes) + len(extra))
+        association, directed = np.zeros(shape), np.zeros(shape)
+        if self.edge_bank is not None:
+            for src, dst, edge in self.edge_bank.directed_links():
+                # No hypothetical value/pain input is available as a source.
+                if src not in sources or dst not in targets:
+                    continue
+                matrix = association if edge.kind == "association" else directed
+                matrix[sources[src], targets[dst]] += edge.sign * edge.weight
+        for matrix in (association, directed):
+            matrix /= np.maximum(1., np.abs(matrix).sum(axis=0))
+        # Slot reductions and scale are shared between all planning branches.
+        reduce = np.zeros((self.node_bank.dim, len(nodes)))
+        for i, node in enumerate(nodes):
+            if node.active:
+                reduce[node.slice, i] = 1. / node.dim
+        center, scale = 0., 1.
+        if training is not None:
+            drive = training @ reduce
+            center = drive.mean(axis=0)
+            scale = np.maximum(drive.std(axis=0), 1e-6)
+        return reduce, center, scale, association, directed
+
+    def _edge_block(self, states, nodes):
+        """Read co-activation, mismatch and directed input at each state."""
+        layout = self._edge_cache.get("layout")
+        if layout is None:
+            layout = self._edge_cache["layout"] = self._edge_layout(nodes)
+        reduce, center, scale, association, directed = layout
+        drive = np.tanh((states @ reduce - center) / scale)
+        local = drive
+        if self.include_input_edges:
+            # Input nodes have no state coordinate. Only incoming activations
+            # are observable for them.
+            local = np.pad(drive, ((0, 0), (0, len(self.input_nodes))))
+        related = drive @ association
+        energy = (drive * drive) @ np.abs(association)
+        product = local * related
+        mismatch = local**2 * np.abs(association).sum(axis=0) - 2 * product + energy
+        incoming = drive @ directed
+        return np.stack((related, energy, product, mismatch, incoming,
+                         local * incoming, (drive * drive) @ np.abs(directed)), axis=2)
 
     def _node_block(self, state: State) -> np.ndarray:
         return self._node_block_batch(state.as_array()[None], self.snapshot_batch([state]))[0]
@@ -198,7 +206,9 @@ class NodeFeatureMap:
         n = len(states)
         region_bank = getattr(self.node_bank, "region_bank", None)
         parts = []
-        for node in self.feature_nodes:
+        nodes = self.feature_nodes
+        edges = self._edge_block(states, nodes) if self.edge_features else None
+        for index, node in enumerate(nodes):
             local = states[:, node.slice]
             if not node.active:
                 if self.include_values:
@@ -226,17 +236,10 @@ class NodeFeatureMap:
                         -(distance * distance) / (2.0 * sigma * sigma),
                     )
                 parts.append(block)
-            if self.edge_features:
-                parts.append(np.tile(
-                    np.asarray(self._edge_stats(node), dtype=float)[None, :],
-                    (n, 1),
-                ))
-        if self.include_input_edges and self.edge_features:
-            for inode in self.input_nodes:
-                parts.append(np.tile(
-                    np.asarray(self._edge_stats(inode), dtype=float)[None, :],
-                    (n, 1),
-                ))
+            if edges is not None:
+                parts.append(edges[:, index, :])
+        if self.include_input_edges and edges is not None:
+            parts.append(edges[:, len(nodes):, :].reshape(n, len(self.input_nodes) * self.edge_features))
         if self.circuit_features:
             if circuits is None:
                 circuits = self.node_bank.circuit_field.eval_batch(states, self.feature_nodes)
@@ -290,6 +293,8 @@ class NodeFeatureMap:
         ])
         if self.rbf is not None and self.rbf.centers is None:
             self.rbf.fit(states)
+        if self.edge_features:
+            self._edge_cache["layout"] = self._edge_layout(self.feature_nodes, states)
         if self.normalize:
             snapshots = self.snapshot_batch([r.state for r in rows] + [r.next_state for r in rows])
             blocks = self._node_block_batch(states, snapshots)

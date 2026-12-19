@@ -27,6 +27,19 @@ class Partition:
     def needs_projection(self):
         return self.regime is not None and self.regime[0] >= self.width
 
+    def has_boundaries(self):
+        return any(name != "done" for name in self.admitted)
+
+    def uses_drift(self, drift):
+        if any(f"jump_{i}" in self.admitted for i in drift):
+            return True
+        if self.regime is None:
+            return False
+        if self.regime[0] % self.width in drift:
+            return True
+        return (self.needs_projection() and
+                np.any(self.projection[list(drift), self.regime[0] - self.width] != 0.))
+
     def install(self, b):
         # Freeze the coordinates that define the boundary, not unrelated
         # projected columns used to generate new conditional rules.
@@ -38,7 +51,9 @@ class Partition:
                 b._jump_thresholds[i] = self.jumps[i]
         if self.needs_projection():
             j = self.regime[0] - self.width
-            b._lead_proj = (self.projection if b._lead_proj is None else b._lead_proj).copy()
+            # Never reintroduce unrelated frozen projections on a short fit.
+            b._lead_proj = (np.zeros_like(self.projection) if b._lead_proj is None
+                            else b._lead_proj.copy())
             b._lead_proj[:, j] = self.projection[:, j]
         if b.cut_schema() != self.schema:
             raise ValueError("stage partition did not restore its original definition")
@@ -58,6 +73,24 @@ class Partition:
             if hits:
                 source, last = hits[0], r.step
         return labels
+
+
+def intact_episodes(grouped, after=None, *, allow_clipped_heads=False):
+    """Keep contiguous real runs. Only a local replay view may start late."""
+    episodes = {}
+    for ep in sorted(grouped):
+        if after is not None and ep <= after:
+            continue
+        rows = sorted(grouped[ep], key=lambda r: r.step)
+        if not rows:
+            continue
+        first = rows[0].step if allow_clipped_heads else 0
+        if first < 0 or any(r.step != first + i or r.episode != ep for i, r in enumerate(rows)):
+            continue
+        if any(r.signal.done for r in rows[:-1]):
+            continue
+        episodes[ep] = rows
+    return episodes
 
 
 def samples(grouped, after=None):
@@ -102,7 +135,7 @@ class StagePartitionMemory:
         self._squared = 0.
         self._samples = 0
 
-    def _train(self, bridge, rows):
+    def _train(self, bridge, rows, drift=()):
         if self.candidate is None or len(rows) < bridge.min_support:
             return None
         y = delta(rows)
@@ -113,14 +146,18 @@ class StagePartitionMemory:
         error = y - np.stack([means[int(r.action)] for r in rows])
         scale = error.std(axis=0)
         varying = scale > 1e-8
+        varying[list(drift)] = False
         if not varying.any():
             return None
         scale = np.where(varying, scale, np.inf)
+        # An empty partition is exactly the action-only forecast. Refitting
+        # a mean on its own centered residuals would introduce roundoff.
         fits = [corrections(p.labels(bridge, rows), error / scale, bridge.min_support)
+                if p.has_boundaries() else {}
                 for p in (self.live, self.candidate)]
         return means, scale, fits
 
-    def _compare(self, bridge, rows):
+    def _compare(self, bridge, rows, drift=()):
         if self.forecasts is None:
             return "no_trial"
         means, scale, fits = self.forecasts
@@ -138,6 +175,7 @@ class StagePartitionMemory:
         self._squared = self._squared + (y * y).sum(axis=0)
         self._samples += len(rows)
         weight = 1. / np.maximum(1., self._squared / self._samples)
+        weight[list(drift)] = 0.
         gains = []
         for model, partition in zip(fits, (self.live, self.candidate)):
             labels = partition.labels(bridge, history)
@@ -163,12 +201,20 @@ class StagePartitionMemory:
             return "insufficient"
         se = float(gap.std(ddof=1) / np.sqrt(len(gap)))
         self.report["paired_se"] = se
-        if right.mean() > 0. and gap.mean() > max(se, 1e-12):
+        tolerance = 1e-12
+        if gap.mean() <= max(se, tolerance):
+            return "retained"
+        if not self.candidate.has_boundaries():
+            # An inferior deployment may be disabled. That is not evidence
+            # of a new predictive stage and earns no promotion.
+            self.live = self.candidate
+            return "fallback"
+        if right.mean() > tolerance:
             self.live = self.candidate
             return "promoted"
         return "retained"
 
-    def update(self, bridge, grouped):
+    def update(self, bridge, grouped, drift=()):
         proposed = Partition.capture(bridge)
         self.report = dict(proposed=proposed.schema,
                            incumbent=self.live.schema if self.live else None,
@@ -177,8 +223,18 @@ class StagePartitionMemory:
                 or proposed.gap != self.live.gap):
             self.live = proposed
             status = "initialized"
+        elif self.live.uses_drift(drift):
+            # Newly recognized drift vetoes the old detector. A replacement
+            # must still beat the no-cut baseline on subsequent episodes.
+            fallback = copy(bridge)
+            fallback.admitted = {k: v for k, v in proposed.admitted.items() if k == "done"}
+            fallback.cuts = tuple(c for c in proposed.cuts if c.key_signal == "done")
+            self.live = Partition.capture(fallback)
+            status = "invalidated"
+        elif self.candidate is not None and self.candidate.uses_drift(drift):
+            status = "rejected_drift"
         else:
-            status = self._compare(bridge, samples(grouped, self.last_episode))
+            status = self._compare(bridge, samples(grouped, self.last_episode), drift)
         self.last_episode = max(grouped)
         # Neither the challenger nor its forecasts may be refitted on evidence
         # that is still being accumulated for the comparison.
@@ -188,6 +244,6 @@ class StagePartitionMemory:
             self.candidate = proposed if proposed.schema != self.live.schema else None
         self.live.install(bridge)
         if not pending:
-            self.forecasts = self._train(bridge, samples(grouped))
+            self.forecasts = self._train(bridge, samples(grouped), drift)
         self.report.update(status=status, selected=self.live.schema)
         return self.live.schema != proposed.schema

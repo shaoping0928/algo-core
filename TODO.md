@@ -10,6 +10,9 @@
 > **记忆树与规则发现**　[设计与多跳指针实验](docs/memory-tree-pointer-design.md) · [可复现实验](probes/pointer_search_probe.py)
 > **内部规则搜索**　[深层特征中继与内部操作信用](docs/feature-relay.md) · [换列、复用和小预算对照](probes/feature_relay_probe.py)
 > **分层控制**　[历史状态残差与分层需求](docs/trajectory-feedback-2026-12-14.md) · [R5 同世界复测](#r5-同世界复测)
+> **多尺度预测（2026-12-19）**　[事件规则、倍增转移与阶段内快速搜索](docs/event-rules-and-multiscale-planning-2026-12-19.md) · [第一轮影子验证、规则反例与快进后的电路记忆](docs/transition-shadow-2026-12-19.md)
+> **规则求证（2026-12-19）**　[竞争解释、两轮对照与提前六步的条件预警](docs/event-inquiry-2026-12-19.md) · 下一步追踪何时调整首动作仍能改变远期结果。
+> **场景分化（2026-12-19）**　[旧条件保护、自然对照和跨列关系复核](docs/event-scenes-2026-12-19.md) · [竞争规则直接对照与 18 轮复核](docs/scene-competition-2026-12-19.md)。固定旧候选时仅 1/8 组换位，逐轮重拟合更早修正。下一步从多条候选共同出错的真实经历中派生局部修订，先查目标质点的集中误报，继续保留影子验证。
 > **通用学习审计**：[匿名规则、记忆与决策轨迹](docs/learning-quality-audit-2026-12-13.md)
 > **离散符号模型**：[机制索引与 1M 训练、续写对照](docs/symbol-output-check-2026-12-13.md)
 > **当前详细流水看板**：[docs/current-tasks.md](docs/current-tasks.md)

@@ -139,6 +139,14 @@ class Plan:
     cost: float = 0.0
     components: Dict[str, float] = field(default_factory=dict)
     search_observation: SearchObservation | None = None
+    # Full winning branch only when shadow diagnostics are requested.
+    # Never expose its uncommitted suffix through the executable action list.
+    shadow_path: tuple[tuple[int, float], ...] = field(default=(), repr=False, compare=False)
+    # One surviving path per first action, actual winner first. Each frame
+    # stores the action, a read-only prediction of the full state, and risk.
+    shadow_branches: tuple[tuple[tuple[int, np.ndarray, float], ...], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     @property
     def first_action(self) -> int:

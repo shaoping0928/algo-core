@@ -20,15 +20,32 @@ class OnlineValueHead:
         learning_rate: float = 1e-3,
         l2: float = 1e-5,
         clip: float = 10.0,
+        rms_decay: float = 0.99,
     ) -> None:
         self.dim = max(int(dim), 1)
         self.learning_rate = max(float(learning_rate), 1e-8)
         self.l2 = max(float(l2), 0.0)
         self.clip = max(float(clip), 1e-6)
+        self.rms_decay = float(np.clip(rms_decay, 0.0, 0.9999))
         self.weights = np.zeros(self.dim, dtype=float)
+        self.rms_sq = np.zeros(self.dim, dtype=float)
         self.bias = 0.0
         self.updates = 0
         self.last_error = 0.0
+
+    def reset(self) -> None:
+        self.weights.fill(0.0)
+        self.rms_sq.fill(0.0)
+        self.bias = 0.0
+        self.updates = 0
+        self.last_error = 0.0
+
+    def __setstate__(self, state) -> None:
+        self.__dict__.update(state)
+        if "rms_decay" not in self.__dict__:
+            self.rms_decay = 0.99
+        if "rms_sq" not in self.__dict__:
+            self.rms_sq = np.zeros(self.dim, dtype=float)
 
     def predict(self, states: np.ndarray) -> np.ndarray:
         states = np.asarray(states, dtype=float)
@@ -41,8 +58,13 @@ class OnlineValueHead:
         if x.size != self.dim:
             raise ValueError("state dimension does not match online head")
         error = float(np.clip(error, -self.clip, self.clip))
-        rate = self.learning_rate / (1.0 + float(x @ x))
-        self.weights += rate * error * x
+        x_sq = x * x
+        self.rms_sq = (
+            self.rms_decay * self.rms_sq + (1.0 - self.rms_decay) * x_sq
+        )
+        scale_sq = np.maximum(self.rms_sq, x_sq) + 1.0
+        rate = self.learning_rate / (1.0 + float(np.sum(x_sq / scale_sq)))
+        self.weights += rate * error * (x / scale_sq)
         self.bias += rate * error
         if self.l2 > 0.0:
             self.weights *= max(0.0, 1.0 - self.l2 * rate)
@@ -213,10 +235,13 @@ class OnlineResidualValue:
         episode-local so a bad episode cannot bias the next one through drifting
         linear weights.
         """
-        self.head.weights.fill(0.0)
-        self.head.bias = 0.0
-        self.head.updates = 0
-        self.head.last_error = 0.0
+        if hasattr(self.head, "reset"):
+            self.head.reset()
+        else:
+            self.head.weights.fill(0.0)
+            self.head.bias = 0.0
+            self.head.updates = 0
+            self.head.last_error = 0.0
         self.steps = 0
         self.last_td_error = 0.0
         self.clipped_values = 0

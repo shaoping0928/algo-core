@@ -7,11 +7,46 @@ decision layer; value and risk are sibling heads over the same features.
 """
 from __future__ import annotations
 
+from collections import deque
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from .types import State, StateTransition
+
+
+class ArrivalFeedback:
+    """Episode-local labels in the same arrival coordinates as TargetBuilder."""
+
+    def __init__(self, bank):
+        self.bank = bank
+        self.previous = None
+        self.risk = deque()
+
+    def observe(self, arrival, signal):
+        bank = self.bank
+        if bank.read_only:
+            return 0.
+        x = bank._states(arrival.as_array(), bank._snapshot(arrival))[0].copy()
+        horizon = (bank.fast_risk_head is not None and
+                   getattr(bank.field, "effective_risk_target", "horizon") == "horizon")
+        error = 0.
+        if horizon:
+            self.risk.append((x, float(signal.pain)))
+            while self.risk and (signal.done or len(self.risk) >= bank.field.pain_horizon):
+                target = max(pain for _, pain in self.risk)
+                features, _ = self.risk.popleft()
+                error = bank._update_risk(features, target)
+        if bank.fast_head is not None or not horizon:
+            if self.previous is not None:
+                before, incoming = self.previous
+                error = bank._update_td(before, x, incoming, risk=not horizon)
+            if signal.done:
+                error = bank._update_td(x, None, signal, risk=not horizon)
+                self.previous = None
+            else:
+                self.previous = (x, signal)
+        return error
 
 
 @runtime_checkable
@@ -112,6 +147,17 @@ class ReadoutBank:
         self.fast_risk_gamma = float(getattr(field, "pain_gamma", 0.8))
         self.fast_risk_cap_abs = 0.5
         self.fast_risk_cap_frac = 0.5
+        self.fast_risk_use_gate = False
+        self.fast_risk_gate_alpha = 0.02
+        self.fast_risk_gate_deadzone = 0.05
+        self.fast_risk_gate_warmup = 64
+        self.fast_risk_gate_min_positive = 2
+        self.fast_risk_residual_deadzone = 0.0
+        self.fast_risk_base_mse = 0.0
+        self.fast_risk_cand_mse = 0.0
+        self.fast_risk_positive_steps = 0
+        self.fast_risk_advantage = 0.0
+        self.fast_risk_gate_value = 0.0
         self.fast_risk_steps = 0
         self.fast_risk_last_error = 0.0
         self.fast_risk_clipped = 0
@@ -130,6 +176,12 @@ class ReadoutBank:
         gamma: float | None = None,
         residual_cap_abs: float = 0.5,
         residual_cap_frac: float = 0.5,
+        gate: bool = False,
+        gate_alpha: float = 0.02,
+        gate_deadzone: float = 0.05,
+        gate_warmup: int = 64,
+        gate_min_positive: int = 2,
+        residual_deadzone: float = 0.0,
     ) -> None:
         """Attach an online fast residual head for the risk/pain channel."""
         head_dim = getattr(head, "dim", None)
@@ -147,8 +199,14 @@ class ReadoutBank:
             float(getattr(self.field, "pain_gamma", 0.8))
             if gamma is None else float(gamma)
         )
-        self.fast_risk_cap_abs = float(residual_cap_abs)
-        self.fast_risk_cap_frac = float(residual_cap_frac)
+        self.fast_risk_cap_abs = max(float(residual_cap_abs), 1e-6)
+        self.fast_risk_cap_frac = max(float(residual_cap_frac), 0.0)
+        self.fast_risk_use_gate = bool(gate)
+        self.fast_risk_gate_alpha = float(np.clip(gate_alpha, 1e-4, 0.5))
+        self.fast_risk_gate_deadzone = max(float(gate_deadzone), 0.0)
+        self.fast_risk_gate_warmup = max(int(gate_warmup), 0)
+        self.fast_risk_gate_min_positive = max(int(gate_min_positive), 0)
+        self.fast_risk_residual_deadzone = max(float(residual_deadzone), 0.0)
 
     def enable_fast(
         self,
@@ -262,20 +320,32 @@ class ReadoutBank:
                 masked[:, col] = 0.0
         return masked
 
+    def _fast_risk_residual(
+        self, features: np.ndarray, base_pain: np.ndarray, *, apply_gate: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        raw = self.fast_risk_scale * np.asarray(
+            self.fast_risk_head.predict(features), dtype=float,
+        )
+        if self.fast_risk_residual_deadzone > 0.0:
+            dz = self.fast_risk_residual_deadzone
+            raw = np.sign(raw) * np.maximum(np.abs(raw) - dz, 0.0)
+        if apply_gate and self.fast_risk_use_gate:
+            raw = self.fast_risk_gate_value * raw
+        limit = np.maximum(
+            self.fast_risk_cap_abs,
+            self.fast_risk_cap_frac * np.abs(base_pain),
+        )
+        return np.clip(raw, -limit, limit), raw, limit
+
     def _predict_features(
         self, features: np.ndarray, *, count: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         pain, base = self.field.predict_batch(features)
         if self.fast_risk_head is not None:
             pain = np.asarray(pain, dtype=float)
-            raw_risk = self.fast_risk_scale * np.asarray(
-                self.fast_risk_head.predict(features), dtype=float,
+            risk_residual, raw_risk, risk_limit = self._fast_risk_residual(
+                features, pain, apply_gate=True,
             )
-            risk_limit = np.maximum(
-                self.fast_risk_cap_abs,
-                self.fast_risk_cap_frac * np.abs(pain),
-            )
-            risk_residual = np.clip(raw_risk, -risk_limit, risk_limit)
             if count:
                 self.fast_risk_residuals += int(len(risk_residual))
                 self.fast_risk_clipped += int(
@@ -430,23 +500,75 @@ class ReadoutBank:
         }
         return self.node_bank.annotate_inputs(state, values)
 
+    def arrival_feedback(self):
+        if self.read_only or (self.fast_head is None and self.fast_risk_head is None):
+            return None
+        return ArrivalFeedback(self)
+
     def observe_transition(self, state, next_state, signal) -> float:
-        """Per-step TD update for the fast value and risk heads."""
-        if self.fast_head is None and self.fast_risk_head is None:
+        """Explicit TD pair. The signal belongs to the first state."""
+        if self.read_only or (self.fast_head is None and self.fast_risk_head is None):
             return 0.0
         state_vec = np.asarray(state.as_array(), dtype=float).reshape(1, -1)
         next_vec = np.asarray(next_state.as_array(), dtype=float).reshape(1, -1)
         features = self._states(state_vec, self._snapshot(state))[0]
         next_features = self._states(next_vec, self._snapshot(next_state))[0]
-        done = bool(
-            getattr(signal, "done", False)
-            or float(signal.pain) > 0.5
-        )
-        pain_error = 0.0
-        if self.fast_risk_head is not None:
-            cur_pain = float(
-                self._predict_features(features[None, :], count=True)[0][0]
+        return self._update_td(features, next_features, signal)
+
+    def _update_risk(self, features, target):
+        target = float(target)
+        feat = features[None, :]
+        if self.fast_risk_use_gate:
+            base_pain = float(np.asarray(self.field.predict_batch(feat)[0], dtype=float)[0])
+            cand_res, _, _ = self._fast_risk_residual(
+                feat, np.asarray([base_pain], dtype=float), apply_gate=False,
             )
+            cand_pain = float(np.clip(base_pain + float(cand_res[0]), 0.0, 1.5))
+            base_err = (target - base_pain) ** 2
+            cand_err = (target - cand_pain) ** 2
+            alpha = self.fast_risk_gate_alpha
+            if self.fast_risk_steps == 0:
+                self.fast_risk_base_mse = base_err
+                self.fast_risk_cand_mse = cand_err
+            else:
+                self.fast_risk_base_mse = (
+                    (1.0 - alpha) * self.fast_risk_base_mse + alpha * base_err
+                )
+                self.fast_risk_cand_mse = (
+                    (1.0 - alpha) * self.fast_risk_cand_mse + alpha * cand_err
+                )
+            if target > 0.0:
+                self.fast_risk_positive_steps += 1
+            denom = max(self.fast_risk_base_mse, self.fast_risk_cand_mse, 1e-6)
+            self.fast_risk_advantage = float(np.clip(
+                (self.fast_risk_base_mse - self.fast_risk_cand_mse) / denom,
+                -1.0,
+                1.0,
+            ))
+            if (
+                self.fast_risk_steps + 1 >= self.fast_risk_gate_warmup
+                and self.fast_risk_positive_steps >= self.fast_risk_gate_min_positive
+            ):
+                raw_gate = (
+                    (self.fast_risk_advantage - self.fast_risk_gate_deadzone)
+                    / max(0.1, 1.0 - self.fast_risk_gate_deadzone)
+                )
+                self.fast_risk_gate_value = float(np.clip(raw_gate, 0.0, 1.0))
+            else:
+                self.fast_risk_gate_value = 0.0
+            error = target - cand_pain
+        else:
+            cur_pain = float(self._predict_features(feat, count=True)[0][0])
+            error = target - cur_pain
+        self.fast_risk_head.update(features, error)
+        self.fast_risk_steps += 1
+        self.fast_risk_last_error = error
+        return error
+
+    def _update_td(self, features, next_features, signal, *, risk=True):
+        done = bool(signal.done)
+        pain_error = 0.0
+        if risk and self.fast_risk_head is not None:
             next_pain = (
                 0.0 if done
                 else float(
@@ -458,10 +580,7 @@ class ReadoutBank:
                 0.0,
                 1.5,
             ))
-            pain_error = pain_target - cur_pain
-            self.fast_risk_head.update(features, pain_error)
-            self.fast_risk_steps += 1
-            self.fast_risk_last_error = float(pain_error)
+            pain_error = self._update_risk(features, pain_target)
         if self.fast_head is None:
             return float(pain_error)
         _, forest_current = self.field.predict_batch(features[None, :])
@@ -502,10 +621,13 @@ class ReadoutBank:
 
     def reset_head(self) -> None:
         if self.fast_head is not None:
-            self.fast_head.weights.fill(0.0)
-            self.fast_head.bias = 0.0
-            self.fast_head.updates = 0
-            self.fast_head.last_error = 0.0
+            if hasattr(self.fast_head, "reset"):
+                self.fast_head.reset()
+            else:
+                self.fast_head.weights.fill(0.0)
+                self.fast_head.bias = 0.0
+                self.fast_head.updates = 0
+                self.fast_head.last_error = 0.0
             self.fast_steps = 0
             self.fast_advantage = 0.0
             self.fast_gate_value = 0.0
@@ -513,10 +635,18 @@ class ReadoutBank:
             self.fast_clipped = 0
             self.fast_residuals = 0
         if self.fast_risk_head is not None:
-            self.fast_risk_head.weights.fill(0.0)
-            self.fast_risk_head.bias = 0.0
-            self.fast_risk_head.updates = 0
-            self.fast_risk_head.last_error = 0.0
+            if hasattr(self.fast_risk_head, "reset"):
+                self.fast_risk_head.reset()
+            else:
+                self.fast_risk_head.weights.fill(0.0)
+                self.fast_risk_head.bias = 0.0
+                self.fast_risk_head.updates = 0
+                self.fast_risk_head.last_error = 0.0
+            self.fast_risk_base_mse = 0.0
+            self.fast_risk_cand_mse = 0.0
+            self.fast_risk_positive_steps = 0
+            self.fast_risk_advantage = 0.0
+            self.fast_risk_gate_value = 0.0
             self.fast_risk_steps = 0
             self.fast_risk_last_error = 0.0
             self.fast_risk_clipped = 0
@@ -555,6 +685,11 @@ class ReadoutBank:
                 "fast_risk_updates": int(self.fast_risk_head.updates),
                 "fast_risk_last_td_error": float(self.fast_risk_last_error),
                 "fast_risk_clip_rate": risk_clip_rate,
+                "fast_risk_gate": float(self.fast_risk_gate_value),
+                "fast_risk_advantage": float(self.fast_risk_advantage),
+                "fast_risk_positive_steps": int(self.fast_risk_positive_steps),
+                "fast_risk_base_mse": float(self.fast_risk_base_mse),
+                "fast_risk_cand_mse": float(self.fast_risk_cand_mse),
             })
         return result
 
@@ -629,6 +764,13 @@ class ReadoutBank:
 
     def fit(self, transitions):
         rows = list(transitions)
+        bootstrap = (self.target_builder is not None and
+                     getattr(self.field, "value_target", None) == "mc" and
+                     getattr(self.field, "value_td_truncated", None) == "bootstrap")
+        prior = None
+        if bootstrap and self.field._snapshots:
+            from .targets import contiguous_spans
+            prior = self.field.frozen_tails(contiguous_spans(rows), self.feature_provider)
         if self.feature_provider is not None:
             self.feature_provider.fit(rows)
         encoded = self._transitions(rows)
@@ -640,6 +782,8 @@ class ReadoutBank:
             fit_features = False
         if self.target_builder is not None:
             built = self.target_builder.build(encoded)
+            if bootstrap:
+                self.field.mc_tails = built.bootstrap_open_mc(self.field.value_gamma, prior)
             return self.field.fit(
                 encoded, targets=built, fit_features=fit_features,
             )
@@ -671,6 +815,12 @@ class ReadoutBank:
             "fast_last_error", "fast_clipped", "fast_residuals",
             "fast_risk_head", "fast_risk_scale", "fast_risk_gamma",
             "fast_risk_cap_abs", "fast_risk_cap_frac",
+            "fast_risk_use_gate", "fast_risk_gate_alpha",
+            "fast_risk_gate_deadzone", "fast_risk_gate_warmup",
+            "fast_risk_gate_min_positive", "fast_risk_residual_deadzone",
+            "fast_risk_base_mse", "fast_risk_cand_mse",
+            "fast_risk_positive_steps", "fast_risk_advantage",
+            "fast_risk_gate_value",
             "fast_risk_steps", "fast_risk_last_error",
             "fast_risk_clipped", "fast_risk_residuals",
             "value_head", "risk_head",
@@ -728,6 +878,17 @@ class ReadoutBank:
             ),
             "fast_risk_cap_abs": 0.5,
             "fast_risk_cap_frac": 0.5,
+            "fast_risk_use_gate": False,
+            "fast_risk_gate_alpha": 0.02,
+            "fast_risk_gate_deadzone": 0.05,
+            "fast_risk_gate_warmup": 64,
+            "fast_risk_gate_min_positive": 2,
+            "fast_risk_residual_deadzone": 0.0,
+            "fast_risk_base_mse": 0.0,
+            "fast_risk_cand_mse": 0.0,
+            "fast_risk_positive_steps": 0,
+            "fast_risk_advantage": 0.0,
+            "fast_risk_gate_value": 0.0,
             "fast_risk_steps": 0,
             "fast_risk_last_error": 0.0,
             "fast_risk_clipped": 0,

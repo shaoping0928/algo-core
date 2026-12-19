@@ -89,14 +89,15 @@ class ExitSplit:
 
 
 def _splits(x, y, widths, minimum):
-    """Best empirical multiclass Brier split at each nested feature budget.
+    """Best squared-error split at each nested feature budget.
 
+    For one-hot exits this is the multiclass Brier objective.
     Earlier columns win exact ties. The validation batch never chooses a
     threshold, an expression, or a direction.
     """
     n = len(x)
     prior = ExitSplit(-1, 0., y.mean(axis=0, keepdims=True))
-    if n < 2*minimum or y.shape[1] <= 1:
+    if n < 2*minimum or not np.any(np.ptp(y, axis=0)):
         return [prior] * len(widths)
     variable = np.flatnonzero(np.ptp(x, axis=0) > 0)
     if not len(variable):
@@ -241,7 +242,7 @@ class StageEntryShadow:
         self.report = {}
 
     def qualified_observations(self):
-        """Only current-observation expressions can become frame features."""
+        """Return qualified entry expressions, excluding passage summaries."""
         trial = self.checking
         if trial is None or not self.qualified:
             return None
@@ -252,6 +253,17 @@ class StageEntryShadow:
             if 0 <= index < len(trial.graph.roots):
                 roots.append(trial.graph.roots[index])
         return ConceptGraph.restore(trial.graph.snapshot(list(dict.fromkeys(roots)))) if roots else None
+
+    def qualified_rule_inputs(self, obs_dim, lag):
+        """Bind entry roots to the exact observation window used by world rules."""
+        from .conditional_transition import observable_concepts
+
+        trial = self.checking
+        if trial is None or trial.detector._obs_dim != obs_dim or trial.lag != lag:
+            return None
+        # Entry expressions may refer to prior observations. The fixed node
+        # registry only has current-frame columns and cannot host these roots.
+        return observable_concepts(self.qualified_observations(), obs_dim * (1 + lag))
 
     def advance(self, bridge, tree, pool, lag):
         stop = len(tree.frames)

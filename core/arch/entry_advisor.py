@@ -121,6 +121,8 @@ class EntryAdvisor:
         if not self.active:
             return
         b = self.trial.detector
+        if done and not signal.done:
+            signal = replace(signal, done=True)
         hits = b._gate_cut_signals(b._detect_signals(obs, after, signal),
                                    b._step_index, b._last_cut_step)
         self.trail.append(np.asarray(obs).copy())

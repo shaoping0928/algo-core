@@ -98,7 +98,7 @@ def boolean_terms(columns, frontier):
 
 
 def propose_selection(columns, alternatives, *, width, minimum, incumbent,
-                      frontier=None, measure=None):
+                      frontier=None, measure=None, rare=None):
     """Pick a guard and two branches on matched positions, including abstention.
 
     Per-position gains are relative to the supplied forecast. A specialist
@@ -136,17 +136,23 @@ def propose_selection(columns, alternatives, *, width, minimum, incumbent,
     terms.append("baseline")
     totals = gains.sum(axis=1)
     best = max(incumbent, totals.max())
+    unrestricted = best
+    alternative = None
     proposal = None
 
     def offer(predicate, mask, options, scores):
-        nonlocal best, proposal
-        if min(mask.sum(), (~mask).sum()) < minimum:
+        nonlocal best, proposal, unrestricted, alternative
+        support = min(mask.sum(), (~mask).sum())
+        if support < minimum and (rare is None or not support):
             return
         left = scores[:, mask].sum(axis=1)
         right = scores[:, ~mask].sum(axis=1)
         i, j = int(left.argmax()), int(right.argmax())
         score = left[i] + right[j]
-        if i != j and score > best + 1e-15:
+        if rare is not None and i != j and score > unrestricted + 1e-15:
+            alternative = ("select", predicate, options[i], options[j])
+            unrestricted = score
+        if support >= minimum and i != j and score > best + 1e-15:
             proposal = ("select", predicate, options[i], options[j])
             best = score
 
@@ -160,4 +166,6 @@ def propose_selection(columns, alternatives, *, width, minimum, incumbent,
             offer(predicate, mask, terms + extra, scores)
         else:
             offer(predicate, mask, terms, gains)
+    if rare is not None and alternative is not None and alternative != proposal:
+        rare.append(alternative)
     return proposal

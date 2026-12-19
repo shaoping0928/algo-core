@@ -1,9 +1,11 @@
 """Cross-fit competition on anonymous transitions, without simulated credit."""
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 
 import numpy as np
 from core.arch import StageBridge, Signal, Transition
+from core.arch.concepts import ConceptGraph
 
 from core.arch.stage_rule_memory import compare
 
@@ -25,6 +27,76 @@ def batch(first, offset=0., invert=False):
 
 
 class RuleMemoryTests(unittest.TestCase):
+    def test_no_incumbent_keeps_new_proposals_and_no_edge_drops_old_rules(self):
+        b = StageBridge(rule_memory=True, partition_memory=True)
+        reference = StageBridge(partition_memory=True)
+        for bridge in (b, reference):
+            bridge.fit(batch(0)[:32])
+            self.assertFalse(bridge.exit_conditions)
+            bridge.fit(batch(20, .02))
+        self.assertTrue(b.exit_conditions)
+        self.assertEqual(b.exit_conditions, reference.exit_conditions)
+        self.assertFalse(b.rule_memory.report["events"])
+        schema = b.cut_schema()
+        b.fit(batch(40)[:6] + batch(41)[:6])
+        self.assertEqual(b.cut_schema(), schema)
+        self.assertFalse(b.transition_counts)
+        self.assertFalse(b.exit_conditions)
+        self.assertFalse(b.rule_memory.shadow)
+
+    def test_unobserved_edge_keeps_compatible_incumbent_and_frozen_shadow(self):
+        b = StageBridge(rule_memory=True, partition_memory=True)
+        b.fit(batch(0))
+        rows = batch(20, .02)
+        b.fit(rows)
+        live = b.exit_conditions.copy()
+        waiting = b.rule_memory.shadow.copy()
+        self.assertTrue(waiting)
+        # Neither a clipped head nor a prefix without an exit can decide
+        # between the two thresholds, even if replay refits the challenger.
+        for fresh_count, extra in enumerate((batch(40, .04)[1:8], batch(41, .04)[:3])):
+            b.fit(rows + extra)
+            self.assertEqual(b.exit_conditions, live)
+            self.assertEqual(b.rule_memory.shadow, waiting)
+            report = b.rule_memory.report
+            self.assertEqual(report["fresh_episodes"], fresh_count)
+            self.assertEqual(len(report["events"]), len(live))
+            for event in report["events"]:
+                self.assertEqual((event["status"], event["samples"]), ("unobserved", 0))
+                self.assertTrue(event["held"])
+        b.fit(rows + batch(42, .095))
+        for edge, shadow in waiting.items():
+            self.assertEqual(b.exit_conditions[edge].terms, shadow.terms)
+        self.assertTrue(all(e["status"] == "promoted" for e in b.rule_memory.report["events"]))
+
+    def test_absent_source_cannot_reinterpret_an_old_condition_input(self):
+        edge = "start", "jump_1"
+        for change in ("same", "missing", "replaced", "projection", "schema", "width"):
+            with self.subTest(change=change):
+                b = StageBridge(rule_memory=True)
+                graph = ConceptGraph()
+                x = graph.add("input", value=0)
+                graph.roots = [graph.add("abs", x)]
+                b.fit(batch(0), concepts=graph)
+                if change == "projection":
+                    # Simulate a previous layout where slot 3 was projected.
+                    b._condition_width = b._ext_dim
+                    b._shared = None
+                guard = replace(b.exit_conditions[edge], extra=((3, True, False, .01),))
+                b.exit_conditions[edge] = guard
+                rows = batch(0) + batch(20, .04)[:3]
+                if change == "missing":
+                    graph = None
+                elif change == "replaced":
+                    graph.roots = [graph.add("mul", x, x)]
+                elif change == "schema":
+                    b._jump_thresholds[1] = 10.
+                elif change == "width":
+                    rows = [replace(r, obs=np.append(r.obs, 0.), next_obs=np.append(r.next_obs, 0.))
+                            for r in rows]
+                b.fit(rows, concepts=graph)
+                self.assertEqual(b.exit_conditions.get(edge) == guard, change == "same")
+
     def test_single_outcome_cannot_displace_a_compatible_incumbent(self):
         bridge = StageBridge(rule_memory=True, partition_memory=True)
         rows = batch(0)
@@ -104,7 +176,12 @@ class RuleMemoryTests(unittest.TestCase):
         b.begin_episode()
         self.assertEqual(b.return_key(), key)
         self.assertEqual(b.factor_evidence(b.demand).support, 2)
-        b.fit(batch(40, .095))
+        b.fit(batch(20, .02) + batch(40, .04)[1:8])
+        b.begin_episode()
+        self.assertEqual(b.return_key(), key)
+        self.assertEqual(b.factor_evidence(b.demand).support, 2)
+        self.assertGreater(b._credit_weight(b.demand), 0)
+        b.fit(batch(42, .095))
         b.begin_episode()
         self.assertNotEqual(b.return_key(), key)
         self.assertEqual(b._credit_weight(b.demand), 0.)

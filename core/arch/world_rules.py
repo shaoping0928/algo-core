@@ -18,25 +18,68 @@ class WorldRuleBank:
     """
 
     def __init__(self, dimensions, *, review=False, fit_baseline=False, specialize=False,
-                 share=False):
+                 share=False, properties=False, quick_screen=False):
         self.control = None
         self.share = share
-        # Conditional retries can alter the rest of the rule population.
+        self.properties = None
+        if properties:
+            from .property_memory import PropertyMemory
+            self.properties = PropertyMemory(dimensions)
+        # Changes to trial allocation can alter the rest of the rule population.
         # Review the resulting bank as a whole before granting it control.
-        if review or specialize or share:
+        if review or specialize or share or properties or quick_screen:
             from .world_rule_review import WorldRuleReview
             self.control = WorldRuleReview()
         self.learners = tuple(
             ResidualRuleSearch(target=i, width=6, trials=4 if specialize else 3,
                                interval=32, capacity=12,
                                context_selection=True, fit_baseline=fit_baseline,
-                               specialize=specialize)
+                               quick_screen=quick_screen,
+                               specialize=specialize, property_slots=3 if properties else 0)
             for i in range(dimensions))
         self.baseline = None
         self._issued = None
 
+    def bind_associations(self, bank, input_nodes):
+        """Bind exactly the state columns used by apply, in predictor order.
+
+        Each scalar keeps its slot even when several belong to a vector
+        node. The final action is an edge label and has no state node ID.
+        """
+        ids = tuple(map(int, input_nodes))
+        if len(ids) < len(self.learners) or any(node < 0 for node in ids):
+            raise ValueError("expected a physical node for each rule coordinate")
+        for learner, target in zip(self.learners, ids):
+            learner.bind_associations(bank, ids, target, action_column=True)
+
+    @property
+    def association_graph(self):
+        binding = self.learners[0].binding if self.learners else None
+        return binding[0] if binding and binding[1][-1] is None else None
+
+    def restore_associations(self, bank):
+        """Reattach the world's existing graph without changing any schema."""
+        for learner in self.learners:
+            _, columns, target = learner.binding
+            learner.binding = bank, columns, target
+
+    def import_properties(self, library):
+        """Merge verified templates only. No source trials or authority transfer."""
+        if getattr(self, "properties", None) is None:
+            raise ValueError("property memory is disabled")
+        if self.baseline is not None:
+            raise RuntimeError("settle the pending forecast before importing")
+        self.properties.library.merge(library)
+
+    def check_refit(self):
+        """A pending screen must be settled against its original background."""
+        if self.baseline is not None and any(getattr(m, "quick_screen", None) is not None
+                                             for m in self.learners):
+            raise RuntimeError("settle or cancel the pending forecast before refitting")
+
     def refit(self):
         """Do not combine evidence for a split across background versions."""
+        self.check_refit()
         for learner in self.learners:
             # Only reviewed banks maintain a background version. Plain
             # memory replay must leave the entire unreviewed bank frozen.
@@ -44,6 +87,9 @@ class WorldRuleBank:
                 learner.archive.revision += 1
             if learner.specialization is not None:
                 learner.specialization.refit()
+            screen = getattr(learner, "quick_screen", None)
+            if screen is not None:
+                screen.refit()
 
     def apply(self, inputs, actions, result, *, learn=False):
         width = len(self.learners)
@@ -113,6 +159,7 @@ class WorldRuleBank:
             if not isfinite(base_mse) or not isfinite(mse):
                 raise ValueError("non-finite world loss")
             share = getattr(self, "share", False)
+            properties = getattr(self, "properties", None)
             selected = {}
             for i, (value, expression, winner) in enumerate(self._issued):
                 if expression is not None:
@@ -121,12 +168,15 @@ class WorldRuleBank:
                                        applied=getattr(self, "control", None) is None,
                                        expression=expression, baseline=float(self.baseline[i]),
                                        prediction=value, gain=float(errors[i]) - prepared[i][0].error)
-                    if share:
+                    if share or properties is not None:
                         selected[i].update(term=encode_term(self.learners[i].expressions[winner]),
                                            input_width=len(prepared[i][0].inputs),
                                            issued_step=self.learners[i].clock + 1,
                                            verified_step=rule.metadata.get("verified_step"),
                                            verified_revision=rule.metadata.get("verified_revision"))
+                    if "property" in rule.metadata:
+                        origin = rule.metadata["property"]
+                        selected[i]["property"] = dict(origin, source=list(origin["source"]))
                     if "specialization" in rule.metadata:
                         origin = rule.metadata["specialization"]
                         selected[i]["specialization"] = dict(origin, source=list(origin["source"]))
@@ -135,8 +185,11 @@ class WorldRuleBank:
                         binding = origin["binding"]
                         selected[i]["recall"] = dict(origin, source=list(origin["source"]),
                                                      binding=list(binding) if binding else None)
-            for learner, settlement in zip(self.learners, prepared):
-                learner._commit_settlement(*settlement)
+            if properties is not None:
+                for learner, target in zip(self.learners, y, strict=True):
+                    properties.observe(learner, float(target))
+            promotions = [m._commit_settlement(*settlement)
+                          for m, settlement in zip(self.learners, prepared)]
         finally:
             self.cancel()
         # Proposal generation is independent of assigning factual credit.
@@ -145,10 +198,20 @@ class WorldRuleBank:
             shared = SharedExpressions(self.learners, tree)
         for learner in self.learners:
             learner._discover(shared)
+        if properties is not None:
+            # Publish after the entire discovery round. A rule verified at
+            # this step cannot leak into an adjacent target on the same step.
+            for learner in self.learners:
+                properties.discover(learner)
+            for learner, items in zip(self.learners, promotions):
+                properties.publish(learner, items)
         return dict(selected=selected, baseline_mse=base_mse, mse=mse)
 
     def cancel(self):
         """A cutoff without a usable observation supplies no credit."""
         for learner in self.learners:
             learner.pending = None
+            screen = getattr(learner, "quick_screen", None)
+            if screen is not None:
+                screen.pending = ()
         self.baseline = self._issued = None

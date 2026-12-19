@@ -323,6 +323,9 @@ class WiredPlanner:
 
     def begin_episode(self) -> None:
         self.demand = self.opened
+        begin = getattr(self.inner, "begin_episode", None)
+        if callable(begin):
+            begin()
 
     def advance(self, factor_ids) -> None:
         self.demand = advance_demand(
@@ -373,6 +376,10 @@ class WiredPlanner:
         observation = getattr(local, "search_observation", None) if best == local.first_action else None
         monitor = ({k: v for k, v in local.components.items() if k.startswith("monitor_")}
                    if observation is not None else {})
+        if best == local.first_action:
+            monitor.update((k, v) for k, v in local.components.items()
+                           if k.startswith(("stage_progress", "continuation_", "stage_terminal_",
+                                            "stage_switch_", "stage_event_")) or k == "stage_exposure")
         return Plan(
             [best],
             [predictions[best]],

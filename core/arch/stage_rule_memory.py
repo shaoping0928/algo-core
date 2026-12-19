@@ -50,7 +50,7 @@ def compatible(bridge, rule, old_key, blocked):
     """Never reinterpret a projected coordinate as a learned expression."""
     width = bridge._condition_width
     limit = width + (len(bridge._shared.roots) if bridge._shared else 0)
-    if any(i in blocked or i >= limit for i in rule.members):
+    if any(i in blocked or not 0 <= i < limit for i in rule.members):
         return False
     current = bridge._route(old_key.source, old_key.target, rule.column, rule.above,
                             rule.magnitude, rule.threshold, True, rule)
@@ -75,7 +75,9 @@ class StageRuleMemory:
         fresh = {ep: rows for ep, rows in grouped.items()
                  if ep > self.last_episode and
                  sorted(r.step for r in rows) == list(range(len(rows)))}
-        if not fresh or any(len(r.obs) != bridge._obs_dim for rows in fresh.values() for r in rows):
+        # An incompatible observation layout cannot inherit a route, even
+        # when all new episodes have clipped heads and were filtered out.
+        if any(len(r.obs) != bridge._obs_dim for rows in grouped.values() for r in rows):
             return {}, {}, {}, tuple(bridge.exit_conditions)
         ids = tuple(range(bridge._ext_dim))
         trajs = bridge._gated_trajectories(bridge._build_trajectories(fresh, ids))
@@ -87,19 +89,21 @@ class StageRuleMemory:
             observations[p.source].append([v for _, v in step.readings[:bridge._obs_dim]])
         trials = {}
         for (src, dst), live in bridge.exit_conditions.items():
-            if not observations[src]:
-                continue
             challenger = self.shadow.get((src, dst))
             rules = (live, challenger) if challenger else (live,)
-            x = bridge._condition_inputs(np.asarray(observations[src]))
-            labels = [row[-1] for row in cuts[src]]
-            prior = bridge.exit_distribution(src)[dst]
-            trial = compare(src, dst, rules, x, labels, prior, bridge.min_support)
+            # Freeze the old input signatures before the bridge replaces its
+            # projection and concept slots, even if this source never closed.
             keys = tuple(bridge._route(src, dst, r.column, r.above, r.magnitude,
                                        r.threshold, True, r) for r in rules)
+            if observations[src]:
+                x = bridge._condition_inputs(np.asarray(observations[src]))
+                labels = [row[-1] for row in cuts[src]]
+                prior = bridge.exit_distribution(src)[dst]
+                trial = compare(src, dst, rules, x, labels, prior, bridge.min_support)
+            else:
+                trial = Trial(src, dst, 0, 0, (), None)
             trials[src, dst] = trial, rules, keys
-        missing = tuple(edge for edge in bridge.exit_conditions if edge not in trials)
-        return fresh, cuts, trials, missing
+        return fresh, cuts, trials, ()
 
     def select(self, bridge, grouped, pending, proposals, blocked):
         fresh, old_cuts, trials, missing = pending
@@ -117,12 +121,14 @@ class StageRuleMemory:
                 event["status"] = "boundary_changed"
                 continue
             if trial.winner is None:
-                event["status"] = "insufficient" if (
-                    trial.samples < bridge.min_support or trial.positives in (0, trial.samples)
-                ) else "unconfirmed"
-                # A one-sided batch cannot rank the rules. Keep the incumbent
-                # only while both its source/target and exact inputs survive.
-                if (event["status"] == "insufficient" and event["same_schema"]
+                insufficient = (trial.samples < bridge.min_support or
+                                trial.positives in (0, trial.samples))
+                event["status"] = "insufficient" if insufficient else "unconfirmed"
+                if not trial.samples:
+                    event["status"] = "unobserved"
+                # An absent or one-sided batch cannot rank the rules. Keep the
+                # incumbent only while its edge and exact inputs survive.
+                if (insufficient and event["same_schema"]
                         and target in bridge.transition_counts.get(source, {})
                         and compatible(bridge, rules[0], keys[0], blocked)):
                     selected[edge] = rules[0]

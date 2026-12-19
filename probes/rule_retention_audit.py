@@ -245,7 +245,8 @@ def training_trace(system, rounds, worlds, base):
                 windows=len(replay[0]), before=before, after=after)
 
 
-def make_system(name, seed, rounds, steps, *, review=False, affine=False, specialize=False, share=False):
+def make_system(name, seed, rounds, steps, *, review=False, affine=False, specialize=False,
+                share=False, properties=False):
     factory = FACTORIES[name]
     dim = factory(seed).obs_dim
     config = SystemConfig(steps_per_round=steps, rounds=rounds, max_episode_steps=60, horizon=3,
@@ -254,7 +255,8 @@ def make_system(name, seed, rounds, steps, *, review=False, affine=False, specia
                                  node_circuit_gpu=False, n_trees=4, min_leaf=2, step_stride=1,
                                  beam_width=6, ensemble_rounds=1, residual_rules=True,
                                  world_rule_review=review, world_rule_affine=affine,
-                                 world_rule_specialization=specialize, world_rule_sharing=share)
+                               world_rule_specialization=specialize, world_rule_sharing=share,
+                               world_rule_properties=properties)
 
 
 def run(job):

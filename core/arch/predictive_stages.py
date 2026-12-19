@@ -23,6 +23,22 @@ def _fit_map(x, y, penalty):
     return weights / scale[:, None]
 
 
+def prediction_plane(x, weights, min_count, hysteresis):
+    """Separate the largest variation in predicted outcomes, or abstain."""
+    estimates = x @ weights
+    estimates -= estimates.mean(axis=0)
+    axis = weights @ np.linalg.eigh(estimates.T @ estimates)[1][:, -1]
+    if axis[np.argmax(np.abs(axis))] < 0:
+        axis = -axis
+    score = x @ axis
+    spread = float(score.std())
+    threshold = float(np.median(score))
+    right = score > threshold
+    if spread < 1e-10 or min(right.sum(), (~right).sum()) < min_count:
+        return None
+    return Split(axis, threshold, hysteresis*spread), right
+
+
 @dataclass(frozen=True)
 class PredictiveStages:
     """Learn fixed split planes from paired observations and realized futures.
@@ -59,24 +75,15 @@ class PredictiveStages:
             if level == depth or len(ids) < 2*min_count:
                 return
             w = distant if level < parent_depth else local
-            estimates = x[ids] @ w
-            estimates -= estimates.mean(axis=0)
-            # Separate the largest remaining variation of predicted outcomes.
-            axis = w @ np.linalg.eigh(estimates.T @ estimates)[1][:, -1]
-            if axis[np.argmax(np.abs(axis))] < 0:
-                axis = -axis
-            score = x[ids] @ axis
-            spread = float(score.std())
-            threshold = float(np.median(score))
-            right = score > threshold
-            if spread < 1e-10 or min(right.sum(), (~right).sum()) < min_count:
+            plane = prediction_plane(x[ids], w, min_count, hysteresis)
+            if plane is None:
                 # Constant distant outcomes need just one parent. Still allow
                 # its nearer outcomes to distinguish children.
                 if level < parent_depth:
                     splits[key] = None
                     grow(ids, 2*key, level+1)
                 return
-            splits[key] = Split(axis, threshold, hysteresis*spread)
+            splits[key], right = plane
             grow(ids[~right], 2*key, level+1)
             grow(ids[right], 2*key+1, level+1)
 

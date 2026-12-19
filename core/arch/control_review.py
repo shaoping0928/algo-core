@@ -1,4 +1,5 @@
 """Two disjoint, randomized episode windows for one frozen search policy."""
+from copy import copy
 from math import fsum, isfinite, sqrt
 from numbers import Integral, Real
 from random import Random
@@ -40,17 +41,50 @@ def window_passed(window):
             and window["lower_bound"] is not None and window["lower_bound"] > 0.)
 
 
+def reference_action(system, state, history, cursor, *, world_rule):
+    """Plan once with only the reviewed permission removed. Do not act or settle."""
+    view = system._stage_review_view(planning_only=True)
+    planner = view._search_planner()
+    for key, value in cursor.items():
+        setattr(planner, key, value)
+    if world_rule:
+        world = view.world = view.policy.world = copy(system.world)
+        bank = world.rule_bank = copy(world.rule_bank)
+        gate = bank.control = copy(bank.control)
+    else:
+        monitor = planner.search_monitor = copy(planner.search_monitor)
+        gate = monitor.reflection = copy(monitor.reflection)
+    gate.trial_version = gate.approved_version = None
+    root = copy(state)
+    root.info = state.info.copy()
+    query = root.info.get("stage_query")
+    if query is not None:
+        # The original beam may have cached or recorded a different recall.
+        planner.stage_recall.prepare(query.tree, query.view.episode, root, query.demand)
+    plan = view.planner.plan(root, view.world, view.value, view.policy.objective,
+                             view.policy.action_space, history.copy())
+    return int(plan.first_action)
+
+
 def _episode(rollout, seed, enabled, window, pair):
-    net, terminal, steps = rollout(seed, enabled)
+    result = rollout(seed, enabled)
+    if len(result) == 3:
+        net, terminal, steps = result
+        interventions = steps
+    else:
+        net, terminal, steps, interventions = result
     if isinstance(net, bool) or not isinstance(net, Real):
         raise ValueError("net return must be a real number")
     if type(terminal) is not bool:
         raise ValueError("terminal must be a bool")
     if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
         raise ValueError("controlled_steps must be a nonnegative integer")
+    if isinstance(interventions, bool) or not isinstance(interventions, Integral) or interventions < steps:
+        raise ValueError("intervention_steps must be an integer at least as large as controlled_steps")
     net = float(net)
     return dict(window=window, pair=pair, seed=seed, role="treatment" if enabled else "control",
-                net_return=net if isfinite(net) else None, terminal=terminal, controlled_steps=int(steps))
+                net_return=net if isfinite(net) else None, terminal=terminal, controlled_steps=int(steps),
+                intervention_steps=int(interventions))
 
 
 def _bound(gains, confidence):
@@ -92,7 +126,7 @@ def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confid
     for window in range(2):
         gains = []
         complete = True
-        controlled = 0
+        controlled = interventions = 0
         for pair in range(pairs_per_window):
             first = bool(rng.getrandbits(1))
             returns = {}
@@ -102,13 +136,14 @@ def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confid
                 complete &= row["terminal"]
                 if enabled:
                     controlled += row["controlled_steps"]
-                elif row["controlled_steps"]:
+                    interventions += row["intervention_steps"]
+                elif row["intervention_steps"]:
                     raise RuntimeError("control policy intervened in a baseline episode")
                 returns[enabled] = row["net_return"]
             gains.append(returns[True] - returns[False] if None not in returns.values() else float("nan"))
         mean, se, lower = _bound(gains, confidence)
         summary = dict(window=window, pairs=len(gains), mean_gain=mean, se=se, lower_bound=lower,
-                       complete=complete, controlled_steps=controlled)
+                       complete=complete, controlled_steps=controlled, intervention_steps=interventions)
         windows.append(dict(summary, approved=window_passed(summary)))
     return dict(seed_base=seed_base, pairs_per_window=pairs_per_window, confidence=confidence,
                 windows=windows, ledger=ledger, approved=all(w["approved"] for w in windows))

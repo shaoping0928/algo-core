@@ -855,6 +855,22 @@ class LocalForestValue:
                     )
         return packed
 
+    def frozen_tails(self, spans, provider=None):
+        """Predict only the censored arrivals, before refitting feature maps."""
+        if (self.value_target != "mc" or self.value_td_truncated != "bootstrap"
+                or not self._snapshots):
+            return None
+        offset, tails = 0, {}
+        for span in spans:
+            offset += len(span)
+            if not span[-1].signal.done:
+                tails[offset-1] = span[-1].next_state
+        if not tails:
+            return None
+        xs = np.stack([s.as_array() if provider is None else provider.transform(s)
+                       for s in tails.values()])
+        return dict(zip(tails, self.predict_batch(xs)[1]))
+
     def fit(
         self,
         transitions: Sequence[StateTransition],
@@ -880,6 +896,9 @@ class LocalForestValue:
         elif self._boundary_rules is None:
             self._boundary_rules = BoundaryRuleSet()
             self._doom_rules = BoundaryRuleSet(margin_fraction=0.06)
+        if targets is None:
+            from .targets import contiguous_spans
+            prior = self.frozen_tails(contiguous_spans(rows))
         if fit_features:
             self.features.fit(rows)
         if targets is None:
@@ -893,6 +912,8 @@ class LocalForestValue:
                 )
                 self.target_builder = builder
             built = builder.build(rows)
+            if self.value_target == "mc" and self.value_td_truncated == "bootstrap":
+                self.mc_tails = built.bootstrap_open_mc(self.value_gamma, prior)
         else:
             built = targets
         X_raw = built.xs

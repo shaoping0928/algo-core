@@ -410,6 +410,12 @@ def build_search_system(
     fast_risk_lr: float = 1e-3,
     fast_risk_scale: float = 0.5,
     fast_risk_clip: float = 2.0,
+    fast_risk_gate: bool = True,
+    fast_risk_gate_alpha: float = 0.02,
+    fast_risk_gate_deadzone: float = 0.05,
+    fast_risk_gate_warmup: int = 64,
+    fast_risk_gate_min_positive: int = 2,
+    fast_risk_residual_deadzone: float = 1e-3,
     risk_ensemble_uncertainty_weight: float = 0.0,
     value_uncertainty_bonus: float = 0.0,
     circuit_memory: bool = False,
@@ -433,27 +439,52 @@ def build_search_system(
     world_rule_affine: bool = False,
     world_rule_specialization: bool = False,
     world_rule_sharing: bool = False,
+    world_rule_properties: bool = False,
+    stage_demand_review: bool = False,
+    stage_value_mode: str = "legacy",
+    stage_event_horizons: tuple[int, ...] = (),
+    world_rule_quick_screen: bool = False,
+    event_rule_shadow: bool = False,
+    dyadic_shadow: bool = False,
+    event_inquiry_shadow: bool = False,
+    event_scene_shadow: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
-    Conditional retries and cross-target sharing imply world_rule_review.
+    Conditional retries, sharing, property memory and quick screening imply world_rule_review.
     """
     config = config or SystemConfig()
+    use_stage = bool(config.stage_search if stage_search is None else stage_search)
+    if stage_value_mode not in ("legacy", "split", "validated"):
+        raise ValueError("stage_value_mode must be legacy, split or validated")
+    if (stage_demand_review or stage_value_mode != "legacy") and not use_stage:
+        raise ValueError("stage demand review requires stage search")
+    if stage_event_horizons != () and not use_stage:
+        raise ValueError("stage event forecasts require stage search")
     if world_rule_review and not residual_rules:
         raise ValueError("world_rule_review requires residual_rules=True")
     if world_rule_affine and not residual_rules:
         raise ValueError("world_rule_affine requires residual_rules=True")
     if world_rule_specialization and not residual_rules:
         raise ValueError("world_rule_specialization requires residual_rules=True")
+    if world_rule_quick_screen and not residual_rules:
+        raise ValueError("world_rule_quick_screen requires residual_rules=True")
+    event_rule_shadow = event_rule_shadow or event_inquiry_shadow or event_scene_shadow
+    if event_rule_shadow or dyadic_shadow:
+        config = replace(config, experience_tree=True)
     if world_rule_sharing:
         if not residual_rules:
             raise ValueError("world_rule_sharing requires residual_rules=True")
+        config = replace(config, experience_tree=True)
+    if world_rule_properties:
+        if not residual_rules:
+            raise ValueError("world_rule_properties requires residual_rules=True")
         config = replace(config, experience_tree=True)
     if config.monitor_operations and search_monitor is None:
         search_monitor = SearchMonitorConfig()
     if search_monitor is not None and search_monitor.reflection:
         config = replace(config, monitor_operations=True, experience_tree=True)
-    if stage_recall is not None or stage_forecasts is not None:
+    if stage_recall is not None or stage_forecasts is not None or stage_event_horizons:
         if not (config.stage_search if stage_search is None else stage_search):
             raise ValueError("stage recall and forecasts require stage search")
         config = replace(config, experience_tree=True)
@@ -533,7 +564,10 @@ def build_search_system(
     if residual_rules:
         from .world_rules import WorldRuleBank
         world.rule_bank = WorldRuleBank(encoder.dim, review=world_rule_review, share=world_rule_sharing,
+                                        properties=world_rule_properties,
+                                        quick_screen=world_rule_quick_screen,
                                         fit_baseline=world_rule_affine, specialize=world_rule_specialization)
+        world.rule_bank.bind_associations(edge_bank, world.concept_inputs(node_bank.layout_ids[None, :])[0])
         # Shifting the corrected window must not remove the history features
         # used by the original ridge predictor.
         world.include_memory_features = window and not (concept_growth and lag)
@@ -632,7 +666,7 @@ def build_search_system(
         value.enable_fast(
             head,
             scale=float(fast_value_scale),
-            gamma=float(config.gamma),
+            gamma=float(value.field.value_gamma),
             residual_cap_abs=float(fast_value_cap_abs),
             residual_cap_frac=float(fast_value_cap_frac),
             gate=bool(fast_value_gate),
@@ -651,8 +685,13 @@ def build_search_system(
             risk_head,
             scale=float(fast_risk_scale),
             gamma=float(getattr(value.field, "pain_gamma", 0.8)),
+            gate=bool(fast_risk_gate),
+            gate_alpha=float(fast_risk_gate_alpha),
+            gate_deadzone=float(fast_risk_gate_deadzone),
+            gate_warmup=int(fast_risk_gate_warmup),
+            gate_min_positive=int(fast_risk_gate_min_positive),
+            residual_deadzone=float(fast_risk_residual_deadzone),
         )
-    use_stage = bool(config.stage_search if stage_search is None else stage_search)
     bridge = (
         StageBridge(
             shadow_transfer=config.stage_transfer_shadow,
@@ -665,6 +704,9 @@ def build_search_system(
             action_contrast=stage_action_contrast,
             rule_memory=stage_rule_memory,
             partition_memory=stage_partition_memory,
+            demand_review=stage_demand_review,
+            value_mode=stage_value_mode,
+            event_horizons=stage_event_horizons,
         )
         if use_stage else None
     )
@@ -725,7 +767,7 @@ def build_search_system(
         planner.stage_recall = StageRecall(stage_recall, encoder.dim, planner.stage_bridge)
     if stage_forecasts is not None:
         planner.stage_forecasts = StageForecasts(stage_forecasts)
-    return System(
+    system = System(
         env_factory=env_factory,
         encoder=encoder,
         memory=memory,
@@ -741,3 +783,11 @@ def build_search_system(
         novelty=planner.novelty_model,
         virtual_bridge=vbridge,
     )
+    if event_rule_shadow or dyadic_shadow:
+        from .transition_shadow import TransitionShadow
+        planner.record_shadow_path = True
+        planner.record_shadow_branches = event_inquiry_shadow or event_scene_shadow
+        system.transition_shadow = TransitionShadow(
+            events=event_rule_shadow, jumps=dyadic_shadow, history_size=config.max_history,
+            inquiry=event_inquiry_shadow, scenes=event_scene_shadow)
+    return system

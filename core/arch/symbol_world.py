@@ -331,11 +331,7 @@ class SymbolWorldModel:
     def _get_coupling_csr(
         self,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Sparse CSR of ``coupling.T`` (indexed by destination node) from ``EdgeBank``.
-
-        Mathematically identical to ``NodeCircuitField.coupling_matrix``:
-        ``drive_spread[b, dst] = sum_{src -> dst} (coupling_gain * w) * v_cap[b, src]``.
-        """
+        """Sparse CSR of the same conductances as coupling_matrix, by destination."""
         if self._coupling_csr_cache is not None:
             return self._coupling_csr_cache
         V = self.vocab_size
@@ -345,19 +341,13 @@ class SymbolWorldModel:
         dsts: List[int] = []
         vals: List[float] = []
         if gain != 0.0:
-            for dst in range(V):
+            rows = self.circuit.coupling_rows(self.node_bank.nodes, self.edge_bank)
+            for dst, row in enumerate(rows):
                 row_ptr[dst] = len(cols)
-                edges = self.edge_bank.edges_of(target=dst)
-                if edges:
-                    acc: Dict[int, float] = {}
-                    for edge in edges:
-                        src = int(edge.source)
-                        if 0 <= src < V and src != dst:
-                            acc[src] = acc.get(src, 0.0) + gain * float(edge.weight)
-                    for src, w in acc.items():
-                        cols.append(src)
-                        dsts.append(dst)
-                        vals.append(w)
+                for src, w in row.items():
+                    cols.append(src)
+                    dsts.append(dst)
+                    vals.append(w)
             row_ptr[V] = len(cols)
         col_idx = np.asarray(cols, dtype=np.int32)
         dst_idx = np.asarray(dsts, dtype=np.int32)
@@ -420,6 +410,7 @@ class SymbolWorldModel:
         cf = self.circuit
         cf.C[seen] = cf.c_min + (cf.c_max - cf.c_min) * rarity
         cf.R[seen] = cf.r_min + (cf.r_max - cf.r_min) * rarity
+        self._coupling_cache = self._coupling_csr_cache = None
 
     def _rollout_circuit_window_cpu(
         self,

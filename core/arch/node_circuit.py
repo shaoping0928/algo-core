@@ -172,17 +172,36 @@ class NodeCircuitField:
             )
         return drive
 
+    def coupling_rows(self, nodes, edge_bank):
+        """Sparse incoming conductances, shared by planning and sequence rollout."""
+        indices = {int(node.id): i for i, node in enumerate(nodes) if node.active}
+        rows = [{} for _ in nodes]
+        for src, dst, edge in edge_bank.directed_links():
+            i, j = indices.get(src), indices.get(dst)
+            if i is not None and j is not None and i != j:
+                rows[j][i] = rows[j].get(i, 0.) + edge.sign * float(edge.weight)
+
+        # The incoming term in advance_batch is dt/C * sum(w * cap).
+        # Keep it strictly below the local leak, including clipped decay.
+        # Using the weaker endpoint preserves reciprocal conductance.
+        degree = np.array([sum(map(abs, row.values())) for row in rows])
+        leak = np.minimum(1. / np.maximum(self.R, 1e-4),
+                          np.maximum(self.C, 1e-4) / max(self.dt, 1e-12))
+        scale = np.minimum(abs(self.coupling_gain), .8 * leak) / np.maximum(1., degree)
+        sign = np.sign(self.coupling_gain)
+        for j, row in enumerate(rows):
+            for i in row:
+                row[i] *= sign * min(scale[i], scale[j])
+        return rows
+
     def coupling_matrix(self, nodes, edge_bank=None):
         """Freeze node-to-node conduction for one plan, never its potentials."""
         if edge_bank is None or not self.coupling_gain:
             return None
-        indices = {int(node.id): i for i, node in enumerate(nodes) if node.active}
         weights = np.zeros((len(nodes), len(nodes)), dtype=float)
-        for dst, j in indices.items():
-            for edge in edge_bank.edges_of(target=dst):
-                i = indices.get(int(edge.source))
-                if i is not None and i != j:
-                    weights[i, j] += self.coupling_gain * float(edge.weight)
+        for j, row in enumerate(self.coupling_rows(nodes, edge_bank)):
+            for i, weight in row.items():
+                weights[i, j] = weight
         return weights
 
     def advance_batch(self, states, nodes, previous, coupling=None):

@@ -2334,6 +2334,32 @@ class ArchitectureNodeTests(unittest.TestCase):
         self.assertEqual(int(cross_edge.support), 1)
         self.assertAlmostEqual(float(cross_edge.mean_delta[0]), 1.0)
 
+    def test_local_correction_normalizes_large_simultaneous_activations(self):
+        bank = self._point_mass_bank()
+        learner = LocalTransitionLearner(bank, EdgeBank(), error_threshold=0., correction_rate=.5)
+        state = bank.annotate(State(np.array([24., -32.])))
+        actual = bank.annotate(State(np.array([28., -40.])))
+        with np.errstate(over="raise", invalid="raise"):
+            for i in range(24):
+                learner.observe(learner.predict(state, 0), actual)
+                updated = learner.predict(state, 0, real=False)
+                np.testing.assert_allclose(actual.as_array() - updated.vector,
+                                           np.array([4., -8.]) * .5**(i + 1), atol=1e-12)
+
+    def test_local_correction_keeps_small_signal_gain_and_rejects_nonfinite_errors(self):
+        bank = self._point_mass_bank()
+        edges = EdgeBank()
+        learner = LocalTransitionLearner(bank, edges, error_threshold=0., correction_rate=.5)
+        state = bank.annotate(State(np.array([.5, 0.])))
+        actual = bank.annotate(State(np.array([.5, 1.])))
+        learner.observe(learner.predict(state, 0), actual)
+        np.testing.assert_allclose(learner.predict(state, 0, real=False).vector, [.5, .0625])
+        prediction = learner.predict(state, 1)
+        prediction.vector[0] = np.inf
+        with self.assertRaises(ValueError):
+            learner.observe(prediction, actual)
+        self.assertFalse(edges.edges_of(kind="action", source=0, action=1))
+
     def test_local_correction_updates_only_eligible_edges(self):
         bank = self._point_mass_bank()
         edges = EdgeBank()
@@ -2413,6 +2439,31 @@ class ArchitectureNodeTests(unittest.TestCase):
                 self.assertIsNone(delta_b)
             else:
                 np.testing.assert_allclose(delta_a, delta_b)
+
+    def test_local_correction_retains_association_evidence_once(self):
+        from core.arch.types import Transition
+
+        bank = SlotNodeBank(max_nodes=5, slot_dim=1, active=5, kinds=["observed"] * 5)
+        edges = EdgeBank()
+        system = build_reference_system(
+            lambda seed: LineWalk(length=5, seed=seed),
+            SystemConfig(local_error_correction=True),
+            node_bank=bank, edge_bank=edges,
+        )
+        obs, after = np.eye(5)[:2]
+        edge = edges.correct_transition(0, 1, "action", action=0, lag=1,
+                                        error=np.asarray([1.]), rate=.25)
+        row = Transition(obs, 0, after, Signal(), 0, 0)
+        system.encode_transitions([row], observe_edges=False)
+        self.assertFalse(edges.edges_of("association"))
+        for _ in range(2):
+            system.encode_transitions([row])
+        links = edges.edges_of("association", source=0, target=1)
+        self.assertEqual([e.support for e in links], [1])
+        self.assertEqual(edges.edges_of("action"), [edge])
+        self.assertFalse(edges.edges_of("transition"))
+        self.assertEqual(edge.support, 1)
+        np.testing.assert_array_equal(edge.mean_delta, [.25])
 
     def test_system_wires_local_correction_to_real_transitions_only(self):
         config = SystemConfig(

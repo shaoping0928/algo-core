@@ -18,6 +18,7 @@ from .macro_rules import (AtomicRule, MacroRule, MacroRuleProposer, RuleLibrary,
                           RuleSlot, RuleStep, StepResult)
 from .operand_selection import select_operands
 from .rule_archive import RuleArchive
+from .rule_budget import MAX_RULE_STEPS, fits_rule_budget
 from .rule_meeting import MAX_RATIO, arithmetic_meetings, ratio_meetings
 from .rule_selection import boolean_terms, modulated_residuals, propose_selection
 from .rule_specialization import RuleSpecialization
@@ -37,6 +38,13 @@ def _loss(value, target):
         delta = float(value) - float(target)
         return delta * delta
     return float(type(value) is not type(target) or value != target)
+
+
+def _supported_gain(increments):
+    """One-sided screen on paired forecasts, never on a retrospective fit."""
+    delta = fsum(increments) / len(increments)
+    standard_error = hypot(*(d - delta for d in increments)) / len(increments)
+    return delta > 3 * standard_error
 
 
 def _links(tree):
@@ -123,6 +131,7 @@ class _Fact:
     links: dict
     actual: object
     error: float
+    checks: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,7 @@ class _TrialScore:
     gain: float
     increment: float
     margins: tuple
+    changed: bool = False
 
 
 def _required(op, target, right, links):
@@ -163,18 +173,26 @@ class ResidualRuleSearch:
 
     def __init__(self, *, target="next", window=32, width=32, trials=4,
                  confirmations=6, interval=16, capacity=24, memory_hops=4, loss=_loss,
-                 context_selection=False, fit_baseline=False, specialize=False):
+                 context_selection=False, fit_baseline=False, specialize=False, property_slots=0,
+                 quick_screen=False):
         if any(type(n) is not int or n < 1 for n in
                (window, width, trials, confirmations, interval, capacity, memory_hops)):
             raise ValueError("positive search budgets required")
         self.target, self.window, self.width = target, window, width
-        self.trials, self.interval, self.capacity = trials, interval, capacity
+        if type(property_slots) is not int or property_slots < 0:
+            raise ValueError("property_slots must be a non-negative integer")
+        self.property_slots = property_slots
+        self.trials, self.interval, self.capacity = trials, interval, capacity + property_slots
         if memory_hops > 8:
             raise ValueError("memory_hops exceeds the macro step budget")
         self.memory_hops = memory_hops
         self.loss = loss
         self.context_selection = context_selection or specialize
         self.specialization = RuleSpecialization(window, capacity) if specialize else None
+        self.quick_screen = None
+        if quick_screen:
+            from .rule_quick_screen import RuleQuickScreen
+            self.quick_screen = RuleQuickScreen(window, interval, capacity)
         self.fit_baseline = fit_baseline
         self.branch_gains = {}
         self.history = deque(maxlen=window)
@@ -184,11 +202,12 @@ class ResidualRuleSearch:
         operators = ("copy", "read", *_BINARY, "not", "le", "eq")
         if self.context_selection:
             operators += ("select",)
-        self.library = RuleLibrary(min_confirmations=confirmations, max_rules=capacity+len(operators)+1)
+        self.library = RuleLibrary(min_confirmations=confirmations, max_rules=self.capacity+len(operators)+1)
         for name in operators:
             self.library.register_atomic(AtomicRule(name, _arguments(name), ("out",), partial(_step, name)))
         self.library.register_atomic(AtomicRule("pair", ("a", "b"), ("out",), joint_key))
-        self.proposer = MacroRuleProposer(self.library, max_proposals=capacity)
+        self.proposer = MacroRuleProposer(self.library, max_proposals=self.capacity)
+        self._reserve_definitions()
         self.binding = None
         self.pending = None
         self.clock = 0
@@ -205,12 +224,32 @@ class ResidualRuleSearch:
         self.increment = defaultdict(partial(deque, maxlen=2 * window))
         self.feedback_count = 0
 
+    def _reserve_definitions(self):
+        if self.property_slots:
+            # Registered definitions include pinned dependencies, dormant
+            # subroutines and one suspended alternative. They cannot issue
+            # trials. The two live budgets are enforced by available_slots.
+            definitions = MAX_RULE_STEPS * (self.capacity + min(self.width, self.capacity) + 1)
+            self.proposer.max_proposals = definitions
+            self.library.max_rules = definitions + len(self.library.atomic_rules())
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if self.binding is not None and self.binding[1][-1] is None:
+            # A world's graph is external evidence. Rebuilding it during
+            # replay cannot change a frozen rule snapshot.
+            _, ids, target = self.binding
+            state["binding"] = None, ids, target
+        return state
+
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.__dict__.setdefault("_dormant", {})
         self.__dict__.setdefault("_operand_turn", 0)
         self.__dict__.setdefault("fit_baseline", False)
         self.__dict__.setdefault("specialization", None)
+        self.__dict__.setdefault("quick_screen", None)
+        self.__dict__.setdefault("property_slots", 0)
         if not hasattr(self, "archive"):
             self.archive = RuleArchive(2 * self.capacity)
             if self.history:
@@ -224,24 +263,30 @@ class ResidualRuleSearch:
             if name not in present:
                 self.library.max_rules += 1
                 self.library.register_atomic(AtomicRule(name, _arguments(name), ("out",), partial(_step, name)))
+        self._reserve_definitions()
 
-    def bind_associations(self, bank, node_ids, target_node):
+    def bind_associations(self, bank, node_ids, target_node, *, action_column=False):
         """Read-only graph hints, never a source of confirmation credit."""
         ids = tuple(node_ids)
         if (not isinstance(bank, EdgeBank) or not ids
                 or not all(type(i) is int for i in (*ids, target_node))
-                or len(set(ids)) != len(ids)):
+                or (not action_column and len(set(ids)) != len(ids))):
             raise ValueError("expected distinct input node ids and an EdgeBank")
         if self.history or self.pending:
             raise RuntimeError("bind a stable schema before training")
-        self.binding = bank, ids, target_node
+        self.binding = bank, ids + (None,) if action_column else ids, target_node
 
     def _related(self):
-        if self.binding is None:
+        if self.binding is None or self.binding[0] is None:
             return {}
         bank, ids, target = self.binding
         links = defaultdict(list)
+        # For physical prediction only the declared input layout may act
+        # as a relay. This excludes value, pain and other feedback nodes.
+        physical = set(ids[:-1]) if ids[-1] is None else None
         for edge in bank.edges_of(kind="association"):
+            if physical is not None and (edge.source not in physical or edge.target not in physical):
+                continue
             if edge.support:
                 links[edge.target].append((edge.source, edge.support))
                 links[edge.source].append((edge.target, edge.support))
@@ -259,6 +304,16 @@ class ResidualRuleSearch:
             scores.update((n, fresh[n]) for n in frontier)
             if not frontier:
                 break
+        if physical is not None:
+            # Use evidence for different actions on the target itself.
+            # No action can acquire a state node's score by ID collision.
+            actions = defaultdict(int)
+            for edge in bank.edges_of(kind="action", source=target, target=target):
+                if edge.action is not None and edge.support:
+                    actions[edge.action] += edge.support
+            if len(actions) > 1:
+                support = sum(actions.values()) - max(actions.values())
+                scores[None] = support / (1 + support)
         return {f"x{i}": scores.get(n, 0.) for i, n in enumerate(ids)}
 
     def _operands(self):
@@ -323,6 +378,9 @@ class ResidualRuleSearch:
             self.seen.popleft()
         cooling = {expr for _, expr in self.seen}
         rows = list(self.history)
+        screen = self.quick_screen
+        if screen is not None and len(screen.history) < self.window:
+            screen = None  # no pooled evidence across background versions
         target = [r.actual for r in rows]
         baseline = [self.loss(r.baseline, r.actual) for r in rows]
         inputs = {key: [r.inputs[key] for r in rows] for key in rows[0].inputs}
@@ -331,7 +389,9 @@ class ResidualRuleSearch:
         for expr in known:
             available[expr] = [self._evaluate(expr, f) for f in rows]
         live = {self.expressions[r.rule_id] for r in self.library.macro_rules()
-                if r.status in ("candidate", "active")}
+                if r.status in ("candidate", "active") or "paused_by" in r.metadata}
+        if self.quick_screen is not None:
+            live.update(t.term for t in self.quick_screen.batch)
         # Pruning operands must never lower the admission threshold. A
         # missing forecast contributes zero improvement on that fact.
         active_gains = {
@@ -479,17 +539,16 @@ class ResidualRuleSearch:
         # ties in a limited proposal budget. No label from a future step.
         evidence = defaultdict(list)
         for rule in self.library.macro_rules():
-            if rule.status == "retired" or "specialization" in rule.metadata:
+            if (rule.status == "retired" or "specialization" in rule.metadata
+                    or ("property" in rule.metadata and rule.status != "active")):
                 continue
             ev = self.library.evidence_for(rule.rule_id)
             if ev.tries:
                 evidence[self.expressions[rule.rule_id][0]].append(ev.mean_gain)
         def consider(expr):
-            if _show(expr).count("read(") > self.memory_hops:
-                return
             if expr in best or expr in cooling or expr in live:
                 return
-            if _show(expr).count("(") > 8:
+            if not fits_rule_budget(expr, self.memory_hops):
                 return
             predicted = [self._evaluate(expr, row) for row in rows]
             gain = measure(expr, predicted)
@@ -527,10 +586,12 @@ class ResidualRuleSearch:
         if "xor" in ops:
             for expr in boolean_terms(columns, frontier):
                 consider(expr)
+        rare = [] if screen is not None else None
         if self.context_selection:
             route = propose_selection(
                 columns, alternatives, width=self.width, frontier=frontier, measure=measure,
                 minimum=max(2, self.library.min_confirmations // 2),
+                rare=rare,
                 incumbent=sum(b - r.error for b, r in zip(baseline, rows)))
             if route is not None:
                 consider(route)
@@ -592,13 +653,15 @@ class ResidualRuleSearch:
             if source is not None:
                 rule.metadata["specialization"] = source
                 event["specialization"] = source.copy()
+            if screen is not None and source is None and expr not in recalled:
+                screen.track(rule, expr, self.clock, best[expr])
             self.events.append(event)
 
         # Plan the local cohort before cross-target discovery. Keep the
         # ordinary leader, any local recall and the separate retry budget.
         retry = self.specialization
         reserve = retry is not None and retry.reserve_trial and self.trials > 1
-        budget = min(self.trials, self.capacity - len(self.expressions))
+        budget = min(self.trials, self.available_slots())
         slots = min(self.trials - int(reserve), budget)
         planned = []
         borrowed = False
@@ -644,7 +707,54 @@ class ResidualRuleSearch:
             # A declined loan must not block an independent local retry.
             for expr in extra.difference(planned):
                 del best[expr], recalled[expr]
+        if screen is not None and not screen.batch:
+            # Protect the ordinary leader, explicit transfers and any
+            # specialization reservation. Only the last local slot competes.
+            contenders = planned if self.trials == 1 else planned[1:]
+            tail = next((e for e in reversed(contenders) if e not in recalled), None)
+            if len(planned) < slots:
+                tail = None
+            can_compete = tail is not None or len(planned) < slots
+            ready = sorted(screen.ready(), key=lambda t: -t.gain)
+            for ticket in ready if can_compete else ():
+                expr = ticket.term
+                if expr in live or expr in recalled or expr in planned:
+                    continue
+                consider(expr)
+                if expr in best and eligible(expr):
+                    if tail is not None:
+                        planned.remove(tail)
+                    screen.waiting.pop(expr)
+                    self._issue_screened(ticket, "wake")
+                    budget -= 1
+                    can_compete = False
+                    break
+            if rare:
+                expr = rare[0]
+                if expr not in screen.waiting and expr not in planned:
+                    consider(expr)
+                    if expr in best and expr not in recalled and eligible(expr):
+                        ticket = screen.ticket(self, expr, best[expr])
+                        screen.stats["rare"] += 1
+                        if can_compete:
+                            screen.batch.append(ticket)
+                        else:
+                            screen.park(ticket, self.clock)
+            if can_compete:
+                # Bound historical scoring to one additional runner-up.
+                for expr in sorted(best, key=rank):
+                    if expr not in recalled and expr not in screen.waiting and eligible(expr):
+                        screen.batch.append(screen.ticket(self, expr, best[expr]))
+                        break
+                if screen.batch:
+                    if tail is not None:
+                        planned.remove(tail)
+                        screen.batch.insert(0, screen.ticket(self, tail, best[tail]))
+                    screen.stats["batches"] += 1
+                    budget -= 1
         for expr in planned:
+            if screen is not None:
+                screen.waiting.pop(expr, None)
             issue(expr)
         if retry is None:
             return
@@ -664,6 +774,22 @@ class ResidualRuleSearch:
                 issue(expr, source)
                 break
 
+    def _issue_screened(self, ticket, reason):
+        """Nothing seen during scheduling counts toward either formal window."""
+        screen = self.quick_screen
+        if self.available_slots() <= 0 or ticket.term in self.expressions.values():
+            screen.stats["blocked"] += 1
+            return
+        rule = self._compile(ticket.term)
+        self.expressions[rule.rule_id] = ticket.term
+        rule.metadata["screen_revision"] = screen.revision
+        screen.track(rule, ticket.term, ticket.born, ticket.gain)
+        screen.stats[reason] += 1
+        screen.events.append((self.clock, reason, ticket.term))
+        self.events.append(dict(step=self.clock, action="propose", target=self.target,
+                                expression=rule.metadata["expression"], discovery_gain=ticket.gain,
+                                screen=reason))
+
     def _evaluate(self, term, fact):
         if isinstance(term, float):
             return term
@@ -676,13 +802,36 @@ class ResidualRuleSearch:
         return _apply(term[0], tuple(self._evaluate(x, fact) for x in term[1:]), fact.links)
 
     def _score(self, rule):
+        if rule.metadata.get("resuming"):
+            return 0.
         gains = self.recent.get(rule.rule_id)
         return sum(gains) / len(gains) if gains else 0.
+
+    def _rank(self, rule):
+        # Recent errors take priority. When equivalent transfers again tie
+        # after a quiet window, retain the earlier distinguishing evidence.
+        recent = self._score(rule)
+        if recent > 0 and "property_null" in rule.metadata:
+            # A fitted concept passed against the incumbent at issuance.
+            # Another rule may have improved since. Compare both forecasts
+            # on their common factual window before replacing that rule.
+            peers = (r for r in self.library.macro_rules() if r.status == "active"
+                     and "property_null" not in r.metadata)
+            peer = max(peers, key=self._score, default=None)
+            reference = self._score(peer) if peer is not None else 0.
+            if 0. < reference <= recent:
+                a, b = self.recent[rule.rule_id], self.recent[peer.rule_id]
+                if (min(len(a), len(b)) < self.window
+                        or not _supported_gain([x-y for x, y in zip(a, b)])):
+                    return reference, -1, 0.
+        if "property" in rule.metadata:
+            return recent, 0, self.library.evidence_for(rule.rule_id).mean_gain
+        return recent, 1, 0.
 
     def ranked_expressions(self):
         """Read-only order for the numeric batch evaluator, ties by library order."""
         live = (r for r in self.library.macro_rules() if r.status == "active")
-        for rule in sorted(live, key=self._score, reverse=True):
+        for rule in sorted(live, key=self._rank, reverse=True):
             if self._score(rule) <= 0:
                 break
             yield self.expressions[rule.rule_id]
@@ -697,7 +846,7 @@ class ResidualRuleSearch:
             raise ValueError("node binding does not match inputs")
         links = _links(memory)
         trials = []
-        prediction, winner, best = baseline, None, 0.
+        prediction, winner, best = baseline, None, (0., 0, 0.)
         for rule in self.library.macro_rules():
             if rule.status != "active" and not (learn and rule.status == "candidate"):
                 continue
@@ -724,12 +873,21 @@ class ResidualRuleSearch:
                 if rule.status == "candidate" and expr[0] == "select":
                     fact = _Fact(inputs, baseline, links, None, 0.)
                     branches = tuple(self._evaluate(term, fact) for term in expr[2:])
+                if rule.status == "candidate" and "property" in rule.metadata:
+                    # Issue the unmodified property on the same inputs before
+                    # observing the successor, even if it is no longer live.
+                    fact = _Fact(inputs, baseline, links, None, 0.)
+                    if "property_null" in rule.metadata:
+                        branches += (self._evaluate(rule.metadata["property_null"], fact),)
+                    branches += (self._evaluate(rule.metadata["property_child"], fact),)
                 trials.append((rule, episode, value, branches))
             if rule.status == "active" and value is not None:
-                score = self._score(rule)
-                if score > best:
+                score = self._rank(rule)
+                if score[0] > 0 and score > best:
                     prediction, winner, best = value, rule.rule_id, score
         if learn:
+            if self.quick_screen is not None:
+                self.quick_screen.preview(self, _Fact(inputs, baseline, links, None, 0.))
             self.pending = inputs, baseline, links, prediction, winner, trials
         if trace is not None:
             trace.update(winner=winner, expression=_show(self.expressions[winner]) if winner else None)
@@ -767,18 +925,28 @@ class ResidualRuleSearch:
             evidence = self.library.evidence_for(rule.rule_id)
             if not all(map(isfinite, (gain, increment, *margins, evidence.gain_square_sum + gain * gain))):
                 raise ValueError("non-finite loss difference or accumulated evidence")
-            scores.append(_TrialScore(rule, episode, value is not None, gain, increment, margins))
-        return _Fact(inputs, baseline, links, actual, residual), scores
+            scores.append(_TrialScore(rule, episode, value is not None, gain, increment, margins,
+                                      value is not None and value != baseline))
+        checks = ()
+        if self.quick_screen is not None:
+            checks = tuple(self.quick_screen.prepare(baseline, base_loss, residual, checked_loss))
+        return _Fact(inputs, baseline, links, actual, residual, checks), scores
 
     def _commit_settlement(self, fact, scores):
         _, _, _, _, winner, _ = self.pending
         self.pending = None
         self.clock += 1
+        ticket = None
+        if self.quick_screen is not None:
+            checks = fact.checks
+            if checks:
+                fact = _Fact(fact.inputs, fact.baseline, fact.links, fact.actual, fact.error)
+            ticket = self.quick_screen.observe(self.clock, fact, checks)
         if self.specialization is not None:
             self.specialization.rows.append(fact)
         # Compare challengers on the same facts as the incumbent. Wait for
         # two disjoint blocks so a single lucky run cannot promote a rule.
-        promotions = []
+        promotions, property_promotions = [], []
         for score in scores:
             rule, gain = score.rule, score.gain
             self.session.kernel.observe_feedback(score.episode, gain, metadata={
@@ -789,12 +957,14 @@ class ResidualRuleSearch:
             ev.observe(gain)
             self.recent[rule.rule_id].append(gain)
             if before == "candidate":
+                if "screen_guard" in rule.metadata and (score.changed or not score.resolved):
+                    rule.metadata["screen_observed"] = True
                 paired = self.increment[rule.rule_id]
                 paired.append((score.increment, gain))
                 if score.margins:
                     # Both arms must beat using the other arm everywhere.
                     # Never grant branch evidence on an unresolved lookup.
-                    margins = self.branch_gains.setdefault(rule.rule_id, [[], []])
+                    margins = self.branch_gains.setdefault(rule.rule_id, [[] for _ in score.margins])
                     for series, margin in zip(margins, score.margins):
                         series.append(margin)
                 if ev.tries == 2 * self.window:
@@ -805,50 +975,125 @@ class ResidualRuleSearch:
                     improves = all(fsum(series[:self.window]) > 0 and fsum(series[self.window:]) > 0
                                    for series in (increments, gains))
                     delta = fsum(increments) / len(increments)
-                    standard_error = hypot(*(d - delta for d in increments)) / len(increments)
                     comparisons = self.branch_gains.pop(rule.rule_id, ())
+                    prop = rule.metadata.get("property")
+                    if prop is not None:
+                        child = comparisons.pop()
+                        halves = fsum(child[:self.window]), fsum(child[self.window:])
+                        rule.metadata["child_gains"] = halves
+                        improves &= min(halves) >= 0 and max(halves) > 0
+                        if "property_null" in rule.metadata:
+                            null = comparisons[-1]
+                            rule.metadata["concept_gains"] = (fsum(null[:self.window]),
+                                                              fsum(null[self.window:]))
                     supported = all(min(sum(s[:self.window]), sum(s[self.window:])) > 0
                                     and sum(x > 0 for x in s) >= self.library.min_confirmations
                                     for s in comparisons)
                     source = rule.metadata.get("specialization")
                     same_fit = source is None or source["revision"] == self.specialization.revision
+                    if "screen_revision" in rule.metadata:
+                        same_fit &= rule.metadata["screen_revision"] == self.quick_screen.revision
                     recall = rule.metadata.get("recall")
                     if recall is not None:
                         same_fit &= recall["revision"] == self.archive.revision
+                    if prop is not None:
+                        same_fit &= prop["revision"] == self.archive.revision
                     if (same_fit and supported and improves
                             and ev.hits - ev.misses >= self.library.min_confirmations
-                            and delta > 3 * standard_error):
-                        promotions.append((delta, rule))
+                            and _supported_gain(increments)):
+                        if prop is None:
+                            promotions.append((delta, rule))
+                        else:
+                            property_promotions.append((delta, rule))
                     else:
                         self.library.retire(rule.rule_id)
-                        if self.specialization is not None and source is None:
+                        if self.quick_screen is not None:
+                            self.quick_screen.return_unseen(rule, self.expressions[rule.rule_id], self.clock)
+                        if self.specialization is not None and source is None and prop is None:
                             self.specialization.remember(rule, self.expressions[rule.rule_id], gains)
+            elif rule.metadata.get("resuming") and len(self.recent[rule.rule_id]) < self.window:
+                continue
             elif sum(self.recent[rule.rule_id]) < 0:
                 self.library.retire(rule.rule_id)
                 if self.capacity > 1:
                     self._dormant[rule.rule_id, rule.version] = (
                         self.clock + max(self.interval, 2 * self.window))
+            elif before == "active":
+                rule.metadata.pop("resuming", None)
             if rule.status != before:
                 self.events.append(dict(step=self.clock, action=rule.status, target=self.target,
                                         expression=rule.metadata["expression"], gain=ev.mean_gain))
-        if promotions:
-            # A single slot per target and cohort limits redundant variants.
-            _, chosen = max(promotions, key=lambda item: item[0])
-            for delta, rule in promotions:
-                rule.status = "active" if rule is chosen else "retired"
-                if rule is chosen:
+        promoted = []
+        for cohort in (promotions, property_promotions):
+            if not cohort:
+                continue
+            _, chosen = max(cohort, key=lambda item: item[0])
+            trace = chosen.metadata.get("trial_predictions")
+            for delta, rule in cohort:
+                # Distinct structures that independently passed both windows
+                # and predicted identically remain live until facts separate them.
+                other = rule.metadata.pop("trial_predictions", None)
+                keep = rule is chosen or (trace is not None and len(trace) == 2*self.window
+                                           and None not in trace and trace == other)
+                rule.status = "active" if keep else "retired"
+                if keep:
                     self._remember(rule, fact)
+                    if self.property_slots:
+                        promoted.append(self.archive.entries[self.expressions[rule.rule_id]])
                 self.events.append(dict(step=self.clock, action=rule.status,
                                         target=self.target, expression=rule.metadata["expression"],
                                         paired_gain=delta))
+        # A paused version keeps its original evidence. A failed replacement
+        # (including a refit mid-trial) cannot evict that version.
+        for score in scores:
+            challenger = score.rule
+            if challenger.status == "candidate":
+                continue
+            key = challenger.metadata.pop("replaces", None)
+            if key is not None:
+                old = self.library.get_rule(*key)
+                del old.metadata["paused_by"]
+                if challenger.status != "active":
+                    old.status = "active"
+                    # Previous gains refer to a different slice of reality.
+                    # Keep lifetime evidence but wait for a comparable window.
+                    self.recent[old.rule_id].clear()
+                    old.metadata["resuming"] = True
+                self.events.append(dict(step=self.clock, target=self.target,
+                                        action="replace" if challenger.status == "active" else "resume",
+                                        expression=old.metadata["expression"], challenger=challenger.rule_id))
         self._collect()
         self.history.append(fact)
+        if ticket is not None:
+            self._issue_screened(ticket, "issued")
+        return promoted
+
+    def available_slots(self, *, properties=False):
+        reserved = int(self.quick_screen is not None and bool(self.quick_screen.batch))
+        if not self.property_slots:
+            return 0 if properties else self.capacity - len(self.expressions) - reserved
+        rules = self.library.macro_rules()
+        if properties:
+            return self.property_slots - sum("property" in r.metadata and r.status in ("active", "candidate")
+                                             for r in rules)
+        return self.capacity - self.property_slots - reserved - sum("property" not in r.metadata for r in rules)
+
+    def replaceable_property(self):
+        """One alternate may lend its slot. Never suspend the best prediction."""
+        rules = self.library.macro_rules()
+        if any("paused_by" in r.metadata or (r.status == "active" and r.metadata.get("resuming"))
+               for r in rules):
+            return None
+        choices = [r for r in rules if r.status == "active" and "property" in r.metadata]
+        if len(choices) >= 2:
+            return sorted(choices, key=self._rank, reverse=True)[-1]
+        return None
 
     def discovery_due(self):
         """Check eligibility without spending a proposal slot or advancing time."""
         return (len(self.history) == self.window and self.clock % self.interval == 0
                 and any(row.error > 1e-15 for row in self.history)
-                and len(self.expressions) < self.capacity)
+                and self.available_slots() > 0)
 
     def _discover(self, shared=None):
         # Discovery happens strictly after scoring all outstanding trials.
@@ -865,13 +1110,15 @@ class ResidualRuleSearch:
         # Parents are always registered after their dependencies. Release
         # parents first, including across numeric ID boundaries (9 -> 10).
         for rule in reversed(tuple(self.proposer.proposals)):
-            if rule.status != "retired" or (rule.rule_id, rule.version) in self._dormant:
+            if (rule.status != "retired" or "paused_by" in rule.metadata
+                    or (rule.rule_id, rule.version) in self._dormant):
                 continue
             self._discard(rule)
         # Leave room for a new trial even in a small library.
-        if len(self.expressions) >= self.capacity:
+        if self.available_slots() <= 0:
             for key in tuple(self._dormant):
-                if self._discard(self.library.get_rule(*key)):
+                rule = self.library.get_rule(*key)
+                if "property" not in rule.metadata and self._discard(rule):
                     del self._dormant[key]
                     break
 
@@ -883,7 +1130,7 @@ class ResidualRuleSearch:
         self.branch_gains.pop(rule.rule_id, None)
         self.proposer.proposals.remove(rule)
         expr = self.expressions.pop(rule.rule_id)
-        if "verified_step" not in rule.metadata:
+        if "verified_step" not in rule.metadata and not rule.metadata.get("screen_returned"):
             self.seen.append((self.clock + 2 * self.window, expr))
         return True
 

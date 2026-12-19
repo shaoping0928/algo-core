@@ -141,9 +141,14 @@ class WorldRuleSharingTests(unittest.TestCase):
         tree = ExperienceTree()
         use = dict(rule_id="prior", version=1, input_width=5, verified_step=64,
                    verified_revision=0, issued_step=65, term=["copy", "x1"])
-        too_big = ["mul", "x1", "x2"]
-        for _ in range(3):
-            too_big = ["sub", too_big, too_big]
+        # Nine distinct operations, all within the wire depth bound.
+        def branch(slot):
+            expr = ["mul", slot, "x2"]
+            for _ in range(3):
+                expr = ["sub", expr, expr]
+            return expr
+
+        too_big = ["add", branch("x0"), branch("x1")]
         for i, change in enumerate((dict(issued_step=288), dict(issued_step=64),
                                     dict(input_width=4), dict(term=["copy", "x5"]),
                                     dict(term=["read", "x2"]), dict(term=too_big),

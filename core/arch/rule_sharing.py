@@ -5,6 +5,13 @@ from math import isfinite
 from numbers import Real
 
 from .rule_archive import StoredExpression, _slots
+from .rule_budget import MAX_RULE_STEPS, rule_steps
+
+
+# Bound parsing before hashing untrusted subtrees. Eight distinct operations
+# allow hundreds of expanded copies when both branches repeat a subterm.
+_MAX_ARCHIVE_DEPTH = 8
+_MAX_ARCHIVE_OPERATIONS = 512
 
 
 def encode_term(term):
@@ -14,7 +21,14 @@ def encode_term(term):
     return term
 
 
-def _decode(term, width, *, predicate=False, budget=None):
+def _decode(term, width):
+    result = _read_term(term, width, False, 0, iter(range(_MAX_ARCHIVE_OPERATIONS)))
+    if rule_steps(result) > MAX_RULE_STEPS:
+        raise ValueError("archived expression exceeds the rule step budget")
+    return result
+
+
+def _read_term(term, width, predicate, depth, budget):
     # An old display string cannot recover the version's coefficients.
     # Only accept the numeric language that WorldRuleBank can execute.
     if not predicate:
@@ -24,18 +38,16 @@ def _decode(term, width, *, predicate=False, budget=None):
                 (term.startswith("x") and term.isascii() and term[1:].isdigit() and
                  term == f"x{int(term[1:])}" and int(term[1:]) < width)):
             return term
-    # Match the discovery budget across the entire tree, including branches.
-    if budget is None:
-        budget = iter(range(8))
-    if next(budget, None) is None or not isinstance(term, list) or not 2 <= len(term) <= 4:
+    if (depth >= _MAX_ARCHIVE_DEPTH or next(budget, None) is None
+            or not isinstance(term, list) or not 2 <= len(term) <= 4):
         raise ValueError("invalid archived expression")
     op, *args = term
     ops = ({"le": 2, "eq": 2, "not": 1, "and": 2, "or": 2, "xor": 2}
            if predicate else {"copy": 1, "add": 2, "sub": 2, "mul": 2, "div": 2, "select": 3})
     if not isinstance(op, str) or ops.get(op) != len(args):
         raise ValueError("unknown archived operation")
-    children = tuple(_decode(arg, width, budget=budget, predicate=(
-        op in ("not", "and", "or", "xor") or (op == "select" and i == 0)))
+    children = tuple(_read_term(arg, width, op in ("not", "and", "or", "xor")
+                                or (op == "select" and i == 0), depth + 1, budget)
                      for i, arg in enumerate(args))
     return (op, *children)
 

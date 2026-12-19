@@ -35,6 +35,7 @@ class RuleHistory:
 
     hits: dict = field(default_factory=dict)
     sources: dict = field(default_factory=dict)
+    properties: dict = field(default_factory=dict)
     terms: OrderedDict = field(default_factory=OrderedDict)
     issued: dict = field(default_factory=dict)
     unordered: set = field(default_factory=set)
@@ -62,6 +63,18 @@ class RuleHistory:
             elif key in self.terms and self.terms[key] is self.hits[key]:
                 self.terms[key] = self.hits[key][:]
             _add(self.hits, key, frame)
+            prop = use.get("property") or {}
+            for field in ("key", "concept"):
+                if isinstance(prop.get(field), str):
+                    _add(self.properties, (field, prop[field]), frame)
+            # Source ids from a different library may exactly match a local
+            # id. Cross-library provenance must use the stable link key.
+            if prop.get("imported") is False:
+                source = prop.get("source")
+                if isinstance(source, (list, tuple)) and len(source) == 2:
+                    parent = (prop.get("coord"), *source)
+                    if _valid(parent):
+                        _add(self.sources, parent, frame)
             for field in ("recall", "specialization"):
                 origin = use.get(field) or {}
                 source = origin.get("source")
@@ -71,10 +84,10 @@ class RuleHistory:
                     if _valid(parent):
                         _add(self.sources, parent, frame)
 
-    def addresses(self, key, as_source, before, limit):
+    def addresses(self, key, as_source, before, limit, *, properties=False):
         if not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative integer")
-        index = self.sources if as_source else self.hits
+        index = self.properties if properties else self.sources if as_source else self.hits
         values = index.get(key, ())
         stop = _end(values, before)
         return tuple(reversed(values[max(0, stop - limit):stop]))

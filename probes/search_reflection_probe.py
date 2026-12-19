@@ -40,12 +40,12 @@ def run(job):
     # Log the first actual use of each routing choice during validation.
     # Just having a formula in the library does not imply it won any votes.
     policy = system.policy
-    act = policy.act
+    act = type(policy).act
     used, examples = Counter(), {}
 
-    def trace(state, history=None):
-        action = act(state, history=history)
-        plan = policy.last_plan
+    def trace(frozen, state, history=None):
+        action = act(frozen, state, history=history)
+        plan = frozen.last_plan
         if plan.components.get("monitor_controlled"):
             view = plan.search_observation
             key = route(view.modes)
@@ -56,9 +56,9 @@ def run(job):
                                      proposal=vars(view.proposal), tied=plan.components["monitor_tied_actions"])
         return action
 
-    with patch.object(policy, "act", trace):
+    with patch.object(type(policy), "act", trace):
         check = system.review_search_control(seed_base=base, pairs_per_window=pairs)
-    if sum(used.values()) != sum(w["controlled_steps"] for w in check["windows"]):
+    if sum(used.values()) != sum(w["intervention_steps"] for w in check["windows"]):
         raise AssertionError("review lost an executed routing decision")
     # The holdout is never used for approval. Disable permission on an
     # independent frozen copy for paired testing of the deployed policy.

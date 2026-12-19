@@ -167,6 +167,7 @@ def motion_split(before, after, delta, actions, split, drift, min_support):
         residual[mask] -= rows.mean(axis=0)
     scale = residual[:split].std(axis=0)
     varying = scale > 1e-8
+    varying[list(drift)] = False
     if not varying.any():
         return None
     y = residual[:, varying] / scale[varying]

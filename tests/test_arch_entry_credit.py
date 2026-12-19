@@ -41,6 +41,13 @@ class CreditTests(unittest.TestCase):
         self.assertEqual(self.credit.gain, -1.)
         self.assertIsNone(self.adv.book.settle("terminal"))
 
+    def test_environment_done_wins_over_reset_motion(self):
+        self.cross()
+        self.adv.observe(np.zeros(2), np.array([4., 0.]), Signal(), True)
+        self.assertEqual(self.credit.count, 1)
+        self.assertLess(self.credit.gain, 0.)
+        self.assertIsNone(self.adv.book.pending)
+
     def test_freeze_cancel_and_no_simulated_writes(self):
         self.cross()
         self.adv.begin()

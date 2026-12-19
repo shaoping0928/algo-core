@@ -252,6 +252,14 @@ class CircuitMemory:
         self.v_int.fill(0.0)
         self._initialized = False
 
+    def restore(self, cap, integral) -> None:
+        """Resume an already observed prefix without integrating its last frame twice."""
+        if np.shape(cap) != self.v_cap.shape or np.shape(integral) != self.v_int.shape:
+            raise ValueError("circuit memory width changed")
+        self.v_cap[:] = cap
+        self.v_int[:] = integral
+        self._initialized = True
+
     def update(self, obs: np.ndarray, signal: Signal | None = None) -> None:
         del signal
         x = np.asarray(obs, dtype=float).reshape(-1)
@@ -415,13 +423,24 @@ class RidgeWorldModel:
         else:
             self.gpu = None
 
+    def __copy__(self):
+        """A same-process planning view shares GPU resources and graph bindings."""
+        view = object.__new__(type(self))
+        view.__dict__.update(self.__dict__)
+        return view
+
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         state["gpu"] = None
+        if self.rule_bank is not None:
+            state["_rule_graph"] = self.rule_bank.association_graph
         return state
 
     def __setstate__(self, state: dict) -> None:
+        graph = state.pop("_rule_graph", None)
         self.__dict__.update(state)
+        if graph is not None:
+            self.rule_bank.restore_associations(graph)
         self.__dict__.setdefault("residual_bias", None)
         self.__dict__.setdefault("rule_bank", None)
         self.__dict__.setdefault("signal_reference", None)
@@ -601,6 +620,8 @@ class RidgeWorldModel:
     def fit(self, transitions: Sequence[StateTransition], *, replay_gate=None) -> None:
         if not transitions:
             return
+        if self.rule_bank is not None:
+            self.rule_bank.check_refit()
         control = getattr(self.rule_bank, "control", None)
         if control is not None:
             control.approved_version = None

@@ -134,6 +134,8 @@ class _InputNodeSupport:
         self.concept_capacity = 0
         self.derived_nodes = {}
         self.derived_graph = None
+        self._concept_overflow = {}
+        self._concept_turn = 0
         nodes = list(
             DEFAULT_INPUT_NODES if input_nodes is None else input_nodes
         )
@@ -149,18 +151,35 @@ class _InputNodeSupport:
         self.input_nodes: List[InputNode] = nodes
         self.input_ids: Dict[str, int] = ids
 
+    @property
+    def layout_ids(self):
+        """Coordinate owners including inactive slots, independent of activation."""
+        ids = np.empty(self.dim, dtype=int)
+        for node in self.feature_nodes:
+            ids[node.slice] = node.id
+        return ids
+
     def register_concepts(self, graph, width, origin):
         """Register only observable roots. Never repurpose a fitted column."""
         from .conditional_transition import observable_concepts
         from .concepts import ConceptGraph, merge_roots
 
-        remaining = self.concept_capacity - len(self.derived_nodes)
-        if remaining <= 0:
+        if not self.concept_capacity:
             return
-        visible = observable_concepts(graph, width)
+        # A full fitted readout must not block later frame/stage proposals.
+        # Retain only the latest overflow per producer, with no inherited credit.
+        if not hasattr(self, "_concept_overflow"):
+            self._concept_overflow = {}
+            self._concept_turn = 0
+        self._concept_overflow.pop(origin, None)
+        visible = observable_concepts(graph, width, known=self.derived_nodes)
         if visible is None:
             return
-        fresh = [k for k in visible.roots if k not in self.derived_nodes][:remaining]
+        remaining = self.concept_capacity - len(self.derived_nodes)
+        fresh, overflow = visible.roots[:remaining], visible.roots[remaining:]
+        if overflow:
+            self._concept_overflow[origin] = ConceptGraph.restore(visible.snapshot(overflow))
+            self._concept_turn += 1
         if not fresh:
             return
         # Publish a new graph so consumers of earlier versions stay frozen.
@@ -170,6 +189,29 @@ class _InputNodeSupport:
             self.derived_nodes[key] = DerivedConceptNode(
                 len(self.derived_nodes), merged.nodes[key]["identity"], key, origin)
         self.derived_graph = merged
+
+    def stage_concepts(self, graph, width):
+        """Bounded competition for the next fit, detached from fitted columns."""
+        from .conditional_transition import MAX_SHARED, observable_concepts
+        from .concepts import ConceptGraph, merge_roots
+
+        merged = merge_roots(ConceptGraph(), self.derived_graph)
+        fixed = list(merged.roots)
+        for extra in getattr(self, "_concept_overflow", {}).values():
+            merge_roots(merged, extra)
+        merge_roots(merged, observable_concepts(graph, width, known=set(merged.roots)))
+        if not merged.roots:
+            return None
+        if len(merged.roots) > MAX_SHARED:
+            # Rotate on registration only, never on reads or during a plan.
+            def rotate(keys):
+                index = self._concept_turn % len(keys) if keys else 0
+                return keys[index:] + keys[:index]
+            fresh = rotate(merged.roots[len(fixed):])
+            retain = min(len(fixed), max(MAX_SHARED // 2, MAX_SHARED - len(fresh)))
+            roots = rotate(fixed)[:retain] + fresh[:MAX_SHARED-retain]
+            return ConceptGraph.restore(merged.snapshot(roots))
+        return merged
 
     def derived_columns(self, states):
         block = np.zeros((len(states), self.concept_capacity))

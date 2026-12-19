@@ -10,25 +10,28 @@ from .concepts import ConceptGraph
 MAX_SHARED = 12
 
 
-def observable_concepts(graph, width, blocked=()):
+def observable_concepts(graph, width, blocked=(), *, excluded=(), known=()):
     """Snapshot action-free expressions over the current observation.
 
     A branch cannot see a future action or a missing history slot. Reject
     incompatible subtrees, including their descendants, before importing.
+    Blocked inputs need a controllable partner. Excluded inputs are never visible.
     """
     if graph is None:
         return None
     usable = set()
     controllable = set()
     for key, node in graph.nodes.items():
-        if node["op"] == "action" or (node["op"] == "input" and node["value"] >= width):
+        if node["op"] == "action" or (node["op"] == "input" and
+                                      (node["value"] >= width or node["value"] in excluded)):
             continue
         if all(k in usable for k in node["children"]):
             usable.add(key)
             if ((node["op"] == "input" and node["value"] not in blocked)
                     or any(k in controllable for k in node["children"])):
                 controllable.add(key)
-    roots = [k for k in graph.roots if k in controllable and graph.nodes[k]["op"] != "input"]
+    roots = [k for k in graph.roots if k in controllable and k not in known
+             and graph.nodes[k]["op"] != "input"]
     return ConceptGraph.restore(graph.snapshot(roots[:MAX_SHARED])) if roots else None
 
 

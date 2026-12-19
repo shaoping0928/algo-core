@@ -129,7 +129,12 @@ class StaticStateFeatures:
         X = np.asarray([r.state.as_array() for r in rows], dtype=float)
         X_core = np.hstack([X[:, core_cols], np.ones((len(rows), 1), dtype=float)])
         gram = X_core.T @ X_core + 1e-4 * np.eye(X_core.shape[1])
-        proj = X_core @ np.linalg.solve(gram, X_core.T)
+        # Factor the ridge projection. Forming X @ solver would allocate
+        # a quadratic replay-by-replay matrix for every feature refit.
+        solver = np.linalg.solve(gram, X_core.T)
+
+        def residual(values):
+            return values - X_core @ (solver @ values)
         y_val = np.asarray(
             [float(r.signal.dopamine) - float(r.signal.pain) for r in rows],
             dtype=float,
@@ -138,8 +143,8 @@ class StaticStateFeatures:
             [1.0 if float(r.signal.pain) > 0.5 else 0.0 for r in rows],
             dtype=float,
         )
-        r_val = y_val - proj @ y_val
-        r_pain = y_pain - proj @ y_pain
+        r_val = residual(y_val)
+        r_pain = residual(y_pain)
         n_val = float(np.linalg.norm(r_val))
         n_pain = float(np.linalg.norm(r_pain))
         min_next_corr = float(getattr(self, "min_next_corr", 0.0))
@@ -149,12 +154,12 @@ class StaticStateFeatures:
         if min_next_corr > 0.0:
             X_next = np.asarray([r.next_state.as_array() for r in rows], dtype=float)
             d_core = X_next[:, core_cols] - X[:, core_cols]
-            r_next = d_core - proj @ d_core
+            r_next = residual(d_core)
             n_next = np.linalg.norm(r_next, axis=0)
         kept: list[int] = []
-        next_candidates: list[tuple[float, int]] = []
+        next_candidates = {}
         for col in extra_cols:
-            rc = X[:, col] - proj @ X[:, col]
+            rc = residual(X[:, col])
             nc = float(np.linalg.norm(rc))
             if nc <= 1e-8:
                 continue
@@ -169,33 +174,29 @@ class StaticStateFeatures:
                     dots = np.abs(rc @ r_next[:, valid])
                     corr_next = float(np.max(dots / (nc * n_next[valid])))
                     if corr_next >= min_next_corr:
-                        next_candidates.append((corr_next, col))
+                        next_candidates[col] = rc
         if next_candidates:
             if max_next_cols <= 0:
-                kept.extend(col for _score, col in next_candidates)
+                kept.extend(next_candidates)
             else:
                 kept.extend(
                     self._select_orthogonal_next_cols(
-                        X, proj, r_next, [c for _s, c in next_candidates],
-                        min_next_corr, max_next_cols,
+                        r_next, next_candidates, min_next_corr, max_next_cols,
                     )
                 )
         return kept
 
     @staticmethod
     def _select_orthogonal_next_cols(
-        X: np.ndarray,
-        proj: np.ndarray,
         r_next: np.ndarray,
-        candidates: list[int],
+        res_cols: dict[int, np.ndarray],
         min_next_corr: float,
         max_next_cols: int,
     ) -> list[int]:
         """Greedy orthogonal forward selection of transition-predictive columns."""
         selected: list[int] = []
-        pool = list(candidates)
+        pool = list(res_cols)
         res_target = r_next.copy()
-        res_cols = {col: X[:, col] - proj @ X[:, col] for col in pool}
         for _ in range(max_next_cols):
             n_t = np.linalg.norm(res_target, axis=0)
             valid = n_t > 1e-8

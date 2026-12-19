@@ -162,6 +162,12 @@ class StageMemory:
         )
         return StageView(segment.key_signal, segment.summary, expanded)
 
+    @property
+    def episode_ids(self):
+        """Map local trajectory positions to real episodes after filtering."""
+        origins = getattr(self, "_origins", ())
+        return tuple(o[0] if o is not None else None for o in origins) if origins else None
+
     def frame_indices(self, tree, index: int) -> range:
         """Resolve against the same stream, without reusing old stage credit."""
         segment = self.segments[index]

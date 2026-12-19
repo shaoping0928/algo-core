@@ -15,6 +15,25 @@ import numpy as np
 from .types import StateTransition
 
 
+def chronological(rows):
+    """Order real frame addresses, keeping the most recent copy on overlap."""
+    by_address = {(int(r.episode), int(r.step)): r for r in rows}
+    return [by_address[key] for key in sorted(by_address)]
+
+
+def contiguous_spans(rows):
+    """A replay gap is a censoring boundary, never an observed transition."""
+    span = []
+    for row in sorted(rows, key=lambda r: (int(r.episode), int(r.step))):
+        if span and (span[-1].episode != row.episode or span[-1].signal.done
+                     or span[-1].step + 1 != row.step):
+            yield span
+            span = []
+        span.append(row)
+    if span:
+        yield span
+
+
 @dataclass
 class TransitionTargets:
     """Array-packed transition inputs and supervised targets."""
@@ -32,6 +51,39 @@ class TransitionTargets:
     has_next: np.ndarray
     dopamines: np.ndarray
     values: np.ndarray
+
+    def bootstrap_open_mc(self, gamma, prior=None):
+        """Use an earlier arrival estimate at each censored boundary.
+
+        V at the last observed arrival already includes its incoming reward.
+        Without a frozen model use only the mean *remaining* return of
+        previously completed spans. Never cross a gap to take a successor.
+        """
+        report = dict(frozen=0, empirical=0, unresolved=0)
+        start = 0
+        remaining = 0.
+        count = 0
+        for stop in np.flatnonzero(~self.has_next):
+            if self.done[stop]:
+                # Only nonterminal arrivals have remaining continuation.
+                remaining += float(self.values[start+1:stop+1].sum())
+                count += stop-start
+            elif prior is not None:
+                value = float(prior[stop])
+                if not np.isfinite(value):
+                    raise ValueError("nonfinite MC boundary estimate")
+                self.values[stop] = value
+                report["frozen"] += 1
+            elif count:
+                self.values[stop] += gamma * remaining / count
+                report["empirical"] += 1
+            else:
+                report["unresolved"] += 1
+            if not self.done[stop]:
+                for i in range(stop-1, start-1, -1):
+                    self.values[i] = self.dopamines[i] + gamma*self.values[i+1]
+            start = stop+1
+        return report
 
 
 class TargetBuilder:
@@ -54,9 +106,6 @@ class TargetBuilder:
         """Compute packed transition arrays and targets for ``rows``."""
         discounted_pain = self.risk_target == "discounted_pain"
         td_risk = self.risk_target == "td"
-        by_episode: dict[int, list[StateTransition]] = {}
-        for row in rows:
-            by_episode.setdefault(int(row.episode), []).append(row)
 
         xs: list[np.ndarray] = []
         current_xs: list[np.ndarray] = []
@@ -72,13 +121,12 @@ class TargetBuilder:
         dops_out: list[float] = []
         vals_out: list[float] = []
 
-        for ep in sorted(by_episode):
-            items = sorted(by_episode[ep], key=lambda r: int(r.step))
+        for items in contiguous_spans(rows):
             n = len(items)
             pains = [float(r.signal.pain) for r in items]
             dops = [float(r.signal.dopamine) for r in items]
             done_ep = [bool(r.signal.done) for r in items]
-            ep_died_pain = bool(n > 0 and pains[-1] > 0.5)
+            ep_died_pain = bool(done_ep[-1] and pains[-1] > 0.5)
             ep_doom = np.zeros(n, dtype=float)
             ep_ignore = np.zeros(n, dtype=bool)
             if ep_died_pain:

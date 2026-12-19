@@ -223,6 +223,8 @@ class LocalTransitionLearner:
                 % (actual_vector.shape, prediction.vector.shape)
             )
         error = actual_vector - prediction.vector
+        if not np.isfinite(error).all():
+            raise ValueError("non-finite local prediction error")
         nodes = {int(node.id): node for node in self.node_bank.nodes}
         node_errors: Dict[int, float] = {}
         for node_id, node in nodes.items():
@@ -249,13 +251,18 @@ class LocalTransitionLearner:
                 if value > self.error_threshold
             ]
             if eligible and surprising:
-                share = 1.0 / float(len(eligible))
+                # Each source activation scales both the weight update and
+                # its contribution to the next prediction. Bound the total
+                # correction on this input to correction_rate * error, while
+                # preserving the original step for low-energy inputs.
+                energy = sum(weight * scale * scale for _, scale, weight in eligible)
+                share = 1.0 / max(float(len(eligible)), energy)
                 for source_id, scale, weight in eligible:
                     for target_id in surprising:
                         target = nodes[target_id]
                         delta = error[target.slice]
-                        if float(np.linalg.norm(delta)) <= self.error_threshold:
-                            continue
+                        # The mean absolute error already exceeded the
+                        # threshold. Its L2 norm cannot be smaller.
                         edge = self.edge_bank.correct_transition(
                             source_id, target_id, "action",
                             action=int(prediction.action),

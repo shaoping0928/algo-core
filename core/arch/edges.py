@@ -267,8 +267,12 @@ class EdgeBank:
         action: int,
         signal: Signal,
         key=None,
+        *,
+        associations_only: bool = False,
     ) -> None:
-        """Record self-transition/action edges and co-change associations."""
+        """Record co-change even when the local learner owns the delta updates."""
+        if associations_only and not self.record_association:
+            return
         if key is not None and self.seen_limit > 0:
             if key in self._seen:
                 return
@@ -286,7 +290,7 @@ class EdgeBank:
             "pain": float(signal.pain),
             "dopamine": float(signal.dopamine),
         }
-        source_regions = {
+        source_regions = {} if associations_only else {
             node.id: self._nearest_region(
                 node_bank, node, values[node.slice],
             )
@@ -298,6 +302,8 @@ class EdgeBank:
             if float(np.linalg.norm(delta)) <= self.change_eps:
                 continue
             changed.append(int(node.id))
+            if associations_only:
+                continue
             region = source_regions[node.id]
             if self.record_action:
                 self.observe_transition(
@@ -330,6 +336,8 @@ class EdgeBank:
             if abs(delta_value) <= self.input_change_eps:
                 continue
             changed_inputs.append(int(input_node.id))
+            if associations_only:
+                continue
             delta = np.asarray([delta_value], dtype=float)
             if self.record_action:
                 self.observe_transition(
@@ -354,8 +362,22 @@ class EdgeBank:
                 ]
                 for input_id in changed_inputs:
                     for node_id in observed:
-                        if node_id != input_id:
+                        # A co-change above already counted this fact.
+                        if node_id != input_id and node_id not in changed:
                             self.observe_association(input_id, node_id)
+
+    def directed_links(self):
+        """Read a symmetric association both ways without duplicating evidence.
+
+        The canonical ordering of an association is only its storage key.
+        For all other edge types the stored order is meaningful.
+        """
+        for edge in self.edges.values():
+            if edge.support <= 0:
+                continue
+            yield edge.source, edge.target, edge
+            if edge.kind == "association" and edge.source != edge.target:
+                yield edge.target, edge.source, edge
 
     def edges_of(self, kind: Optional[str] = None,
                  source: Optional[int] = None,
