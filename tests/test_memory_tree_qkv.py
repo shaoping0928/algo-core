@@ -671,8 +671,8 @@ class TestMemoryTreeQKV(unittest.TestCase):
         cfg = MemoryTreeQKVConfig(
             dim=8, num_heads=2, num_hops=3, boundary_ids=(7,),
             max_segment_len=6, chunk_size=6, enable_prev_link=True,
-            enable_local_attn=True, deep_local_layers=True,
-            symmetric_qk=True, section_size=2, section_prior=0.5,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            symmetric_qk=False, section_size=2, section_prior=0.5,
             enable_pointer=True, seed=29,
         )
         m = MemoryTreeQKV(vocab_size=10, config=cfg)

@@ -92,6 +92,7 @@ class MemoryTreeQKVConfig:
     passage_mode: str = "structured"  # "structured" | "mean"
     enable_prev_link: bool = False
     enable_local_attn: bool = False  # unified within-passage causal leaves + cross-passage tree
+    include_prev_leaves: bool = False  # also include immediately prior passage's leaves in local QKV (no boundary amnesia)
     deep_local_layers: bool = False  # propagate per-hop updated leaf states to upper hops (true multi-layer depth)
     symmetric_qk: bool = False
     shared_tree_kv: bool = False
@@ -1443,6 +1444,16 @@ class MemoryTreeQKV:
             local_mask, np.log(1.0 + np.maximum(q_loc_arr[:, None] - loc_idx, 0.0)), 0.0,
         ).astype(self._dtype)
 
+        # Precompute strictly causal previous-passage leaf mask & distance (eliminates turn-boundary amnesia)
+        prev_seg_arr = np.maximum(q_seg_arr - 1, 0)
+        has_prev_seg = q_seg_arr > 0
+        prev_lens = seg_lens[prev_seg_arr]
+        prev_loc_mask = has_prev_seg[:, None] & (loc_idx < prev_lens[:, None])  # (N, L)
+        prev_dist = (q_loc_arr[:, None] + prev_lens[:, None] - loc_idx).astype(np.float64)
+        prev_loc_rec = np.where(
+            prev_loc_mask, np.log(1.0 + np.maximum(prev_dist, 0.0)), 0.0,
+        ).astype(self._dtype)
+
         return {
             "S": n_s,
             "L": max_l,
@@ -1458,6 +1469,9 @@ class MemoryTreeQKV:
             "rec_mat": rec_mat.astype(self._dtype),
             "local_mask": local_mask,
             "local_rec": local_rec,
+            "prev_seg": prev_seg_arr,
+            "prev_loc_mask": prev_loc_mask,
+            "prev_loc_rec": prev_loc_rec,
             "base_logits": b_slice,
         }
 
@@ -1535,6 +1549,10 @@ class MemoryTreeQKV:
         rec_mat = doc["rec_mat"]  # (N, S)
         local_mask = doc["local_mask"]  # (N, L)
         local_rec = doc["local_rec"]  # (N, L)
+        use_prev_leaves = bool(cfg.enable_local_attn and cfg.include_prev_leaves)
+        prev_seg = doc.get("prev_seg")
+        prev_loc_mask = doc.get("prev_loc_mask")
+        prev_loc_rec = doc.get("prev_loc_rec")
 
         # 3. Multi-hop unified BLAS QKV (Prior Passages + optional Level-2 Sections + optional Local Leaves)
         hop_caches: List[Dict[str, Any]] = []
@@ -1596,10 +1614,11 @@ class MemoryTreeQKV:
 
             null_col = np.broadcast_to(null_b[None, :, None], (n_q, h, 1))
 
-            # Optional within-passage causal leaf attention unified in the SAME softmax!
+            # Optional within-passage (and optional immediately prior passage) causal leaf attention!
             k_loc_all = None
             v_loc_all = None
             attn_loc = None
+            attn_prev_loc = None
             h_loc_in = h_cur if use_deep_local else h_all
             if cfg.enable_local_attn:
                 loc_rec_w = p[f"loc_rec_{r}"]
@@ -1612,14 +1631,32 @@ class MemoryTreeQKV:
                     loc_raw - loc_rec_w[None, :, None] * local_rec[:, None, :],
                     neg_inf,
                 )
-                full_logits = np.concatenate([scores, loc_scores, null_col], axis=-1)  # (N, H, S+L+1)
-                full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
-                attn_p = full_attn[:, :, :n_s]
-                attn_loc = full_attn[:, :, n_s : n_s + max_l]
-                m_pass = np.matmul(attn_p.transpose(1, 0, 2), v_all).transpose(1, 0, 2)  # (N, H, dk)
-                v_loc_q = v_loc_all[q_seg]  # (N, H, L, dk)
-                m_loc = np.matmul(attn_loc[:, :, None, :], v_loc_q).squeeze(-2)  # (N, H, dk)
-                m_heads = m_pass + m_loc
+                if use_prev_leaves and prev_seg is not None and prev_loc_mask is not None and prev_loc_rec is not None:
+                    k_prev_q = k_loc_all[prev_seg]  # (N, H, L, dk)
+                    prev_raw = np.matmul(q_proj[:, :, None, :], k_prev_q.swapaxes(-1, -2)).squeeze(-2) * scale
+                    prev_scores = np.where(
+                        prev_loc_mask[:, None, :],
+                        prev_raw - loc_rec_w[None, :, None] * prev_loc_rec[:, None, :],
+                        neg_inf,
+                    )
+                    full_logits = np.concatenate([scores, loc_scores, prev_scores, null_col], axis=-1)
+                    full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
+                    attn_p = full_attn[:, :, :n_s]
+                    attn_loc = full_attn[:, :, n_s : n_s + max_l]
+                    attn_prev_loc = full_attn[:, :, n_s + max_l : n_s + 2 * max_l]
+                    m_pass = np.matmul(attn_p.transpose(1, 0, 2), v_all).transpose(1, 0, 2)
+                    m_loc = np.matmul(attn_loc[:, :, None, :], v_loc_all[q_seg]).squeeze(-2)
+                    m_prev = np.matmul(attn_prev_loc[:, :, None, :], v_loc_all[prev_seg]).squeeze(-2)
+                    m_heads = m_pass + m_loc + m_prev
+                else:
+                    full_logits = np.concatenate([scores, loc_scores, null_col], axis=-1)  # (N, H, S+L+1)
+                    full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
+                    attn_p = full_attn[:, :, :n_s]
+                    attn_loc = full_attn[:, :, n_s : n_s + max_l]
+                    m_pass = np.matmul(attn_p.transpose(1, 0, 2), v_all).transpose(1, 0, 2)  # (N, H, dk)
+                    v_loc_q = v_loc_all[q_seg]  # (N, H, L, dk)
+                    m_loc = np.matmul(attn_loc[:, :, None, :], v_loc_q).squeeze(-2)  # (N, H, dk)
+                    m_heads = m_pass + m_loc
             else:
                 full_logits = np.concatenate([scores, null_col], axis=-1)  # (N, H, S+1)
                 full_attn = _softmax(full_logits, axis=-1).astype(dt, copy=False)
@@ -1649,6 +1686,7 @@ class MemoryTreeQKV:
                 "full_attn": full_attn,
                 "attn_p": attn_p,
                 "attn_loc": attn_loc,
+                "attn_prev_loc": attn_prev_loc,
                 "m_flat": m_flat,
                 "ln1_cache": ln1_cache,
                 "s_norm2": s_norm2,
@@ -1784,6 +1822,10 @@ class MemoryTreeQKV:
         q_seg = doc["q_seg"]
         local_mask = doc["local_mask"]
         local_rec = doc["local_rec"]
+        use_prev_leaves = bool(cfg.enable_local_attn and cfg.include_prev_leaves)
+        prev_seg = doc.get("prev_seg")
+        prev_loc_mask = doc.get("prev_loc_mask")
+        prev_loc_rec = doc.get("prev_loc_rec")
 
         rows = np.arange(n_q)
         y = doc["q_tgt"]
@@ -1944,10 +1986,16 @@ class MemoryTreeQKV:
 
             dot = np.sum(d_attn_p * attn_p, axis=-1, keepdims=True)
             d_attn_loc = None
+            d_attn_prev_loc = None
+            attn_prev_loc = hc.get("attn_prev_loc")
             if cfg.enable_local_attn and attn_loc is not None and hc["v_loc_all"] is not None:
                 v_loc_q = hc["v_loc_all"][q_seg]  # (N, H, L, dk)
                 d_attn_loc = np.matmul(dm_heads[:, :, None, :], v_loc_q.swapaxes(-1, -2)).squeeze(-2)  # (N, H, L)
                 dot = dot + np.sum(d_attn_loc * attn_loc, axis=-1, keepdims=True)
+                if use_prev_leaves and attn_prev_loc is not None and prev_seg is not None:
+                    v_prev_q = hc["v_loc_all"][prev_seg]
+                    d_attn_prev_loc = np.matmul(dm_heads[:, :, None, :], v_prev_q.swapaxes(-1, -2)).squeeze(-2)
+                    dot = dot + np.sum(d_attn_prev_loc * attn_prev_loc, axis=-1, keepdims=True)
 
             d_scores = np.where(hc["active_mask"], attn_p * (d_attn_p - dot), zero)
             d_null = full_attn[:, :, -1:] * (zero - dot)
@@ -1979,7 +2027,7 @@ class MemoryTreeQKV:
                     grads[f"Wk_{r}"] += sec_mat.T @ dk_sec_flat
                 dsec_mat += dk_sec_flat @ wk.T
 
-            # Within-passage causal leaf backward
+            # Within-passage (and optional immediately prior passage) causal leaf backward
             if cfg.enable_local_attn and attn_loc is not None and d_attn_loc is not None and hc["k_loc_all"] is not None:
                 d_loc_scores = np.where(local_mask[:, None, :], attn_loc * (d_attn_loc - dot), zero)
                 grads[f"loc_rec_{r}"] += np.sum(-d_loc_scores * local_rec[:, None, :], axis=(0, 2))
@@ -1991,6 +2039,15 @@ class MemoryTreeQKV:
                 dv_loc_all = np.zeros((n_s, max_l, d), dtype=dt)
                 np.add.at(dk_loc_all, q_seg, dk_loc_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
                 np.add.at(dv_loc_all, q_seg, dv_loc_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
+                if use_prev_leaves and attn_prev_loc is not None and d_attn_prev_loc is not None and prev_seg is not None and prev_loc_mask is not None and prev_loc_rec is not None:
+                    d_prev_scores = np.where(prev_loc_mask[:, None, :], attn_prev_loc * (d_attn_prev_loc - dot), zero)
+                    grads[f"loc_rec_{r}"] += np.sum(-d_prev_scores * prev_loc_rec[:, None, :], axis=(0, 2))
+                    k_prev_q = hc["k_loc_all"][prev_seg]
+                    dq_proj += np.matmul(d_prev_scores[:, :, None, :], k_prev_q).squeeze(-2) * scale
+                    dk_prev_q = (d_prev_scores[:, :, :, None] * q_proj[:, :, None, :]) * scale
+                    dv_prev_q = attn_prev_loc[:, :, :, None] * dm_heads[:, :, None, :]
+                    np.add.at(dk_loc_all, prev_seg, dk_prev_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
+                    np.add.at(dv_loc_all, prev_seg, dv_prev_q.transpose(0, 2, 1, 3).reshape(n_q, max_l, d))
                 h_src = hc["h_loc_in"] if (use_deep_local and hc.get("h_loc_in") is not None) else h_all
                 h_flat = h_src.reshape(n_s * max_l, d)
                 dkl_flat = dk_loc_all.reshape(n_s * max_l, d)
@@ -2217,12 +2274,31 @@ class MemoryTreeQKV:
             pos += slen
 
         if cfg.deep_local_layers and cfg.enable_local_attn:
-            # Upper layers attend to lower-layer states of all tokens in the final passage
-            last_len = int(seg_lens[n_s - 1])
-            q_seg_arr = np.full(last_len, n_s - 1, dtype=np.int64)
-            q_loc_arr = np.arange(last_len, dtype=np.int64)
-            q_pos_arr = np.arange(t_len - last_len, t_len, dtype=np.int64)
-            q_tgt_arr = np.ones(last_len, dtype=np.int64)
+            if cfg.include_prev_leaves and n_s > 1:
+                # Recompute deep states over the last (num_hops + 1) passages for exact deep parity
+                start_s = max(0, n_s - (cfg.num_hops + 1))
+                q_s_list: List[int] = []
+                q_l_list: List[int] = []
+                q_p_list: List[int] = []
+                offset_p = int(seg_lens[:start_s].sum())
+                for s_i in range(start_s, n_s):
+                    sl = int(seg_lens[s_i])
+                    for l_i in range(sl):
+                        q_s_list.append(s_i)
+                        q_l_list.append(l_i)
+                        q_p_list.append(offset_p + l_i)
+                    offset_p += sl
+                q_seg_arr = np.asarray(q_s_list, dtype=np.int64)
+                q_loc_arr = np.asarray(q_l_list, dtype=np.int64)
+                q_pos_arr = np.asarray(q_p_list, dtype=np.int64)
+                q_tgt_arr = np.ones(len(q_pos_arr), dtype=np.int64)
+            else:
+                # Upper layers attend to lower-layer states of all tokens in the final passage
+                last_len = int(seg_lens[n_s - 1])
+                q_seg_arr = np.full(last_len, n_s - 1, dtype=np.int64)
+                q_loc_arr = np.arange(last_len, dtype=np.int64)
+                q_pos_arr = np.arange(t_len - last_len, t_len, dtype=np.int64)
+                q_tgt_arr = np.ones(last_len, dtype=np.int64)
         else:
             q_seg_arr = np.array([n_s - 1], dtype=np.int64)
             q_loc_arr = np.array([seg_lens[n_s - 1] - 1], dtype=np.int64)
@@ -2246,6 +2322,14 @@ class MemoryTreeQKV:
         local_rec = np.where(
             local_mask, np.log(1.0 + np.maximum(q_loc_arr[:, None] - loc_idx, 0.0)), 0.0,
         )
+        prev_seg_arr = np.maximum(q_seg_arr - 1, 0)
+        has_prev_seg = q_seg_arr > 0
+        prev_lens = seg_lens[prev_seg_arr]
+        prev_loc_mask = has_prev_seg[:, None] & (loc_idx < prev_lens[:, None])
+        prev_dist = (q_loc_arr[:, None] + prev_lens[:, None] - loc_idx).astype(np.float64)
+        prev_loc_rec = np.where(
+            prev_loc_mask, np.log(1.0 + np.maximum(prev_dist, 0.0)), 0.0,
+        )
         doc = {
             "S": n_s,
             "L": max_l,
@@ -2261,6 +2345,9 @@ class MemoryTreeQKV:
             "rec_mat": rec_mat.astype(self._dtype, copy=False),
             "local_mask": local_mask,
             "local_rec": local_rec.astype(self._dtype, copy=False),
+            "prev_seg": prev_seg_arr,
+            "prev_loc_mask": prev_loc_mask,
+            "prev_loc_rec": prev_loc_rec.astype(self._dtype, copy=False),
             "base_logits": b_slice,
         }
         orig_cfg = self.config
