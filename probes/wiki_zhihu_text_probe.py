@@ -87,6 +87,9 @@ def _run_discovery_arm(
     max_primitives: int = 6,
     factor_epochs: int = 2,
     seed: int = 7,
+    pre_content_gate: bool = False,
+    dedup_nmi: float | None = None,
+    support_shrinkage: float = 0.0,
 ):
     boundary_ids = tuple(i for i, ch in enumerate(vocab) if ch in ("\n", "。"))
     lib = ContextFeatureLibrary(
@@ -94,6 +97,7 @@ def _run_discovery_arm(
         min_validations=2, vocab_size=len(vocab),
     )
     profiler = FeatureProfiler(lib, vocab, boundary_ids=boundary_ids)
+    gate = FeatureContentGate()
     engine = FeatureProposalEngine(
         lib, profiler,
         config=FeatureProposalConfig(
@@ -113,9 +117,10 @@ def _run_discovery_arm(
             anchor_max_distance=16,
             anchor_occurrences=(1, 2),
             anchor_slot_offsets=(-1, 1),
+            pre_content_gate=gate if pre_content_gate else None,
+            dedup_nmi=dedup_nmi,
         ),
     )
-    gate = FeatureContentGate()
     train_targets = train[1:]
     val_targets = val[1:]
     val_folds = [f for f in np.array_split(np.arange(len(val_targets)), 2) if len(f)]
@@ -135,12 +140,15 @@ def _run_discovery_arm(
             return
         b_tr = profiler.buckets(train, node)
         audit = profiler.audit(train, node)
-        if gate.check(audit, None) is not None:
+        reason = gate.check(audit, None)
+        if reason is not None:
+            lib.record_rejection(node.feature_id, reason, version=node.version)
             return
-        factor = SparseFeatureFactorHead(
-            len(vocab), profiler.bucket_count(node),
-            FeatureFactorConfig(lr=0.015, weight_decay=1e-4, epochs=factor_epochs, batch_size=512, seed=seed),
+        factor_cfg = FeatureFactorConfig(
+            lr=0.015, weight_decay=1e-4, epochs=factor_epochs,
+            batch_size=512, seed=seed, support_shrinkage=support_shrinkage,
         )
+        factor = SparseFeatureFactorHead(len(vocab), profiler.bucket_count(node), factor_cfg)
         factor.fit(cur_tr, b_tr, train_targets)
         b_va = profiler.buckets(val, node)
         cand_va = cur_va + factor.W[b_va]
@@ -162,7 +170,7 @@ def _run_discovery_arm(
             if joint_refit and len(accepted_factors) >= 2:
                 joint_fit_factors(
                     base_train_logits, accepted_factors, accepted_tr_b, train_targets,
-                    FeatureFactorConfig(lr=0.015, weight_decay=1e-4, epochs=factor_epochs, batch_size=512, seed=seed),
+                    factor_cfg,
                 )
                 cur_tr = base_train_logits.copy()
                 cur_di = base_disc_logits.copy()

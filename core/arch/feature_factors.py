@@ -14,6 +14,7 @@ class FeatureFactorConfig:
     epochs: int = 3
     batch_size: int = 512
     seed: int = 0
+    support_shrinkage: float = 0.0
 
     def __post_init__(self):
         if (isinstance(self.lr, bool) or not isinstance(self.lr, (int, float))
@@ -24,12 +25,58 @@ class FeatureFactorConfig:
                 or not isfinite(self.weight_decay)
                 or self.weight_decay < 0):
             raise ValueError("weight_decay must be nonnegative and finite")
+        if (isinstance(self.support_shrinkage, bool)
+                or not isinstance(self.support_shrinkage, (int, float))
+                or not isfinite(self.support_shrinkage)
+                or self.support_shrinkage < 0):
+            raise ValueError("support_shrinkage must be nonnegative and finite")
         for name in ("epochs", "batch_size"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if type(self.seed) is not int:
             raise ValueError("seed must be an integer")
+
+
+def _apply_cell_support_shrinkage(
+    W: np.ndarray,
+    base_logits: np.ndarray,
+    buckets: np.ndarray,
+    targets: np.ndarray,
+    valid_indices: np.ndarray,
+    tau: float,
+) -> None:
+    """Shrink low-evidence (bucket, target) residuals conservatively toward zero.
+
+    Uses only training-set co-occurrence counts ``O[b, y]`` and base-model
+    expected counts ``E[b, y]`` (exact Poisson empirical-Bayes precision):
+      * Positive shifts ``W[b, y] > 0`` require observed co-occurrence ``O[b, y]``
+        (unseen pairs with ``O[b, y] = 0`` are zeroed out).
+      * Negative shifts ``W[b, y] < 0`` require base expected mass ``E[b, y]``
+        so low-expectation unseen pairs are shrunk toward zero while
+        well-supported negative calibrations are preserved.
+    """
+    if tau <= 0.0 or len(valid_indices) == 0:
+        return
+    bucket_count, vocab = W.shape
+    b = buckets[valid_indices].astype(np.int64)
+    y = targets[valid_indices].astype(np.int64)
+    counts = np.bincount(
+        b * vocab + y, minlength=bucket_count * vocab,
+    ).reshape(bucket_count, vocab).astype(np.float64)
+    b_log = base_logits[valid_indices].astype(np.float32)
+    sh = b_log - b_log.max(axis=1, keepdims=True)
+    exp = np.exp(np.clip(sh, -30.0, 0.0))
+    p_base = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
+    order = np.argsort(b, kind="mergesort")
+    sorted_b = b[order]
+    unique_b, start_idx = np.unique(sorted_b, return_index=True)
+    expected = np.zeros((bucket_count, vocab), dtype=np.float64)
+    expected[unique_b] = np.add.reduceat(p_base[order], start_idx, axis=0)
+    evidence = np.where(W >= 0.0, counts, expected)
+    scale = (evidence / (evidence + float(tau))).astype(np.float32)
+    W *= scale
+    W[:, 0] = 0.0
 
 
 class SparseFeatureFactorHead:
@@ -140,6 +187,11 @@ class SparseFeatureFactorHead:
                 self._vW[unique] = current_v
             if losses:
                 self.last_loss = float(np.mean(losses))
+        if self.config.support_shrinkage > 0.0:
+            _apply_cell_support_shrinkage(
+                self.W, base, index_all, target_array, valid_indices,
+                self.config.support_shrinkage,
+            )
         return self
 
     def add_to_residual(self, residual, buckets, *, scale: float = 1.0):
@@ -230,4 +282,10 @@ def joint_fit_factors(
             mean_loss = float(np.mean(losses))
             for factor in factors:
                 factor.last_loss = mean_loss
+    if cfg.support_shrinkage > 0.0:
+        for factor, b_all in zip(factors, validated_buckets):
+            _apply_cell_support_shrinkage(
+                factor.W, base, b_all, target_array, valid_indices,
+                cfg.support_shrinkage,
+            )
     return factors

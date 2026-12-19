@@ -17,12 +17,40 @@ import numpy as np
 from .context_feature_library import (
     ContextFeatureLibrary,
     ContextFeatureNode,
+    FeatureContentGate,
     FeatureProfiler,
     discover_anchor_tokens,
     discover_symbol_classes,
     feature_bucket_count,
     feature_complexity,
 )
+
+
+def _fast_partition_nmi(left: np.ndarray, right: np.ndarray) -> float:
+    """Fast vectorized normalized mutual information between two discrete bucket arrays."""
+    a = np.asarray(left, dtype=np.int64).reshape(-1)
+    b = np.asarray(right, dtype=np.int64).reshape(-1)
+    n = min(len(a), len(b))
+    if n == 0:
+        return 1.0
+    a, b = a[:n], b[:n]
+    _, inv_a, cnt_a = np.unique(a, return_inverse=True, return_counts=True)
+    _, inv_b, cnt_b = np.unique(b, return_inverse=True, return_counts=True)
+    pa = cnt_a.astype(np.float64) / float(n)
+    pb = cnt_b.astype(np.float64) / float(n)
+    ha = float(-np.sum(pa * np.log(np.maximum(pa, 1e-12))))
+    hb = float(-np.sum(pb * np.log(np.maximum(pb, 1e-12))))
+    if ha <= 1e-12 and hb <= 1e-12:
+        return 1.0
+    if ha <= 1e-12 or hb <= 1e-12:
+        return 0.0
+    nb = len(cnt_b)
+    joint_keys = inv_a * nb + inv_b
+    uniq_j, cnt_j = np.unique(joint_keys, return_counts=True)
+    pj = cnt_j.astype(np.float64) / float(n)
+    hj = float(-np.sum(pj * np.log(np.maximum(pj, 1e-12))))
+    mi = max(0.0, ha + hb - hj)
+    return float(max(0.0, min(1.0, mi / np.sqrt(ha * hb))))
 
 
 @dataclass(frozen=True)
@@ -33,6 +61,7 @@ class FeatureProposalConfig:
     max_compositions: int = 2
     max_bucket_count: int = 1024
     smoothing: float = 0.5
+    conditional_smoothing: float = 5.0
     composition_mode: str = "folded"
     max_composition_rounds: int = 3
     adaptive_smoothing: bool = True
@@ -46,6 +75,8 @@ class FeatureProposalConfig:
     anchor_max_distance: int = 16
     anchor_occurrences: tuple[int, ...] = (1, 2)
     anchor_slot_offsets: tuple[int, ...] = (-1, 1)
+    pre_content_gate: FeatureContentGate | None = None
+    dedup_nmi: float | None = None
 
     def __post_init__(self):
         for name in (
@@ -76,6 +107,20 @@ class FeatureProposalConfig:
                 or not isfinite(self.smoothing)
                 or self.smoothing <= 0):
             raise ValueError("smoothing must be positive and finite")
+        if (isinstance(self.conditional_smoothing, bool)
+                or not isinstance(self.conditional_smoothing, (int, float))
+                or not isfinite(self.conditional_smoothing)
+                or self.conditional_smoothing <= 0):
+            raise ValueError("conditional_smoothing must be positive and finite")
+        if self.pre_content_gate is not None and not isinstance(self.pre_content_gate, FeatureContentGate):
+            raise TypeError("pre_content_gate must be FeatureContentGate or None")
+        if self.dedup_nmi is not None and (
+            isinstance(self.dedup_nmi, bool)
+            or not isinstance(self.dedup_nmi, (int, float))
+            or not isfinite(self.dedup_nmi)
+            or not 0.0 < float(self.dedup_nmi) <= 1.0
+        ):
+            raise ValueError("dedup_nmi must be in (0, 1] or None")
         if (isinstance(self.class_min_similarity, bool)
                 or not isinstance(self.class_min_similarity, (int, float))
                 or not isfinite(self.class_min_similarity)
@@ -196,6 +241,7 @@ class FeatureProposalEngine:
         self.history: list[FeatureProposal] = []
         self.composition_decisions: list[dict] = []
         self._attempted_pairs: set[tuple[str, str]] = set()
+        self._rejected_primitives: set[str] = set()
 
     def _precompute_base(self, train, val, base_train_logits, base_val_logits):
         if base_train_logits is None or base_val_logits is None:
@@ -286,20 +332,33 @@ class FeatureProposalEngine:
             unique_b, start_idx = np.unique(sorted_b, return_index=True)
             expected = np.zeros((bucket_count, vocab), dtype=np.float64)
             expected[unique_b] = np.add.reduceat(p_tr[order], start_idx, axis=0)
-            prior_mass = smoothing * global_prior[None, :]
+            # Symmetric absolute cell pseudo-count shrinks unseen vocab columns
+            # and low-count (bucket, target) cells conservatively toward 0.0,
+            # and compares against a matched 1-bucket constant calibration bias
+            # so dead/constant features always score 0.0.
+            tau = float(self.config.conditional_smoothing)
             delta = np.log(
-                (counts + prior_mass + 1e-12)
-                / (expected + prior_mass + 1e-12)
+                (counts + tau) / (expected + tau)
             ).astype(np.float32)
             delta[:, 0] = 0.0
             delta[bucket_totals <= 0] = 0.0
+            global_exp = expected.sum(axis=0)
+            const_delta = np.log(
+                (global_counts + tau) / (global_exp + tau)
+            ).astype(np.float32)
+            const_delta[0] = 0.0
             rows_va = np.arange(len(val_idx))
+            const_va = b_va + const_delta[None, :]
+            sh_b = const_va - const_va.max(axis=1, keepdims=True)
+            exp_b = np.exp(np.clip(sh_b, -30.0, 0.0))
+            p_b = exp_b / np.maximum(exp_b.sum(axis=1, keepdims=True), 1e-12)
+            const_nll = float(-np.mean(np.log(np.maximum(p_b[rows_va, val_targets], 1e-12))))
             cand_va = b_va + delta[val_buckets]
             sh_c = cand_va - cand_va.max(axis=1, keepdims=True)
             exp_c = np.exp(np.clip(sh_c, -30.0, 0.0))
             p_c = exp_c / np.maximum(exp_c.sum(axis=1, keepdims=True), 1e-12)
             cand_nll = float(-np.mean(np.log(np.maximum(p_c[rows_va, val_targets], 1e-12))))
-            return base_nll - cand_nll
+            return const_nll - cand_nll
         probabilities = (
             counts
             + smoothing * global_prior[None, :]
@@ -320,6 +379,18 @@ class FeatureProposalEngine:
         base_cache = self._precompute_base(
             stream_train, stream_val, base_train_logits, base_val_logits,
         )
+        gate = self.config.pre_content_gate
+        dedup_nmi = self.config.dedup_nmi
+        active_partitions: list[tuple[int, np.ndarray]] = []
+        if dedup_nmi is not None:
+            for active_node in self.library.active_nodes():
+                active_partitions.append((
+                    self.profiler.bucket_count(active_node),
+                    self.profiler.buckets(stream_train, active_node),
+                ))
+        eligible: list[FeatureProposal] = []
+        rejected: list[FeatureProposal] = []
+        train_buckets_cache: dict[int, np.ndarray] = {}
         for proposal in proposals:
             node = proposal.node
             if node is None:
@@ -327,6 +398,32 @@ class FeatureProposalEngine:
             proposal.level = node.level
             proposal.version = node.version
             proposal.bucket_count = self.profiler.bucket_count(node)
+            proposal.trigger = trigger
+            if gate is not None:
+                audit = self.profiler.audit(stream_train, node)
+                reason = gate.check(audit, None)
+                if reason is not None:
+                    proposal.status = "rejected"
+                    proposal.rejection_reason = reason
+                    if trigger == "context_scan":
+                        self._rejected_primitives.add(proposal.feature_id)
+                    rejected.append(proposal)
+                    continue
+            if dedup_nmi is not None:
+                b_tr = self.profiler.buckets(stream_train, node)
+                train_buckets_cache[id(proposal)] = b_tr
+                dup = False
+                for ref_bc, ref_b in active_partitions:
+                    if ref_bc <= proposal.bucket_count and _fast_partition_nmi(b_tr, ref_b) >= float(dedup_nmi):
+                        dup = True
+                        break
+                if dup:
+                    proposal.status = "rejected"
+                    proposal.rejection_reason = "redundant_partition"
+                    if trigger == "context_scan":
+                        self._rejected_primitives.add(proposal.feature_id)
+                    rejected.append(proposal)
+                    continue
             raw_score = self._score(
                 node, stream_train, stream_val,
                 base_train_logits=base_train_logits,
@@ -341,19 +438,37 @@ class FeatureProposalEngine:
             proposal.size_penalty = penalty
             proposal.complexity = complexity.to_dict()
             proposal.discovery_score = raw_score - penalty
-            proposal.trigger = trigger
-        proposals.sort(
+            eligible.append(proposal)
+        eligible.sort(
             key=lambda item: (-item.discovery_score, item.feature_id),
         )
-        for rank, proposal in enumerate(proposals, 1):
+        if dedup_nmi is not None and len(eligible) > 1:
+            deduped: list[FeatureProposal] = []
+            kept_partitions: list[tuple[int, np.ndarray]] = []
+            for proposal in eligible:
+                b_tr = train_buckets_cache[id(proposal)]
+                dup = False
+                for ref_bc, ref_b in kept_partitions:
+                    if ref_bc <= proposal.bucket_count and _fast_partition_nmi(b_tr, ref_b) >= float(dedup_nmi):
+                        dup = True
+                        break
+                if dup:
+                    proposal.status = "rejected"
+                    proposal.rejection_reason = "redundant_partition"
+                    rejected.append(proposal)
+                else:
+                    kept_partitions.append((proposal.bucket_count, b_tr))
+                    deduped.append(proposal)
+            eligible = deduped
+        for rank, proposal in enumerate(eligible, 1):
             proposal.discovery_rank = rank
         if (
             trigger == "active_composition"
             and self.config.reserve_exact_composition
-            and proposals
+            and eligible
         ):
             compact = [
-                proposal for proposal in proposals
+                proposal for proposal in eligible
                 if proposal.node is not None
                 and int(proposal.node.metadata.get(
                     "raw_bucket_count", proposal.bucket_count,
@@ -362,7 +477,7 @@ class FeatureProposalEngine:
             if compact:
                 reserve = compact[0]
                 chosen = [reserve] + [
-                    proposal for proposal in proposals
+                    proposal for proposal in eligible
                     if proposal is not reserve
                 ][:max(top_k - 1, 0)]
                 selected = sorted(
@@ -370,11 +485,12 @@ class FeatureProposalEngine:
                 )
                 selection_policy = "reserve_exact"
             else:
-                selected = proposals[:top_k]
+                selected = eligible[:top_k]
                 selection_policy = "score"
         else:
-            selected = proposals[:top_k]
+            selected = eligible[:top_k]
             selection_policy = "score"
+        ordered_all = eligible + rejected
         # Publish the batch atomically. Registration mutates only new nodes.
         staging = copy(self.library)
         staging._nodes = self.library._nodes.copy()
@@ -403,14 +519,14 @@ class FeatureProposalEngine:
             staging.register(node)
             proposal.status = node.status
         self.library._nodes, self.library._latest = staging._nodes, staging._latest
-        for proposal in proposals:
+        for proposal in ordered_all:
             if id(proposal) in selected_ids:
                 continue
             if proposal.status == "proposed":
                 proposal.status = "not_selected"
                 proposal.rejection_reason = "selection_budget"
-        self.history.extend(proposals)
-        return proposals
+        self.history.extend(ordered_all)
+        return ordered_all
 
     def propose_primitives(
         self, train_stream, val_stream, *,
@@ -525,8 +641,11 @@ class FeatureProposalEngine:
                 operator="structure_scan", trigger="context_scan", node=node,
             ))
         # Repeat scans advance to previously unassessed primitives.
-        candidates = [candidate for candidate in candidates
-                      if self.library.next_version(candidate.feature_id) == 1]
+        candidates = [
+            candidate for candidate in candidates
+            if self.library.next_version(candidate.feature_id) == 1
+            and candidate.feature_id not in self._rejected_primitives
+        ]
         return self._rank(
             candidates, train_stream, val_stream,
             self.config.max_primitive_proposals if top_k is None else int(top_k),

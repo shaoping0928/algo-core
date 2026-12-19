@@ -153,6 +153,71 @@ class TestStructuredTextDiscovery(unittest.TestCase):
             f"expected anchor feature in {new_res['accepted_ids']}",
         )
 
+    def test_pre_content_gate_and_dedup_prevent_dead_candidate_budget_starvation(self) -> None:
+        from core.arch import FeatureContentGate
+        # Short repeating 3-token stream: offset_scan_11 is mostly valid on single stream,
+        # so construct a stream where anchor_slot is 100% collapsed (token 4 never appears)
+        # and verify pre_content_gate rejects collapsed candidates BEFORE spending top_k!
+        stream = np.asarray([1, 2, 3] * 120, dtype=np.int64)
+        lib = ContextFeatureLibrary(vocab_size=6)
+        profiler = FeatureProfiler(lib, [str(i) for i in range(6)])
+        engine = FeatureProposalEngine(
+            lib, profiler,
+            config=FeatureProposalConfig(
+                max_offset=6,
+                max_primitive_proposals=2,
+                include_zero_offset=True,
+                pre_content_gate=FeatureContentGate(),
+                dedup_nmi=0.99,
+            ),
+        )
+        props = engine.propose_primitives(stream, stream)
+        selected = [p for p in props if p.selected]
+        self.assertEqual(len(selected), 2)
+        # Every selected candidate must pass content gate AND not be NMI-duplicate of another!
+        for p in selected:
+            self.assertIsNone(FeatureContentGate().check(profiler.audit(stream, p.node), None))
+        # Redundant periodic echoes (e.g. offset_3 == offset_0) must be tagged redundant_partition.
+        self.assertTrue(any(p.rejection_reason == "redundant_partition" for p in props))
+
+    def test_conditional_score_is_robust_to_unseen_vocab_columns(self) -> None:
+        # Vocab size 64, but stream only uses tokens 1..4 (60 unseen columns with positive base prob!).
+        stream = np.asarray([1, 2, 3, 4] * 80, dtype=np.int64)
+        lib = ContextFeatureLibrary(vocab_size=64)
+        profiler = FeatureProfiler(lib, [str(i) for i in range(64)])
+        engine = FeatureProposalEngine(lib, profiler, config=FeatureProposalConfig(include_zero_offset=True))
+        base = np.zeros((len(stream) - 1, 64), dtype=np.float32)  # uniform over all 64 cols
+        real_node = ContextFeatureNode("o0", "symbol_offset", {"offset": 0})
+        dead_node = ContextFeatureNode("dead", "anchor_slot", {"anchor": 60, "occurrence": 1, "slot_offset": 1})
+        s_real = engine._score(real_node, stream, stream, base_train_logits=base, base_val_logits=base)
+        s_dead = engine._score(dead_node, stream, stream, base_train_logits=base, base_val_logits=base)
+        # Dead constant feature must score 0.0 above constant bias; real feature strictly positive!
+        self.assertAlmostEqual(s_dead, 0.0, places=5)
+        self.assertGreater(s_real, 0.4)
+        self.assertGreater(s_real, s_dead + 0.4)
+
+    def test_support_shrinkage_preserves_supported_and_dampens_unseen_negative_flips(self) -> None:
+        # Bucket 1 appears 20 times: 15x target=1, 1x target=2 (1-shot fluke), 0x target=3 (unseen!).
+        # Base model assigns high prob to target=3 (0.25) and lower prob to target=1 (0.10).
+        n, vocab = 200, 6
+        buckets = np.zeros(n, dtype=np.int64)
+        targets = np.full(n, 4, dtype=np.int64)
+        buckets[:16] = 1
+        targets[:15] = 1
+        targets[15] = 2  # 1-shot fluke!
+        base = np.zeros((n, vocab), dtype=np.float32)
+        base[:, 3] = 1.2  # strong base preference for target=3
+        cfg_raw = FeatureFactorConfig(lr=0.1, weight_decay=1e-4, epochs=12, batch_size=64, seed=0, support_shrinkage=0.0)
+        cfg_shrunk = FeatureFactorConfig(lr=0.1, weight_decay=1e-4, epochs=12, batch_size=64, seed=0, support_shrinkage=8.0)
+        f_raw = SparseFeatureFactorHead(vocab, 2, cfg_raw).fit(base, buckets, targets)
+        f_shrunk = SparseFeatureFactorHead(vocab, 2, cfg_shrunk).fit(base, buckets, targets)
+        # High-support positive (count=15, target=1) stays strongly positive (>50% of raw).
+        self.assertGreater(float(f_shrunk.W[1, 1]), 0.5 * float(f_raw.W[1, 1]))
+        # 1-shot fluke (count=1, target=2) is heavily dampened (1/9 = 11%).
+        self.assertLess(abs(float(f_shrunk.W[1, 2])), 0.25 * max(abs(float(f_raw.W[1, 2])), 1e-3))
+        # Unseen negative suppression (count=0, target=3) is strongly dampened toward 0!
+        self.assertLess(abs(float(f_shrunk.W[1, 3])), 0.6 * abs(float(f_raw.W[1, 3])))
+
 
 if __name__ == "__main__":
     unittest.main()
