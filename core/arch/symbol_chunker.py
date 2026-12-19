@@ -166,3 +166,33 @@ class UnsupervisedSymbolChunker:
             atoms = self.id_to_atoms[cid]
             out.append("".join(str(base_vocab[a]) if 0 <= a < len(base_vocab) else "?" for a in atoms))
         return out
+
+    def causal_suffix_chunks(self, stream: Sequence[int]) -> np.ndarray:
+        """Strictly causal longest learned multi-symbol chunk ending at each position ``t``.
+
+        Never reads any token beyond ``t``.  Returns an integer array of the
+        same length as ``stream`` with values in ``[0, len(self.merges)]``
+        where ``0`` indicates no learned multi-symbol chunk ends at ``t``, and
+        ``k >= 1`` corresponds to merge ``k - 1``.
+        """
+        arr = np.asarray(stream, dtype=np.int64).reshape(-1)
+        n = len(arr)
+        out = np.zeros(n, dtype=np.int64)
+        if n < 2 or not self.merges:
+            return out
+        lookup: Dict[Tuple[int, ...], int] = {}
+        max_len = 2
+        for m_idx, (_, _, cid) in enumerate(self.merges):
+            atoms = self.id_to_atoms[cid]
+            lookup[atoms] = m_idx + 1
+            if len(atoms) > max_len:
+                max_len = len(atoms)
+        seq = arr.tolist()
+        for t in range(1, n):
+            hi = min(max_len, t + 1)
+            for length in range(hi, 1, -1):
+                cid = lookup.get(tuple(seq[t - length + 1 : t + 1]))
+                if cid is not None:
+                    out[t] = cid
+                    break
+        return out

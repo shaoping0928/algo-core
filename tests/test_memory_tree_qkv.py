@@ -334,6 +334,74 @@ class TestMemoryTreeQKV(unittest.TestCase):
             self.assertNotIn(6, chunker.id_to_atoms[cid])
             self.assertNotIn(7, chunker.id_to_atoms[cid])
 
+        # Verify causal_suffix_chunks is strictly causal (mutating future never changes past)
+        s_a = [1, 2, 3, 6, 4, 5, 7, 1, 2, 3]
+        s_b = [1, 2, 3, 6, 4, 5, 7, 9, 9, 9]
+        ca = chunker.causal_suffix_chunks(s_a)
+        cb = chunker.causal_suffix_chunks(s_b)
+        self.assertEqual(ca[:7].tolist(), cb[:7].tolist())
+        self.assertGreater(int(ca[2]), 0)  # chunk [1,2,3] ends at t=2
+
+    def test_three_level_section_tree_gradients_and_memory_graph(self):
+        examples = [
+            ([[1, 2, 3], [4, 5, 6], [7, 8, 9], [2, 3, 4], [5, 6, 7]], [10, 1]),
+            ([[2, 3, 4], [5, 6, 7], [8, 9, 1], [3, 4, 5]], [10, 5]),
+        ]
+        targets = np.array([7, 4], dtype=np.int64)
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            enable_prev_link=True, symmetric_qk=True, enable_pointer=True,
+            pointer_only=True, section_size=2, section_k=0, section_prior=0.5, seed=37,
+        )
+        m = MemoryTreeQKV(vocab_size=12, config=cfg)
+        max_rel = _check_gradients(m, examples, targets)
+        self.assertLess(max_rel, 2e-4)
+
+        # Verify 3-level MemoryGraph materialization (Section=2 -> Passage=1 -> Frame=0)
+        graph = m.build_memory_graph(examples[0][0])
+        summary = graph.summary()
+        self.assertEqual(summary["kinds"]["section"], 3)
+        self.assertEqual(summary["kinds"]["passage"], 5)
+        self.assertEqual(summary["kinds"]["frame"], 15)
+        self.assertEqual(set(summary["levels"].keys()), {0, 1, 2})
+
+        # Verify section_k hard pruning at inference returns valid probabilities
+        probs_k = m.predict_examples(examples, section_k=1)
+        self.assertTrue(np.allclose(probs_k.sum(axis=-1), 1.0, atol=1e-6))
+
+    def test_chunk_augmented_document_gradients(self):
+        doc_tokens = [1, 2, 3, 9, 4, 5, 6, 9, 1, 2, 3, 4, 5]
+        chunk_ids = [0, 1, 2, 0, 0, 3, 0, 0, 0, 1, 2, 0, 3]
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, boundary_ids=(9,),
+            max_segment_len=8, enable_prev_link=True, symmetric_qk=True,
+            chunk_vocab_size=5, seed=41,
+        )
+        m = MemoryTreeQKV(vocab_size=12, config=cfg)
+        # Non-zero E_chunk for gradient check
+        m.params["E_chunk"] = np.random.default_rng(41).normal(0.0, 0.2, (5, 8))
+        doc = m._prepare_document(doc_tokens, chunk_ids=chunk_ids)
+        assert doc is not None
+        _, cache = m._forward_document(doc)
+        _, grads = m._backward_document(cache)
+        self.assertTrue(np.allclose(grads["E_chunk"][0], 0.0))
+        eps = 1e-5
+        for idx in (8, 17, 25):  # rows 1, 2, 3 of E_chunk
+            fp = m.params["E_chunk"].reshape(-1)
+            fg = grads["E_chunk"].reshape(-1)
+            orig = fp[idx]
+            fp[idx] = orig + eps
+            _, cp = m._forward_document(doc)
+            lp, _ = m._backward_document(cp)
+            fp[idx] = orig - eps
+            _, cm = m._forward_document(doc)
+            lm, _ = m._backward_document(cm)
+            fp[idx] = orig
+            num_g = (lp - lm) / (2.0 * eps)
+            ana_g = float(fg[idx])
+            if abs(num_g - ana_g) > 1e-6:
+                self.assertLess(abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6), 2e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,10 @@ class MemoryTreeQKVConfig:
     residual_zero_init: bool = False
     max_prior_passages: int = 16
     coarse_k: int = 0  # 0 = attend all prior passages; >0 = top-k coarse tree pruning
+    section_size: int = 0  # 0 = 2-level tree; >0 = 3-level Section(level=2)->Passage->Frame
+    section_k: int = 0  # 0 = soft section prior; >0 = top-k section pruning at inference
+    section_prior: float = 0.5
+    chunk_vocab_size: int = 0  # >0 enables strictly causal chunk-augmented embeddings
     parent_prior: float = 1.0
     lr: float = 0.004
     weight_decay: float = 1e-3
@@ -117,6 +121,12 @@ class MemoryTreeQKVConfig:
             raise ValueError("passage_mode must be 'structured' or 'mean'")
         if type(self.coarse_k) is not int or self.coarse_k < 0:
             raise ValueError("coarse_k must be >= 0")
+        if type(self.section_size) is not int or self.section_size < 0:
+            raise ValueError("section_size must be >= 0")
+        if type(self.section_k) is not int or self.section_k < 0:
+            raise ValueError("section_k must be >= 0")
+        if type(self.chunk_vocab_size) is not int or self.chunk_vocab_size < 0:
+            raise ValueError("chunk_vocab_size must be >= 0")
         if not isfinite(self.lr) or self.lr <= 0.0:
             raise ValueError("lr must be positive and finite")
         if not isfinite(self.weight_decay) or self.weight_decay < 0.0:
@@ -188,6 +198,8 @@ class MemoryTreeQKV:
 
         p = self.params
         p["E"] = rng.normal(0.0, s_in, (v, d)).astype(np.float64)
+        if cfg.chunk_vocab_size > 0:
+            p["E_chunk"] = np.zeros((cfg.chunk_vocab_size, d), dtype=np.float64)
         p["P_pos"] = rng.normal(0.0, 0.5 * s_in, (cfg.max_segment_len, d)).astype(np.float64)
 
         # Content-gated adaptive RC segment encoder
@@ -205,6 +217,12 @@ class MemoryTreeQKV:
         p["b_c"] = np.zeros(d, dtype=np.float64)
         p["ln_c_g"] = np.ones(d, dtype=np.float64)
         p["ln_c_b"] = np.zeros(d, dtype=np.float64)
+        if cfg.section_size > 0:
+            p["w_sec_sal"] = rng.normal(0.0, s_in, (d,)).astype(np.float64)
+            p["W_sec"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["b_sec"] = np.zeros(d, dtype=np.float64)
+            p["ln_sec_g"] = np.ones(d, dtype=np.float64)
+            p["ln_sec_b"] = np.zeros(d, dtype=np.float64)
         if cfg.enable_prev_link:
             p["W_prev_u"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
             p["b_prev_u"] = np.zeros(d, dtype=np.float64)
@@ -264,6 +282,7 @@ class MemoryTreeQKV:
         self,
         tok_ids: np.ndarray,  # (N, L) int64
         lengths: np.ndarray,  # (N,) int64 >= 1
+        chunk_ids: Optional[np.ndarray] = None,  # (N, L) int64 optional causal chunk IDs
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         """Encode ``N`` padded segments into leaf states ``H`` and passage vectors ``C``."""
         p = self.params
@@ -274,6 +293,11 @@ class MemoryTreeQKV:
         pos_emb = p["P_pos"][pos_idx]  # (L, d)
         tok_emb = p["E"][tok_ids]  # (N, L, d)
         x_emb = tok_emb + pos_emb[None, :, :]  # (N, L, d)
+        if chunk_ids is not None and cfg.chunk_vocab_size > 0:
+            c_idx = np.clip(chunk_ids, 0, cfg.chunk_vocab_size - 1)
+            x_emb = x_emb + np.where(c_idx[:, :, None] > 0, p["E_chunk"][c_idx], 0.0)
+        else:
+            c_idx = None
 
         mask = (np.arange(max_l)[None, :] < lengths[:, None])  # (N, L)
         h_all = np.zeros((n, max_l, d), dtype=np.float64)
@@ -315,6 +339,7 @@ class MemoryTreeQKV:
 
         cache = {
             "tok_ids": tok_ids,
+            "chunk_ids": c_idx,
             "lengths": lengths,
             "mask": mask,
             "pos_idx": pos_idx,
@@ -413,12 +438,103 @@ class MemoryTreeQKV:
             dh_prev_active = dh_t * (1.0 - g_t) + da_t @ p["W_uh"].T + dz_t @ p["W_gh"].T
             dh_next = np.where(m_t, dh_prev_active, dh_next)
 
-        # Scatter gradients back to token & position embeddings
+        # Scatter gradients back to token, chunk & position embeddings
         flat_toks = tok_ids[mask]
         flat_dx = dx_emb[mask]
         np.add.at(grads["E"], flat_toks, flat_dx)
+        c_idx = cache.get("chunk_ids")
+        if c_idx is not None and cfg.chunk_vocab_size > 0:
+            c_valid = mask & (c_idx > 0)
+            if np.any(c_valid):
+                np.add.at(grads["E_chunk"], c_idx[c_valid], dx_emb[c_valid])
         pos_grad = (dx_emb * mask[:, :, None]).sum(axis=0)  # (L, d)
         np.add.at(grads["P_pos"], pos_idx, pos_grad)
+
+    def _build_sections_fwd(
+        self,
+        c_mat: np.ndarray,  # (B, P, d)
+        p_mask: np.ndarray,  # (B, P)
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+        """Compress contiguous passages into Level-2 Section nodes ``(B, G, d)``."""
+        p = self.params
+        m = self.config.section_size
+        b, n_p, d = c_mat.shape
+        n_g = (n_p + m - 1) // m
+        pad = n_g * m - n_p
+        if pad > 0:
+            c_pad = np.pad(c_mat, ((0, 0), (0, pad), (0, 0)), mode="constant")
+            m_pad = np.pad(p_mask, ((0, 0), (0, pad)), mode="constant", constant_values=False)
+        else:
+            c_pad = c_mat
+            m_pad = p_mask
+        c_grp = c_pad.reshape(b, n_g, m, d)
+        g_mask = m_pad.reshape(b, n_g, m)  # (B, G, M)
+        sec_valid = g_mask.any(axis=2)  # (B, G)
+        inv_sqrt_cnt = 1.0 / np.sqrt(np.maximum(g_mask.sum(axis=2, keepdims=True).astype(np.float64), 1.0))
+        sec_sum = np.sum(c_grp * g_mask[:, :, :, None], axis=2) * inv_sqrt_cnt  # (B, G, d)
+
+        sal_logits = np.einsum("bgmd,d->bgm", c_grp, p["w_sec_sal"])
+        sal_logits = np.where(g_mask, sal_logits, -1e9)
+        sal_alpha = _softmax(sal_logits, axis=2) * g_mask.astype(np.float64)
+        sal_pool = np.einsum("bgm,bgmd->bgd", sal_alpha, c_grp)
+        sec_nl = np.tanh(sal_pool @ p["W_sec"] + p["b_sec"])
+        sec_raw = np.where(sec_valid[:, :, None], sec_sum + sec_nl, 0.0)
+        sec_mat, ln_sec_cache = _layernorm_fwd(sec_raw, p["ln_sec_g"], p["ln_sec_b"])
+
+        cache = {
+            "n_p": n_p,
+            "n_g": n_g,
+            "m": m,
+            "c_grp": c_grp,
+            "g_mask": g_mask,
+            "sec_valid": sec_valid,
+            "inv_sqrt_cnt": inv_sqrt_cnt,
+            "sal_alpha": sal_alpha,
+            "sal_pool": sal_pool,
+            "sec_nl": sec_nl,
+            "ln_sec_cache": ln_sec_cache,
+        }
+        return sec_mat, sec_valid, cache
+
+    def _build_sections_bwd(
+        self,
+        dsec_mat: np.ndarray,  # (B, G, d)
+        cache: Dict[str, Any],
+        grads: Dict[str, np.ndarray],
+    ) -> np.ndarray:
+        """Backprop from Level-2 Section representations into Level-1 ``c_mat``."""
+        p = self.params
+        n_p, n_g, m = cache["n_p"], cache["n_g"], cache["m"]
+        c_grp = cache["c_grp"]
+        g_mask = cache["g_mask"]
+        sec_valid = cache["sec_valid"]
+        inv_sqrt_cnt = cache["inv_sqrt_cnt"]
+        sal_alpha = cache["sal_alpha"]
+        sal_pool = cache["sal_pool"]
+        sec_nl = cache["sec_nl"]
+        b, _, _, d = c_grp.shape
+
+        dsec_raw, dg_s, db_s = _layernorm_bwd(dsec_mat, cache["ln_sec_cache"], p["ln_sec_g"])
+        grads["ln_sec_g"] += dg_s
+        grads["ln_sec_b"] += db_s
+        dsec_raw = np.where(sec_valid[:, :, None], dsec_raw, 0.0)
+
+        # Residual sum branch
+        dc_grp = (dsec_raw * inv_sqrt_cnt)[:, :, None, :] * g_mask[:, :, :, None]
+
+        # Salience tanh branch
+        dsec_pre = dsec_raw * (1.0 - sec_nl * sec_nl)
+        grads["W_sec"] += np.einsum("bgd,bge->de", sal_pool, dsec_pre)
+        grads["b_sec"] += dsec_pre.sum(axis=(0, 1))
+        dsal_pool = np.einsum("bgd,ed->bge", dsec_pre, p["W_sec"])
+        dc_grp += sal_alpha[:, :, :, None] * dsal_pool[:, :, None, :]
+        dsal_alpha = np.einsum("bgd,bgmd->bgm", dsal_pool, c_grp)
+        dot = np.sum(dsal_alpha * sal_alpha, axis=2, keepdims=True)
+        dsal_logits = sal_alpha * (dsal_alpha - dot) * g_mask
+        grads["w_sec_sal"] += np.einsum("bgm,bgmd->d", dsal_logits, c_grp)
+        dc_grp += dsal_logits[:, :, :, None] * p["w_sec_sal"][None, None, None, :]
+
+        return dc_grp.reshape(b, n_g * m, d)[:, :n_p, :]
 
     def _pack_batch(
         self,
@@ -520,11 +636,27 @@ class MemoryTreeQKV:
 
         c_mat, ln_c_cache = _layernorm_fwd(c_linked, p["ln_c_g"], p["ln_c_b"])
 
+        # Optional Level-2 Section compression (Section -> Passage -> Frame 3-level tree)
+        sec_cache: Optional[Dict[str, Any]] = None
+        sec_mat: Optional[np.ndarray] = None
+        sec_valid: Optional[np.ndarray] = None
+        p_to_g: Optional[np.ndarray] = None
+        sec_rec: Optional[np.ndarray] = None
+        if cfg.section_size > 0:
+            sec_mat, sec_valid, sec_cache = self._build_sections_fwd(c_mat, p_mask)
+            n_g = sec_cache["n_g"]
+            m_sec = cfg.section_size
+            p_to_g = np.arange(n_p, dtype=np.int64) // m_sec
+            # Section recency = min recency (most recent passage) inside each section
+            pad_r = n_g * m_sec - n_p
+            r_pad = np.pad(np.where(p_mask, p_rec, 1e9), ((0, 0), (0, pad_r)), constant_values=1e9)
+            sec_rec = np.where(sec_valid, r_pad.reshape(b, n_g, m_sec).min(axis=2), 0.0)
+
         # 2. Encode active query segment
         _, _, q_enc_cache = self._encode_segments_fwd(batch["q_toks"], batch["q_lens"])
         s = q_enc_cache["h_end"].copy()  # (B, d)
 
-        # 3. Multi-hop asymmetric QKV read-write loop (Pre-LN residual highway)
+        # 3. Multi-hop QKV read-write loop (Pre-LN residual highway + optional 3-level section routing)
         hop_caches: List[Dict[str, Any]] = []
         hop_traces: List[np.ndarray] = []
         last_coarse_scores = np.zeros((b, n_p), dtype=np.float64)
@@ -546,13 +678,33 @@ class MemoryTreeQKV:
             k_proj = (c_mat @ wk).reshape(b, n_p, h, dk).transpose(0, 2, 1, 3)  # (B, H, P, dk)
             v_proj = (c_mat @ wv).reshape(b, n_p, h, dk).transpose(0, 2, 1, 3)  # (B, H, P, dk)
 
-            # Raw asymmetric scores + causal recency bias
+            # Raw passage scores + causal recency bias
             raw_scores = np.einsum("bhd,bhpd->bhp", q_proj, k_proj) * scale  # (B, H, P)
             scores = raw_scores - rec_w[None, :, None] * p_rec[:, None, :]
-            scores = np.where(p_mask[:, None, :], scores, -1e9)
 
-            # Optional coarse_k tree pruning per hop
             active_mask = np.broadcast_to(p_mask[:, None, :], (b, h, n_p)).copy()
+            k_sec_r = None
+            if cfg.section_size > 0 and sec_mat is not None and sec_valid is not None and p_to_g is not None and sec_rec is not None:
+                n_g = sec_mat.shape[1]
+                k_sec_r = (sec_mat @ wk).reshape(b, n_g, h, dk).transpose(0, 2, 1, 3)  # (B, H, G, dk)
+                sec_scores = np.einsum("bhd,bhgd->bhg", q_proj, k_sec_r) * scale - rec_w[None, :, None] * sec_rec[:, None, :]
+                sec_scores = np.where(sec_valid[:, None, :], sec_scores, -1e9)
+                # Optional hard Level-2 tree pruning (always keep most recent valid section!)
+                if cfg.section_k > 0 and n_g > cfg.section_k:
+                    top_g = np.argpartition(-sec_scores, cfg.section_k - 1, axis=-1)[..., : cfg.section_k]
+                    keep_g = np.zeros((b, h, n_g), dtype=bool)
+                    b_ix = np.arange(b)[:, None, None]
+                    h_ix = np.arange(h)[None, :, None]
+                    keep_g[b_ix, h_ix, top_g] = True
+                    # Always keep the latest valid section per example
+                    last_g = np.maximum(sec_valid.sum(axis=1) - 1, 0)
+                    keep_g[np.arange(b), :, last_g] = True
+                    active_mask = active_mask & keep_g[:, :, p_to_g]
+                scores = scores + float(cfg.section_prior) * sec_scores[:, :, p_to_g]
+
+            scores = np.where(active_mask, scores, -1e9)
+
+            # Optional coarse_k passage pruning per hop
             if cfg.coarse_k > 0 and n_p > cfg.coarse_k:
                 topk_idx = np.argpartition(-scores, cfg.coarse_k - 1, axis=-1)[..., : cfg.coarse_k]
                 pruned = np.zeros((b, h, n_p), dtype=bool)
@@ -588,6 +740,7 @@ class MemoryTreeQKV:
                 "q_proj": q_proj,
                 "k_proj": k_proj,
                 "v_proj": v_proj,
+                "k_sec_r": k_sec_r,
                 "active_mask": active_mask,
                 "full_attn": full_attn,
                 "attn_p": attn_p,
@@ -673,6 +826,10 @@ class MemoryTreeQKV:
             "c_mat": c_mat,
             "ln_c_cache": ln_c_cache,
             "prev_cache": prev_cache,
+            "sec_mat": sec_mat,
+            "sec_rec": sec_rec,
+            "sec_cache": sec_cache,
+            "p_to_g": p_to_g,
             "hop_caches": hop_caches,
             "s_final": s_out,
             "ln_out_cache": ln_out_cache,
@@ -803,6 +960,11 @@ class MemoryTreeQKV:
         grads["ln_out_b"] += db_out
 
         # Backprop through multi-hop Pre-LN read-write loop
+        sec_mat = cache.get("sec_mat")
+        dsec_mat = None if sec_mat is None else np.zeros_like(sec_mat)
+        p_to_g = cache.get("p_to_g")
+        sec_rec = cache.get("sec_rec")
+
         for r in range(cfg.num_hops - 1, -1, -1):
             hc = cache["hop_caches"][r]
             s_norm1 = hc["s_norm1"]
@@ -856,6 +1018,24 @@ class MemoryTreeQKV:
             dq_proj = np.einsum("bhp,bhpd->bhd", d_scores, k_proj) * scale
             dk_proj = np.einsum("bhp,bhd->bhpd", d_scores, q_proj) * scale
 
+            # Level-2 Section prior backward
+            k_sec_r = hc.get("k_sec_r")
+            if k_sec_r is not None and sec_mat is not None and dsec_mat is not None and p_to_g is not None and sec_rec is not None:
+                n_g = sec_mat.shape[1]
+                d_sec_scores = np.zeros((b, h, n_g), dtype=np.float64)
+                np.add.at(d_sec_scores, (slice(None), slice(None), p_to_g), float(cfg.section_prior) * d_scores)
+                grads[f"rec_{r}"] += np.sum(-d_sec_scores * sec_rec[:, None, :], axis=(0, 2))
+                dq_proj += np.einsum("bhg,bhgd->bhd", d_sec_scores, k_sec_r) * scale
+                dk_sec_proj = np.einsum("bhg,bhd->bhgd", d_sec_scores, q_proj) * scale
+                dk_sec_flat = dk_sec_proj.transpose(0, 2, 1, 3).reshape(b, n_g, d)
+                if cfg.symmetric_qk:
+                    grads[f"Wq_{r}"] += np.einsum("bgd,bge->de", sec_mat, dk_sec_flat)
+                elif cfg.shared_tree_kv:
+                    grads["Wk_tree"] += np.einsum("bgd,bge->de", sec_mat, dk_sec_flat)
+                else:
+                    grads[f"Wk_{r}"] += np.einsum("bgd,bge->de", sec_mat, dk_sec_flat)
+                dsec_mat += np.einsum("bgd,ed->bge", dk_sec_flat, wk)
+
             dq_flat = dq_proj.reshape(b, d)
             dk_flat = dk_proj.transpose(0, 2, 1, 3).reshape(b, n_p, d)
             dv_flat = dv_proj.transpose(0, 2, 1, 3).reshape(b, n_p, d)
@@ -879,6 +1059,10 @@ class MemoryTreeQKV:
             grads[f"ln1_g_{r}"] += dg1
             grads[f"ln1_b_{r}"] += db1
             ds = ds_mid + ds_ln1
+
+        # Backprop from Level-2 sections into Level-1 c_mat
+        if dsec_mat is not None and cache.get("sec_cache") is not None:
+            dc_mat += self._build_sections_bwd(dsec_mat, cache["sec_cache"], grads)
 
         # Backprop through passage LayerNorm & optional prev_passage adjacency link
         dc_linked, dg_c, db_c = _layernorm_bwd(dc_mat, cache["ln_c_cache"], p["ln_c_g"])
@@ -982,16 +1166,18 @@ class MemoryTreeQKV:
         batch_size: int = 128,
         use_pointer_only: bool = False,
         coarse_k: Optional[int] = None,
+        section_k: Optional[int] = None,
     ) -> np.ndarray:
         """Return next-token probability matrix ``(N, V)`` without mutating weights."""
         if not examples:
             return np.zeros((0, self.vocab_size), dtype=np.float64)
         orig_cfg = self.config
-        if coarse_k is not None or use_pointer_only:
+        if coarse_k is not None or section_k is not None or use_pointer_only:
             from dataclasses import replace
             self.config = replace(
                 orig_cfg,
                 coarse_k=orig_cfg.coarse_k if coarse_k is None else int(coarse_k),
+                section_k=orig_cfg.section_k if section_k is None else int(section_k),
                 pointer_only=True if use_pointer_only else orig_cfg.pointer_only,
             )
         try:
@@ -1047,6 +1233,35 @@ class MemoryTreeQKV:
         space_names = ("content", "entity", "context", "hidden")
 
         step_cursor = 0
+        # Optional Level-2 section nodes (Section -> Passage -> Frame 3-level tree)
+        sec_node_ids: List[Optional[int]] = []
+        if cfg.section_size > 0:
+            sec_mat_g, _, _ = self._build_sections_fwd(
+                c_vec[None, :, :], np.ones((1, len(passages)), dtype=bool),
+            )
+            wk0_s = None
+            if cfg.num_hops > 0:
+                if cfg.symmetric_qk:
+                    wk0_s = self.params["Wq_0"]
+                elif cfg.shared_tree_kv:
+                    wk0_s = self.params["Wk_tree"]
+                else:
+                    wk0_s = self.params["Wk_0"]
+            for g_idx in range(sec_mat_g.shape[1]):
+                sv = sec_mat_g[0, g_idx]
+                s_keys: Dict[str, np.ndarray] = {"hidden": sv.copy()}
+                if wk0_s is not None:
+                    k_h = (sv @ wk0_s).reshape(h, dk)
+                    for m_i in range(min(h, len(space_names))):
+                        s_keys[space_names[m_i]] = k_h[m_i].copy()
+                s_node = graph.add(
+                    "section",
+                    keys=MemoryKeys(**s_keys),
+                    value={"vec": sv.copy(), "section_index": g_idx},
+                    context=MemoryContext(episode=episode, step=g_idx * cfg.section_size, level=2),
+                )
+                sec_node_ids.append(s_node.id)
+
         prev_p_node_id: Optional[int] = None
         for p_idx, seg in enumerate(passages):
             arr = np.asarray(seg, dtype=np.int64).reshape(-1)
@@ -1062,10 +1277,12 @@ class MemoryTreeQKV:
                 for m in range(min(h, len(space_names))):
                     key_kwargs[space_names[m]] = k_heads[m].copy()
             links = [("previous", prev_p_node_id)] if (cfg.enable_prev_link and prev_p_node_id is not None) else []
+            parent_sec = sec_node_ids[p_idx // cfg.section_size] if cfg.section_size > 0 else None
             p_node = graph.add(
                 "passage",
                 keys=MemoryKeys(**key_kwargs),
                 value={"vec": c_vec[p_idx].copy(), "tokens": arr.tolist()},
+                parent=parent_sec,
                 context=MemoryContext(episode=episode, step=step_cursor, level=1),
                 links=links,
             )
@@ -1132,6 +1349,7 @@ class MemoryTreeQKV:
         self,
         doc_tokens: Sequence[int],
         base_logits: Optional[np.ndarray] = None,
+        chunk_ids: Optional[Sequence[int]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Segment one document once for shared-KV multi-hop causal rollout."""
         cfg = self.config
@@ -1139,6 +1357,9 @@ class MemoryTreeQKV:
         t_len = len(arr)
         if t_len < 2:
             return None
+        c_arr = None if chunk_ids is None else np.asarray(chunk_ids, dtype=np.int64).reshape(-1)
+        if c_arr is not None and len(c_arr) != t_len:
+            raise ValueError("chunk_ids length must match doc_tokens length")
         raw_segs = segment_token_stream(
             arr, boundary_ids=cfg.boundary_ids, chunk_size=cfg.chunk_size,
         )
@@ -1151,6 +1372,7 @@ class MemoryTreeQKV:
             return None
         max_l = max(len(s) for s in segs)
         seg_toks = np.zeros((n_s, max_l), dtype=np.int64)
+        seg_chunks = np.zeros((n_s, max_l), dtype=np.int64) if c_arr is not None else None
         seg_lens = np.zeros(n_s, dtype=np.int64)
 
         q_seg: List[int] = []
@@ -1161,6 +1383,8 @@ class MemoryTreeQKV:
         for p_idx, s in enumerate(segs):
             slen = len(s)
             seg_toks[p_idx, :slen] = np.clip(s, 0, self.vocab_size - 1)
+            if seg_chunks is not None and c_arr is not None:
+                seg_chunks[p_idx, :slen] = c_arr[pos : pos + slen]
             seg_lens[p_idx] = slen
             for loc in range(slen):
                 g_t = pos + loc
@@ -1193,6 +1417,7 @@ class MemoryTreeQKV:
             "L": max_l,
             "N": len(q_pos_arr),
             "seg_toks": seg_toks,
+            "seg_chunks": seg_chunks,
             "seg_lens": seg_lens,
             "q_seg": q_seg_arr,
             "q_loc": q_loc_arr,
@@ -1216,7 +1441,9 @@ class MemoryTreeQKV:
         scale = 1.0 / np.sqrt(float(dk))
 
         # 1. Encode all S segments ONCE!
-        h_all, c_raw, seg_enc_cache = self._encode_segments_fwd(doc["seg_toks"], doc["seg_lens"])
+        h_all, c_raw, seg_enc_cache = self._encode_segments_fwd(
+            doc["seg_toks"], doc["seg_lens"], chunk_ids=doc.get("seg_chunks"),
+        )
 
         prev_cache: Optional[Dict[str, Any]] = None
         if cfg.enable_prev_link:
@@ -1612,6 +1839,7 @@ class MemoryTreeQKV:
         docs: Sequence[Sequence[int]],
         *,
         base_logits_list: Optional[Sequence[np.ndarray]] = None,
+        chunk_ids_list: Optional[Sequence[Sequence[int]]] = None,
         epochs: int = 8,
         docs_per_step: int = 8,
         seed: Optional[int] = None,
@@ -1621,7 +1849,8 @@ class MemoryTreeQKV:
         prepared = []
         for i, d_toks in enumerate(docs):
             b_log = None if base_logits_list is None else base_logits_list[i]
-            item = self._prepare_document(d_toks, base_logits=b_log)
+            c_ids = None if chunk_ids_list is None else chunk_ids_list[i]
+            item = self._prepare_document(d_toks, base_logits=b_log, chunk_ids=c_ids)
             if item is not None:
                 prepared.append(item)
         if not prepared:
@@ -1665,10 +1894,11 @@ class MemoryTreeQKV:
         doc_tokens: Sequence[int],
         *,
         base_logits: Optional[np.ndarray] = None,
+        chunk_ids: Optional[Sequence[int]] = None,
         coarse_k: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(probs[N, V], q_pos[N])`` over all valid causal positions in one document."""
-        doc = self._prepare_document(doc_tokens, base_logits=base_logits)
+        doc = self._prepare_document(doc_tokens, base_logits=base_logits, chunk_ids=chunk_ids)
         if doc is None:
             return np.zeros((0, self.vocab_size), dtype=np.float64), np.zeros(0, dtype=np.int64)
         orig_cfg = self.config
