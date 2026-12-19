@@ -120,7 +120,17 @@ Paired benchmark under the repository's 5000-step continuous-world stream spec (
    - Historical `f34bb40` had `LocalForestValue`'s legacy internal `use_boundary_rules=True` enabled by default (plus annealed curiosity in `1818.0`); later refactors (`aa128f2` / `4084956`) set `use_boundary_rules=False` by default so boundary/event rules must come from the external rule system.
    - Minor probe caveat noted for future cleanups: `online_stream_closed_loop_compare.py` ran in-loop `system.evaluate(worlds=5)` at `r2..r9` without snapshotting/restoring live `memory` and `circuit_field` (affecting `baseline` and `closed_loop` symmetrically).
 
+### Second-Pass Verified Results with Live-Stream Isolation & `pairs=12` (`online_stream_closed_loop_compare_p12.json`, 48 fresh worlds/review, `max_workers=4`)
+- Fixed mid-stream checkpoint evaluation isolation (evaluating on `system._stage_review_view()` + saving/restoring `encoder` around `fit`) and added deterministic bit-for-bit identical `max_workers` support in `review_control` / `review_event_rule_control` (verified by unit test `test_review_event_rule_control_parallel_matches_sequential_exactly`, full suite **545 / 545 passed**).
+- **`flappy` (`cap=2000`, 3 seeds, 72 held-out worlds)**:
+  - **All 3/3 seeds learned the exact symmetric pipe rule** (`abs(arrival.x2) <= 0.065 AND abs(arrival.x3) > 0.168–0.172`) and admitted `dyadic_view` (`holdout_sep = 1.85–1.95`); `r5–r10` 5-world mean rose **`640.87 -> 754.17`** (`s=1 r03 = 1630.4`, `s=2 r08 = 1710.4` when approved), and final 24-world mean rose **`448.65 -> 803.86` (1.79×)** (`s=0: 411.58 -> 756.42`, `s=1: 591.79 -> 548.67`, `s=2: 342.58 -> 1106.50` / median `1153.5` / `12.5%` full 2000).
+  - **Exact `r10` two-window power diagnosis (48 independent worlds per seed)**: all 3/3 seeds delivered large positive gains in **both** windows and passed 1 of 2 windows decisively, missing the second window solely due to unpaired-world `SE ≈ 205–296` under simultaneous `t >= 2.0` (`p < 0.025²`):
+    - `s=0`: W0 `+1246.0 (se=115.1, lb=+1015.8 ✅)` / W1 `+340.4 (se=294.7, lb=-249.1)` (combined **`+793.2`** -> treatment `~1550`)
+    - `s=1`: W0 `+380.9 (se=204.9, lb=-28.8)` / W1 `+714.0 (se=217.9, lb=+278.2 ✅)` (combined **`+547.5`** -> treatment `~1100`)
+    - `s=2`: W0 `+436.0 (se=296.3, lb=-156.6)` / W1 `+836.7 (se=241.5, lb=+353.7 ✅)` (combined **`+636.4`** -> treatment `~1742`)
+- **`cartpole_lag2` (`cap=500`, 2 seeds)**: live-stream isolation lifted baseline (`s=0: 348.54`, `s=1: 500.00 / 100% cap`), and `closed_loop` remained strictly **`+0.00` zero regression, `0` false approvals**.
+
 ## 8. Regression Verification
 
-- Full `tests/test_arch*.py` suite: **544 / 544 passed** (`37.57s`).
-- Targeted Stage 1–3 suites: **19 / 19 passed** (`0.31s`).
+- Full `tests/test_arch*.py` suite: **545 / 545 passed** (`35.89s`).
+- Targeted Stage 1–3 suites: **20 / 20 passed** (`0.36s`).

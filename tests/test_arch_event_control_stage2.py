@@ -201,6 +201,18 @@ class Stage2EventControlTests(unittest.TestCase):
             self.assertFalse(r_ctrl_cap["approved"])
             self.assertTrue(all(not w["complete"] for w in r_ctrl_cap["windows"]))
 
+    def test_review_event_rule_control_parallel_matches_sequential_exactly(self) -> None:
+        s1 = _make_system(RiskWorld, event_rule_online_review=True, event_rule_online_review_pairs=4)
+        s2 = _make_system(RiskWorld, event_rule_online_review=True, event_rule_online_review_pairs=4)
+        _install_verified_pain_rule(s1, col=1, threshold=0.5, above=False)
+        _install_verified_pain_rule(s2, col=1, threshold=0.5, above=False)
+        with (patch.object(s1.world, "predict_batch", predict),
+              patch.object(s2.world, "predict_batch", predict)):
+            rep_seq = s1.maybe_review_event_control(pairs_per_window=4, seed_hint=50000, max_workers=1)
+            rep_par = s2.maybe_review_event_control(pairs_per_window=4, seed_hint=50000, max_workers=4)
+        self.assertEqual(rep_seq, rep_par)
+        self.assertTrue(rep_par["approved"])
+
 
 if __name__ == "__main__":
     unittest.main()

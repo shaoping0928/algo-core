@@ -135,7 +135,7 @@ def build_stream_system(task: str, seed: int, mode: str, *, review_pairs: int = 
 
 
 def run_job(job) -> dict:
-    task, seed, mode, total_steps, fit_every, eval_from, final_worlds, review_pairs = job
+    task, seed, mode, total_steps, fit_every, eval_from, final_worlds, review_pairs, review_workers = job
     t0 = time.perf_counter()
     system = build_stream_system(task, seed, mode, review_pairs=review_pairs)
     cap = CAPS[task]
@@ -333,13 +333,16 @@ def run_job(job) -> dict:
                 online_breaks_total += dyadic_view.report()["online"]["breaks"]
             replay = fail_replay.update(pending)
             live_mem = system.memory
+            live_enc = system.encoder
             live_circuit = (copy.deepcopy(system.node_bank.circuit_field)
                             if getattr(system.node_bank, "circuit_field", None) is not None else None)
             system.memory = copy.deepcopy(live_mem)
+            system.encoder = copy.deepcopy(live_enc)
             try:
                 system.fit(replay)
             finally:
                 system.memory = live_mem
+                system.encoder = live_enc
                 if live_circuit is not None:
                     system.node_bank.circuit_field = live_circuit
             pending = []
@@ -353,16 +356,33 @@ def run_job(job) -> dict:
                 rev = system.maybe_review_event_control(
                     pairs_per_window=review_pairs, confidence=2.0,
                     max_episode_steps=cap, allow_horizon_complete=True,
+                    max_workers=review_workers,
                 )
                 if rev and rev["approved"]:
                     approved_fits.append(fit_index)
 
             if fit_index >= eval_from:
-                ev = system.evaluate(worlds=5, seed_base=2_000_000)
+                # Evaluate on an isolated frozen view so the ongoing live episode's
+                # memory, encoder, and circuit field are never clobbered mid-stream.
+                eval_view = system._stage_review_view()
+                if getattr(eval_view, "stage_bridge", None) is not None:
+                    eval_view.stage_bridge = copy.deepcopy(eval_view.stage_bridge)
+                ev = eval_view.evaluate(worlds=5, seed_base=2_000_000)
                 ga = bool(
                     getattr(system, "event_guard", None) is not None
                     and system.event_guard.control_allowed()
                 )
+                rev_windows = [
+                    {
+                        "mean_gain": round(float(w["mean_gain"]), 1) if w["mean_gain"] is not None else None,
+                        "se": round(float(w["se"]), 1) if w["se"] is not None else None,
+                        "lower": round(float(w["lower_bound"]), 1) if w["lower_bound"] is not None else None,
+                        "complete": bool(w["complete"]),
+                        "ctrl_steps": int(w["controlled_steps"]),
+                        "approved": bool(w["approved"]),
+                    }
+                    for w in (rev.get("windows", ()) if rev else ())
+                ]
                 checkpoint_evals.append({
                     "fit": int(fit_index),
                     "step": int(step),
@@ -370,14 +390,18 @@ def run_job(job) -> dict:
                     "pain_rate": round(float(ev["pain_rate"]), 3),
                     "timeout_rate": round(float(ev["timeout_rate"]), 3),
                     "guard_approved": ga,
-                    "review_gains": [
-                        round(float(w["mean_gain"]), 1) if w["mean_gain"] is not None else None
-                        for w in (rev.get("windows", ()) if rev else ())
-                    ],
+                    "review_gains": [w["mean_gain"] for w in rev_windows],
+                    "review_windows": rev_windows,
                 })
+                rw_str = ""
+                if rev_windows:
+                    rw_str = " rw=" + "/".join(
+                        f"{w['mean_gain']:+.0f}(lb={w['lower']:+.0f})" if w["lower"] is not None else "nan"
+                        for w in rev_windows
+                    )
                 print(
                     f"  [{task:13s} s={seed} {mode:11s}] r{fit_index:02d} ({time.perf_counter()-t0:5.1f}s) "
-                    f"5w={ev['mean_steps']:6.1f} ga={int(ga)}",
+                    f"5w={ev['mean_steps']:6.1f} ga={int(ga)}{rw_str}",
                     flush=True,
                 )
 
@@ -456,7 +480,8 @@ def main() -> None:
     parser.add_argument("--fit-every", type=int, default=500)
     parser.add_argument("--eval-from", type=int, default=2)
     parser.add_argument("--final-worlds", type=int, default=24)
-    parser.add_argument("--review-pairs", type=int, default=6)
+    parser.add_argument("--review-pairs", type=int, default=12)
+    parser.add_argument("--review-workers", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=10)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--out", type=Path, default=OUT)
@@ -464,19 +489,21 @@ def main() -> None:
 
     if args.smoke:
         jobs = [
-            ("flappy", 0, "baseline", 200, 100, 1, 2, 2),
-            ("flappy", 0, "closed_loop", 200, 100, 1, 2, 2),
+            ("flappy", 0, "baseline", 200, 100, 1, 2, 2, 1),
+            ("flappy", 0, "closed_loop", 200, 100, 1, 2, 2, args.review_workers),
         ]
     else:
         jobs = []
         for seed in (0, 1, 2):
             for mode in ("baseline", "closed_loop"):
                 jobs.append(("flappy", seed, mode, args.total_steps, args.fit_every,
-                             args.eval_from, args.final_worlds, args.review_pairs))
+                             args.eval_from, args.final_worlds, args.review_pairs,
+                             args.review_workers if mode == "closed_loop" else 1))
         for seed in (0, 1):
             for mode in ("baseline", "closed_loop"):
                 jobs.append(("cartpole_lag2", seed, mode, args.total_steps, args.fit_every,
-                             args.eval_from, args.final_worlds, args.review_pairs))
+                             args.eval_from, args.final_worlds, args.review_pairs,
+                             args.review_workers if mode == "closed_loop" else 1))
 
     results = []
     with ProcessPoolExecutor(max_workers=min(args.jobs, len(jobs))) as pool:

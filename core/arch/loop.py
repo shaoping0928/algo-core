@@ -1600,6 +1600,7 @@ class System:
         seed_hint: int | None = None,
         max_episode_steps: int | None = None,
         allow_horizon_complete: bool = False,
+        max_workers: int = 1,
     ) -> dict | None:
         """Run disjoint two-window review for the current event-guard version if ready."""
         guard = getattr(self, "event_guard", None)
@@ -1617,6 +1618,7 @@ class System:
             self, seed_base=seed_base, pairs_per_window=pairs, confidence=confidence,
             max_episode_steps=max_episode_steps,
             allow_horizon_complete=allow_horizon_complete,
+            max_workers=max_workers,
         )
 
     def review_stage_progress_control(self, *, seed_base: int, pairs_per_window: int = 8,

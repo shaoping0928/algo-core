@@ -1,4 +1,5 @@
 """Two disjoint, randomized episode windows for one frozen search policy."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from math import fsum, isfinite, sqrt
 from numbers import Integral, Real
@@ -131,7 +132,7 @@ def validate_review_args(seed_base, pairs_per_window, confidence):
 
 
 def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confidence: float = 2.,
-                   reserve=None) -> dict:
+                   reserve=None, max_workers: int = 1) -> dict:
     """Compare complete episodes by assigned arm, including non-interventions.
 
     The caller supplies a frozen policy and fresh seeds. Each adjacent pair
@@ -141,23 +142,42 @@ def review_control(rollout, *, seed_base: int, pairs_per_window: int = 8, confid
     if not callable(rollout):
         raise TypeError("rollout must be callable")
     validate_review_args(seed_base, pairs_per_window, confidence)
+    if type(max_workers) is not int or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
     confidence = float(confidence)
     if reserve is not None:
         reserve(seed_base, 4 * pairs_per_window)
     # Keep assignment independent of environment and exploration RNG streams.
     rng = Random(f"control-review:{seed_base}")
+    schedule = []
+    for window in range(2):
+        for pair in range(pairs_per_window):
+            first = bool(rng.getrandbits(1))
+            for enabled in (first, not first):
+                schedule.append((window, pair, seed_base + len(schedule), enabled))
+    if max_workers == 1:
+        rows = [_episode(rollout, seed, enabled, window, pair)
+                for window, pair, seed, enabled in schedule]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            rows = list(pool.map(
+                lambda item: _episode(rollout, item[2], item[3], item[0], item[1]),
+                schedule,
+            ))
     windows, ledger = [], []
+    offset = 0
     for window in range(2):
         gains = []
         complete = True
         controlled = interventions = 0
         for pair in range(pairs_per_window):
-            first = bool(rng.getrandbits(1))
             returns = {}
-            for enabled in (first, not first):
-                row = _episode(rollout, seed_base + len(ledger), enabled, window, pair)
+            for _ in range(2):
+                row = rows[offset]
+                offset += 1
                 ledger.append(row)
                 complete &= row["terminal"]
+                enabled = row["role"] == "treatment"
                 if enabled:
                     controlled += row["controlled_steps"]
                     interventions += row["intervention_steps"]

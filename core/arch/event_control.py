@@ -523,7 +523,8 @@ class EventRiskGuard:
 def review_event_rule_control(system, seed_base: int, pairs_per_window: int = 8,
                               confidence: float = 2.0,
                               max_episode_steps: int | None = None,
-                              allow_horizon_complete: bool = False) -> dict:
+                              allow_horizon_complete: bool = False,
+                              max_workers: int = 1) -> dict:
     """Authorize frozen localized event-rule risk guard using two disjoint factual windows.
 
     When ``allow_horizon_complete=True`` (opt-in for survival caps), a treatment
@@ -536,6 +537,8 @@ def review_event_rule_control(system, seed_base: int, pairs_per_window: int = 8,
     if guard is None:
         raise ValueError("requires event_rule_control_review=True")
     validate_review_args(seed_base, pairs_per_window, confidence)
+    if type(max_workers) is not int or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
     version = guard.version
     if getattr(system, "_event_review_version", None) == version or guard.trial_version is not None:
         raise RuntimeError("this event rule guard version has already been reviewed")
@@ -555,19 +558,27 @@ def review_event_rule_control(system, seed_base: int, pairs_per_window: int = 8,
         return report
 
     def rollout(seed, enabled):
-        candidate.trial_version = version if enabled else None
+        if max_workers > 1:
+            view = frozen._stage_review_view()
+            if getattr(view, "stage_bridge", None) is not None:
+                view.stage_bridge = deepcopy(view.stage_bridge)
+            view_guard = view.event_guard
+        else:
+            view = frozen
+            view_guard = candidate
+        view_guard.trial_version = version if enabled else None
         try:
-            net, done, controlled, interventions = frozen._evaluate(
+            net, done, controlled, interventions = view._evaluate(
                 1, seed, False, review=True, event_review=True,
             )
             if allow_horizon_complete and enabled and not done and net > 0.0:
                 done = True
             return net, done, controlled, interventions
         finally:
-            candidate.trial_version = None
+            view_guard.trial_version = None
 
     report = review_control(rollout, seed_base=seed_base, pairs_per_window=pairs_per_window,
-                            confidence=confidence)
+                            confidence=confidence, max_workers=max_workers)
     report.update(version=version)
     if report["approved"]:
         guard.approved_version = version
