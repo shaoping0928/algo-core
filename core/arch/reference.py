@@ -1756,10 +1756,13 @@ class EpsilonGreedy:
         self.action_space = tuple(int(a) for a in action_space)
         self.epsilon = float(np.clip(epsilon, 0.0, 1.0))
         self.rng = np.random.RandomState(int(seed))
+        self.last_explored = False
 
     def act(self, state: State, history: np.ndarray | None = None) -> int:
         if self.rng.rand() < self.epsilon:
+            self.last_explored = True
             return int(self.action_space[self.rng.randint(len(self.action_space))])
+        self.last_explored = False
         if history is None:
             return int(self.policy.act(state))
         return int(self.policy.act(state, history=history))
@@ -1790,6 +1793,7 @@ class DiverseColdStartBehavior:
         self.high = float(high)
         self.fitted = False
         self._episode_probs: np.ndarray | None = None
+        self.last_explored = False
 
     @property
     def policy(self):
@@ -1841,8 +1845,11 @@ class DiverseColdStartBehavior:
 
     def act(self, state: State, history: np.ndarray | None = None) -> int:
         if not self.fitted:
+            self.last_explored = True
             if self._episode_probs is None:
                 self.begin_episode()
             index = int(self.rng.choice(len(self.action_space), p=self._episode_probs))
             return int(self.action_space[index])
-        return self.inner.act(state, history=history)
+        action = self.inner.act(state, history=history)
+        self.last_explored = self.inner.last_explored
+        return action

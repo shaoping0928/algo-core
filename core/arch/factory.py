@@ -445,10 +445,18 @@ def build_search_system(
     stage_value_mode: str = "legacy",
     stage_event_horizons: tuple[int, ...] = (),
     world_rule_quick_screen: bool = False,
+    world_rule_opportunity_windows: bool = False,
     event_rule_shadow: bool = False,
     dyadic_shadow: bool = False,
     event_inquiry_shadow: bool = False,
     event_scene_shadow: bool = False,
+    active_inquiry_explore: bool = False,
+    active_inquiry_budget: int = 0,
+    event_rule_control_review: bool = False,
+    event_rule_dyadic_preview: bool = False,
+    event_rule_online_review: bool = False,
+    event_rule_online_review_pairs: int = 12,
+    stage_dyadic_view: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
@@ -470,6 +478,18 @@ def build_search_system(
         raise ValueError("world_rule_specialization requires residual_rules=True")
     if world_rule_quick_screen and not residual_rules:
         raise ValueError("world_rule_quick_screen requires residual_rules=True")
+    if world_rule_opportunity_windows and not residual_rules:
+        raise ValueError("world_rule_opportunity_windows requires residual_rules=True")
+    if active_inquiry_explore and not event_scene_shadow:
+        raise ValueError("active_inquiry_explore requires event_scene_shadow=True")
+    if event_rule_control_review and not (event_rule_shadow or event_scene_shadow):
+        raise ValueError("event_rule_control_review requires event_rule_shadow=True or event_scene_shadow=True")
+    if event_rule_dyadic_preview and not (event_rule_control_review and dyadic_shadow):
+        raise ValueError("event_rule_dyadic_preview requires event_rule_control_review=True and dyadic_shadow=True")
+    if event_rule_online_review and not event_rule_control_review:
+        raise ValueError("event_rule_online_review requires event_rule_control_review=True")
+    if stage_dyadic_view and not (use_stage and dyadic_shadow):
+        raise ValueError("stage_dyadic_view requires stage_search=True and dyadic_shadow=True")
     event_rule_shadow = event_rule_shadow or event_inquiry_shadow or event_scene_shadow
     if event_rule_shadow or dyadic_shadow:
         config = replace(config, experience_tree=True)
@@ -567,6 +587,7 @@ def build_search_system(
         world.rule_bank = WorldRuleBank(encoder.dim, review=world_rule_review, share=world_rule_sharing,
                                         properties=world_rule_properties,
                                         quick_screen=world_rule_quick_screen,
+                                        opportunity_windows=world_rule_opportunity_windows,
                                         fit_baseline=world_rule_affine, specialize=world_rule_specialization)
         world.rule_bank.bind_associations(edge_bank, world.concept_inputs(node_bank.layout_ids[None, :])[0])
         # Shifting the corrected window must not remove the history features
@@ -709,6 +730,7 @@ def build_search_system(
             demand_review=stage_demand_review,
             value_mode=stage_value_mode,
             event_horizons=stage_event_horizons,
+            dyadic_view=bool(stage_dyadic_view),
         )
         if use_stage else None
     )
@@ -792,4 +814,20 @@ def build_search_system(
         system.transition_shadow = TransitionShadow(
             events=event_rule_shadow, jumps=dyadic_shadow, history_size=config.max_history,
             inquiry=event_inquiry_shadow, scenes=event_scene_shadow)
+        system.active_inquiry_explore = bool(active_inquiry_explore)
+        system.active_inquiry_budget = max(int(active_inquiry_budget), 0)
+        if event_rule_control_review:
+            from .event_control import EventRiskGuard
+            guard = EventRiskGuard(
+                system.transition_shadow,
+                dyadic_preview=bool(event_rule_dyadic_preview and dyadic_shadow),
+            )
+            system.transition_shadow.event_guard = guard
+            planner.event_guard = guard
+            system.event_guard = guard
+            system.event_rule_online_review = bool(event_rule_online_review)
+            system.event_rule_online_review_pairs = max(int(event_rule_online_review_pairs), 2)
+            if not hasattr(system, "_review_worlds"):
+                from .control_review import ReviewWorlds
+                system._review_worlds = ReviewWorlds(config.seed)
     return system

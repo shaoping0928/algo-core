@@ -266,9 +266,16 @@ class System:
         self._reset_operation_monitors()
         if (self._reflection() is not None or self._world_rule_control() is not None
                 or getattr(value, "fast_risk_control_review", False)
+                or getattr(planner, "event_guard", None) is not None
                 or getattr(stage_bridge, "progress", None) is not None):
             from .control_review import ReviewWorlds
             self._review_worlds = ReviewWorlds(self.config.seed)
+        self.active_inquiry_explore = False
+        self.active_inquiry_budget = 0
+        self._active_inquiry_stats = {"offered": 0, "used": 0, "proactive_used": 0}
+        self.event_guard = getattr(planner, "event_guard", None)
+        self.event_rule_online_review = False
+        self.event_rule_online_review_pairs = 12
         self.node_bank = node_bank
         self.edge_bank = edge_bank
         self.termination = termination
@@ -630,6 +637,7 @@ class System:
                 history = np.zeros(0, dtype=float)
                 last_signal = None
                 last_transition = None
+                inquiry_budget = int(getattr(self, "active_inquiry_budget", 0))
                 for step in range(self.config.max_episode_steps):
                     snapshot = self._replay_snapshot()
                     state = self.state(obs, history, signal=last_signal)
@@ -653,6 +661,46 @@ class System:
                     query = (recall.prepare(tree, episode, state, self.stage_bridge.demand)
                              if recall else None)
                     action = int(self.behavior.act(state, history=history))
+                    if (getattr(self, "active_inquiry_explore", False)
+                            and shadow is not None and shadow.scenes is not None
+                            and shadow.scenes.anchor is not None):
+                        explored_step = bool(getattr(
+                            self.behavior, "last_explored",
+                            getattr(self.policy, "last_plan", None) is None,
+                        ))
+                        if explored_step:
+                            # Replace blind random exploration steps with a safe,
+                            # controlled-variable discriminating action.
+                            plan_view = self._stage_review_view(planning_only=True)
+                            probe_plan = plan_view.planner.plan(
+                                state, plan_view.world, plan_view.value,
+                                plan_view.objective, plan_view.action_space,
+                                history=history,
+                            )
+                            suggested = shadow.suggest_inquiry_action(
+                                self._predicted_observed(state), history, probe_plan,
+                            )
+                            if suggested is not None:
+                                self._active_inquiry_stats["offered"] += 1
+                                if suggested != action:
+                                    self._active_inquiry_stats["used"] += 1
+                                action = suggested
+                        elif inquiry_budget > 0:
+                            # Bounded safe proactive test on unresolved direct rivals
+                            # reusing the plan already computed by behavior.act().
+                            cur_plan = getattr(self.policy, "last_plan", None)
+                            if (cur_plan is not None and cur_plan.first_action == action
+                                    and float(cur_plan.components.get("max_pain", 0.0)) < 0.25):
+                                suggested = shadow.suggest_inquiry_action(
+                                    self._predicted_observed(state), history, cur_plan,
+                                    require_open_rivals=True,
+                                )
+                                if suggested is not None and suggested != action:
+                                    inquiry_budget -= 1
+                                    self._active_inquiry_stats["offered"] += 1
+                                    self._active_inquiry_stats["used"] += 1
+                                    self._active_inquiry_stats["proactive_used"] += 1
+                                    action = suggested
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predictions = None
@@ -724,9 +772,9 @@ class System:
                             rules.cancel()
                         else:
                             if getattr(rules, "share", False):
-                                rule_feedback = rules.settle(observed_next, tree=tree)
+                                rule_feedback = rules.settle(observed_next, tree=tree, episode=episode)
                             else:
-                                rule_feedback = rules.settle(observed_next)
+                                rule_feedback = rules.settle(observed_next, episode=episode)
                     patches = getattr(self.world, "patches", None)
                     if patches is not None and predicted is not None:
                         if baseline is None:
@@ -847,6 +895,12 @@ class System:
                         if shadow is not None:
                             if committed:
                                 shadow.observe(tree.frames[-1], tree)
+                                if (self.stage_bridge is not None
+                                        and getattr(self.stage_bridge, "dyadic_view", None) is not None):
+                                    f_last = tree.frames[-1]
+                                    self.stage_bridge.dyadic_view.observe_step(
+                                        f_last.before, f_last.after, f_last.action, history, f_last.done,
+                                    )
                             else:
                                 shadow.cancel()
                         if done or len(transitions) + 1 >= budget or step + 1 == self.config.max_episode_steps:
@@ -1440,12 +1494,27 @@ class System:
             refresh_scale()
         if getattr(self, "transition_shadow", None) is not None:
             self.transition_shadow.fit(self.experience_tree)
+            if (self.stage_bridge is not None
+                    and getattr(self.stage_bridge, "dyadic_view", None) is not None
+                    and getattr(self.transition_shadow, "jumps", None) is not None):
+                self.stage_bridge.dyadic_view.fit(
+                    self.transition_shadow.jumps.model,
+                    self.experience_tree.frames,
+                    min_separation=self.stage_bridge.min_separation,
+                    min_support=self.stage_bridge.min_support,
+                )
         mark_fitted = getattr(self.behavior, "mark_fitted", None)
         if callable(mark_fitted):
             mark_fitted()
         return encoded
 
     # ---- evaluation --------------------------------------------------------
+    def review_event_rule_control(self, *, seed_base: int, pairs_per_window: int = 8,
+                                  confidence: float = 2.):
+        """Authorize localized event-rule risk guard on two disjoint factual windows."""
+        from .event_control import review_event_rule_control
+        return review_event_rule_control(self, seed_base, pairs_per_window, confidence)
+
     def review_fast_risk_control(self, *, seed_base: int, pairs_per_window: int = 8,
                                  confidence: float = 2., calibration_worlds: int = 4):
         """Calibrate a frozen risk predictor separately from testing action authority."""
@@ -1497,6 +1566,9 @@ class System:
             planner.audit_sink = planner.selected_path_sink = planner.stage_action_sink = None
             planner.stage_forecasts = None
             planner.exploring = False
+        if getattr(planner, "event_guard", None) is not None:
+            guard = copy.copy(planner.event_guard)
+            planner.event_guard = frozen.event_guard = guard
         if getattr(planner, "stage_recall", None) is not None:
             planner.stage_recall = copy.copy(planner.stage_recall)
             planner.stage_recall.skips = planner.stage_recall.skips.copy()
@@ -1519,6 +1591,33 @@ class System:
                 if hasattr(provider, "_edge_cache"):
                     provider._edge_cache = provider._edge_cache.copy()
         return frozen
+
+    def maybe_review_event_control(
+        self,
+        *,
+        pairs_per_window: int | None = None,
+        confidence: float = 2.0,
+        seed_hint: int | None = None,
+        max_episode_steps: int | None = None,
+        allow_horizon_complete: bool = False,
+    ) -> dict | None:
+        """Run disjoint two-window review for the current event-guard version if ready."""
+        guard = getattr(self, "event_guard", None)
+        if guard is None or not guard.has_verified_rules():
+            return None
+        if getattr(self, "_event_review_version", None) == guard.version:
+            return getattr(self, "event_rule_review", None)
+        from .event_control import review_event_rule_control
+        pairs = (int(self.event_rule_online_review_pairs)
+                 if pairs_per_window is None else int(pairs_per_window))
+        hint = (20_000_000 + int(self.config.seed) * 1000
+                if seed_hint is None else int(seed_hint))
+        seed_base = self._review_worlds.next_free(hint, 4 * pairs)
+        return review_event_rule_control(
+            self, seed_base=seed_base, pairs_per_window=pairs, confidence=confidence,
+            max_episode_steps=max_episode_steps,
+            allow_horizon_complete=allow_horizon_complete,
+        )
 
     def review_stage_progress_control(self, *, seed_base: int, pairs_per_window: int = 8,
                                       confidence: float = 2.):
@@ -1568,7 +1667,7 @@ class System:
 
     def _evaluate(self, worlds, seed_base, details, *, register_observer=None, register_slots=8,
                   register_trace=None, review=False, rule_review=None, stage_review=False,
-                  risk_review=False, risk_calibration=False):
+                  risk_review=False, risk_calibration=False, event_review=False):
         success = 0
         timeout = 0
         lengths = []
@@ -1604,7 +1703,11 @@ class System:
                 controlled = interventions = 0
                 compare = False
                 calibration = self.value.arrival_feedback(calibrate=True) if risk_calibration else None
-                if risk_review:
+                if event_review:
+                    compare = (self.event_guard is not None
+                               and self.event_guard.trial_version is not None)
+                    search = self._search_planner()
+                elif risk_review:
                     compare = self.value.fast_risk_trial_version is not None
                     search = self._search_planner()
                 elif review and not stage_review and not risk_calibration:
@@ -1618,6 +1721,8 @@ class System:
                 for _ in range(self.config.max_episode_steps):
                     if risk_review:
                         self.value.fast_risk_intervened = False
+                    if event_review and self.event_guard is not None:
+                        self.event_guard.intervened = False
                     state = self.state(obs, history, signal=last_signal)
                     if observer is not None:
                         observer.observe(state)
@@ -1645,14 +1750,17 @@ class System:
                                 changed = bool(plan.components.get("stage_progress_change", False))
                                 interventions += int(plan.components.get("stage_progress_applied", changed))
                                 controlled += int(changed)
-                            elif compare and (self.value.fast_risk_intervened if risk_review
+                            elif compare and (self.event_guard.intervened if event_review
+                                              else self.value.fast_risk_intervened if risk_review
                                               else rule_review.intervened if rule_review is not None
                                               else plan.components.get("monitor_controlled", 0)):
                                 from .control_review import reference_action
                                 interventions += 1
                                 reference = reference_action(self, state, history, cursor,
                                                              world_rule=rule_review is not None,
-                                                             fast_risk=risk_review, signal=last_signal)
+                                                             fast_risk=risk_review,
+                                                             event_rule=event_review,
+                                                             signal=last_signal)
                                 controlled += int(reference != action)
                     if query is not None:
                         state.info.pop("stage_query", None)
@@ -1964,6 +2072,8 @@ class System:
                 self.fit(training)
             else:
                 self.fit(training, value_rows=value_rows)
+            if getattr(self, "event_rule_online_review", False):
+                self.maybe_review_event_control()
             if convergence_worlds > 0:
                 metrics = self.evaluate(
                     worlds=convergence_worlds,

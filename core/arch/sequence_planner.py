@@ -170,6 +170,7 @@ class SequenceSearchPlanner:
         stage_cooldown_steps: int = 0,
         path_tie_break: bool = False,
         beam_tie_reserve: int = 0,
+        event_guard=None,
     ):
         self.horizon = max(int(horizon), 1)
         self.step_stride = max(int(step_stride), 1)
@@ -254,6 +255,7 @@ class SequenceSearchPlanner:
         self.hop_steps = max(int(hop_steps), 0)
         self.virtual_bridge = virtual_bridge
         self.virtual_bridge_weight = float(virtual_bridge_weight)
+        self.event_guard = event_guard
 
     @property
     def stage_bonus_weight(self) -> float:
@@ -718,6 +720,8 @@ class SequenceSearchPlanner:
 
             if ancestry is not None:
                 snapshots = []
+            ev_guard = getattr(self, "event_guard", None)
+            use_ev_guard = ev_guard is not None and ev_guard.control_allowed()
             for s_idx in range(stride):
                 if controlled:
                     reward, done = monitor.signals(
@@ -728,8 +732,9 @@ class SequenceSearchPlanner:
                     reward, done = world.predict_signal_batch(
                         cand_states, cand_actions, cand_hist if hist_dim else None,
                     )
-                if pre_exit or aggregate_path or progress is not None:
+                if pre_exit or aggregate_path or progress is not None or use_ev_guard:
                     before = cand_states
+                ev_prev_act = cand_hist[:, 0].copy() if (use_ev_guard and hist_dim) else None
                 if use_curiosity:
                     prev_snapshot = cand_states.copy()
                 if directions:
@@ -762,6 +767,13 @@ class SequenceSearchPlanner:
                     p, v = value.decision_batch(cand_states, circuits=cand_circuits)
                 else:
                     p, v = _eval_batch_intensities(value, cand_states, state)
+                if use_ev_guard:
+                    prev_act = (ev_prev_act if ev_prev_act is not None
+                                else np.zeros(len(cand_actions), dtype=float))
+                    ev_p = ev_guard.score_batch(before, cand_states, cand_actions, prev_act)
+                    if np.any(ev_p > p):
+                        p = np.maximum(p, ev_p)
+                        ev_guard.intervened = True
                 if trace is not None:
                     trace.frame(cand_states, v)
                 if use_path:
@@ -971,6 +983,44 @@ class SequenceSearchPlanner:
                     )
                     if len(act_bests) >= 2 and (act_bests[1] - act_bests[0]) >= self.adaptive_margin:
                         break
+
+        ev_guard = getattr(self, "event_guard", None)
+        if (ev_guard is not None and ev_guard.control_allowed()
+                and getattr(ev_guard, "dyadic_preview", False) and len(states) > 0):
+            pre_rank = local_cost if (self.stage_tie_break or self.stage_veto) else cost
+            if q_map is not None:
+                pre_rank = pre_rank + self.risk_action_weight * np.asarray(
+                    [q_map[int(action)] for action in first_action], dtype=float,
+                )
+            pre_tie = (-edge_return, -path_value) if use_path and policy.value_weight > 0. else ()
+            pre_best = (int(np.lexsort((*pre_tie, pre_rank))[0])
+                        if pre_tie else int(np.argmin(pre_rank)))
+            secondary_active = bool(
+                self.stage_tie_break or self.stage_veto or advisor is not None
+                or (self.exploring and self.decision_noise > 0.0)
+            )
+            macro_p = ev_guard.score_macro_frontier(
+                states, beam_hist if hist_dim else None, max_pain,
+                first_action=first_action,
+                pre_best=None if secondary_active else pre_best,
+            )
+            if np.any(macro_p > 0.0):
+                new_max = np.maximum(max_pain, macro_p)
+                new_sum = sum_pain + disc * macro_p
+                if policy.risk_stat == "max":
+                    delta_risk = new_max - max_pain
+                elif policy.risk_stat == "sum":
+                    delta_risk = new_sum - sum_pain
+                else:
+                    delta_risk = (new_max - max_pain) + policy.sum_pain_weight * (new_sum - sum_pain)
+                if np.any(delta_risk > 0.0):
+                    max_pain = new_max
+                    sum_pain = new_sum
+                    delta_cost = policy.risk_weight * delta_risk
+                    cost = cost + delta_cost
+                    local_cost = local_cost + delta_cost
+                    if delta_risk[pre_best] > 0.0 or secondary_active:
+                        ev_guard.intervened = True
 
         rank = (
             local_cost

@@ -35,19 +35,33 @@ class ReviewWorlds:
         self.validation.append((start, start + count))
         self.validation.sort()
 
+    def next_free(self, start_hint: int, count: int) -> int:
+        """Return the smallest seed >= start_hint whose [s, s+count) is unused."""
+        used = sorted((*self.validation, *self.evaluation, (self.start, self.training_stop)))
+        cand = max(int(start_hint), 0)
+        for a, b in used:
+            if cand + count <= a:
+                break
+            if cand < b:
+                cand = b
+        return cand
+
 
 def window_passed(window):
     return (window["complete"] and window["controlled_steps"] > 0
             and window["lower_bound"] is not None and window["lower_bound"] > 0.)
 
 
-def reference_action(system, state, history, cursor, *, world_rule, fast_risk=False, signal=None):
+def reference_action(system, state, history, cursor, *, world_rule, fast_risk=False,
+                     event_rule=False, signal=None):
     """Plan once with only the reviewed permission removed. Do not act or settle."""
     view = system._stage_review_view(planning_only=True)
     planner = view._search_planner()
     for key, value in cursor.items():
         setattr(planner, key, value)
-    if fast_risk:
+    if event_rule:
+        planner.event_guard.trial_version = planner.event_guard.approved_version = None
+    elif fast_risk:
         view.value.fast_risk_trial_version = view.value.fast_risk_approved_version = None
     elif world_rule:
         world = view.world = view.policy.world = copy(system.world)
@@ -56,7 +70,7 @@ def reference_action(system, state, history, cursor, *, world_rule, fast_risk=Fa
     else:
         monitor = planner.search_monitor = copy(planner.search_monitor)
         gate = monitor.reflection = copy(monitor.reflection)
-    if not fast_risk:
+    if not fast_risk and not event_rule:
         gate.trial_version = gate.approved_version = None
     root = copy(state)
     root.info = state.info.copy()

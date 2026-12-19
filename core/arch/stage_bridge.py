@@ -183,6 +183,7 @@ class StageBridge:
         demand_review: bool = False,
         value_mode: str = "legacy",
         event_horizons: tuple[int, ...] = (),
+        dyadic_view: bool = False,
     ):
         if value_mode not in ("legacy", "split", "validated"):
             raise ValueError("value_mode must be legacy, split or validated")
@@ -198,6 +199,10 @@ class StageBridge:
         if event_horizons != ():
             from .stage_events import StageEventMemory
             self.event_memory = StageEventMemory(event_horizons)
+        self.dyadic_view = None
+        if dyadic_view:
+            from .dyadic_stages import DyadicStageView
+            self.dyadic_view = DyadicStageView()
         self.rule_memory = StageRuleMemory() if rule_memory else None
         self.transfer = PassageTransfer() if shadow_transfer else None
         self.min_separation = float(min_separation)
@@ -314,6 +319,8 @@ class StageBridge:
             self.rule_memory = StageRuleMemory()
         if self.event_memory is not None:
             self.event_memory.reset()
+        if getattr(self, "dyadic_view", None) is not None:
+            self.dyadic_view.reset()
 
     def cut_schema(self) -> str:
         """Keep online stage counts apart when the meaning of a cut changes."""
@@ -1559,6 +1566,7 @@ class StageBridge:
             "n_passages": len(self.memory.segments) if self.memory else 0,
             "value_mode": self.value_mode,
             "event_forecasts": self.event_memory.report if self.event_memory else None,
+            "dyadic_view": self.dyadic_view.report() if getattr(self, "dyadic_view", None) else None,
             "progress": self.progress.diagnostics() if self.progress is not None else None,
             "arrival_contrasts": [
                 dict(source=e.src_stage, target=e.dst_stage, support=e.arrival.support,
@@ -1664,6 +1672,9 @@ class StageBridge:
             event_cursors = self.event_memory.cursors
             trend_cursors = self.event_memory.trends.cursors
             self.event_memory.begin_episode()
+        if getattr(self, "dyadic_view", None) is not None:
+            dyadic_stage = self.dyadic_view._current_stage
+            self.dyadic_view.begin_episode()
         saved = (
             self.read_only, self._current_stage, self.demand, self._step_index,
             self._last_cut_step, self._last_trace, self._passage_decision,
@@ -1680,6 +1691,8 @@ class StageBridge:
             if self.event_memory is not None:
                 self.event_memory.cursors = event_cursors
                 self.event_memory.trends.cursors = trend_cursors
+            if getattr(self, "dyadic_view", None) is not None:
+                self.dyadic_view._current_stage = dyadic_stage
             (
                 self.read_only, self._current_stage, self.demand, self._step_index,
                 self._last_cut_step, self._last_trace, self._passage_decision,
@@ -1707,6 +1720,8 @@ class StageBridge:
         self.last_settlement = None
         if self.event_memory is not None:
             self.event_memory.begin_episode()
+        if getattr(self, "dyadic_view", None) is not None:
+            self.dyadic_view.begin_episode()
         if self.progress is not None and not self.read_only:
             self.progress.reset_episode()
         if self.transfer is not None and not self.read_only:

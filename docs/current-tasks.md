@@ -1,10 +1,27 @@
 # 当前任务看板
 
-> 更新于 2026-12-18。
+> 更新于 2026-12-19。
 > 技术细节与默认配置：[docs/current-status-and-config.md](current-status-and-config.md)。
 > bug 审计：[docs/logic-bug-audit.md](logic-bug-audit.md)。
 > 设计原则：[docs/hierarchical-state-design.md](hierarchical-state-design.md)。
 > 实验进展流水：[TODO.md](../TODO.md)。
+
+---
+
+## 2026-12-19　规则生命周期、局部事件守卫与倍增多尺度闭环
+
+详见 [rule-lifecycle-and-dyadic-multiscale-2026-12-19.md](rule-lifecycle-and-dyadic-multiscale-2026-12-19.md)。所有新机制严格任务无关、仅用真实经历、默认关闭 opt-in，且全量 `tests/test_arch*.py` **544 / 544 通过**。
+
+| 模块 / 开关 | 状态 | 验证证据 |
+| --- | --- | --- |
+| `EventScenes._carry_supported`（跨版本保留结构、零信用继承） | ✅ 已落地 | Flappy 重拟合后保留已支持结构并重新参与前瞻竞争，不继承旧票数 |
+| `RuleQuickScreen` 按局等权投票 + `world_rule_opportunity_windows` + 重拟合零信用续泊 | ✅ 已落地（默认关闭） | 消除同局帧堆票，重拟合时立即退休旧 revision 候选并零信用携带守卫语法等待新机会；单测验证跨重拟合后可凭新经历唤醒晋升（9 轮×384 步 Flappy 单轮过管仅 1–2 次仍待更长周期晋升，DelayedCartPole 正常晋升） |
+| `active_inquiry_explore` + `active_inquiry_budget`（控制变量主动试探） | ✅ 已落地（默认关闭） | 训练期安全状态每局有界试探未决竞争对手；Flappy `118701` 71% 未决对手收敛，`22101` 单侧偏置消除 |
+| `EventRiskGuard` + 4 步倍增多跳组合束搜索 + 阶段内干净 1 步映射（`event_rule_dyadic_preview`） | ✅ 已落地（默认关闭） | 剔除跨阶段跳变离群帧后 16 步误差 `0.0196 -> 9e-8`；`A ∧ ¬B` 缝隙安全帧 0/94 误报；H1 跨 53 次撞管 0 反例 |
+| 轮间不重叠双窗口控制审核闭环（`event_rule_online_review` + 保守 `allow_horizon_complete`） | ✅ 已落地（默认关闭） | **Flappy 3/3 种子全部正式双窗闭环授权（`final=True`）**：`18701: 182.3->522.7`，`22101: 110.6->520.0`（R3–R9 连过 7 轮），`118701: 111.0->996.2`（中位 `1200`、13/24 局满帧），3 种子 72 局留出均值 **`134.62 -> 679.63`（5.05×）**；DelayedCartPole 2 种子 0 误授权、0 退化 |
+| `StageBridge.dyadic_view`（`stage_dyadic_view` 并行只读倍增阶段视图） | ✅ 已落地（默认关闭） | Flappy 冻结 72 局 27/27 及 1200 帧满局 28/28 逐帧精准对齐过管切换且 0 误报；训练流 `18701/22101` 正式留出准入 `dyadic_break`；DelayedCartPole 0 误断点 |
+| Flappy 全机制逐例实录诊断（`probes/flappy_mechanism_capture.py`） | ✅ 已完成 | 两个种子均跑出 1200 帧满局（均值 540.3 / 515.3 帧，均过 5.5–5.8 根管），完整捕获物理干净映射（16 步误差 `0.0196 -> 9e-8`）、H1 零反例、H2 演化与 `A ∧ ¬B` 零风险穿管、主动控制变量劈分对手、QuickScreen 休眠唤醒、46 步多跳“先落再拉/先爬再滑”长程挽救，以及 1200 帧长局 14/14 逐帧精准过管阶段切分 |
+| 5000 步连续实机流配对质量验证（`probes/online_stream_closed_loop_compare.py`） | ✅ 已完成 | Flappy `cap=2000` 3 种子 72 局留出均值 **`468.58 -> 878.70`（1.88×，满 2000 帧 0/72 -> 11/72；`s=1` 达 `1424.71`、中位 `1752`、41.7% 满帧）**，`cartpole_lag2` 2 种子完全零回归（`0.00` 差、`0` 误批）；暴露高方差/满帧截断下 `pairs_per_window=6` 复核在 `+774/+1083` 增益处仍拒批的统计灵敏度瓶颈 |
 
 ---
 

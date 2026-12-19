@@ -13,12 +13,36 @@ def guarded(term):
 
 
 def band(outcomes):
-    """Require improvement over both the baseline and the incumbent."""
+    """Require improvement over both the baseline and the incumbent.
+
+    When outcomes carry episode identifiers as a fourth element, average
+    within each episode first so correlated frames from one episode get
+    one equal-weighted vote.
+    """
     if not outcomes:
         return "unavailable"
     if any(x is None for x in outcomes):
         return "unresolved"
-    gains, increments, changes = zip(*outcomes)
+    has_episodes = len(outcomes[0]) >= 4 and any(x[3] is not None for x in outcomes)
+    if has_episodes:
+        by_ep = {}
+        changed = False
+        for delta, extra, ch, ep in outcomes:
+            changed = changed or bool(ch)
+            key = ("ep", ep) if ep is not None else ("idx", len(by_ep))
+            bucket = by_ep.setdefault(key, [[], []])
+            bucket[0].append(delta)
+            bucket[1].append(extra)
+        if not changed:
+            return "inactive"
+        try:
+            ep_gains = [fsum(g) / len(g) for g, _ in by_ep.values()]
+            ep_incs = [fsum(e) / len(e) for _, e in by_ep.values()]
+            margin = min(fsum(ep_gains), fsum(ep_incs))
+        except OverflowError:
+            return "unresolved"
+        return "positive" if margin > 0 else "negative" if margin < 0 else "tie"
+    gains, increments, changes = zip(*((x[0], x[1], x[2]) for x in outcomes))
     if not any(changes):
         return "inactive"
     try:
@@ -58,13 +82,28 @@ class RuleQuickScreen:
         self.stats = Counter()
         self.events = deque(maxlen=128)
 
-    def refit(self):
-        self.stats["refit_expired"] += len(self.waiting) + len(self.batch)
+    def refit(self, *, carry_terms=(), clock: int = 0):
+        """Reset all pre-refit evidence; optionally carry pure guarded syntax with zero credit."""
+        carried = []
+        if carry_terms:
+            seen = set()
+            for term, gain in carry_terms:
+                if guarded(term) and term not in seen:
+                    seen.add(term)
+                    carried.append((term, float(gain)))
+                    if len(carried) >= self.limit:
+                        break
+        expired = max(0, len(self.waiting) + len(self.batch) - len(carried))
+        self.stats["refit_expired"] += expired
         self.history.clear()
         self.waiting.clear()
         self.batch.clear()
         self.pending = ()
         self.revision += 1
+        for term, gain in carried:
+            self.waiting[term] = Ticket(term, int(clock), gain, "unavailable")
+            self.stats["refit_carried"] += 1
+            self.events.append((int(clock), "refit_carry", term))
 
     def ticket(self, learner, term, gain):
         # Never use the proposal-building window as an independent check.
@@ -80,8 +119,12 @@ class RuleQuickScreen:
                 loss = learner.loss(value, row.actual)
                 delta = learner.loss(row.baseline, row.actual) - loss
                 extra = row.error - loss
-                prior.append((delta, extra, value != row.baseline)
-                             if isfinite(delta) and isfinite(extra) else None)
+                ep = getattr(row, "episode", None)
+                if isfinite(delta) and isfinite(extra):
+                    prior.append((delta, extra, value != row.baseline) if ep is None
+                                 else (delta, extra, value != row.baseline, ep))
+                else:
+                    prior.append(None)
         label = band(prior)
         self.stats["past_"+label] += 1
         return Ticket(term, learner.clock, gain, label)
@@ -126,7 +169,7 @@ class RuleQuickScreen:
                 pending.append((t, learner._evaluate(t.term, row), True))
         self.pending = tuple(pending)
 
-    def prepare(self, baseline, base_loss, incumbent_loss, checked_loss):
+    def prepare(self, baseline, base_loss, incumbent_loss, checked_loss, *, episode=None):
         checks = []
         for ticket, value, asleep in self.pending:
             outcome = None
@@ -135,7 +178,8 @@ class RuleQuickScreen:
                 delta, extra = base_loss - loss, incumbent_loss - loss
                 if not isfinite(delta) or not isfinite(extra):
                     raise ValueError("non-finite quick check")
-                outcome = delta, extra, value != baseline
+                outcome = ((delta, extra, value != baseline) if episode is None
+                           else (delta, extra, value != baseline, episode))
             checks.append((ticket, outcome, asleep))
         return checks
 

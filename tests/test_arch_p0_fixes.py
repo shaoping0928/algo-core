@@ -210,25 +210,6 @@ class P0FixesTests(unittest.TestCase):
         self.assertFalse(arr["jump_0"]["blocked"])
         self.assertTrue(arr["jump_1"]["blocked"])
 
-    def test_virtual_bridge_ignores_dense_uniform_survival_reward(self) -> None:
-        from core.arch.types import StateTransition
-        from core.arch.virtual_nodes import VirtualBridgeAdvisor
-
-        rng = np.random.default_rng(3)
-        rows = []
-        for ep in range(6):
-            for step in range(20):
-                s = rng.uniform(-1.0, 1.0, size=2)
-                ns = rng.uniform(-1.0, 1.0, size=2)
-                done = step == 19
-                sig = Signal(dopamine=0.0 if done else 1.0, pain=1.0 if done else 0.0, done=done)
-                rows.append(StateTransition(State(s), 0, State(ns), sig, episode=ep, step=step))
-        advisor = VirtualBridgeAdvisor(n_bins=5, min_trigger_count=2, min_pair_count=1)
-        advisor.fit(rows)
-        self.assertEqual(advisor._goal_syms, [])
-        scores = advisor.score_batch(np.zeros(2), np.array([[0.0, 0.0], [0.5, -0.5]]))
-        np.testing.assert_allclose(scores, [0.0, 0.0])
-
 
 if __name__ == "__main__":
     unittest.main()

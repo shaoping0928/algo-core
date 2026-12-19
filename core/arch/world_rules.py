@@ -18,7 +18,7 @@ class WorldRuleBank:
     """
 
     def __init__(self, dimensions, *, review=False, fit_baseline=False, specialize=False,
-                 share=False, properties=False, quick_screen=False):
+                 share=False, properties=False, quick_screen=False, opportunity_windows=False):
         self.control = None
         self.share = share
         self.properties = None
@@ -27,7 +27,7 @@ class WorldRuleBank:
             self.properties = PropertyMemory(dimensions)
         # Changes to trial allocation can alter the rest of the rule population.
         # Review the resulting bank as a whole before granting it control.
-        if review or specialize or share or properties or quick_screen:
+        if review or specialize or share or properties or quick_screen or opportunity_windows:
             from .world_rule_review import WorldRuleReview
             self.control = WorldRuleReview()
         self.learners = tuple(
@@ -35,6 +35,7 @@ class WorldRuleBank:
                                interval=32, capacity=12,
                                context_selection=True, fit_baseline=fit_baseline,
                                quick_screen=quick_screen,
+                               opportunity_windows=opportunity_windows,
                                specialize=specialize, property_slots=3 if properties else 0)
             for i in range(dimensions))
         self.baseline = None
@@ -88,8 +89,37 @@ class WorldRuleBank:
             if learner.specialization is not None:
                 learner.specialization.refit()
             screen = getattr(learner, "quick_screen", None)
+            opp_map = getattr(learner, "_opp_windows", None)
+            carry_terms = []
+            if getattr(learner, "opportunity_windows", False):
+                from .rule_quick_screen import guarded as _is_guarded
+                if opp_map:
+                    # Retire stale-revision opportunity candidates immediately
+                    # so they cannot occupy trial slots with same_fit=False,
+                    # carrying only their pure syntax (zero votes/credit).
+                    for rule_id in list(opp_map):
+                        expr = learner.expressions.get(rule_id)
+                        if expr is not None and _is_guarded(expr):
+                            carry_terms.append((expr, 0.0))
+                        rule = next((r for r in learner.library.macro_rules()
+                                     if r.rule_id == rule_id and r.status == "candidate"), None)
+                        if rule is not None:
+                            rule.metadata["screen_returned"] = True
+                            learner.library.retire(rule_id)
+                        learner.increment.pop(rule_id, None)
+                        learner.branch_gains.pop(rule_id, None)
+                    opp_map.clear()
+                    learner._collect()
+                if screen is not None:
+                    for t in screen.waiting.values():
+                        carry_terms.append((t.term, t.gain))
+            elif opp_map:
+                opp_map.clear()
             if screen is not None:
-                screen.refit()
+                if carry_terms:
+                    screen.refit(carry_terms=carry_terms, clock=learner.clock)
+                else:
+                    screen.refit()
 
     def apply(self, inputs, actions, result, *, learn=False):
         width = len(self.learners)
@@ -141,7 +171,7 @@ class WorldRuleBank:
                     original[:] = values
                     break
 
-    def settle(self, observed, *, tree=None):
+    def settle(self, observed, *, tree=None, episode=None):
         if self.baseline is None:
             raise RuntimeError("no factual prediction to settle")
         try:
@@ -150,7 +180,7 @@ class WorldRuleBank:
                 raise ValueError("expected one finite value per observed coordinate")
             # No coordinate may earn credit before the last one has passed
             # validation, including all unselected arms of candidate rules.
-            prepared = [learner._prepare_settlement(float(target))
+            prepared = [learner._prepare_settlement(float(target), env_episode=episode)
                         for learner, target in zip(self.learners, y, strict=True)]
             with np.errstate(over="ignore", invalid="ignore"):
                 errors = (y - self.baseline)**2

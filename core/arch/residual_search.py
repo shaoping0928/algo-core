@@ -132,6 +132,58 @@ class _Fact:
     actual: object
     error: float
     checks: tuple = ()
+    episode: int | None = None
+
+
+class _OpportunityTrial:
+    """Two-window event-driven trial for guarded conditional rules.
+
+    Every frame (quiet or triggered) is accumulated into the active window so
+    false alarms on ordinary frames are charged immediately. A window closes
+    only after at least one real prediction change, and the second window must
+    contain a trigger from a distinct episode when episode IDs are available.
+    """
+
+    def __init__(self):
+        self.completed = []
+        self.increments = []
+        self.gains = []
+        self.margins = []
+        self.triggers = 0
+        self.episodes = set()
+        self.steps = 0
+        self.any_trigger = False
+
+    def observe(self, increment, gain, margins, changed, episode):
+        self.steps += 1
+        self.increments.append(increment)
+        self.gains.append(gain)
+        if margins:
+            if not self.margins:
+                self.margins = [[] for _ in margins]
+            for series, m in zip(self.margins, margins):
+                series.append(m)
+        if changed:
+            self.triggers += 1
+            self.any_trigger = True
+            if episode is not None:
+                self.episodes.add(episode)
+        if self.triggers >= 1:
+            if self.completed:
+                prev_eps = self.completed[-1][3]
+                distinct_ok = (episode is None or not prev_eps
+                               or bool(self.episodes - prev_eps))
+            else:
+                distinct_ok = True
+            if distinct_ok:
+                self.completed.append((
+                    self.increments, self.gains, self.margins, set(self.episodes),
+                ))
+                self.increments = []
+                self.gains = []
+                self.margins = []
+                self.triggers = 0
+                self.episodes = set()
 
 
 @dataclass(frozen=True)
@@ -174,7 +226,7 @@ class ResidualRuleSearch:
     def __init__(self, *, target="next", window=32, width=32, trials=4,
                  confirmations=6, interval=16, capacity=24, memory_hops=4, loss=_loss,
                  context_selection=False, fit_baseline=False, specialize=False, property_slots=0,
-                 quick_screen=False):
+                 quick_screen=False, opportunity_windows=False):
         if any(type(n) is not int or n < 1 for n in
                (window, width, trials, confirmations, interval, capacity, memory_hops)):
             raise ValueError("positive search budgets required")
@@ -193,6 +245,8 @@ class ResidualRuleSearch:
         if quick_screen:
             from .rule_quick_screen import RuleQuickScreen
             self.quick_screen = RuleQuickScreen(window, interval, capacity)
+        self.opportunity_windows = bool(opportunity_windows)
+        self._opp_windows = {}
         self.fit_baseline = fit_baseline
         self.branch_gains = {}
         self.history = deque(maxlen=window)
@@ -249,6 +303,8 @@ class ResidualRuleSearch:
         self.__dict__.setdefault("fit_baseline", False)
         self.__dict__.setdefault("specialization", None)
         self.__dict__.setdefault("quick_screen", None)
+        self.__dict__.setdefault("opportunity_windows", False)
+        self.__dict__.setdefault("_opp_windows", {})
         self.__dict__.setdefault("property_slots", 0)
         if not hasattr(self, "archive"):
             self.archive = RuleArchive(2 * self.capacity)
@@ -893,13 +949,13 @@ class ResidualRuleSearch:
             trace.update(winner=winner, expression=_show(self.expressions[winner]) if winner else None)
         return prediction
 
-    def settle(self, actual):
-        fact, scores = self._prepare_settlement(actual)
+    def settle(self, actual, *, episode=None):
+        fact, scores = self._prepare_settlement(actual, env_episode=episode)
         self._commit_settlement(fact, scores)
         self._discover()
         return fact.error
 
-    def _prepare_settlement(self, actual):
+    def _prepare_settlement(self, actual, *, env_episode=None):
         """Run every loss callback before writing any evidence or advancing time."""
         if self.pending is None:
             raise RuntimeError("a factual prediction is required")
@@ -929,8 +985,10 @@ class ResidualRuleSearch:
                                       value is not None and value != baseline))
         checks = ()
         if self.quick_screen is not None:
-            checks = tuple(self.quick_screen.prepare(baseline, base_loss, residual, checked_loss))
-        return _Fact(inputs, baseline, links, actual, residual, checks), scores
+            checks = tuple(self.quick_screen.prepare(
+                baseline, base_loss, residual, checked_loss, episode=env_episode,
+            ))
+        return _Fact(inputs, baseline, links, actual, residual, checks, env_episode), scores
 
     def _commit_settlement(self, fact, scores):
         _, _, _, _, winner, _ = self.pending
@@ -940,7 +998,8 @@ class ResidualRuleSearch:
         if self.quick_screen is not None:
             checks = fact.checks
             if checks:
-                fact = _Fact(fact.inputs, fact.baseline, fact.links, fact.actual, fact.error)
+                fact = _Fact(fact.inputs, fact.baseline, fact.links, fact.actual, fact.error,
+                             episode=fact.episode)
             ticket = self.quick_screen.observe(self.clock, fact, checks)
         if self.specialization is not None:
             self.specialization.rows.append(fact)
@@ -959,58 +1018,103 @@ class ResidualRuleSearch:
             if before == "candidate":
                 if "screen_guard" in rule.metadata and (score.changed or not score.resolved):
                     rule.metadata["screen_observed"] = True
-                paired = self.increment[rule.rule_id]
-                paired.append((score.increment, gain))
-                if score.margins:
-                    # Both arms must beat using the other arm everywhere.
-                    # Never grant branch evidence on an unresolved lookup.
-                    margins = self.branch_gains.setdefault(rule.rule_id, [[] for _ in score.margins])
-                    for series, margin in zip(margins, score.margins):
-                        series.append(margin)
-                if ev.tries == 2 * self.window:
-                    # A failing incumbent can be worse than the baseline.
-                    # Beat both independently in both windows. Subtracting
-                    # one window from the total can erase a small gain.
-                    increments, gains = zip(*self.increment.pop(rule.rule_id))
-                    improves = all(fsum(series[:self.window]) > 0 and fsum(series[self.window:]) > 0
-                                   for series in (increments, gains))
-                    delta = fsum(increments) / len(increments)
-                    comparisons = self.branch_gains.pop(rule.rule_id, ())
-                    prop = rule.metadata.get("property")
-                    if prop is not None:
-                        child = comparisons.pop()
-                        halves = fsum(child[:self.window]), fsum(child[self.window:])
-                        rule.metadata["child_gains"] = halves
-                        improves &= min(halves) >= 0 and max(halves) > 0
-                        if "property_null" in rule.metadata:
-                            null = comparisons[-1]
-                            rule.metadata["concept_gains"] = (fsum(null[:self.window]),
-                                                              fsum(null[self.window:]))
-                    supported = all(min(sum(s[:self.window]), sum(s[self.window:])) > 0
-                                    and sum(x > 0 for x in s) >= self.library.min_confirmations
-                                    for s in comparisons)
-                    source = rule.metadata.get("specialization")
-                    same_fit = source is None or source["revision"] == self.specialization.revision
-                    if "screen_revision" in rule.metadata:
-                        same_fit &= rule.metadata["screen_revision"] == self.quick_screen.revision
-                    recall = rule.metadata.get("recall")
-                    if recall is not None:
-                        same_fit &= recall["revision"] == self.archive.revision
-                    if prop is not None:
-                        same_fit &= prop["revision"] == self.archive.revision
-                    if (same_fit and supported and improves
-                            and ev.hits - ev.misses >= self.library.min_confirmations
-                            and _supported_gain(increments)):
-                        if prop is None:
+                expr = self.expressions[rule.rule_id]
+                prop = rule.metadata.get("property")
+                from .rule_quick_screen import guarded as _is_guarded
+                use_opp = (getattr(self, "opportunity_windows", False)
+                           and prop is None and _is_guarded(expr))
+                if use_opp:
+                    opp = self._opp_windows.setdefault(rule.rule_id, _OpportunityTrial())
+                    opp.observe(score.increment, gain, score.margins,
+                                score.changed and score.resolved, fact.episode)
+                    max_steps = 4 * 2 * self.window
+                    if len(opp.completed) >= 2:
+                        self._opp_windows.pop(rule.rule_id, None)
+                        self.increment.pop(rule.rule_id, None)
+                        self.branch_gains.pop(rule.rule_id, None)
+                        w1, w2 = opp.completed[0], opp.completed[1]
+                        improves = (fsum(w1[0]) > 0 and fsum(w2[0]) > 0
+                                    and fsum(w1[1]) > 0 and fsum(w2[1]) > 0)
+                        supported = all(
+                            fsum(s1) > 0 and fsum(s2) > 0
+                            for s1, s2 in zip(w1[2], w2[2])
+                        ) if (w1[2] and w2[2]) else True
+                        all_inc = w1[0] + w2[0]
+                        delta = fsum(all_inc) / max(1, len(all_inc))
+                        source = rule.metadata.get("specialization")
+                        same_fit = source is None or source["revision"] == self.specialization.revision
+                        if "screen_revision" in rule.metadata:
+                            same_fit &= rule.metadata["screen_revision"] == self.quick_screen.revision
+                        recall = rule.metadata.get("recall")
+                        if recall is not None:
+                            same_fit &= recall["revision"] == self.archive.revision
+                        if same_fit and supported and improves and ev.hits > ev.misses:
                             promotions.append((delta, rule))
                         else:
-                            property_promotions.append((delta, rule))
-                    else:
+                            self.library.retire(rule.rule_id)
+                            if self.quick_screen is not None and not opp.any_trigger:
+                                self.quick_screen.return_unseen(rule, expr, self.clock)
+                    elif opp.steps >= max_steps or (len(opp.completed) == 1
+                                                    and (fsum(opp.completed[0][0]) <= 0
+                                                         or fsum(opp.completed[0][1]) <= 0)):
+                        self._opp_windows.pop(rule.rule_id, None)
+                        self.increment.pop(rule.rule_id, None)
+                        self.branch_gains.pop(rule.rule_id, None)
                         self.library.retire(rule.rule_id)
-                        if self.quick_screen is not None:
-                            self.quick_screen.return_unseen(rule, self.expressions[rule.rule_id], self.clock)
-                        if self.specialization is not None and source is None and prop is None:
-                            self.specialization.remember(rule, self.expressions[rule.rule_id], gains)
+                        if self.quick_screen is not None and not opp.any_trigger:
+                            self.quick_screen.return_unseen(rule, expr, self.clock)
+                else:
+                    paired = self.increment[rule.rule_id]
+                    paired.append((score.increment, gain))
+                    if score.margins:
+                        # Both arms must beat using the other arm everywhere.
+                        # Never grant branch evidence on an unresolved lookup.
+                        margins = self.branch_gains.setdefault(rule.rule_id, [[] for _ in score.margins])
+                        for series, margin in zip(margins, score.margins):
+                            series.append(margin)
+                    if ev.tries == 2 * self.window:
+                        # A failing incumbent can be worse than the baseline.
+                        # Beat both independently in both windows. Subtracting
+                        # one window from the total can erase a small gain.
+                        increments, gains = zip(*self.increment.pop(rule.rule_id))
+                        improves = all(fsum(series[:self.window]) > 0 and fsum(series[self.window:]) > 0
+                                       for series in (increments, gains))
+                        delta = fsum(increments) / len(increments)
+                        comparisons = self.branch_gains.pop(rule.rule_id, ())
+                        if prop is not None:
+                            child = comparisons.pop()
+                            halves = fsum(child[:self.window]), fsum(child[self.window:])
+                            rule.metadata["child_gains"] = halves
+                            improves &= min(halves) >= 0 and max(halves) > 0
+                            if "property_null" in rule.metadata:
+                                null = comparisons[-1]
+                                rule.metadata["concept_gains"] = (fsum(null[:self.window]),
+                                                                  fsum(null[self.window:]))
+                        supported = all(min(sum(s[:self.window]), sum(s[self.window:])) > 0
+                                        and sum(x > 0 for x in s) >= self.library.min_confirmations
+                                        for s in comparisons)
+                        source = rule.metadata.get("specialization")
+                        same_fit = source is None or source["revision"] == self.specialization.revision
+                        if "screen_revision" in rule.metadata:
+                            same_fit &= rule.metadata["screen_revision"] == self.quick_screen.revision
+                        recall = rule.metadata.get("recall")
+                        if recall is not None:
+                            same_fit &= recall["revision"] == self.archive.revision
+                        if prop is not None:
+                            same_fit &= prop["revision"] == self.archive.revision
+                        if (same_fit and supported and improves
+                                and ev.hits - ev.misses >= self.library.min_confirmations
+                                and _supported_gain(increments)):
+                            if prop is None:
+                                promotions.append((delta, rule))
+                            else:
+                                property_promotions.append((delta, rule))
+                        else:
+                            self.library.retire(rule.rule_id)
+                            if self.quick_screen is not None:
+                                self.quick_screen.return_unseen(rule, self.expressions[rule.rule_id], self.clock)
+                            if self.specialization is not None and source is None and prop is None:
+                                self.specialization.remember(rule, self.expressions[rule.rule_id], gains)
             elif rule.metadata.get("resuming") and len(self.recent[rule.rule_id]) < self.window:
                 continue
             elif sum(self.recent[rule.rule_id]) < 0:

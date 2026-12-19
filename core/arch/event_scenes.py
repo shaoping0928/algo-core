@@ -300,9 +300,67 @@ class EventScenes:
                 x[indices], unexpected, [keys[i] for i in indices], self.anchor, arm,
                 names, available, self.max_pairs, self.limit, self.contextual, self.diverse)
             if proposals:
+                meta["carried"] = self._carry_supported(bank, transform, proposals)
                 contest = SceneCompetition(version, proposals, transform.names,
                                            [scene.competition for scene in bank])
                 bank.append(_Scene(version, arm, transform, proposals, meta, contest))
+
+    def _carry_supported(self, bank, transform, proposals):
+        """Retain previously supported structures in the new competition pool.
+
+        Never copies votes or credit: carried proposals start pending in the
+        new scene and compete prospectively against the fresh discovery leader.
+        """
+        if not bank or self.limit <= 1:
+            return 0
+        index_by_name = {name: idx for idx, name in enumerate(transform.names)}
+        existing = {
+            tuple(sorted((transform.names[t.col], t.threshold, t.above) for t in p.tests))
+            for p in proposals
+        }
+        budget = max(1, min(self.limit - 1, self.limit // 4))
+        carried = []
+        seen = set(existing)
+        for scene in reversed(bank):
+            old_names = scene.relations.names
+            ranked = [
+                (p.votes["support"] - p.votes["counter"], -idx, p)
+                for idx, p in enumerate(scene.proposals)
+                if p.status() == "supported" and p.tests
+            ]
+            ranked.sort(reverse=True)
+            for _, _, prop in ranked:
+                if len(carried) >= budget:
+                    break
+                remapped = []
+                ok = True
+                for t in prop.tests:
+                    col = index_by_name.get(old_names[t.col])
+                    if col is None:
+                        ok = False
+                        break
+                    remapped.append(_Test(col, t.threshold, t.above))
+                if not ok:
+                    continue
+                key = tuple(sorted((transform.names[t.col], t.threshold, t.above) for t in remapped))
+                if key in seen:
+                    continue
+                seen.add(key)
+                carried.append(_Proposal(
+                    tuple(remapped),
+                    dict(hits=0, false_alarms=0, separated=0, tied=False,
+                         carried_from=scene.version, examples=[]),
+                ))
+            if len(carried) >= budget:
+                break
+        if not carried:
+            return 0
+        # Keep the fresh discovery leader at index 0 and replace from the tail.
+        keep = self.limit - len(carried)
+        if len(proposals) > keep:
+            del proposals[keep:]
+        proposals.extend(carried)
+        return len(carried)
 
     def frozen(self):
         view = deepcopy(self)
@@ -343,13 +401,16 @@ class EventScenes:
                 and root.action == branches[0][0][0] and x is not None):
             self._query(root, branches)
 
-    def _query(self, root, branches):
-        """Search for a discriminating first action with an identical suffix."""
-        best = None
-        width = len(root.before)
+    def propose_query(self, before, history, branches, *, episode=-1, step=-1):
+        """Read-only search for a safe, discriminating first action with matched suffix."""
+        if not self.anchor or len(branches) < 2 or not branches[0]:
+            return None
+        width = len(before)
         actual = branches[0]
+        actual_action = int(actual[0][0])
+        best = None
         for alt in branches[1:]:
-            if not alt or alt[0][0] == root.action:
+            if not alt or int(alt[0][0]) == actual_action:
                 continue
             risk1 = risk2 = peak1 = peak2 = 0.
             for k, (a, b) in enumerate(zip(actual, alt)):
@@ -361,10 +422,10 @@ class EventScenes:
                     continue
 
                 def inputs(path):
-                    before = path[k-1][1][:width] if k else root.before
-                    prev = path[k-1][0] if k else (root.history[0] if len(root.history) else 0.)
-                    return _features(before, path[k][1][:width], [path[k][0]],
-                                     [prev if self.use_previous else 0.])
+                    prev_obs = path[k-1][1][:width] if k else before
+                    prev_act = path[k-1][0] if k else (history[0] if len(history) else 0.)
+                    return _features(prev_obs, path[k][1][:width], [path[k][0]],
+                                     [prev_act if self.use_previous else 0.])
 
                 x1, x2 = inputs(actual), inputs(alt)
                 if not np.isfinite(x1).all() or not np.isfinite(x2).all():
@@ -400,18 +461,24 @@ class EventScenes:
                               if not scene.competition.pairs[min(i, current), max(i, current)].winner()]
                 rank = (bool(open_pairs), bool(rivals), s2-s1, -k)
                 if best is None or rank > best[0]:
-                    best = rank, dict(episode=root.episode, step=root.step, horizon=k+1,
+                    best = rank, dict(episode=episode, step=step, horizon=k+1,
                                       chosen=[int(t[0]) for t in actual[:k+1]],
                                       alternative=[int(t[0]) for t in alt[:k+1]],
                                       inside=arm, version=scene.version, rules=proposals,
                                       selected=current, separates=rivals, open_rivals=open_pairs,
                                       chosen_split=s1, alternative_split=s2)
-        if best is not None:
+        return None if best is None else best[1]
+
+    def _query(self, root, branches):
+        """Search for a discriminating first action with an identical suffix."""
+        found = self.propose_query(root.before, root.history, branches,
+                                   episode=root.episode, step=root.step)
+        if found is not None:
             self.queries["matched"] += 1
-            self.examples.setdefault("matched", best[1])
-            if best[1]["open_rivals"]:
+            self.examples.setdefault("matched", found)
+            if found["open_rivals"]:
                 self.queries["unresolved"] += 1
-                self.examples.setdefault("unresolved", best[1])
+                self.examples.setdefault("unresolved", found)
 
     def observe(self, frame, actual):
         if not self.scope.observe(frame, actual):

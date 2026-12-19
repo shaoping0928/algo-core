@@ -282,6 +282,7 @@ class TransitionShadow:
         self._fit_stop = 0
         self._frozen = False
         self._timing = Counter()
+        self.event_guard = None
 
     def frozen(self):
         view = TransitionShadow(events=False, jumps=False, history_size=0)
@@ -303,7 +304,24 @@ class TransitionShadow:
         if self.jumps:
             self.jumps.model.fit(tree)
         self._fit_stop = len(tree.frames)
+        if getattr(self, "event_guard", None) is not None:
+            self.event_guard.advance_version()
+            if getattr(self.event_guard, "dyadic_preview", False) and self.jumps is not None:
+                self.event_guard.refresh_primitives(tree.frames)
         self._timing["fit"] += perf_counter() - start
+
+    def suggest_inquiry_action(self, before, history, plan, *,
+                               require_open_rivals: bool = False) -> int | None:
+        """Read-only controlled-variable exploration action suggestion, if safe."""
+        if self._frozen or self.scenes is None or plan is None:
+            return None
+        branches = getattr(plan, "shadow_branches", ())
+        found = self.scenes.propose_query(before, history, branches)
+        if found is None or not found.get("alternative"):
+            return None
+        if require_open_rivals and not found.get("open_rivals"):
+            return None
+        return int(found["alternative"][0])
 
     def issue(self, tree, episode, step, before, history, action, forecast, plan):
         if self._pending is not None:
