@@ -57,6 +57,7 @@ from .feature_proposal import (
     feature_expression,
 )
 from .transition_memory import RecallConfig, TransitionMemory
+from .memory_tree_qkv import MemoryTreeQKV, MemoryTreeQKVConfig, segment_token_stream
 from .virtual_nodes import (
     BidirectionalVirtualNodeDAG,
     VirtualBridgeAdvisor,
@@ -703,6 +704,9 @@ __all__ = [
     "StateTaxonomy",
     "TaxonomyWorldModel",
     "ExperienceTree",
+    "MemoryTreeQKV",
+    "MemoryTreeQKVConfig",
+    "segment_token_stream",
     "ConceptGraph",
     "StageMemory",
     "StagePassage",

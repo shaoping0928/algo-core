@@ -1,0 +1,240 @@
+"""Unit tests and numerical gradient checks for MemoryTreeQKV."""
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from core.arch.memory_tree_qkv import (
+    MemoryTreeQKV,
+    MemoryTreeQKVConfig,
+    segment_token_stream,
+)
+
+
+def _check_gradients(
+    model: MemoryTreeQKV,
+    examples,
+    targets,
+    *,
+    eps: float = 1e-5,
+    tol: float = 2e-4,
+) -> float:
+    batch = model._pack_batch(examples)
+    _, cache = model._forward_batch(batch)
+    _, grads = model._backward_batch(targets, cache)
+
+    rng = np.random.default_rng(123)
+    max_rel = 0.0
+    for name, param in model.params.items():
+        if name == "ptr_parent_w" and model.config.coarse_k > 0:
+            continue
+        flat_p = param.reshape(-1)
+        flat_g = grads[name].reshape(-1)
+        indices = (
+            np.arange(len(flat_p))
+            if len(flat_p) <= 8
+            else rng.choice(len(flat_p), size=6, replace=False)
+        )
+        for idx in indices:
+            orig = flat_p[idx]
+            flat_p[idx] = orig + eps
+            probs_p, _ = model._forward_batch(batch)
+            loss_p = float(-np.mean(np.log(np.maximum(probs_p[np.arange(len(targets)), targets], 1e-12))))
+
+            flat_p[idx] = orig - eps
+            probs_m, _ = model._forward_batch(batch)
+            loss_m = float(-np.mean(np.log(np.maximum(probs_m[np.arange(len(targets)), targets], 1e-12))))
+
+            flat_p[idx] = orig
+            num_g = (loss_p - loss_m) / (2.0 * eps)
+            ana_g = float(flat_g[idx])
+            denom = max(abs(num_g), abs(ana_g), 1e-6)
+            rel = abs(num_g - ana_g) / denom
+            if abs(num_g - ana_g) > 1e-6:
+                max_rel = max(max_rel, rel)
+                if rel >= tol:
+                    raise AssertionError(
+                        f"Grad mismatch on {name}[{idx}]: analytic={ana_g:.6g} numeric={num_g:.6g} rel={rel:.3e}"
+                    )
+    return max_rel
+
+
+class TestMemoryTreeQKV(unittest.TestCase):
+    def _sample_batch(self):
+        examples = [
+            ([[1, 2, 3, 4], [5, 6, 7], [1, 8, 9]], [10, 1, 11]),
+            ([[2, 3, 4], [5, 8, 6, 7]], [10, 5]),
+        ]
+        targets = np.array([9, 7], dtype=np.int64)
+        return examples, targets
+
+    def test_numerical_gradients_structured_asymmetric_multihop(self):
+        examples, targets = self._sample_batch()
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            symmetric_qk=False, enable_pointer=False, seed=11,
+        )
+        model = MemoryTreeQKV(vocab_size=14, config=cfg)
+        max_rel = _check_gradients(model, examples, targets)
+        self.assertLess(max_rel, 2e-4)
+
+    def test_numerical_gradients_with_leaf_pointer(self):
+        examples, targets = self._sample_batch()
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            symmetric_qk=False, enable_pointer=True, coarse_k=0, seed=13,
+        )
+        model = MemoryTreeQKV(vocab_size=14, config=cfg)
+        # Note: parent_rel is intentionally detached in ptr_scores; verify all params except parent_rel path
+        # Check with parent_prior=0.0 first for exactness on all Wq/Wk/Wv/pointer params
+        cfg0 = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            symmetric_qk=False, enable_pointer=True, coarse_k=0, parent_prior=0.0, seed=13,
+        )
+        model0 = MemoryTreeQKV(vocab_size=14, config=cfg0)
+        max_rel = _check_gradients(model0, examples, targets)
+        self.assertLess(max_rel, 2e-4)
+        # Also verify exact numerical gradients for pointer_only=True (zero-shot leaf pointer mode)
+        cfg_po = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            symmetric_qk=True, enable_pointer=True, pointer_only=True,
+            coarse_k=0, parent_prior=0.0, seed=19,
+        )
+        m_po = MemoryTreeQKV(vocab_size=14, config=cfg_po)
+        max_rel_po = _check_gradients(m_po, examples, targets)
+        self.assertLess(max_rel_po, 2e-4)
+        # Verify exact numerical gradients for joint vocab + 2-level tree pointer objective
+        cfg_aux = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+            symmetric_qk=True, enable_pointer=True, pointer_aux_weight=1.0,
+            coarse_k=0, seed=23,
+        )
+        m_aux = MemoryTreeQKV(vocab_size=14, config=cfg_aux)
+        batch_aux = m_aux._pack_batch(examples)
+        _, c_aux = m_aux._forward_batch(batch_aux)
+        _, g_aux = m_aux._backward_batch(targets, c_aux)
+        for name in ("Wq_tree", "Wq_ptr", "Wk_ptr", "W_out", "Wq_0"):
+            flat_p = m_aux.params[name].reshape(-1)
+            flat_g = g_aux[name].reshape(-1)
+            for idx in (0, min(3, len(flat_p) - 1)):
+                orig = flat_p[idx]
+                flat_p[idx] = orig + 1e-5
+                _, cp = m_aux._forward_batch(batch_aux)
+                lp, _ = m_aux._backward_batch(targets, cp)
+                flat_p[idx] = orig - 1e-5
+                _, cm = m_aux._forward_batch(batch_aux)
+                lm, _ = m_aux._backward_batch(targets, cm)
+                flat_p[idx] = orig
+                num_g = (lp - lm) / 2e-5
+                ana_g = float(flat_g[idx])
+                if abs(num_g - ana_g) > 1e-6:
+                    self.assertLess(abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6), 2e-4)
+        # Ensure parent_prior > 0 and coarse_k > 0 run forward+backward cleanly with finite gradients
+        for ck in (0, 2):
+            cfg_ck = MemoryTreeQKVConfig(
+                dim=8, num_heads=2, num_hops=2, passage_mode="structured",
+                symmetric_qk=False, enable_pointer=True, coarse_k=ck, parent_prior=1.0, seed=13,
+            )
+            m_ck = MemoryTreeQKV(vocab_size=14, config=cfg_ck)
+            batch = m_ck._pack_batch(examples)
+            probs, cache = m_ck._forward_batch(batch)
+            loss, grads = m_ck._backward_batch(targets, cache)
+            self.assertTrue(np.isfinite(loss))
+            self.assertTrue(np.allclose(probs.sum(axis=-1), 1.0, atol=1e-6))
+            for g in grads.values():
+                self.assertTrue(np.all(np.isfinite(g)))
+
+    def test_numerical_gradients_symmetric_and_mean_modes(self):
+        examples, targets = self._sample_batch()
+        for sym, mode in ((True, "structured"), (False, "mean")):
+            cfg = MemoryTreeQKVConfig(
+                dim=8, num_heads=2, num_hops=2, passage_mode=mode,
+                symmetric_qk=sym, enable_pointer=False, seed=17,
+            )
+            model = MemoryTreeQKV(vocab_size=14, config=cfg)
+            max_rel = _check_gradients(model, examples, targets)
+            self.assertLess(max_rel, 2e-4)
+
+    def test_build_memory_graph_and_trace_example(self):
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, enable_pointer=True, seed=5,
+        )
+        model = MemoryTreeQKV(vocab_size=16, config=cfg)
+        passages = [[1, 2, 3], [4, 5, 6, 7], [8, 9]]
+        graph = model.build_memory_graph(passages, episode=2)
+        summary = graph.summary()
+        self.assertEqual(summary["kinds"]["passage"], 3)
+        self.assertEqual(summary["kinds"]["frame"], 9)
+        self.assertIn("content", summary["spaces"])
+        self.assertIn("entity", summary["spaces"])
+        # Coarse-to-fine MemoryGraph.query_tree works directly on materialized tree
+        q_vec = graph.nodes[0].keys.get("hidden")
+        hits = graph.query_tree(q_vec, space="hidden", coarse_k=2, leaf_k=3)
+        self.assertGreater(len(hits), 0)
+        trace = model.trace_example(passages, [10, 1])
+        self.assertEqual(len(trace["hops"]), 2)
+        self.assertIsNotNone(trace["pointer"])
+        self.assertAlmostEqual(float(trace["probs"].sum()), 1.0, places=5)
+
+    def test_segment_token_stream(self):
+        segs = segment_token_stream([1, 2, 9, 3, 4, 5, 9, 6, 7], boundary_ids=(9,))
+        self.assertEqual([s.tolist() for s in segs], [[1, 2, 9], [3, 4, 5, 9], [6, 7]])
+        segs_chunk = segment_token_stream([1, 2, 3, 4, 5], boundary_ids=(), chunk_size=2)
+        self.assertEqual([s.tolist() for s in segs_chunk], [[1, 2], [3, 4], [5]])
+
+    def test_learns_two_hop_relational_chain(self):
+        # Synthetic 2-hop: A->B, B->C (with distractors); train with natural 1-hop+2-hop mix,
+        # evaluate strictly on pure held-out 2-hop queries (A -> C), and verify 1-hop model fails.
+        rng = np.random.default_rng(42)
+
+        def make_data(n, *, include_1hop: bool):
+            out = []
+            for _ in range(n):
+                a_perm = rng.permutation([1, 2, 3, 4])
+                b_perm = rng.permutation([5, 6, 7, 8])
+                c_perm = rng.permutation([9, 10, 11, 12])
+                passages = []
+                for k in range(3):
+                    passages.append([int(a_perm[k]), 13, int(b_perm[k])])
+                    passages.append([int(b_perm[k]), 14, int(c_perm[k])])
+                rng.shuffle(passages)
+                q_idx = int(rng.integers(0, 3))
+                r = rng.random()
+                if include_1hop and r < 0.25:
+                    out.append((passages, [15, int(b_perm[q_idx])], int(c_perm[q_idx])))
+                elif include_1hop and r < 0.50:
+                    out.append((passages, [16, int(a_perm[q_idx])], int(b_perm[q_idx])))
+                else:
+                    out.append((passages, [15, int(a_perm[q_idx])], int(c_perm[q_idx])))
+            return out
+
+        train_data = make_data(800, include_1hop=True)
+        test_2hop = make_data(150, include_1hop=False)
+
+        cfg2 = MemoryTreeQKVConfig(
+            dim=24, num_heads=2, num_hops=2, lr=0.004, weight_decay=1e-4, seed=7,
+        )
+        m2 = MemoryTreeQKV(vocab_size=17, config=cfg2)
+        m2.fit_examples(train_data, epochs=40, batch_size=32)
+        acc2 = float(np.mean(
+            m2.predict_examples([(p, q) for p, q, _ in test_2hop]).argmax(axis=-1)
+            == np.array([y for _, _, y in test_2hop])
+        ))
+        self.assertGreater(acc2, 0.95, f"2-hop accuracy too low: {acc2:.3f}")
+
+        cfg1 = MemoryTreeQKVConfig(
+            dim=24, num_heads=2, num_hops=1, lr=0.004, weight_decay=1e-4, seed=7,
+        )
+        m1 = MemoryTreeQKV(vocab_size=17, config=cfg1)
+        m1.fit_examples(train_data, epochs=40, batch_size=32)
+        acc1 = float(np.mean(
+            m1.predict_examples([(p, q) for p, q, _ in test_2hop]).argmax(axis=-1)
+            == np.array([y for _, _, y in test_2hop])
+        ))
+        self.assertLess(acc1, 0.60, f"1-hop model should not solve strict 2-hop: {acc1:.3f}")
+        self.assertGreater(acc2 - acc1, 0.40, f"2-hop advantage too small: {acc2:.3f} vs {acc1:.3f}")
+
+
+if __name__ == "__main__":
+    unittest.main()
