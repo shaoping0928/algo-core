@@ -1,0 +1,160 @@
+"""Tests for the Neuro-Symbolic Semantic Feature Bridge (MemoryTreeQKV -> Rule Discovery)."""
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from core.arch.context_feature_library import (
+    ContextFeatureLibrary,
+    ContextFeatureNode,
+    FeatureContentGate,
+    FeatureProfiler,
+)
+from core.arch.feature_factors import FeatureFactorConfig, SparseFeatureFactorHead
+from core.arch.feature_proposal import FeatureProposalConfig, FeatureProposalEngine
+from core.arch.memory_tree_qkv import MemoryTreeQKV, MemoryTreeQKVConfig
+from core.arch.semantic_feature_bridge import SemanticBridgeConfig, SemanticSignalBridge
+
+
+class TestSemanticFeatureBridge(unittest.TestCase):
+    def _build_small_model(self) -> MemoryTreeQKV:
+        cfg = MemoryTreeQKVConfig(
+            dim=16, num_heads=2, num_hops=2, max_segment_len=6,
+            boundary_ids=(9,), chunk_size=6, enable_prev_link=True,
+            enable_local_attn=True, include_prev_leaves=True,
+            deep_local_layers=True, section_size=2, enable_pointer=False,
+            dtype="float32", seed=17,
+        )
+        return MemoryTreeQKV(vocab_size=12, config=cfg)
+
+    def test_extract_and_quantize_strictly_causal(self):
+        m = self._build_small_model()
+        fit_docs = [
+            [1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 1, 2, 9, 3, 4, 5],
+            [6, 7, 8, 9, 1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 2, 3],
+            [2, 4, 6, 9, 1, 3, 5, 9, 7, 2, 4, 9, 8, 6, 1, 2],
+        ]
+        bridge = SemanticSignalBridge(SemanticBridgeConfig(
+            n_state_concepts=6, n_topic_concepts=4, n_memory_concepts=4,
+            n_scalar_regimes=4, seed=7,
+        ))
+        vocab = [f"t{i}" for i in range(12)]
+        bridge.fit(m, fit_docs, vocab=vocab)
+        self.assertTrue(bridge.is_fitted)
+
+        doc = [1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 1, 2, 9, 3, 4, 5]
+        raw_a = m.extract_document_signals(doc)
+        log_a, sig_a = bridge.transform_document(m, doc)
+
+        # Mutate future tokens strictly after position 10
+        doc_mut = list(doc)
+        doc_mut[11] = 10
+        doc_mut[12] = 11
+        doc_mut[13] = 8
+        raw_b = m.extract_document_signals(doc_mut)
+        log_b, sig_b = bridge.transform_document(m, doc_mut)
+
+        # Every position <= 10 (whose next target is <= 11? Wait: position 10 predicts token 11,
+        # its causal inputs are tokens 0..10 ONLY!) must be bit-identical!
+        cut = 11  # positions 0..10 depend strictly on tokens 0..10
+        for key in ("s_final", "prev_passage", "retrieved_mem", "base_entropy", "tree_shift", "abstain_mass"):
+            self.assertTrue(
+                np.allclose(raw_a[key][:cut], raw_b[key][:cut], atol=1e-6),
+                f"Future leakage detected in raw signal {key}",
+            )
+        self.assertTrue(np.allclose(log_a[:cut], log_b[:cut], atol=1e-6))
+        for name in sig_a:
+            self.assertTrue(
+                np.array_equal(sig_a[name][:cut], sig_b[name][:cut]),
+                f"Future leakage detected in quantized concept signal {name}",
+            )
+
+    def test_neuro_symbolic_rule_proposal_composition_and_factor_fit(self):
+        # Train tiny model briefly on two-regime synthetic docs so its hidden states separate regimes
+        m = self._build_small_model()
+        vocab = [f"t{i}" for i in range(12)]
+        rng = np.random.default_rng(23)
+        docs = []
+        for _ in range(40):
+            if rng.random() < 0.5:
+                # Regime A: starts with 1,2 -> after 5 comes 6
+                docs.append([1, 2, 3, 9, 4, 5, 6, 9, 4, 5, 6, 9, 1, 2, 5, 6])
+            else:
+                # Regime B: starts with 7,8 -> after 5 comes 10
+                docs.append([7, 8, 3, 9, 4, 5, 10, 9, 4, 5, 10, 9, 7, 8, 5, 10])
+
+        m.fit_documents(docs[:20], epochs=3, docs_per_step=10, seed=5, cosine_lr=False)
+
+        bridge = SemanticSignalBridge(SemanticBridgeConfig(
+            n_state_concepts=8, n_topic_concepts=4, n_memory_concepts=4,
+            n_scalar_regimes=4, seed=11,
+        ))
+        bridge.fit(m, docs[:20], vocab=vocab)
+
+        tr_stream, tr_logits, tr_sigs = bridge.pack_documents_stream(m, docs[:20])
+        va_stream, va_logits, va_sigs = bridge.pack_documents_stream(m, docs[20:30])
+        te_stream, te_logits, te_sigs = bridge.pack_documents_stream(m, docs[30:])
+
+        provider = bridge.make_live_provider(
+            m, precomputed=[(tr_stream, tr_sigs), (va_stream, va_sigs), (te_stream, te_sigs)],
+        )
+        lib = ContextFeatureLibrary(vocab_size=len(vocab), min_validations=1, promotion_gain=0.0)
+        profiler = FeatureProfiler(lib, vocab, boundary_ids=(9,), signal_provider=provider)
+        engine = FeatureProposalEngine(
+            lib, profiler,
+            config=FeatureProposalConfig(
+                max_offset=4,
+                max_primitive_proposals=4,
+                max_compositions=2,
+                external_signals=bridge.signal_specs(),
+                external_signal_lags=(0, 1),
+                pre_content_gate=FeatureContentGate(min_normalized_entropy=0.1, max_top_bucket_share=0.95),
+                dedup_nmi=0.95,
+            ),
+        )
+        proposals = engine.propose_primitives(
+            tr_stream, va_stream, base_train_logits=tr_logits, base_val_logits=va_logits,
+        )
+        selected = [p for p in proposals if p.selected and p.node is not None]
+        self.assertGreater(len(selected), 0)
+        # Verify external_signal candidates were scored and at least one exists in proposals
+        ext_props = [p for p in proposals if p.kind == "external_signal"]
+        self.assertGreater(len(ext_props), 0)
+
+        # Fit factor heads on selected candidates & verify valid probabilities on held-out test
+        for p in selected:
+            node = p.node
+            assert node is not None
+            bc = profiler.bucket_count(node)
+            b_tr = profiler.buckets(tr_stream, node)
+            b_va = profiler.buckets(va_stream, node)
+            head = SparseFeatureFactorHead(
+                len(vocab), bc, FeatureFactorConfig(epochs=2, support_shrinkage=2.0, seed=3),
+            )
+            head.fit(tr_logits, b_tr, tr_stream[1:])
+            va_after = head.apply_logits(va_logits, b_va)
+            self.assertEqual(va_after.shape, va_logits.shape)
+            self.assertTrue(np.all(np.isfinite(va_after)))
+            # Mark active so we can also test cross-composition with pair_compose!
+            node.status = "active"
+
+        comps = engine.propose_compositions(
+            lib.active_nodes(), tr_stream, va_stream,
+            base_train_logits=tr_logits, base_val_logits=va_logits,
+        )
+        self.assertTrue(any(c.node is not None for c in comps))
+
+        # Live provider also works on a brand-new unseen document (cache miss fallback)
+        unseen_doc = np.array([1, 2, 3, 9, 4, 5, 6, 9, 1, 2], dtype=np.int64)
+        ext_node = ContextFeatureNode(
+            "test_live_state", "external_signal",
+            {"signal_name": "sem_state", "num_buckets": 8, "lag": 0}, level=2,
+        )
+        b_live = profiler.buckets(unseen_doc, ext_node)
+        self.assertEqual(len(b_live), len(unseen_doc) - 1)
+        self.assertTrue(np.all((b_live >= 0) & (b_live <= 8)))
+
+
+if __name__ == "__main__":
+    unittest.main()

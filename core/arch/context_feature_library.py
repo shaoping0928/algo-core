@@ -24,6 +24,7 @@ SUPPORTED_FEATURE_KINDS = (
     "window_diversity",
     "segment_dominant",
     "suffix_recency",
+    "external_signal",
     "pair_compose",
 )
 
@@ -127,6 +128,19 @@ def _validate_kind_params(kind: str, params: Mapping) -> dict:
             params.get("buckets", (1, 2, 4, 8, 16, 32, 64)),
             "suffix_recency",
         )
+    elif kind == "external_signal":
+        signal_name = params.get("signal_name")
+        if not isinstance(signal_name, str) or not signal_name:
+            raise ValueError("external_signal requires nonempty string signal_name")
+        num_buckets = params.get("num_buckets")
+        if type(num_buckets) is not int or num_buckets < 1:
+            raise ValueError("external_signal requires positive integer num_buckets")
+        lag = params.get("lag", 0)
+        if type(lag) is not int or lag < 0:
+            raise ValueError("external_signal requires nonnegative integer lag")
+        params["signal_name"] = signal_name
+        params["num_buckets"] = num_buckets
+        params["lag"] = lag
     elif kind == "pair_compose":
         params["left"] = _validate_parent_ref(params.get("left"), "left")
         params["right"] = _validate_parent_ref(params.get("right"), "right")
@@ -547,6 +561,8 @@ def feature_bucket_count(
         return len(node.params["buckets"]) + 1
     if node.kind == "window_diversity":
         return len(node.params["buckets"])
+    if node.kind == "external_signal":
+        return int(node.params["num_buckets"]) + 1
     if node.kind == "pair_compose":
         if library is None:
             raise ValueError("pair_compose bucket count requires library")
@@ -586,6 +602,7 @@ def feature_complexity(
                 "symbol_class_offset", "anchor_distance",
                 "segment_length", "symbol_recency",
                 "window_diversity", "suffix_recency",
+                "external_signal",
             )
         ):
             try:
@@ -637,7 +654,10 @@ def feature_complexity(
 class FeatureProfiler:
     """Convert a symbol stream to categorical buckets for feature nodes."""
 
-    def __init__(self, library: ContextFeatureLibrary, vocab, *, boundary_ids=()):
+    def __init__(
+        self, library: ContextFeatureLibrary, vocab, *,
+        boundary_ids=(), signal_provider=None,
+    ):
         if not isinstance(library, ContextFeatureLibrary):
             raise TypeError("library must be ContextFeatureLibrary")
         self.library = library
@@ -652,6 +672,20 @@ class FeatureProfiler:
                 "profiler vocab size mismatches feature library vocab_size"
             )
         self._boundary_ids = frozenset(boundary_ids)
+        self._signal_provider = signal_provider
+        self._signal_cache: dict[tuple[int, int], dict[str, np.ndarray]] = {}
+
+    def _get_signals(self, tokens: np.ndarray) -> dict[str, np.ndarray]:
+        if self._signal_provider is None:
+            raise RuntimeError("external_signal feature requires FeatureProfiler(signal_provider=...)")
+        key = (len(tokens), hash(tokens.tobytes()))
+        cached = self._signal_cache.get(key)
+        if cached is None:
+            cached = dict(self._signal_provider(tokens))
+            if len(self._signal_cache) >= 16:
+                self._signal_cache.clear()
+            self._signal_cache[key] = cached
+        return cached
 
     def bucket_count(self, node: ContextFeatureNode) -> int:
         return feature_bucket_count(
@@ -830,6 +864,25 @@ class FeatureProfiler:
                         bucket = min(bucket, len(buckets) - 1)
                         out[position] = bucket + 1
                 last_position[key] = position
+            return out
+        if node.kind == "external_signal":
+            sig_name = node.params["signal_name"]
+            num_buckets = int(node.params["num_buckets"])
+            lag = int(node.params.get("lag", 0))
+            signals = self._get_signals(tokens)
+            if sig_name not in signals:
+                raise KeyError(f"signal_provider did not supply external signal {sig_name!r}")
+            raw = np.asarray(signals[sig_name], dtype=np.int64).reshape(-1)
+            if len(raw) != n:
+                raise ValueError(f"external signal {sig_name!r} length {len(raw)} != expected {n}")
+            out = np.zeros(n, dtype=np.int64)
+            if lag == 0:
+                valid = (raw >= 0) & (raw < num_buckets)
+                out[valid] = raw[valid] + 1
+            elif lag < n:
+                shifted = raw[: n - lag]
+                valid = (shifted >= 0) & (shifted < num_buckets)
+                out[lag:][valid] = shifted[valid] + 1
             return out
         if node.kind == "pair_compose":
             left = self.library.get(

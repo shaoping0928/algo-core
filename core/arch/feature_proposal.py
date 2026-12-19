@@ -77,6 +77,9 @@ class FeatureProposalConfig:
     anchor_slot_offsets: tuple[int, ...] = (-1, 1)
     pre_content_gate: FeatureContentGate | None = None
     dedup_nmi: float | None = None
+    external_signals: tuple[tuple[str, int], ...] = ()
+    external_signal_lags: tuple[int, ...] = (0,)
+    include_surface_primitives: bool = True
 
     def __post_init__(self):
         for name in (
@@ -131,10 +134,19 @@ class FeatureProposalConfig:
         for flag in (
             "adaptive_smoothing", "reserve_exact_composition",
             "include_zero_offset", "include_symbol_classes",
-            "include_anchor_features",
+            "include_anchor_features", "include_surface_primitives",
         ):
             if type(getattr(self, flag)) is not bool:
                 raise ValueError(f"{flag} must be a bool")
+        ext_sigs = tuple((str(name), int(nb)) for name, nb in self.external_signals)
+        for name, nb in ext_sigs:
+            if not name or nb < 1:
+                raise ValueError("external_signals entries must be (nonempty_name, positive_int)")
+        object.__setattr__(self, "external_signals", ext_sigs)
+        ext_lags = tuple(int(lg) for lg in self.external_signal_lags)
+        if not ext_lags or any(lg < 0 for lg in ext_lags):
+            raise ValueError("external_signal_lags must be nonnegative integers")
+        object.__setattr__(self, "external_signal_lags", ext_lags)
 
 
 def feature_expression(library, node) -> str:
@@ -535,111 +547,125 @@ class FeatureProposalEngine:
     ):
         candidates = []
         first_offset = 0 if self.config.include_zero_offset else 1
-        for offset in range(first_offset, self.config.max_offset + 1):
-            node = ContextFeatureNode(
-                f"offset_scan_{offset}", "symbol_offset",
-                {"offset": offset}, level=2,
-            )
-            candidates.append(FeatureProposal(
-                node.feature_id, node.kind, dict(node.params),
-                operator="offset_scan", trigger="context_scan", node=node,
-            ))
-        if self.config.include_symbol_classes:
-            class_map, num_classes = discover_symbol_classes(
-                train_stream, self.vocab_size,
-                min_similarity=self.config.class_min_similarity,
-            )
-            if num_classes > 1:
-                class_end = min(self.config.class_max_offset, self.config.max_offset)
-                for offset in range(first_offset, class_end + 1):
-                    params = {
-                        "offset": offset,
-                        "class_map": class_map,
-                        "num_classes": num_classes,
-                    }
-                    node = ContextFeatureNode(
-                        f"class_offset_{offset}", "symbol_class_offset",
-                        params, level=2,
-                    )
-                    candidates.append(FeatureProposal(
-                        node.feature_id, node.kind, dict(node.params),
-                        operator="class_scan", trigger="context_scan", node=node,
-                    ))
-        if self.config.include_anchor_features:
-            anchors = discover_anchor_tokens(
-                train_stream, self.vocab_size,
-                max_anchors=self.config.max_anchors,
-            )
-            for anchor in anchors:
-                dist_params = {
-                    "anchor": int(anchor),
-                    "max_distance": int(self.config.anchor_max_distance),
+        for sig_name, num_buckets in self.config.external_signals:
+            for lag in self.config.external_signal_lags:
+                fid = f"sig_{sig_name}" if lag == 0 else f"sig_{sig_name}_lag{lag}"
+                params = {
+                    "signal_name": sig_name,
+                    "num_buckets": int(num_buckets),
+                    "lag": int(lag),
                 }
-                dist_node = ContextFeatureNode(
-                    f"anchor_dist_{anchor}", "anchor_distance",
-                    dist_params, level=2,
+                node = ContextFeatureNode(fid, "external_signal", params, level=2)
+                candidates.append(FeatureProposal(
+                    node.feature_id, node.kind, dict(node.params),
+                    operator="signal_scan", trigger="context_scan", node=node,
+                ))
+        if self.config.include_surface_primitives:
+            for offset in range(first_offset, self.config.max_offset + 1):
+                node = ContextFeatureNode(
+                    f"offset_scan_{offset}", "symbol_offset",
+                    {"offset": offset}, level=2,
                 )
                 candidates.append(FeatureProposal(
-                    dist_node.feature_id, dist_node.kind, dict(dist_node.params),
-                    operator="anchor_scan", trigger="context_scan", node=dist_node,
+                    node.feature_id, node.kind, dict(node.params),
+                    operator="offset_scan", trigger="context_scan", node=node,
                 ))
-                for occ in self.config.anchor_occurrences:
-                    for slot_off in self.config.anchor_slot_offsets:
-                        tag = f"p{slot_off}" if slot_off >= 0 else f"m{abs(slot_off)}"
-                        slot_params = {
-                            "anchor": int(anchor),
-                            "occurrence": int(occ),
-                            "slot_offset": int(slot_off),
+            if self.config.include_symbol_classes:
+                class_map, num_classes = discover_symbol_classes(
+                    train_stream, self.vocab_size,
+                    min_similarity=self.config.class_min_similarity,
+                )
+                if num_classes > 1:
+                    class_end = min(self.config.class_max_offset, self.config.max_offset)
+                    for offset in range(first_offset, class_end + 1):
+                        params = {
+                            "offset": offset,
+                            "class_map": class_map,
+                            "num_classes": num_classes,
                         }
-                        slot_node = ContextFeatureNode(
-                            f"anchor_slot_{anchor}_o{occ}_{tag}", "anchor_slot",
-                            slot_params, level=2,
+                        node = ContextFeatureNode(
+                            f"class_offset_{offset}", "symbol_class_offset",
+                            params, level=2,
                         )
                         candidates.append(FeatureProposal(
-                            slot_node.feature_id, slot_node.kind, dict(slot_node.params),
-                            operator="anchor_scan", trigger="context_scan", node=slot_node,
+                            node.feature_id, node.kind, dict(node.params),
+                            operator="class_scan", trigger="context_scan", node=node,
                         ))
-        for window in self.config.windows:
-            fractions = (0.125, 0.25, 0.375, 0.5, 0.75, 1.0)
-            buckets = tuple(sorted({
-                max(2, int(round(window * fraction)))
-                for fraction in fractions
-            }))
-            params = {"window": window, "buckets": buckets}
-            node = ContextFeatureNode(
-                f"window_diversity_{window}", "window_diversity",
-                params, level=2,
-            )
-            candidates.append(FeatureProposal(
-                node.feature_id, node.kind, dict(node.params),
-                operator="window_scan", trigger="context_scan", node=node,
-            ))
-        primitives = [
-            ("segment_start", "segment_start", {}, 2),
-            ("segment_length", "segment_length", {"buckets": (4, 8, 16, 32)}, 2),
-            (
-                "symbol_recency", "symbol_recency",
-                {"max_distance": 64, "buckets": (1, 2, 4, 8, 16, 32)}, 2,
-            ),
-            ("segment_dominant", "segment_dominant", {}, 2),
-            (
-                "suffix_recency_2", "suffix_recency",
-                {
-                    "order": 2, "max_distance": 128,
-                    "buckets": (1, 2, 4, 8, 16, 32, 64),
-                }, 3,
-            ),
-        ]
-        for feature_id, kind, params, level in primitives:
-            if any(
-                item.feature_id == feature_id for item in candidates
-            ):
-                continue
-            node = ContextFeatureNode(feature_id, kind, params, level=level)
-            candidates.append(FeatureProposal(
-                feature_id, kind, dict(params),
-                operator="structure_scan", trigger="context_scan", node=node,
-            ))
+            if self.config.include_anchor_features:
+                anchors = discover_anchor_tokens(
+                    train_stream, self.vocab_size,
+                    max_anchors=self.config.max_anchors,
+                )
+                for anchor in anchors:
+                    dist_params = {
+                        "anchor": int(anchor),
+                        "max_distance": int(self.config.anchor_max_distance),
+                    }
+                    dist_node = ContextFeatureNode(
+                        f"anchor_dist_{anchor}", "anchor_distance",
+                        dist_params, level=2,
+                    )
+                    candidates.append(FeatureProposal(
+                        dist_node.feature_id, dist_node.kind, dict(dist_node.params),
+                        operator="anchor_scan", trigger="context_scan", node=dist_node,
+                    ))
+                    for occ in self.config.anchor_occurrences:
+                        for slot_off in self.config.anchor_slot_offsets:
+                            tag = f"p{slot_off}" if slot_off >= 0 else f"m{abs(slot_off)}"
+                            slot_params = {
+                                "anchor": int(anchor),
+                                "occurrence": int(occ),
+                                "slot_offset": int(slot_off),
+                            }
+                            slot_node = ContextFeatureNode(
+                                f"anchor_slot_{anchor}_o{occ}_{tag}", "anchor_slot",
+                                slot_params, level=2,
+                            )
+                            candidates.append(FeatureProposal(
+                                slot_node.feature_id, slot_node.kind, dict(slot_node.params),
+                                operator="anchor_scan", trigger="context_scan", node=slot_node,
+                            ))
+            for window in self.config.windows:
+                fractions = (0.125, 0.25, 0.375, 0.5, 0.75, 1.0)
+                buckets = tuple(sorted({
+                    max(2, int(round(window * fraction)))
+                    for fraction in fractions
+                }))
+                params = {"window": window, "buckets": buckets}
+                node = ContextFeatureNode(
+                    f"window_diversity_{window}", "window_diversity",
+                    params, level=2,
+                )
+                candidates.append(FeatureProposal(
+                    node.feature_id, node.kind, dict(node.params),
+                    operator="window_scan", trigger="context_scan", node=node,
+                ))
+            primitives = [
+                ("segment_start", "segment_start", {}, 2),
+                ("segment_length", "segment_length", {"buckets": (4, 8, 16, 32)}, 2),
+                (
+                    "symbol_recency", "symbol_recency",
+                    {"max_distance": 64, "buckets": (1, 2, 4, 8, 16, 32)}, 2,
+                ),
+                ("segment_dominant", "segment_dominant", {}, 2),
+                (
+                    "suffix_recency_2", "suffix_recency",
+                    {
+                        "order": 2, "max_distance": 128,
+                        "buckets": (1, 2, 4, 8, 16, 32, 64),
+                    }, 3,
+                ),
+            ]
+            for feature_id, kind, params, level in primitives:
+                if any(
+                    item.feature_id == feature_id for item in candidates
+                ):
+                    continue
+                node = ContextFeatureNode(feature_id, kind, params, level=level)
+                candidates.append(FeatureProposal(
+                    feature_id, kind, dict(params),
+                    operator="structure_scan", trigger="context_scan", node=node,
+                ))
         # Repeat scans advance to previously unassessed primitives.
         candidates = [
             candidate for candidate in candidates

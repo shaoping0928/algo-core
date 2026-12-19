@@ -2324,6 +2324,88 @@ class MemoryTreeQKV:
         finally:
             self.config = orig_cfg
 
+    def extract_document_signals(
+        self,
+        doc_tokens: Sequence[int],
+        *,
+        base_logits: Optional[np.ndarray] = None,
+        chunk_ids: Optional[Sequence[int]] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Extract strictly causal internal neural representations & tree signals for one document.
+
+        All returned arrays are aligned with ``q_pos`` (length ``N <= T - 1``) and depend
+        strictly on prefix tokens ``0..pos`` (zero future leakage):
+          - ``probs`` (N, V), ``logits`` (N, V) (exact log-probs matching ``probs``)
+          - ``s_final`` (N, d): final contextual hidden state before output readout
+          - ``prev_passage`` (N, d): most recent completed passage summary ``c_mat[qs - 1]``
+          - ``has_prev_passage`` (N,) bool
+          - ``retrieved_mem`` (N, d): last-hop retrieved tree memory vector ``m_flat``
+          - ``abstain_mass`` (N,): last-hop mean null-slot abstain weight across heads
+          - ``base_entropy`` (N,): Shannon entropy of ``probs``
+          - ``tree_shift`` (N,): causal cosine jump ``1 - cos(s_final, prev_passage)``
+        """
+        doc = self._prepare_document(doc_tokens, base_logits=base_logits, chunk_ids=chunk_ids)
+        d = self.config.dim
+        if doc is None:
+            return {
+                "q_pos": np.zeros(0, dtype=np.int64),
+                "probs": np.zeros((0, self.vocab_size), dtype=np.float32),
+                "logits": np.zeros((0, self.vocab_size), dtype=np.float32),
+                "s_final": np.zeros((0, d), dtype=np.float32),
+                "prev_passage": np.zeros((0, d), dtype=np.float32),
+                "has_prev_passage": np.zeros(0, dtype=bool),
+                "retrieved_mem": np.zeros((0, d), dtype=np.float32),
+                "abstain_mass": np.zeros(0, dtype=np.float32),
+                "base_entropy": np.zeros(0, dtype=np.float32),
+                "tree_shift": np.zeros(0, dtype=np.float32),
+            }
+        probs, cache = self._forward_document(doc)
+        p32 = np.asarray(probs, dtype=np.float32)
+        logits = np.log(np.maximum(p32, 1e-12)).astype(np.float32)
+        s_final = np.asarray(cache["s_final"], dtype=np.float32)
+        c_mat = np.asarray(cache["c_mat"], dtype=np.float32)
+        q_seg = doc["q_seg"]
+        n_q = len(q_seg)
+
+        has_prev = q_seg > 0
+        prev_passage = np.zeros((n_q, d), dtype=np.float32)
+        if np.any(has_prev):
+            prev_passage[has_prev] = c_mat[q_seg[has_prev] - 1]
+
+        hop_caches = cache.get("hop_caches") or []
+        if hop_caches:
+            last_hc = hop_caches[-1]
+            retrieved_mem = np.asarray(last_hc["m_flat"], dtype=np.float32)
+            full_attn = np.asarray(last_hc["full_attn"], dtype=np.float32)
+            abstain_mass = full_attn[:, :, -1].mean(axis=1).astype(np.float32)
+        else:
+            retrieved_mem = np.zeros((n_q, d), dtype=np.float32)
+            abstain_mass = np.ones(n_q, dtype=np.float32)
+
+        base_entropy = (-np.sum(p32 * np.log(np.maximum(p32, 1e-12)), axis=-1)).astype(np.float32)
+
+        # Strictly causal topic/stage shift: 1 - cos(s_final, prev_passage) when a prior passage exists
+        tree_shift = np.zeros(n_q, dtype=np.float32)
+        if np.any(has_prev):
+            sf_n = np.linalg.norm(s_final[has_prev], axis=-1)
+            pp_n = np.linalg.norm(prev_passage[has_prev], axis=-1)
+            denom = np.maximum(sf_n * pp_n, 1e-8)
+            cos = np.sum(s_final[has_prev] * prev_passage[has_prev], axis=-1) / denom
+            tree_shift[has_prev] = np.clip(1.0 - cos, 0.0, 2.0).astype(np.float32)
+
+        return {
+            "q_pos": doc["q_pos"].copy(),
+            "probs": p32,
+            "logits": logits,
+            "s_final": s_final.copy(),
+            "prev_passage": prev_passage,
+            "has_prev_passage": has_prev.copy(),
+            "retrieved_mem": retrieved_mem.copy(),
+            "abstain_mass": abstain_mass,
+            "base_entropy": base_entropy,
+            "tree_shift": tree_shift,
+        }
+
     def predict_next_probs(
         self,
         prefix_tokens: Sequence[int],
