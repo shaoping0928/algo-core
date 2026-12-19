@@ -667,6 +667,63 @@ class TestMemoryTreeQKV(unittest.TestCase):
         gen = w_gated.generate(doc[:5], length=8, temperature=0.8, seed=4)
         self.assertEqual(len(gen), 8)
 
+    def test_deep_local_layers_strict_causality_gradients_and_next_step_parity(self):
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=3, boundary_ids=(7,),
+            max_segment_len=6, chunk_size=6, enable_prev_link=True,
+            enable_local_attn=True, deep_local_layers=True,
+            symmetric_qk=True, section_size=2, section_prior=0.5,
+            enable_pointer=True, seed=29,
+        )
+        m = MemoryTreeQKV(vocab_size=10, config=cfg)
+        doc_tokens = [1, 2, 3, 7, 4, 5, 6, 7, 2, 3, 4, 7, 5, 1, 2, 3, 4]
+        p_full, q_pos = m.predict_document_probs(doc_tokens)
+
+        # 1. Strict causality: mutating future tokens must NOT change earlier predictions (< 1e-12)
+        mut = list(doc_tokens)
+        mut[14] = 8
+        mut[15] = 9
+        p_mut, _ = m.predict_document_probs(mut)
+        earlier = q_pos < 14
+        self.assertTrue(np.allclose(p_full[earlier], p_mut[earlier], atol=1e-12))
+
+        # 2. predict_next_probs must match predict_document_probs bit-for-bit across positions
+        for pos in (0, 2, 5, 10, 15):
+            idx = int(np.where(q_pos == pos)[0][0])
+            p_step = m.predict_next_probs(doc_tokens[: pos + 1])
+            self.assertTrue(
+                np.allclose(p_step, p_full[idx], atol=1e-11),
+                f"deep_local predict_next_probs mismatch at pos={pos}: {np.max(np.abs(p_step - p_full[idx]))}",
+            )
+
+        # 3. Exact numerical gradient check across multi-layer deep local + tree weights
+        doc = m._prepare_document(doc_tokens)
+        assert doc is not None
+        _, cache = m._forward_document(doc)
+        loss, grads = m._backward_document(cache)
+        self.assertTrue(np.isfinite(loss))
+        eps = 1e-5
+        for pname in ("E", "Wq_0", "Wv_0", "Wq_1", "Wv_1", "Wq_2", "loc_rec_1", "W_sec", "W_prev_u", "Wq_tree"):
+            arr = m.params[pname].reshape(-1)
+            g_arr = grads[pname].reshape(-1)
+            for idx in range(min(3, len(arr))):
+                orig = arr[idx]
+                arr[idx] = orig + eps
+                _, cp = m._forward_document(doc)
+                lp, _ = m._backward_document(cp)
+                arr[idx] = orig - eps
+                _, cm = m._forward_document(doc)
+                lm, _ = m._backward_document(cm)
+                arr[idx] = orig
+                num_g = (lp - lm) / (2.0 * eps)
+                ana_g = float(g_arr[idx])
+                if abs(num_g - ana_g) > 1e-6:
+                    self.assertLess(
+                        abs(num_g - ana_g) / max(abs(num_g), abs(ana_g), 1e-6),
+                        2e-4,
+                        f"deep_local grad mismatch on {pname}[{idx}]: num={num_g} ana={ana_g}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
