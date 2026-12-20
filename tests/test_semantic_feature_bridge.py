@@ -243,6 +243,44 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         self.assertIn("entropy_threshold", tuned)
         self.assertTrue(np.isfinite(tuned["val_nll"]))
 
+    def test_soft_target_distillation_and_rule_internalization(self):
+        import copy
+        from dataclasses import replace
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+        from core.arch.semantic_feature_bridge import internalize_verified_rules
+
+        m_cpu = self._build_small_model()
+        m_cpu.config = replace(m_cpu.config, weight_decay=0.0, grad_clip=100.0)
+        m_gpu = copy.deepcopy(m_cpu)
+        rng = np.random.default_rng(77)
+        V = m_cpu.vocab_size
+        adapt_docs = [rng.integers(1, V, size=18).tolist() for _ in range(4)]
+        replay_docs = [rng.integers(1, V, size=16).tolist() for _ in range(2)]
+        rule_logits = [rng.normal(0.0, 1.0, (len(d) - 1, V)).astype(np.float32) for d in adapt_docs]
+
+        # Run 1-epoch internalization on CPU
+        stat_cpu = internalize_verified_rules(
+            m_cpu, adapt_docs, rule_logits,
+            replay_docs=replay_docs, adapt_soft_weight=0.7, replay_soft_weight=0.85,
+            epochs=1, lr=0.002, docs_per_step=6, max_tokens_per_step=0, use_gpu=False, seed=7,
+        )
+        self.assertEqual(stat_cpu["n_adapt_docs"], 4)
+        self.assertEqual(stat_cpu["n_replay_docs"], 2)
+        self.assertEqual(len(stat_cpu["loss_hist"]), 1)
+        self.assertTrue(np.isfinite(stat_cpu["loss_hist"][0]))
+
+        # Exact CPU vs GPU parity for internalization (when GPU available)
+        if get_memory_tree_gpu_trainer() is not None:
+            stat_gpu = internalize_verified_rules(
+                m_gpu, adapt_docs, rule_logits,
+                replay_docs=replay_docs, adapt_soft_weight=0.7, replay_soft_weight=0.85,
+                epochs=1, lr=0.002, docs_per_step=6, max_tokens_per_step=0, use_gpu=True, seed=7,
+            )
+            self.assertLess(abs(stat_cpu["loss_hist"][0] - stat_gpu["loss_hist"][0]), 1e-4)
+            for k in m_cpu.params:
+                gd = float(np.max(np.abs(m_cpu._m[k] - m_gpu._m[k]))) * 10.0
+                self.assertLess(gd, 1e-4, f"Soft-target GPU grad mismatch on {k}: {gd}")
+
 
 if __name__ == "__main__":
     unittest.main()

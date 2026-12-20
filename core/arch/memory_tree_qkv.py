@@ -1375,6 +1375,8 @@ class MemoryTreeQKV:
         doc_tokens: Sequence[int],
         base_logits: Optional[np.ndarray] = None,
         chunk_ids: Optional[Sequence[int]] = None,
+        teacher_probs: Optional[np.ndarray] = None,
+        teacher_weight: float = 0.0,
     ) -> Optional[Dict[str, Any]]:
         """Segment one document once for shared-KV multi-hop causal rollout."""
         cfg = self.config
@@ -1437,6 +1439,12 @@ class MemoryTreeQKV:
             b_arr = np.asarray(base_logits, dtype=self._dtype)
             b_slice = b_arr[q_pos_arr]
 
+        t_slice = None
+        t_weight = float(teacher_weight)
+        if teacher_probs is not None and t_weight > 0.0:
+            t_arr = np.asarray(teacher_probs, dtype=self._dtype)
+            t_slice = t_arr[q_pos_arr]
+
         # Precompute strictly causal within-passage leaf mask & recency
         loc_idx = np.arange(max_l, dtype=np.int64)[None, :]
         local_mask = loc_idx <= q_loc_arr[:, None]  # (N, L)
@@ -1479,6 +1487,8 @@ class MemoryTreeQKV:
             "prev_loc_mask": prev_loc_mask,
             "prev_loc_rec": prev_loc_rec,
             "base_logits": b_slice,
+            "teacher_probs": t_slice,
+            "teacher_weight": t_weight if t_slice is not None else 0.0,
         }
 
     def _forward_document(
@@ -1863,7 +1873,15 @@ class MemoryTreeQKV:
         rows = np.arange(n_q)
         y = doc["q_tgt"]
         p_true = np.maximum(probs[rows, y].astype(np.float64), 1e-12)
-        loss = float(-np.mean(np.log(p_true)))
+        hard_loss = float(-np.mean(np.log(p_true)))
+        t_probs = doc.get("teacher_probs")
+        w_soft = float(doc.get("teacher_weight", 0.0)) if t_probs is not None else 0.0
+        w_hard = 1.0 - w_soft
+        if w_soft > 0.0 and t_probs is not None:
+            soft_loss = float(-np.mean(np.sum(t_probs.astype(np.float64) * np.log(np.maximum(p_vocab.astype(np.float64), 1e-12)), axis=-1)))
+            loss = w_hard * hard_loss + w_soft * soft_loss
+        else:
+            loss = hard_loss
 
         ds = np.zeros_like(s_final)
         dc_mat = np.zeros_like(c_mat)  # (S, d)
@@ -1898,12 +1916,14 @@ class MemoryTreeQKV:
                 coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (denom * p_c_true), 0.0).astype(dt)
                 dw = (coeff[:, None] * hit_mask).reshape(n_q, n_s, max_l)
             else:
-                inv_n_pt = (-1.0 / (denom * p_true)).astype(dt)
+                inv_n_pt = (-w_hard / (denom * p_true)).astype(dt)
                 pv_y = p_vocab[rows, y]
                 if not cfg.pointer_only:
                     d_pv_y = inv_n_pt * (one - ptr_gate)
                     d_vlogits = -(d_pv_y * pv_y)[:, None] * p_vocab
                     d_vlogits[rows, y] += d_pv_y * pv_y
+                    if w_soft > 0.0 and t_probs is not None:
+                        d_vlogits += (dt(w_soft / denom) * (p_vocab - t_probs.astype(dt, copy=False)))
                     if active_res is not None:
                         d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
                     grads["W_out"] += s_final.T @ d_vlogits
@@ -1950,8 +1970,12 @@ class MemoryTreeQKV:
             grads["Wk_ptr"] += h_all.reshape(n_s * max_l, d).T @ d_k_leaf.reshape(n_s * max_l, d)
             dh_all_ext += (d_k_leaf.reshape(n_s * max_l, d) @ p["Wk_ptr"].T).reshape(n_s, max_l, d)
         else:
-            d_vlogits = p_vocab.copy()
-            d_vlogits[rows, y] -= one
+            if w_soft > 0.0 and t_probs is not None:
+                d_vlogits = p_vocab - dt(w_soft) * t_probs.astype(dt, copy=False)
+                d_vlogits[rows, y] -= dt(w_hard)
+            else:
+                d_vlogits = p_vocab.copy()
+                d_vlogits[rows, y] -= one
             if denom != 1.0:
                 d_vlogits /= dt(denom)
             if active_res is not None:
@@ -2194,6 +2218,8 @@ class MemoryTreeQKV:
         *,
         base_logits_list: Optional[Sequence[np.ndarray]] = None,
         chunk_ids_list: Optional[Sequence[Sequence[int]]] = None,
+        teacher_probs_list: Optional[Sequence[Optional[np.ndarray]]] = None,
+        teacher_weights: Optional[Sequence[float]] = None,
         epochs: int = 8,
         docs_per_step: int = 8,
         max_tokens_per_step: int = 0,
@@ -2215,6 +2241,8 @@ class MemoryTreeQKV:
             return trainer.fit_documents_gpu(
                 self,
                 docs,
+                teacher_probs_list=teacher_probs_list,
+                teacher_weights=teacher_weights,
                 epochs=epochs,
                 docs_per_step=docs_per_step,
                 max_tokens_per_step=max_tokens_per_step,
@@ -2227,7 +2255,12 @@ class MemoryTreeQKV:
         for i, d_toks in enumerate(docs):
             b_log = None if base_logits_list is None else base_logits_list[i]
             c_ids = None if chunk_ids_list is None else chunk_ids_list[i]
-            item = self._prepare_document(d_toks, base_logits=b_log, chunk_ids=c_ids)
+            t_prb = None if teacher_probs_list is None else teacher_probs_list[i]
+            t_wt = 1.0 if (t_prb is not None and teacher_weights is None) else (0.0 if teacher_weights is None else float(teacher_weights[i]))
+            item = self._prepare_document(
+                d_toks, base_logits=b_log, chunk_ids=c_ids,
+                teacher_probs=t_prb, teacher_weight=t_wt,
+            )
             if item is not None:
                 prepared.append(item)
         if not prepared:

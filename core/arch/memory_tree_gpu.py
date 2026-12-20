@@ -1342,6 +1342,116 @@ __kernel void mt_vocab_softmax_ptr_ce(
     }
 }
 
+// 15b. Unified Soft-Target Rule Distillation + Hard CE (+ optional Pointer Mixture), 1 WG of 256 per row
+__kernel void mt_vocab_softmax_soft_ce(
+    const int N, const int V, const float inv_N, const int use_ptr,
+    __global const float* b_out,
+    __global const int* q_tgt,
+    __global const int* q_seg,
+    __global const int* q_doc_p0,
+    __global const float* p_copy_y_in,
+    __global const float* ptr_gate_in,
+    __global const float* soft_w_in,       // (N,) in [0, 1]
+    __global const float* teacher_probs,   // (N, V)
+    __global float* logits_and_dL,
+    __global float* row_losses,
+    __global float* d_gate_raw_out,
+    __global float* coeff_ptr_out
+) {
+    int row = get_group_id(0);
+    if (row >= N) return;
+    int lid = get_local_id(0);
+    int base = row * V;
+    int tgt = q_tgt[row];
+    float ws = soft_w_in[row];
+    float wh = 1.0f - ws;
+    __local float smem[256];
+    __local float s_dpvy;
+
+    float lmax = -1e30f;
+    for (int c = lid; c < V; c += 256) {
+        float v = logits_and_dL[base + c] + b_out[c];
+        logits_and_dL[base + c] = v;
+        if (v > lmax) lmax = v;
+    }
+    smem[lid] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int o = 128; o > 0; o >>= 1) {
+        if (lid < o && smem[lid + o] > smem[lid]) smem[lid] = smem[lid + o];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float rmax = smem[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float lsum = 0.0f;
+    for (int c = lid; c < V; c += 256) {
+        float ex = exp(clamp(logits_and_dL[base + c] - rmax, -30.0f, 0.0f));
+        logits_and_dL[base + c] = ex;
+        lsum += ex;
+    }
+    smem[lid] = lsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int o = 128; o > 0; o >>= 1) {
+        if (lid < o) smem[lid] += smem[lid + o];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_sum = 1.0f / fmax(smem[0], 1e-12f);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Parallel soft cross-entropy sum when ws > 0
+    float local_soft = 0.0f;
+    if (ws > 0.0f) {
+        for (int c = lid; c < V; c += 256) {
+            float tp = teacher_probs[base + c];
+            if (tp > 0.0f) {
+                float pv = logits_and_dL[base + c] * inv_sum;
+                local_soft -= tp * log(fmax(pv, 1e-12f));
+            }
+        }
+    }
+    smem[lid] = local_soft;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int o = 128; o > 0; o >>= 1) {
+        if (lid < o) smem[lid] += smem[lid + o];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float soft_ce = smem[0];
+
+    if (lid == 0) {
+        float pv_y = logits_and_dL[base + tgt] * inv_sum;
+        if (use_ptr) {
+            float gate = ptr_gate_in[row];
+            float p_cp = p_copy_y_in[row];
+            float p_true = fmax((1.0f - gate) * pv_y + gate * p_cp, 1e-12f);
+            row_losses[row] = wh * (-log(p_true)) + ws * soft_ce;
+            float inv_n_pt = -wh * inv_N / p_true;
+            float d_pv_y = inv_n_pt * (1.0f - gate);
+            s_dpvy = d_pv_y * pv_y;
+            int has_p = (q_seg[row] > q_doc_p0[row]) ? 1 : 0;
+            d_gate_raw_out[row] = has_p ? (inv_n_pt * (p_cp - pv_y) * gate * (1.0f - gate)) : 0.0f;
+            coeff_ptr_out[row] = inv_n_pt * gate;
+        } else {
+            row_losses[row] = wh * (-log(fmax(pv_y, 1e-12f))) + ws * soft_ce;
+            s_dpvy = 0.0f;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float dpvy_pv = s_dpvy;
+    for (int c = lid; c < V; c += 256) {
+        float pv = logits_and_dL[base + c] * inv_sum;
+        float dl;
+        if (use_ptr) {
+            dl = (-dpvy_pv * pv + ((c == tgt) ? dpvy_pv : 0.0f));
+            if (ws > 0.0f) dl += ws * (pv - teacher_probs[base + c]) * inv_N;
+        } else {
+            float t_eff = ((c == tgt) ? wh : 0.0f) + (ws > 0.0f ? ws * teacher_probs[base + c] : 0.0f);
+            dl = (pv - t_eff) * inv_N;
+        }
+        logits_and_dL[base + c] = dl;
+    }
+}
+
 // 16. Leaf Pointer Backward Step A: per query q -> d_tree_scores, d_leaf_scores, dQ_tree, dQ_ptr, d_rec_tree, ds_gate
 __kernel void mt_ptr_bwd_q(
     const int N, const int L, const int d, const int max_p,
@@ -1545,7 +1655,7 @@ class MemoryTreeGPUTrainer:
             "mt_sec_pool_fwd", "mt_sec_pool_bwd",
             "mt_unified_attn_fwd", "mt_unified_attn_bwd_q",
             "mt_attn_bwd_kv_pass", "mt_attn_bwd_k_sec", "mt_attn_bwd_kv_loc",
-            "mt_ptr_fwd_q", "mt_vocab_softmax_ptr_ce", "mt_ptr_bwd_q",
+            "mt_ptr_fwd_q", "mt_vocab_softmax_ptr_ce", "mt_vocab_softmax_soft_ce", "mt_ptr_bwd_q",
             "mt_ptr_bwd_k_tree", "mt_ptr_bwd_k_leaf",
         ):
             err = ctypes.c_int32(0)
@@ -1713,6 +1823,8 @@ class MemoryTreeGPUTrainer:
         model: MemoryTreeQKV,
         docs: Sequence[Sequence[int]],
         *,
+        teacher_probs_list: Optional[Sequence[Optional[np.ndarray]]] = None,
+        teacher_weights: Optional[Sequence[float]] = None,
         epochs: int = 3,
         docs_per_step: int = 64,
         max_tokens_per_step: int = 0,
@@ -1732,9 +1844,14 @@ class MemoryTreeGPUTrainer:
             raise NotImplementedError("GPU trainer v1 requires coarse_k=0 and section_k=0 during training")
 
         prepared = []
-        for d_toks in docs:
-            item = model._prepare_document(d_toks)
+        has_soft = False
+        for i, d_toks in enumerate(docs):
+            t_prb = None if teacher_probs_list is None else teacher_probs_list[i]
+            t_wt = 1.0 if (t_prb is not None and teacher_weights is None) else (0.0 if teacher_weights is None else float(teacher_weights[i]))
+            item = model._prepare_document(d_toks, teacher_probs=t_prb, teacher_weight=t_wt)
             if item is not None:
+                if item.get("teacher_probs") is not None and item.get("teacher_weight", 0.0) > 0.0:
+                    has_soft = True
                 prepared.append(item)
         if not prepared:
             return []
@@ -1990,6 +2107,17 @@ class MemoryTreeGPUTrainer:
                 b_dQ_ptr = _mk_empty(max_N * d * 4)
                 b_dK_leaf = _mk_empty(max_SL * d * 4)
                 b_d_rec_tree_rows = _mk_empty(max_N * 4)
+
+            if has_soft:
+                b_soft_w = _mk_empty(max_N * 4)
+                b_teacher_probs = _mk_empty(max_N * V * 4)
+                soft_w_host = np.empty(max_N, dtype=np.float32)
+                teacher_host = np.empty((max_N, V), dtype=np.float32)
+                if not use_ptr:
+                    b_p_copy_y = _mk_empty(4)
+                    b_ptr_gate = _mk_empty(4)
+                    b_d_gate_raw = _mk_empty(4)
+                    b_coeff_ptr = _mk_empty(4)
 
             row_losses_host = np.empty(max_N, dtype=np.float32)
 
@@ -2253,6 +2381,32 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_a_tree), vp), (ctypes.c_void_p(b_hit_sum), vp),
                             (ctypes.c_void_p(b_p_copy_y), vp), (ctypes.c_void_p(b_ptr_gate), vp),
                         ])
+                    if has_soft:
+                        q_off = 0
+                        for bd in bdocs:
+                            nq = int(bd["N"])
+                            tp = bd.get("teacher_probs")
+                            tw = float(bd.get("teacher_weight", 0.0)) if tp is not None else 0.0
+                            soft_w_host[q_off : q_off + nq] = tw
+                            if tw > 0.0 and tp is not None:
+                                teacher_host[q_off : q_off + nq] = tp
+                            else:
+                                teacher_host[q_off : q_off + nq] = 0.0
+                            q_off += nq
+                        gpu.write_buffer(b_soft_w, soft_w_host[:N])
+                        gpu.write_buffer(b_teacher_probs, teacher_host[:N])
+                        self._launch_groups("mt_vocab_softmax_soft_ce", N, 256, [
+                            (ctypes.c_int32(N), 4), (ctypes.c_int32(V), 4),
+                            (ctypes.c_float(1.0 / max(float(N), 1.0)), 4),
+                            (ctypes.c_int32(use_ptr), 4),
+                            (ctypes.c_void_p(p_buf["b_out"]), vp), (ctypes.c_void_p(b_q_tgt), vp),
+                            (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_doc_p0), vp),
+                            (ctypes.c_void_p(b_p_copy_y), vp), (ctypes.c_void_p(b_ptr_gate), vp),
+                            (ctypes.c_void_p(b_soft_w), vp), (ctypes.c_void_p(b_teacher_probs), vp),
+                            (ctypes.c_void_p(b_logits), vp), (ctypes.c_void_p(b_row_losses), vp),
+                            (ctypes.c_void_p(b_d_gate_raw), vp), (ctypes.c_void_p(b_coeff_ptr), vp),
+                        ])
+                    elif use_ptr:
                         self._launch_groups("mt_vocab_softmax_ptr_ce", N, 256, [
                             (ctypes.c_int32(N), 4), (ctypes.c_int32(V), 4),
                             (ctypes.c_float(1.0 / max(float(N), 1.0)), 4),

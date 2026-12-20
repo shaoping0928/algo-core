@@ -16,7 +16,7 @@ Strictly task-agnostic and causal:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -621,3 +621,94 @@ class SemanticSignalBridge:
             return sigs
 
         return _provider
+
+
+def _logits_to_probs_f32(logits: np.ndarray) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float32)
+    sh = x - x.max(axis=-1, keepdims=True)
+    ex = np.exp(np.clip(sh, -30.0, 0.0))
+    return (ex / np.maximum(ex.sum(axis=-1, keepdims=True), 1e-12)).astype(np.float32, copy=False)
+
+
+def internalize_verified_rules(
+    model: MemoryTreeQKV,
+    adapt_docs: Sequence[Sequence[int]],
+    rule_teacher_logits_or_probs: Sequence[np.ndarray],
+    *,
+    is_logits: bool = True,
+    replay_docs: Sequence[Sequence[int]] = (),
+    adapt_soft_weight: float = 0.7,
+    replay_soft_weight: float = 0.85,
+    epochs: int = 2,
+    lr: float = 2e-4,
+    docs_per_step: int = 32,
+    max_tokens_per_step: int = 2048,
+    use_gpu: bool = False,
+    seed: int = 7,
+) -> Dict[str, object]:
+    """Internalize validated symbolic rule distributions into ``MemoryTreeQKV`` fast weights.
+
+    Closes the reverse half of the Fast-Intuition <-> Slow-Rule co-evolution loop:
+      - On ``adapt_docs``: distills the EB-shrunk, validation-promoted rule teacher
+        distribution (``adapt_soft_weight``) blended with ground-truth tokens
+        (``1 - adapt_soft_weight``).
+      - On ``replay_docs``: anchors predictions to the pre-update frozen neural
+        distribution (``replay_soft_weight`` KL retention + ``1 - replay_soft_weight``
+        ground truth) to prevent catastrophic forgetting of prior domains.
+    """
+    if len(adapt_docs) != len(rule_teacher_logits_or_probs):
+        raise ValueError("adapt_docs and rule_teacher_logits_or_probs length mismatch")
+
+    all_docs: List[Sequence[int]] = []
+    all_teachers: List[Optional[np.ndarray]] = []
+    all_weights: List[float] = []
+
+    for doc, teacher in zip(adapt_docs, rule_teacher_logits_or_probs):
+        if len(doc) < 2:
+            continue
+        t_prob = _logits_to_probs_f32(teacher) if is_logits else np.asarray(teacher, dtype=np.float32)
+        all_docs.append(doc)
+        all_teachers.append(t_prob)
+        all_weights.append(float(adapt_soft_weight))
+
+    # Capture pre-update frozen anchor probabilities on replay documents
+    n_replay = 0
+    for rdoc in replay_docs:
+        if len(rdoc) < 2:
+            continue
+        sig = model.extract_document_signals(rdoc)
+        n_pos = len(rdoc) - 1
+        p_anchor = np.zeros((n_pos, model.vocab_size), dtype=np.float32)
+        if len(sig["q_pos"]) > 0:
+            p_anchor[sig["q_pos"]] = sig["probs"]
+        all_docs.append(rdoc)
+        all_teachers.append(p_anchor)
+        all_weights.append(float(replay_soft_weight))
+        n_replay += 1
+
+    orig_cfg = model.config
+    model.config = replace(orig_cfg, lr=float(lr))
+    try:
+        loss_hist = model.fit_documents(
+            all_docs,
+            teacher_probs_list=all_teachers,
+            teacher_weights=all_weights,
+            epochs=int(epochs),
+            docs_per_step=int(docs_per_step),
+            max_tokens_per_step=int(max_tokens_per_step),
+            seed=int(seed),
+            cosine_lr=(epochs > 1),
+            use_gpu=bool(use_gpu),
+        )
+    finally:
+        model.config = orig_cfg
+
+    return {
+        "loss_hist": [round(float(x), 5) for x in loss_hist],
+        "n_adapt_docs": len(all_docs) - n_replay,
+        "n_replay_docs": n_replay,
+        "adapt_soft_weight": float(adapt_soft_weight),
+        "replay_soft_weight": float(replay_soft_weight),
+        "epochs": int(epochs),
+        "lr": float(lr),
+    }
