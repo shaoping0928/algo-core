@@ -129,6 +129,7 @@ def _run_rule_arm(
     factor_cfg = FeatureFactorConfig(
         lr=factor_lr, weight_decay=1e-4, epochs=2,
         batch_size=2048, seed=7, support_shrinkage=support_shrinkage,
+        use_gpu=True,
     )
 
     promoted_details: List[Dict[str, Any]] = []

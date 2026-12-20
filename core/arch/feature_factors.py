@@ -15,6 +15,7 @@ class FeatureFactorConfig:
     batch_size: int = 512
     seed: int = 0
     support_shrinkage: float = 0.0
+    use_gpu: bool = False
 
     def __post_init__(self):
         if (isinstance(self.lr, bool) or not isinstance(self.lr, (int, float))
@@ -30,12 +31,30 @@ class FeatureFactorConfig:
                 or not isfinite(self.support_shrinkage)
                 or self.support_shrinkage < 0):
             raise ValueError("support_shrinkage must be nonnegative and finite")
+        if type(self.use_gpu) is not bool:
+            raise ValueError("use_gpu must be a bool")
         for name in ("epochs", "batch_size"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if type(self.seed) is not int:
             raise ValueError("seed must be an integer")
+
+
+def _group_sum_rows(buckets_batch: np.ndarray, dlogits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fast vectorized per-bucket row reduction (replaces slow scalar np.add.at)."""
+    order = np.argsort(buckets_batch, kind="mergesort")
+    sorted_b = buckets_batch[order]
+    unique, start_idx = np.unique(sorted_b, return_index=True)
+    grad_unique = np.add.reduceat(dlogits[order], start_idx, axis=0).astype(np.float32, copy=False)
+    return unique, grad_unique
+
+
+def _compute_base_probs(base_logits: np.ndarray, valid_indices: np.ndarray) -> np.ndarray:
+    b_log = base_logits[valid_indices].astype(np.float32)
+    sh = b_log - b_log.max(axis=1, keepdims=True)
+    exp = np.exp(np.clip(sh, -30.0, 0.0))
+    return exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
 
 
 def _apply_cell_support_shrinkage(
@@ -45,6 +64,8 @@ def _apply_cell_support_shrinkage(
     targets: np.ndarray,
     valid_indices: np.ndarray,
     tau: float,
+    *,
+    p_base_valid: np.ndarray | None = None,
 ) -> None:
     """Shrink low-evidence (bucket, target) residuals conservatively toward zero.
 
@@ -64,10 +85,7 @@ def _apply_cell_support_shrinkage(
     counts = np.bincount(
         b * vocab + y, minlength=bucket_count * vocab,
     ).reshape(bucket_count, vocab).astype(np.float64)
-    b_log = base_logits[valid_indices].astype(np.float32)
-    sh = b_log - b_log.max(axis=1, keepdims=True)
-    exp = np.exp(np.clip(sh, -30.0, 0.0))
-    p_base = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
+    p_base = _compute_base_probs(base_logits, valid_indices) if p_base_valid is None else p_base_valid
     order = np.argsort(b, kind="mergesort")
     sorted_b = b[order]
     unique_b, start_idx = np.unique(sorted_b, return_index=True)
@@ -135,6 +153,15 @@ class SparseFeatureFactorHead:
         )[0]
         if len(valid_indices) == 0:
             return self
+        if self.config.use_gpu:
+            from .feature_factors_gpu import get_feature_factor_gpu_trainer
+
+            trainer = get_feature_factor_gpu_trainer()
+            if trainer is not None:
+                trainer.fit_factors_gpu(
+                    base, [self], [index_all], target_array, valid_indices, self.config,
+                )
+                return self
         rng = np.random.default_rng(self.config.seed)
         b1, b2, eps = 0.9, 0.999, 1e-8
         batch_size = self.config.batch_size
@@ -158,13 +185,7 @@ class SparseFeatureFactorHead:
                 dlogits = probs
                 dlogits[rows, y] -= 1.0
                 dlogits /= float(len(idx))
-                unique, inverse = np.unique(
-                    buckets_batch, return_inverse=True,
-                )
-                grad_unique = np.zeros(
-                    (len(unique), self.vocab_size), dtype=np.float32,
-                )
-                np.add.at(grad_unique, inverse, dlogits)
+                unique, grad_unique = _group_sum_rows(buckets_batch, dlogits)
                 current_W = self.W[unique]
                 grad_unique += self.config.weight_decay * current_W
                 self._step += 1
@@ -237,55 +258,65 @@ def joint_fit_factors(
         factor._mW.fill(0.0)
         factor._vW.fill(0.0)
         factor._step = 0
-    rng = np.random.default_rng(cfg.seed)
-    b1, b2, eps = 0.9, 0.999, 1e-8
-    batch_size = cfg.batch_size
-    for _ in range(cfg.epochs):
-        order = rng.permutation(valid_indices)
-        losses = []
-        for start in range(0, len(order), batch_size):
-            idx = order[start:start + batch_size]
-            logits = base[idx].copy()
-            batch_buckets = []
-            for factor, b_all in zip(factors, validated_buckets):
-                bb = b_all[idx]
-                batch_buckets.append(bb)
-                logits += factor.W[bb]
-            shifted = logits - logits.max(axis=1, keepdims=True)
-            exp = np.exp(np.clip(shifted, -30.0, 0.0))
-            probs = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
-            rows = np.arange(len(idx))
-            y = target_array[idx]
-            losses.append(float(-np.mean(np.log(np.maximum(probs[rows, y], 1e-12)))))
-            dlogits = probs
-            dlogits[rows, y] -= 1.0
-            dlogits /= float(len(idx))
-            for factor, bb in zip(factors, batch_buckets):
-                unique, inverse = np.unique(bb, return_inverse=True)
-                grad_unique = np.zeros((len(unique), vocab_size), dtype=np.float32)
-                np.add.at(grad_unique, inverse, dlogits)
-                current_W = factor.W[unique]
-                grad_unique += cfg.weight_decay * current_W
-                factor._step += 1
-                t = factor._step
-                bc1 = 1.0 - b1 ** t
-                bc2 = 1.0 - b2 ** t
-                current_m = b1 * factor._mW[unique] + (1.0 - b1) * grad_unique
-                current_v = b2 * factor._vW[unique] + (1.0 - b2) * (grad_unique * grad_unique)
-                update = (
-                    cfg.lr * (current_m / bc1) / (np.sqrt(current_v / bc2) + eps)
-                ).astype(np.float32)
-                factor.W[unique] = current_W - update
-                factor._mW[unique] = current_m
-                factor._vW[unique] = current_v
-        if losses:
-            mean_loss = float(np.mean(losses))
-            for factor in factors:
-                factor.last_loss = mean_loss
-    if cfg.support_shrinkage > 0.0:
+    ran_gpu = False
+    if cfg.use_gpu:
+        from .feature_factors_gpu import get_feature_factor_gpu_trainer
+
+        trainer = get_feature_factor_gpu_trainer()
+        if trainer is not None:
+            trainer.fit_factors_gpu(
+                base, factors, validated_buckets, target_array, valid_indices, cfg,
+            )
+            ran_gpu = True
+    if not ran_gpu:
+        rng = np.random.default_rng(cfg.seed)
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        batch_size = cfg.batch_size
+        for _ in range(cfg.epochs):
+            order = rng.permutation(valid_indices)
+            losses = []
+            for start in range(0, len(order), batch_size):
+                idx = order[start:start + batch_size]
+                logits = base[idx].copy()
+                batch_buckets = []
+                for factor, b_all in zip(factors, validated_buckets):
+                    bb = b_all[idx]
+                    batch_buckets.append(bb)
+                    logits += factor.W[bb]
+                shifted = logits - logits.max(axis=1, keepdims=True)
+                exp = np.exp(np.clip(shifted, -30.0, 0.0))
+                probs = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-12)
+                rows = np.arange(len(idx))
+                y = target_array[idx]
+                losses.append(float(-np.mean(np.log(np.maximum(probs[rows, y], 1e-12)))))
+                dlogits = probs
+                dlogits[rows, y] -= 1.0
+                dlogits /= float(len(idx))
+                for factor, bb in zip(factors, batch_buckets):
+                    unique, grad_unique = _group_sum_rows(bb, dlogits)
+                    current_W = factor.W[unique]
+                    grad_unique += cfg.weight_decay * current_W
+                    factor._step += 1
+                    t = factor._step
+                    bc1 = 1.0 - b1 ** t
+                    bc2 = 1.0 - b2 ** t
+                    current_m = b1 * factor._mW[unique] + (1.0 - b1) * grad_unique
+                    current_v = b2 * factor._vW[unique] + (1.0 - b2) * (grad_unique * grad_unique)
+                    update = (
+                        cfg.lr * (current_m / bc1) / (np.sqrt(current_v / bc2) + eps)
+                    ).astype(np.float32)
+                    factor.W[unique] = current_W - update
+                    factor._mW[unique] = current_m
+                    factor._vW[unique] = current_v
+            if losses:
+                mean_loss = float(np.mean(losses))
+                for factor in factors:
+                    factor.last_loss = mean_loss
+    if not ran_gpu and cfg.support_shrinkage > 0.0:
+        p_base_valid = _compute_base_probs(base, valid_indices)
         for factor, b_all in zip(factors, validated_buckets):
             _apply_cell_support_shrinkage(
                 factor.W, base, b_all, target_array, valid_indices,
-                cfg.support_shrinkage,
+                cfg.support_shrinkage, p_base_valid=p_base_valid,
             )
     return factors

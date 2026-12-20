@@ -155,6 +155,43 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         self.assertEqual(len(b_live), len(unseen_doc) - 1)
         self.assertTrue(np.all((b_live >= 0) & (b_live <= 8)))
 
+    def test_feature_factors_gpu_exact_cpu_parity(self):
+        from core.arch.feature_factors import joint_fit_factors
+        from core.arch.feature_factors_gpu import get_feature_factor_gpu_trainer
+
+        if get_feature_factor_gpu_trainer() is None:
+            self.skipTest("OpenCL GPU not available")
+
+        rng = np.random.default_rng(19)
+        n, v = 1024, 64
+        base = rng.normal(0.0, 1.0, (n, v)).astype(np.float32)
+        targets = rng.integers(1, v, size=n, dtype=np.int64)
+        b1 = rng.integers(0, 12, size=n, dtype=np.int64)
+        b2 = rng.integers(0, 24, size=n, dtype=np.int64)
+
+        # Single head parity with Poisson EB support shrinkage
+        h_cpu = SparseFeatureFactorHead(
+            v, 12, FeatureFactorConfig(lr=0.05, epochs=2, batch_size=256, seed=5, support_shrinkage=3.0, use_gpu=False),
+        ).fit(base, b1, targets)
+        h_gpu = SparseFeatureFactorHead(
+            v, 12, FeatureFactorConfig(lr=0.05, epochs=2, batch_size=256, seed=5, support_shrinkage=3.0, use_gpu=True),
+        ).fit(base, b1, targets)
+        self.assertLess(float(np.max(np.abs(h_cpu.W - h_gpu.W))), 1e-5)
+
+        # Joint multi-factor parity with Poisson EB support shrinkage
+        j_cpu = [
+            SparseFeatureFactorHead(v, k, FeatureFactorConfig(lr=0.05, epochs=2, batch_size=256, seed=5, support_shrinkage=3.0, use_gpu=False))
+            for k in (12, 24)
+        ]
+        j_gpu = [
+            SparseFeatureFactorHead(v, k, FeatureFactorConfig(lr=0.05, epochs=2, batch_size=256, seed=5, support_shrinkage=3.0, use_gpu=True))
+            for k in (12, 24)
+        ]
+        joint_fit_factors(base, j_cpu, [b1, b2], targets, config=j_cpu[0].config)
+        joint_fit_factors(base, j_gpu, [b1, b2], targets, config=j_gpu[0].config)
+        for a, b in zip(j_cpu, j_gpu):
+            self.assertLess(float(np.max(np.abs(a.W - b.W))), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
