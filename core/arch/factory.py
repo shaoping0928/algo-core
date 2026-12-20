@@ -9,7 +9,7 @@ from .decision_registers import DecisionRegisters, RegisterConfig
 from .feature_gate import FeatureGate
 from .features import RBFFeatureMap
 from .forest_field import LocalForestValue
-from .interfaces import Environment
+from .interfaces import Encoder, Environment
 from .node_features import NodeFeatureMap
 from .nodes import Node, NodeBank
 from .online_value import OnlineValueHead
@@ -74,6 +74,7 @@ def build_reference_system(
     env_factory: Callable[[int], Environment],
     config: SystemConfig | None = None,
     memory=None,
+    encoder: Encoder | None = None,
     quadratic: bool = False,
     outcomes: bool = False,
     outcome_ridge: float = 1e-3,
@@ -81,10 +82,10 @@ def build_reference_system(
     node_bank=None,
     edge_bank=None,
 ) -> System:
-    """Build the minimal stack: identity state, ridge model, MC value, rollout."""
+    """Build the minimal stack: identity (or pluggable) state, ridge model, MC value, rollout."""
     config = config or SystemConfig()
     env = env_factory(config.seed)
-    encoder = IdentityEncoder(env.obs_dim)
+    encoder = IdentityEncoder(env.obs_dim) if encoder is None else encoder
     memory = memory if memory is not None else NullMemory()
     state_dim = (
         int(node_bank.dim) if node_bank is not None
@@ -457,6 +458,7 @@ def build_search_system(
     event_rule_online_review: bool = False,
     event_rule_online_review_pairs: int = 12,
     stage_dyadic_view: bool = False,
+    encoder: Encoder | None = None,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
@@ -526,7 +528,7 @@ def build_search_system(
             replay_size=max(int(config.rounds), 1) * max(int(config.steps_per_round), 1),
         )
     env = env_factory(config.seed)
-    encoder = IdentityEncoder(env.obs_dim)
+    encoder = IdentityEncoder(env.obs_dim) if encoder is None else encoder
     if memory is None:
         memory = CircuitMemory(encoder.dim) if circuit_memory else NullMemory()
     state_dim = encoder.dim + memory.dim

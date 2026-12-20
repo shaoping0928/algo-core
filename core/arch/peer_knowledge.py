@@ -391,6 +391,7 @@ class StandaloneRuleKB:
         max_parents: int = 250,
         include_ambiguous_seeds: bool = True,
         max_ambiguous_seeds: int = 48,
+        min_bic_gain: float = 1.5,
     ) -> List[ExplicitRule]:
         """Recursively compose preserved Depth-d rules into Depth-(d+1) conjunctive rules.
 
@@ -539,6 +540,8 @@ class StandaloneRuleKB:
             if nll_gain_vs_parent <= 0.0:
                 continue
             score = float(v_sup) * float(nll_gain_vs_parent)
+            if min_bic_gain > 0.0 and score < float(min_bic_gain):
+                continue
             scored.append((score, c, tc, pids, v_sup, v_prec, v_gain_prior))
 
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -733,9 +736,11 @@ class EpisodeMemory:
         # Map: scope ("episodic" | "long_term") -> context_key -> {target: count}
         self._episodic: Dict[Tuple[Any, ...], Dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self._long_term: Dict[Tuple[Any, ...], Dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        # Causal hit tracking for verified episode reliability
+        # Causal hit tracking overall AND per (scope, key_rank) for calibrated reliability
         self.ep_hits: int = 0
         self.ep_total: int = 0
+        self._rank_hits: Dict[Tuple[str, int], float] = defaultdict(float)
+        self._rank_total: Dict[Tuple[str, int], float] = defaultdict(float)
 
     def reset_episode(self) -> None:
         self._episodic.clear()
@@ -763,10 +768,16 @@ class EpisodeMemory:
         context_keys: Sequence[Tuple[Any, ...]],
         *,
         prefer_episodic: bool = True,
+        prior_probs: Optional[np.ndarray] = None,
     ) -> PeerPrediction:
-        """Query ordered context keys (most specific first) without touching any NN."""
+        """Query ordered context keys (most specific first) with causal rank-calibrated precision."""
         scopes = (("episodic", self._episodic), ("long_term", self._long_term)) if prefer_episodic else (
             ("long_term", self._long_term), ("episodic", self._episodic)
+        )
+        bg = (
+            _normalize_probs(prior_probs)
+            if (prior_probs is not None and len(prior_probs) == self.num_classes)
+            else np.full(self.num_classes, 1.0 / max(self.num_classes, 1), dtype=np.float64)
         )
         for scope_name, table in scopes:
             for rank, key in enumerate(context_keys):
@@ -779,29 +790,42 @@ class EpisodeMemory:
                     continue
                 mode_cnt = max(counts.values())
                 purity = float(mode_cnt / tot)
-                # Episodic verbatim match needs fewer observations to be high evidence
+                # Causal rank precision learned purely from real feedback
+                rk_n = self._rank_total.get((scope_name, rank), 0.0)
+                rk_h = self._rank_hits.get((scope_name, rank), 0.0)
+                if rk_n >= 4.0:
+                    rank_prec = float((rk_h + 1.0) / (rk_n + 2.0))
+                else:
+                    # Conservative warm-start for lower-specificity ranks before feedback accumulates
+                    rank_prec = 0.85 if rank == 0 else max(0.30, 0.70 - 0.15 * rank)
                 pk = 0.5 if scope_name == "episodic" else self.prior_k
-                ev = purity * (float(tot) / float(tot + pk))
-                probs = np.full(self.num_classes, self.alpha / max(self.num_classes, 1), dtype=np.float64)
+                m_str = purity * (float(tot) / float(tot + pk))
+                ev = float(np.clip(m_str * (0.25 + 0.75 * rank_prec), 0.0, 1.0))
+
+                # Calibrated posterior: mix empirical match histogram with smooth background prior
+                # weighted by causal rank precision (prevents 1-count noisy matches from exploding NLL!)
+                p_emp = np.zeros(self.num_classes, dtype=np.float64)
                 for tgt, c in counts.items():
-                    probs[tgt] += float(c)
-                probs = _normalize_probs(probs)
+                    p_emp[tgt] = float(c) / float(tot)
+                mix = float(np.clip(m_str * rank_prec, 0.05, 0.96)) if rk_n >= 4.0 else float(np.clip(m_str, 0.10, 0.92))
+                probs = _normalize_probs(mix * p_emp + (1.0 - mix) * bg)
                 return PeerPrediction(
                     source="episode",
                     probs=probs,
                     has_evidence=True,
-                    evidence_strength=float(np.clip(ev, 0.0, 1.0)),
+                    evidence_strength=ev,
                     support_count=int(tot),
                     detail={
                         "scope": scope_name,
                         "key_rank": int(rank),
                         "key_len": len(ck),
                         "purity": round(purity, 4),
+                        "rank_prec": round(rank_prec, 4),
                     },
                 )
         return PeerPrediction(
             source="episode",
-            probs=np.full(self.num_classes, 1.0 / max(self.num_classes, 1), dtype=np.float64),
+            probs=bg,
             has_evidence=False,
             evidence_strength=0.0,
             support_count=0,
@@ -810,9 +834,14 @@ class EpisodeMemory:
 
     def update_feedback(self, pred: PeerPrediction, true_target: int) -> None:
         if pred.has_evidence:
+            hit = 1.0 if pred.top1 == int(true_target) else 0.0
             self.ep_total += 1
-            if pred.top1 == int(true_target):
+            if hit > 0.5:
                 self.ep_hits += 1
+            sc = str(pred.detail.get("scope", "episodic"))
+            rk = int(pred.detail.get("key_rank", 0))
+            self._rank_total[(sc, rk)] += 1.0
+            self._rank_hits[(sc, rk)] += hit
 
     def to_dict(self) -> Dict[str, Any]:
         # Serialize long-term bank (episodic buffer is per-episode runtime state)
@@ -1123,7 +1152,7 @@ class ModularPeerSystem:
         if use_rules:
             preds.append(self.rule_kb.predict(obs_feats))
         if use_episode and episode_keys:
-            preds.append(self.episode_memory.predict(episode_keys))
+            preds.append(self.episode_memory.predict(episode_keys, prior_probs=self.rule_kb.prior_probs))
 
         if not any(p.has_evidence for p in preds):
             return self.rule_kb.prior_probs, preds, {"active_sources": [], "conflict": False, "chosen_source": "prior"}

@@ -464,6 +464,12 @@ class System:
             )
         return self._annotate(State(vector))
 
+    def _encode_for_circuit(self, obs: np.ndarray) -> np.ndarray:
+        arr = np.asarray(obs, dtype=float).reshape(-1)
+        if arr.size != int(self.encoder.dim):
+            arr = self.encoder.encode(arr, np.zeros(0, dtype=float)).as_array()
+        return arr
+
     def _reset_node_circuit(self, obs: np.ndarray) -> None:
         if self.node_bank is None:
             return
@@ -472,7 +478,7 @@ class System:
             reset_fn()
         step_fn = getattr(self.node_bank, "step_circuit", None)
         if callable(step_fn):
-            step_fn(self._compose(obs).as_array(), self.edge_bank)
+            step_fn(self._compose(self._encode_for_circuit(obs)).as_array(), self.edge_bank)
 
     def _observe_world_residual(self, observed, predicted, baseline=None):
         bias = getattr(self.world, "residual_bias", None)
@@ -496,7 +502,7 @@ class System:
     def _step_node_circuit(self, obs: np.ndarray, *, predicted=None) -> None:
         if self.node_bank is None or getattr(self.node_bank, "circuit_field", None) is None:
             return
-        actual = self._compose(obs).as_array()
+        actual = self._compose(self._encode_for_circuit(obs)).as_array()
         # The committed frame uses the same RC parameters as its forecast.
         # Evidence from this transition can only change future dynamics.
         step_fn = getattr(self.node_bank, "step_circuit", None)

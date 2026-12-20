@@ -97,6 +97,24 @@ class TestPeerPlanner(unittest.TestCase):
         self.assertEqual(res_swap.best_action, 1)
         self.assertEqual(res_swap.action_plan, [1, 1, 1, 1, 1])
 
+    def test_pending_actions_lag_rollout_plans_from_effective_future_state(self) -> None:
+        # World: (0,) -a0-> (1,) -a0-> (2,) -a1-> (9,) [GOAL]; from (2,), a0 goes to (8,) dead-end!
+        # With lag=2 and pending=[0, 0] already in flight from s=(0,):
+        # the effective state when new action executes is s_eff=(2,), so best_action MUST be 1 (not 0)!
+        pl = BidirectionalPeerPlanner(step_cost=0.05, goal_reward=1.0)
+        edges = [((0,), 0, (1,)), ((1,), 0, (2,)), ((2,), 1, (9,)), ((2,), 0, (8,)), ((8,), 0, (8,))]
+        for _ in range(4):
+            for s, a, ns in edges:
+                pl.observe_real_transition(s, a, ns, use_neural=False)
+        res = pl.plan(
+            (0,), [(9,)], [0, 1],
+            max_forward_depth=2, max_backward_depth=2,
+            pending_actions=[0, 0],
+            use_neural=False,
+        )
+        self.assertTrue(res.meeting_found)
+        self.assertEqual(res.best_action, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

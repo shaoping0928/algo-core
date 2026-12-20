@@ -493,13 +493,27 @@ class BidirectionalPeerPlanner:
         max_forward_depth: int = 3,
         max_backward_depth: int = 3,
         beam_width: int = 16,
+        pending_actions: Sequence[int] = (),
         neural_predictor: Optional[Callable[[StateKey, int, int, Callable[[StateKey], int]], Optional[np.ndarray]]] = None,
         neural_heuristic: Optional[Callable[[StateKey, int], float]] = None,
         use_neural: bool = True,
         allow_backward: bool = True,
     ) -> PlanResult:
-        """Bidirectional Hierarchical Planning: Goal-Backward Demands meet Forward Search!"""
+        """Bidirectional Hierarchical Planning: Goal-Backward Demands meet Forward Search!
+
+        When ``pending_actions`` is non-empty (action-execution lag ``L = len(pending_actions)``),
+        the planner first rolls ``current_state`` forward through the already-committed
+        in-flight actions using its own learned transition rules to obtain ``s_eff = s_{t+L}``
+        — the exact future state where the newly chosen action will actually take effect!
+        """
         s0 = tuple(current_state)
+        for a_pend in pending_actions:
+            ns_p, pr_p, _, _ = self.predict_transition(
+                s0, int(a_pend), neural_predictor=neural_predictor, use_neural=use_neural,
+            )
+            if ns_p is None or pr_p <= 1e-4 or ns_p == ("FAIL",):
+                break
+            s0 = ns_p
         goals = {tuple(g) for g in goal_states}
         actions = [int(a) for a in available_actions]
 

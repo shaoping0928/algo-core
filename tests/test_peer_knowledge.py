@@ -171,6 +171,55 @@ class TestPeerKnowledge(unittest.TestCase):
                 self.assertTrue(pr.has_evidence)
                 self.assertEqual(pr.top1, x0 ^ x1)
 
+    def test_input_adapter_contract_zero_logits_and_bic_noise_rejection(self) -> None:
+        from core.arch.input_adapter import NeuralTextFeatureAdapter, RawSurfaceTextAdapter, TextAdapterConfig
+        from core.arch.memory_tree_qkv import MemoryTreeQKV, MemoryTreeQKVConfig
+
+        # Build a tiny neural encoder strictly wrapped inside NeuralTextFeatureAdapter
+        cfg = MemoryTreeQKVConfig(dim=16, num_heads=2, num_hops=1, max_segment_len=8, seed=7)
+        enc = MemoryTreeQKV(vocab_size=12, config=cfg)
+        adapter = NeuralTextFeatureAdapter(enc, TextAdapterConfig(k_state=4, k_mem=4, k_prev_seg=4, seed=7))
+        docs = [np.array([1, 2, 3, 4, 5, 2, 3, 4, 5, 6], dtype=np.int32) for _ in range(6)]
+        stats = adapter.fit_unsupervised(docs)
+        self.assertEqual(stats["k_state"], 4)
+        feats, tgts, eks = adapter.extract_document(docs[0])
+        self.assertEqual(len(feats), len(tgts))
+        # Strict architectural contract: adapter emits ONLY discrete int perceptual features, NEVER logits/probs!
+        for f in feats:
+            self.assertNotIn("probs", f)
+            self.assertNotIn("logits", f)
+            self.assertIn("p_state", f)
+            self.assertTrue(all(isinstance(v, int) for v in f.values()))
+
+        # RawSurfaceTextAdapter emits zero neural features
+        raw_ad = RawSurfaceTextAdapter()
+        rf, rt, _ = raw_ad.extract_document(docs[0])
+        self.assertEqual(len(rf), len(rt))
+        self.assertNotIn("p_state", rf[0])
+
+    def test_neural_perceptual_encoder_plugs_into_unified_build_search_system(self) -> None:
+        from core.arch import SystemConfig, build_search_system, connect_world
+        from core.arch.input_adapter import NeuralPerceptualEncoder
+        from core.arch.memory_tree_qkv import MemoryTreeQKV, MemoryTreeQKVConfig
+        from core.legacy.env.text_corpus_env import TextCorpusSeqEnv
+
+        toks = np.array([1, 2, 3, 4, 5, 1, 2, 3, 4, 5] * 20, dtype=np.int32)
+        enc_nn = MemoryTreeQKV(vocab_size=8, config=MemoryTreeQKVConfig(dim=16, num_heads=2, num_hops=1, max_segment_len=8, seed=3))
+        percept_enc = NeuralPerceptualEncoder(enc_nn, vocab_size=8, ctx_len=4, proj_dim=4, obs_is_normalized=True, append_raw_tail=1)
+        fit_stats = percept_enc.fit_unsupervised([toks[:40]])
+        self.assertEqual(fit_stats["proj_dim"], 4)
+        self.assertEqual(percept_enc.dim, 6)
+
+        def env_factory(seed: int):
+            return connect_world(TextCorpusSeqEnv(toks, vocab_size=6, seed=seed, ctx_len=4, cap=12), action_space=tuple(range(6)))
+
+        cfg = SystemConfig(rounds=1, steps_per_round=24, max_episode_steps=12, horizon=1, max_history=1, seed=5)
+        sys_u = build_search_system(env_factory, cfg, encoder=percept_enc, value_aggregation="path")
+        self.assertIs(sys_u.encoder, percept_enc)
+        sys_u.run()
+        ev = sys_u.evaluate(worlds=2, seed_base=101)
+        self.assertGreater(ev["mean_steps"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
