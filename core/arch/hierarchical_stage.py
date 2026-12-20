@@ -180,6 +180,9 @@ class HierarchicalStageController:
         boundary_tokens: Iterable[int] = (),
         max_stage_len: int = 36,
         min_stage_len: int = 4,
+        entity_peer: Optional[Any] = None,
+        ood_margin_threshold: float = 0.0,
+        unknown_fact_abstention_tokens: Sequence[int] = (),
     ) -> None:
         self.num_classes = int(num_classes)
         self.scoped_kbs: Dict[int, StandaloneRuleKB] = {int(k): v for k, v in scoped_kbs.items()}
@@ -190,6 +193,9 @@ class HierarchicalStageController:
         self.boundary_tokens = {int(t) for t in boundary_tokens}
         self.max_stage_len = max(int(max_stage_len), 1)
         self.min_stage_len = max(int(min_stage_len), 1)
+        self.entity_peer = entity_peer
+        self.ood_margin_threshold = max(float(ood_margin_threshold), 0.0)
+        self.unknown_fact_abstention_tokens = tuple(int(t) for t in unknown_fact_abstention_tokens if int(t) > 0)
         self.arbiter = PeerEvidenceArbiter(ema_decay=0.98)
 
     def active_kb(self, macro_stage: int) -> StandaloneRuleKB:
@@ -220,11 +226,20 @@ class HierarchicalStageController:
         *,
         macro_stage: int,
         sub_stage: Optional[int] = None,
+        macro_confidence: Optional[float] = None,
+        prefix_seq: Optional[Sequence[int]] = None,
         allow_fallback_kb: bool = True,
         allow_global_ep_fallback: bool = False,
     ) -> Tuple[np.ndarray, List[PeerPrediction], Dict[str, Any]]:
         """Level-0 strictly scoped non-neural prediction (ZERO neural output logits!)."""
-        kb = self.active_kb(macro_stage)
+        is_ood = (
+            (macro_confidence is not None and self.ood_margin_threshold > 0.0 and float(macro_confidence) < self.ood_margin_threshold)
+            or (int(macro_stage) not in self.scoped_kbs)
+        )
+        kb = self.fallback_kb if is_ood else self.active_kb(macro_stage)
+        eff_global_ep = bool(allow_global_ep_fallback or is_ood)
+        eff_scope_id = None if is_ood else int(macro_stage)
+
         # Enrich observation with explicit higher-level stage context so stage-conditioned rules match!
         scoped_feats = dict(obs_feats)
         scoped_feats["_macro"] = int(macro_stage)
@@ -235,20 +250,50 @@ class HierarchicalStageController:
 
         p_rule = kb.predict(scoped_feats)
         # Optionally fall back to general KB on OOD misses (disabled during strict scoped generation)
-        if allow_fallback_kb and not p_rule.has_evidence and kb is not self.fallback_kb:
+        if (allow_fallback_kb or is_ood) and not p_rule.has_evidence and kb is not self.fallback_kb:
             p_fb = self.fallback_kb.predict(scoped_feats)
             if p_fb.has_evidence:
                 p_rule = p_fb
         p_ep = self.scoped_memory.predict(
             episode_keys,
-            scope_id=macro_stage,
+            scope_id=eff_scope_id,
             prior_probs=kb.prior_probs,
-            allow_global_fallback=allow_global_ep_fallback,
+            allow_global_fallback=eff_global_ep,
         )
-        preds = [p_rule, p_ep]
+        preds: List[PeerPrediction] = [p_rule, p_ep]
+        ent_detail: Dict[str, Any] = {}
+        p_ent: Optional[PeerPrediction] = None
+        if self.entity_peer is not None and prefix_seq is not None:
+            p_ent = self.entity_peer.predict_next_token(prefix_seq, prior_probs=kb.prior_probs)
+            ent_detail = dict(p_ent.detail)
+            preds.append(p_ent)
+
         if not any(p.has_evidence for p in preds):
-            return kb.prior_probs, preds, {"chosen_source": "prior", "active_sources": []}
+            return kb.prior_probs, preds, {
+                "chosen_source": "prior",
+                "active_sources": [],
+                "is_ood": is_ood,
+                "entity_detail": ent_detail,
+            }
+        # Specificity override with real-feedback guard: a high-precision grounded ($X, relation)
+        # factual span is strictly more specific than generic literal n-gram rules, provided its
+        # empirical causal credibility has not degraded below 0.45.
+        if (
+            p_ent is not None
+            and p_ent.has_evidence
+            and p_ent.evidence_strength >= 0.65
+            and self.arbiter.credibility("entity_binding") >= 0.45
+        ):
+            return p_ent.probs, preds, {
+                "chosen_source": "entity_binding",
+                "active_sources": [p.source for p in preds if p.has_evidence],
+                "specificity_override": True,
+                "is_ood": is_ood,
+                "entity_detail": ent_detail,
+            }
         probs, trace = self.arbiter.arbitrate(preds)
+        trace["is_ood"] = is_ood
+        trace["entity_detail"] = ent_detail
         return probs, preds, trace
 
     def observe_symbol_feedback(
@@ -334,43 +379,68 @@ class HierarchicalStageController:
                     ek,
                     macro_stage=cur_macro,
                     sub_stage=cur_sub,
+                    prefix_seq=seq,
                     allow_fallback_kb=allow_fallback_kb,
                     allow_global_ep_fallback=False,
                 )
+                ent_det = trace.get("entity_detail") or {}
+                # Anti-hallucination guard: if an active entity $X is queried for an UNKNOWN fact,
+                # emit explicit abstention span instead of letting generic rules fabricate another entity's value!
+                if (
+                    ent_det.get("unknown_fact")
+                    and int(ent_det.get("emitted_len", 0)) == 0
+                    and self.unknown_fact_abstention_tokens
+                ):
+                    src_cnt["entity_abstain"] = src_cnt.get("entity_abstain", 0) + len(self.unknown_fact_abstention_tokens)
+                    for ab_tok in self.unknown_fact_abstention_tokens:
+                        if len(all_gen) >= max_total_tokens:
+                            break
+                        seq.append(ab_tok)
+                        stage_gen.append(ab_tok)
+                        all_gen.append(ab_tok)
+                        if ab_tok in self.boundary_tokens:
+                            break
+                    reason = "unknown_fact_abstain"
+                    break
+
                 src = str(trace.get("chosen_source", "prior"))
                 src_cnt[src] = src_cnt.get(src, 0) + 1
 
                 p = pr.copy()
                 if len(p) > 0:
                     p[0] = 0.0
-                # Prevent degenerate single-char & 3-gram self-orbits
-                for rec_tok in seq[-6:]:
-                    if 0 < rec_tok < len(p):
-                        p[rec_tok] *= 0.85
-                if len(seq) >= 2 and seq[-1] == seq[-2] and 0 < seq[-1] < len(p):
-                    p[seq[-1]] *= 0.1
-                if len(seq) >= 4:
-                    tail = seq[-32:]
-                    a, b = seq[-2], seq[-1]
-                    for j in range(len(tail) - 2):
-                        if tail[j] == a and tail[j + 1] == b:
-                            ns = tail[j + 2]
-                            if 0 < ns < len(p):
-                                p[ns] *= 0.10
-                # Prevent premature boundary before min_stage_len
-                if step_in_stage < self.min_stage_len:
-                    for bt in self.boundary_tokens:
-                        if 0 <= bt < len(p):
-                            p[bt] *= 0.05
+                if src == "entity_binding":
+                    # Exact factual span recall: do NOT distort digits/addresses with recency penalties!
+                    nxt = int(np.argmax(p))
+                else:
+                    # Prevent degenerate single-char & 3-gram self-orbits
+                    for rec_tok in seq[-6:]:
+                        if 0 < rec_tok < len(p):
+                            p[rec_tok] *= 0.85
+                    if len(seq) >= 2 and seq[-1] == seq[-2] and 0 < seq[-1] < len(p):
+                        p[seq[-1]] *= 0.1
+                    if len(seq) >= 4:
+                        tail = seq[-32:]
+                        a, b = seq[-2], seq[-1]
+                        for j in range(len(tail) - 2):
+                            if tail[j] == a and tail[j + 1] == b:
+                                ns = tail[j + 2]
+                                if 0 < ns < len(p):
+                                    p[ns] *= 0.10
+                    # Prevent premature boundary before min_stage_len
+                    if step_in_stage < self.min_stage_len:
+                        for bt in self.boundary_tokens:
+                            if 0 <= bt < len(p):
+                                p[bt] *= 0.05
 
-                k_top = min(16, max(len(p) - 1, 1))
-                top_k = np.argpartition(-p, k_top)[:k_top]
-                tp = np.maximum(p[top_k], 1e-12) ** (1.0 / max(temperature, 0.05))
-                tp_s = float(tp.sum())
-                if tp_s <= 0.0:
-                    break
-                tp /= tp_s
-                nxt = int(rng.choice(top_k, p=tp))
+                    k_top = min(16, max(len(p) - 1, 1))
+                    top_k = np.argpartition(-p, k_top)[:k_top]
+                    tp = np.maximum(p[top_k], 1e-12) ** (1.0 / max(temperature, 0.05))
+                    tp_s = float(tp.sum())
+                    if tp_s <= 0.0:
+                        break
+                    tp /= tp_s
+                    nxt = int(rng.choice(top_k, p=tp))
 
                 self.scoped_memory.record_short_term(ek, nxt)
                 seq.append(nxt)
