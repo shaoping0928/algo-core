@@ -258,5 +258,62 @@ class FailureDrivenPointerRuleTests(unittest.TestCase):
         self.assertEqual(len(controller.tree.records()), 3)
 
 
+class PointerSearchPrecisionAndArbitrationTests(unittest.TestCase):
+    def test_min_precision_and_reliability_arbitration_solve_conflicting_rules(self):
+        from core.arch.pointer_search import PointerSearchConfig
+
+        # Two records per episode: (e1, a1, v1) and (e1, a2, v2)
+        # Unguarded rule (-3, +2) matches e1 -> ambiguous or hits only half the time when only one attr is queried;
+        # Guarded rule (-3, +2, guard=(0, -2, +1)) matches BOTH e1 and attr -> 100% precision!
+        cfg_old = PointerSearchConfig(max_hops=1, beam=64, min_confirmations=2)
+        cfg_new = PointerSearchConfig(
+            max_hops=1, beam=64, min_confirmations=2, min_precision=0.80, reliability_arbitration=True,
+        )
+        import random
+
+        # Header-style records with 2 of 3 attributes in random order:
+        # (e, :, a_i, =, v_i, a_j, =, v_j, ;), Query: (?, e, a_q, =) -> v_q
+        def run_with(cfg):
+            ctrl = ReferenceRuleController(path_search=cfg, max_rules=32)
+            rng = random.Random(7)
+            for ep in range(120):
+                e1, e2, e3 = 100 + ep * 4, 101 + ep * 4, 102 + ep * 4
+                vs = [500 + ep * 8 + k for k in range(6)]
+                a1, a2 = rng.sample((10, 11, 12), 2)
+                b1, b2 = rng.sample((10, 11, 12), 2)
+                c1, c2 = rng.sample((10, 11, 12), 2)
+                ctrl.begin_episode()
+                l1 = ctrl.remember_leaf((e1, 1, a1, 2, vs[0], a2, 2, vs[1], 3))
+                l2 = ctrl.remember_leaf((e2, 1, b1, 2, vs[2], b2, 2, vs[3], 3))
+                l3 = ctrl.remember_leaf((e3, 1, c1, 2, vs[4], c2, 2, vs[5], 3))
+                ctrl.focus(ctrl.group((l1, l2, l3)))
+                ctx, ans = ((4, e1, a1, 2), vs[0]) if rng.random() < 0.5 else ((4, e1, a2, 2), vs[1])
+                res = ctrl.forecast(ctx, baseline=None, learn=True)
+                ctrl.observe_result(ctx, ans, prediction=res.value, rule=res.path)
+            # Test on brand-new unseen entity/value IDs
+            ok = 0
+            rng_te = random.Random(19)
+            for ep in range(30):
+                e1, e2, e3 = 9000 + ep * 4, 9001 + ep * 4, 9002 + ep * 4
+                vs = [9500 + ep * 8 + k for k in range(6)]
+                a1, a2 = rng_te.sample((10, 11, 12), 2)
+                b1, b2 = rng_te.sample((10, 11, 12), 2)
+                c1, c2 = rng_te.sample((10, 11, 12), 2)
+                ctrl.begin_episode()
+                l1 = ctrl.remember_leaf((e1, 1, a1, 2, vs[0], a2, 2, vs[1], 3))
+                l2 = ctrl.remember_leaf((e2, 1, b1, 2, vs[2], b2, 2, vs[3], 3))
+                l3 = ctrl.remember_leaf((e3, 1, c1, 2, vs[4], c2, 2, vs[5], 3))
+                ctrl.focus(ctrl.group((l1, l2, l3)))
+                ctx, ans = ((4, e1, a1, 2), vs[0]) if rng_te.random() < 0.5 else ((4, e1, a2, 2), vs[1])
+                if ctrl.forecast(ctx, baseline=None, learn=False).value == ans:
+                    ok += 1
+            return ok / 30.0
+
+        acc_old = run_with(cfg_old)
+        acc_new = run_with(cfg_new)
+        self.assertEqual(acc_new, 1.0)
+        self.assertGreater(acc_new, acc_old)
+
+
 if __name__ == "__main__":
     unittest.main()

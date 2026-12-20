@@ -39,6 +39,8 @@ class PointerSearchConfig:
     reuse_window: int = 0
     structure_search: str = "standard"
     evidence_retention: bool = False
+    min_precision: float = 0.0
+    reliability_arbitration: bool = False
 
     def __post_init__(self):
         for name, value in vars(self).items():
@@ -46,9 +48,13 @@ class PointerSearchConfig:
                 if value is not None and (type(value) is not int or value < 1):
                     raise ValueError("window must be a positive integer or None")
                 continue
-            if name == "evidence_retention":
+            if name in ("evidence_retention", "reliability_arbitration"):
                 if type(value) is not bool:
-                    raise ValueError("evidence_retention must be a boolean")
+                    raise ValueError(f"{name} must be a boolean")
+                continue
+            if name == "min_precision":
+                if type(value) not in (float, int) or not isfinite(value) or not 0.0 <= float(value) <= 1.0:
+                    raise ValueError("min_precision must be finite and in [0, 1]")
                 continue
             if name == "structure_search":
                 if value not in ("standard", "coverage", "rotate", "recall", "explore"):
@@ -495,10 +501,37 @@ class PointerSearch:
 
     def verified(self, path, evidence=None):
         stat = (self.evidence if evidence is None else evidence)[path]
+        if self.config.min_precision > 0.0:
+            total = stat.hits + stat.misses
+            if total <= 0 or (stat.hits / total) < self.config.min_precision:
+                return False
         return (stat.hits - stat.misses >= self.config.min_confirmations
                 and stat.improvement > 0
                 and (not self.config.min_evidence_bits
                      or stat.bits >= self.config.min_evidence_bits))
+
+    def _arbitrate_votes(self, votes):
+        """Reliability-weighted arbitration across conflicting verified pointer votes."""
+        by_value = defaultdict(list)
+        for v in votes:
+            by_value[v.value].append(v)
+
+        def vote_weight(v):
+            stat = self.evidence[v.path]
+            prec = (stat.hits + 0.5) / (stat.hits + stat.misses + 1.0)
+            spec = 1.0 + 0.15 * len(v.path.guards)
+            return prec * spec
+
+        scored = []
+        for val, vlist in by_value.items():
+            weights = [vote_weight(v) for v in vlist]
+            best_i = max(range(len(vlist)), key=lambda i: (weights[i], -len(vlist[i].trace)))
+            scored.append((weights[best_i], sum(weights), -len(vlist[best_i].trace), vlist[best_i]))
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        # Require strict separation over the runner-up value; true ties abstain cleanly
+        if len(scored) >= 2 and abs(scored[0][0] - scored[1][0]) <= 1e-6 and abs(scored[0][1] - scored[1][1]) <= 1e-6:
+            return None
+        return scored[0][3]
 
     def forecast(self, tree, context, *, baseline=None, learn=False):
         if learn and self.pending is not None:
@@ -529,7 +562,11 @@ class PointerSearch:
         elif not votes:
             result = PointerPrediction(baseline)
         elif len({v.value for v in votes}) != 1:
-            result = PointerPrediction(baseline, reason="conflict")
+            if self.config.reliability_arbitration:
+                winner = self._arbitrate_votes(votes)
+                result = winner if winner is not None else PointerPrediction(baseline, reason="conflict")
+            else:
+                result = PointerPrediction(baseline, reason="conflict")
         else:
             result = min(votes, key=lambda v: len(v.trace))
         if learn:
@@ -712,6 +749,18 @@ class PointerSearch:
                     # Hits shared by every alternative may teach structure,
                     # but should not monopolize the path validation slots.
                     return False, 0, 0
+                if self.config.min_precision > 0.0:
+                    total = stat.hits + stat.misses
+                    prec = (stat.hits / total) if total > 0 else 1.0
+                    is_ver = self.verified(path, evidence)
+                    healthy = (total == 0) or (prec >= self.config.min_precision)
+                    return (
+                        is_ver,
+                        healthy,
+                        round(prec, 4) if is_ver else 0.0,
+                        stat.improvement,
+                        stat.hits - stat.misses,
+                    )
                 return (self.verified(path, evidence), stat.improvement,
                         stat.hits - stat.misses)
 
