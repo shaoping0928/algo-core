@@ -18,7 +18,7 @@ from pathlib import Path
 import pickle
 import sys
 import time
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -74,8 +74,14 @@ def _run_gpu_arm(
     *,
     support_shrinkage: float = 4.0,
     use_entropy_gate: bool = False,
+    fit_targets: Optional[np.ndarray] = None,
+    val1_targets: Optional[np.ndarray] = None,
+    val2_targets: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     V = len(vocab)
+    ft = fit_stream[1:] if fit_targets is None else np.asarray(fit_targets, dtype=np.int64)
+    v1t = val1_stream[1:] if val1_targets is None else np.asarray(val1_targets, dtype=np.int64)
+    v2t = val2_stream[1:] if val2_targets is None else np.asarray(val2_targets, dtype=np.int64)
     lib = ContextFeatureLibrary(
         vocab_size=V, min_validations=2, promotion_gain=1e-4, promotion_relative_gain=0.0,
     )
@@ -87,8 +93,8 @@ def _run_gpu_arm(
     )
     selected_prims = [p for p in prim_props if p.selected and p.node is not None]
 
-    base_v1 = _eval_logits(val1_logits, val1_stream[1:], V)
-    base_v2 = _eval_logits(val2_logits, val2_stream[1:], V)
+    base_v1 = _eval_logits(val1_logits, v1t, V)
+    base_v2 = _eval_logits(val2_logits, v2t, V)
 
     factor_cfg = FeatureFactorConfig(
         lr=0.04, weight_decay=1e-4, epochs=2, batch_size=2048,
@@ -101,9 +107,9 @@ def _run_gpu_arm(
         assert node is not None
         bc = profiler.bucket_count(node)
         head = SparseFeatureFactorHead(V, bc, factor_cfg)
-        head.fit(fit_logits, profiler.buckets(fit_stream, node), fit_stream[1:])
-        m1 = _eval_logits(head.apply_logits(val1_logits, profiler.buckets(val1_stream, node)), val1_stream[1:], V)
-        m2 = _eval_logits(head.apply_logits(val2_logits, profiler.buckets(val2_stream, node)), val2_stream[1:], V)
+        head.fit(fit_logits, profiler.buckets(fit_stream, node), ft)
+        m1 = _eval_logits(head.apply_logits(val1_logits, profiler.buckets(val1_stream, node)), v1t, V)
+        m2 = _eval_logits(head.apply_logits(val2_logits, profiler.buckets(val2_stream, node)), v2t, V)
         g1 = lib.record_validation(node.feature_id, base_v1["nll"], m1["nll"], m1["tokens"], version=node.version)
         g2 = lib.record_validation(node.feature_id, base_v2["nll"], m2["nll"], m2["tokens"], version=node.version)
         prop.validation_gains = [g1, g2]
@@ -128,9 +134,9 @@ def _run_gpu_arm(
             assert node is not None
             bc = profiler.bucket_count(node)
             head = SparseFeatureFactorHead(V, bc, factor_cfg)
-            head.fit(fit_logits, profiler.buckets(fit_stream, node), fit_stream[1:])
-            m1 = _eval_logits(head.apply_logits(val1_logits, profiler.buckets(val1_stream, node)), val1_stream[1:], V)
-            m2 = _eval_logits(head.apply_logits(val2_logits, profiler.buckets(val2_stream, node)), val2_stream[1:], V)
+            head.fit(fit_logits, profiler.buckets(fit_stream, node), ft)
+            m1 = _eval_logits(head.apply_logits(val1_logits, profiler.buckets(val1_stream, node)), v1t, V)
+            m2 = _eval_logits(head.apply_logits(val2_logits, profiler.buckets(val2_stream, node)), v2t, V)
             g1 = lib.record_validation(node.feature_id, base_v1["nll"], m1["nll"], m1["tokens"], version=node.version)
             g2 = lib.record_validation(node.feature_id, base_v2["nll"], m2["nll"], m2["tokens"], version=node.version)
             prop.validation_gains = [g1, g2]
@@ -151,22 +157,22 @@ def _run_gpu_arm(
         active_sorted = sorted(active_all, key=lambda nd: -nd.evidence.mean_gain)
         heads_cand = [SparseFeatureFactorHead(V, profiler.bucket_count(nd), factor_cfg) for nd in active_sorted]
         b_fits = [profiler.buckets(fit_stream, nd) for nd in active_sorted]
-        joint_fit_factors(fit_logits, heads_cand, b_fits, fit_stream[1:], config=factor_cfg)
+        joint_fit_factors(fit_logits, heads_cand, b_fits, ft, config=factor_cfg)
         heads = heads_cand
         active_kept = active_sorted
 
     gate_params = {"entropy_threshold": 0.0, "entropy_scale": 0.0, "residual_scale": 1.0}
     if use_entropy_gate and heads:
         val2_bkts = [profiler.buckets(val2_stream, nd) for nd in active_kept]
-        gate_params = tune_entropy_gate(val2_logits, val2_stream[1:], heads, val2_bkts)
+        gate_params = tune_entropy_gate(val2_logits, v2t, heads, val2_bkts)
     elif heads:
         # Still check ungated joint didn't hurt val2
         v2_lo = apply_gated_factors(val2_logits, heads, [profiler.buckets(val2_stream, nd) for nd in active_kept])
-        if _eval_logits(v2_lo, val2_stream[1:], V)["nll"] >= base_v2["nll"]:
+        if _eval_logits(v2_lo, v2t, V)["nll"] >= base_v2["nll"]:
             # Fallback to best single rule
             best_nd = active_kept[0]
             hd0 = SparseFeatureFactorHead(V, profiler.bucket_count(best_nd), factor_cfg)
-            hd0.fit(fit_logits, profiler.buckets(fit_stream, best_nd), fit_stream[1:])
+            hd0.fit(fit_logits, profiler.buckets(fit_stream, best_nd), ft)
             heads = [hd0]
             active_kept = [best_nd]
 

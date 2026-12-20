@@ -106,6 +106,9 @@ class MemoryTreeQKVConfig:
     section_size: int = 0  # 0 = 2-level tree; >0 = 3-level Section(level=2)->Passage->Frame
     section_k: int = 0  # 0 = soft section prior; >0 = top-k section pruning at inference
     section_prior: float = 0.5
+    enable_topdown_plan: bool = False  # active Level-2 macro planner -> top-down query demand + state anchor
+    macro_pred_weight: float = 0.0  # >0 enables strictly causal JEPA next-passage cosine prediction loss
+    auto_section_threshold: float = 0.0  # >0 enables causal surprise-driven autonomous stage boundaries
     chunk_vocab_size: int = 0  # >0 enables strictly causal chunk-augmented embeddings
     parent_prior: float = 1.0
     dtype: str = "float64"  # "float64" | "float32" (fast AVX SGEMM training)
@@ -113,6 +116,8 @@ class MemoryTreeQKVConfig:
     weight_decay: float = 1e-3
     grad_clip: float = 5.0
     dropout: float = 0.0
+    ff_mult: int = 1
+    ff_act: str = "tanh"  # "tanh" | "silu"
     seed: int = 7
 
     def __post_init__(self) -> None:
@@ -146,6 +151,14 @@ class MemoryTreeQKVConfig:
             raise ValueError("grad_clip must be positive and finite")
         if not isfinite(self.dropout) or self.dropout < 0.0 or self.dropout >= 1.0:
             raise ValueError("dropout must be finite and in [0.0, 1.0)")
+        if type(self.ff_mult) is not int or self.ff_mult < 1:
+            raise ValueError("ff_mult must be an integer >= 1")
+        if self.ff_act not in ("tanh", "silu"):
+            raise ValueError("ff_act must be 'tanh' or 'silu'")
+        if not isfinite(self.macro_pred_weight) or self.macro_pred_weight < 0.0:
+            raise ValueError("macro_pred_weight must be non-negative and finite")
+        if not isfinite(self.auto_section_threshold) or self.auto_section_threshold < 0.0:
+            raise ValueError("auto_section_threshold must be non-negative and finite")
         object.__setattr__(
             self, "boundary_ids", tuple(sorted(set(int(b) for b in self.boundary_ids))),
         )
@@ -243,6 +256,24 @@ class MemoryTreeQKV:
             p["W_prev_gc"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
             p["W_prev_gp"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
             p["b_prev_g"] = np.zeros(d, dtype=np.float64)
+        if cfg.enable_topdown_plan:
+            # Passage-timescale slow macro planner -> next-passage expectation hat_c
+            p["W_mp_x"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["W_mp_h"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["b_mp_u"] = np.zeros(d, dtype=np.float64)
+            p["W_mg_x"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["W_mg_h"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["b_mg"] = np.zeros(d, dtype=np.float64)
+            p["W_plan"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p["b_plan"] = np.zeros(d, dtype=np.float64)
+            p["ln_plan_g"] = np.ones(d, dtype=np.float64)
+            p["ln_plan_b"] = np.zeros(d, dtype=np.float64)
+            # Top-down gated state anchor (conservative gate init b_td_g = -1.0)
+            p["W_td_s"] = rng.normal(0.0, 0.5 * s_in, (d, d)).astype(np.float64)
+            p["b_td_s"] = np.zeros(d, dtype=np.float64)
+            p["W_td_gs"] = rng.normal(0.0, 0.5 * s_in, (d, d)).astype(np.float64)
+            p["W_td_gp"] = rng.normal(0.0, 0.5 * s_in, (d, d)).astype(np.float64)
+            p["b_td_g"] = np.full(d, -1.0, dtype=np.float64)
         p["ln_out_g"] = np.ones(d, dtype=np.float64)
         p["ln_out_b"] = np.zeros(d, dtype=np.float64)
 
@@ -251,8 +282,13 @@ class MemoryTreeQKV:
             if not cfg.symmetric_qk:
                 p["Wk_tree"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
             p["Wv_tree"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+        ff = d * cfg.ff_mult
+        s_ff_out = float(1.0 / np.sqrt(ff))
         for r in range(cfg.num_hops):
             p[f"Wq_{r}"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            if cfg.enable_topdown_plan:
+                # Top-down retrieval demand projection: high-level plan steers hop-r QKV query
+                p[f"W_td_q_{r}"] = rng.normal(0.0, 0.25 * s_in, (d, d)).astype(np.float64)
             if not cfg.shared_tree_kv:
                 if not cfg.symmetric_qk:
                     p[f"Wk_{r}"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
@@ -265,9 +301,9 @@ class MemoryTreeQKV:
             p[f"null_{r}"] = np.zeros(h, dtype=np.float64)
             p[f"ln1_g_{r}"] = np.ones(d, dtype=np.float64)
             p[f"ln1_b_{r}"] = np.zeros(d, dtype=np.float64)
-            p[f"W1_{r}"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
-            p[f"b1_{r}"] = np.zeros(d, dtype=np.float64)
-            p[f"W2_{r}"] = rng.normal(0.0, s_in, (d, d)).astype(np.float64)
+            p[f"W1_{r}"] = rng.normal(0.0, s_in, (d, ff)).astype(np.float64)
+            p[f"b1_{r}"] = np.zeros(ff, dtype=np.float64)
+            p[f"W2_{r}"] = rng.normal(0.0, s_ff_out, (ff, d)).astype(np.float64)
             p[f"b2_{r}"] = np.zeros(d, dtype=np.float64)
             p[f"ln2_g_{r}"] = np.ones(d, dtype=np.float64)
             p[f"ln2_b_{r}"] = np.zeros(d, dtype=np.float64)
@@ -561,6 +597,126 @@ class MemoryTreeQKV:
 
         return dc_grp.reshape(b, n_g * m, d)[:, :n_p, :]
 
+    def _build_sections_spans_fwd(
+        self,
+        c_mat: np.ndarray,  # (S, d)
+        spans: Sequence[Tuple[int, int]],
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Compress variable-length autonomous stage spans ``[st, en)`` into ``(G, d)``."""
+        p = self.params
+        dt = self._dtype
+        n_s, d = c_mat.shape
+        n_g = len(spans)
+        max_m = max((en - st for st, en in spans), default=1)
+        c_grp = np.zeros((1, n_g, max_m, d), dtype=dt)
+        g_mask = np.zeros((1, n_g, max_m), dtype=bool)
+        for g_i, (st, en) in enumerate(spans):
+            ln = en - st
+            c_grp[0, g_i, :ln, :] = c_mat[st:en]
+            g_mask[0, g_i, :ln] = True
+        sec_valid = g_mask.any(axis=2)
+        inv_sqrt_cnt = (dt(1.0) / np.sqrt(np.maximum(g_mask.sum(axis=2, keepdims=True).astype(dt), dt(1.0)))).astype(dt)
+        sec_sum = np.sum(c_grp * g_mask[:, :, :, None], axis=2) * inv_sqrt_cnt
+        sal_logits = np.where(g_mask, c_grp @ p["w_sec_sal"], dt(-1e9))
+        sal_alpha = (_softmax(sal_logits, axis=2) * g_mask.astype(dt)).astype(dt, copy=False)
+        sal_pool = np.matmul(sal_alpha[:, :, None, :], c_grp).squeeze(2)
+        sec_nl = np.tanh(sal_pool @ p["W_sec"] + p["b_sec"])
+        sec_raw = np.where(sec_valid[:, :, None], sec_sum + sec_nl, dt(0.0))
+        sec_mat_3d, ln_sec_cache = _layernorm_fwd(sec_raw, p["ln_sec_g"], p["ln_sec_b"])
+        cache = {
+            "n_s": n_s,
+            "spans": list(spans),
+            "c_grp": c_grp,
+            "g_mask": g_mask,
+            "sec_valid": sec_valid,
+            "inv_sqrt_cnt": inv_sqrt_cnt,
+            "sal_alpha": sal_alpha,
+            "sal_pool": sal_pool,
+            "sec_nl": sec_nl,
+            "ln_sec_cache": ln_sec_cache,
+        }
+        return sec_mat_3d[0], cache
+
+    def _build_sections_spans_bwd(
+        self,
+        dsec_mat: np.ndarray,  # (G, d)
+        cache: Dict[str, Any],
+        grads: Dict[str, np.ndarray],
+    ) -> np.ndarray:
+        """Backprop from variable-length Level-2 stage representations into ``c_mat (S, d)``."""
+        p = self.params
+        dt = self._dtype
+        n_s = cache["n_s"]
+        spans = cache["spans"]
+        c_grp = cache["c_grp"]
+        g_mask = cache["g_mask"]
+        sec_valid = cache["sec_valid"]
+        inv_sqrt_cnt = cache["inv_sqrt_cnt"]
+        sal_alpha = cache["sal_alpha"]
+        sal_pool = cache["sal_pool"]
+        sec_nl = cache["sec_nl"]
+        d = c_grp.shape[-1]
+
+        dsec_raw, dg_s, db_s = _layernorm_bwd(dsec_mat[None, :, :], cache["ln_sec_cache"], p["ln_sec_g"])
+        grads["ln_sec_g"] += dg_s
+        grads["ln_sec_b"] += db_s
+        dsec_raw = np.where(sec_valid[:, :, None], dsec_raw, dt(0.0))
+        dc_grp = (dsec_raw * inv_sqrt_cnt)[:, :, None, :] * g_mask[:, :, :, None]
+        dsec_pre = dsec_raw * (dt(1.0) - sec_nl * sec_nl)
+        grads["W_sec"] += np.einsum("bgd,bge->de", sal_pool, dsec_pre).astype(dt, copy=False)
+        grads["b_sec"] += dsec_pre.sum(axis=(0, 1)).astype(dt, copy=False)
+        dsal_pool = np.einsum("bgd,ed->bge", dsec_pre, p["W_sec"]).astype(dt, copy=False)
+        dc_grp += sal_alpha[:, :, :, None] * dsal_pool[:, :, None, :]
+        dsal_alpha = np.einsum("bgd,bgmd->bgm", dsal_pool, c_grp).astype(dt, copy=False)
+        dot = np.sum(dsal_alpha * sal_alpha, axis=2, keepdims=True)
+        dsal_logits = sal_alpha * (dsal_alpha - dot) * g_mask
+        grads["w_sec_sal"] += np.einsum("bgm,bgmd->d", dsal_logits, c_grp).astype(dt, copy=False)
+        dc_grp += dsal_logits[:, :, :, None] * p["w_sec_sal"][None, None, None, :]
+
+        dc_mat = np.zeros((n_s, d), dtype=dt)
+        for g_i, (st, en) in enumerate(spans):
+            dc_mat[st:en] = dc_grp[0, g_i, : en - st, :]
+        return dc_mat
+
+    @staticmethod
+    def _compute_auto_stage_spans(
+        c_mat: np.ndarray,
+        plan_vec: Optional[np.ndarray],
+        max_len: int,
+        threshold: float,
+    ) -> Tuple[List[Tuple[int, int]], np.ndarray]:
+        """Strictly causal surprise-driven stage segmentation.
+
+        Closes the active stage AFTER passage ``p`` whenever ``cur_len >= max_len``
+        or causal surprise ``1 - cos(ref[p], c_mat[p]) > threshold`` (using ONLY
+        completed passages ``0..p`` — zero peeking into passage ``p+1``!).
+        """
+        n_s = c_mat.shape[0]
+        surprise = np.zeros(n_s, dtype=np.float32)
+        if n_s == 0:
+            return [], surprise
+        c64 = c_mat.astype(np.float64)
+        c_norm = np.maximum(np.linalg.norm(c64, axis=-1), 1e-8)
+        ref64 = None if plan_vec is None else plan_vec.astype(np.float64)
+        ref_norm = None if ref64 is None else np.maximum(np.linalg.norm(ref64, axis=-1), 1e-8)
+
+        spans: List[Tuple[int, int]] = []
+        st = 0
+        for p_i in range(n_s):
+            if p_i > 0:
+                if ref64 is not None and ref_norm is not None:
+                    cos_v = float(np.dot(ref64[p_i], c64[p_i]) / (ref_norm[p_i] * c_norm[p_i]))
+                else:
+                    cos_v = float(np.dot(c64[p_i - 1], c64[p_i]) / (c_norm[p_i - 1] * c_norm[p_i]))
+                surprise[p_i] = float(np.clip(1.0 - cos_v, 0.0, 2.0))
+            cur_len = p_i - st + 1
+            if cur_len >= max_len or (p_i > st and surprise[p_i] > threshold):
+                spans.append((st, p_i + 1))
+                st = p_i + 1
+        if st < n_s:
+            spans.append((st, n_s))
+        return spans, surprise
+
     def _pack_batch(
         self,
         examples: Sequence[Tuple[Sequence[Sequence[int]], Sequence[int]]],
@@ -756,7 +912,11 @@ class MemoryTreeQKV:
 
             s_mid = s + u_hop
             s_norm2, ln2_cache = _layernorm_fwd(s_mid, p[f"ln2_g_{r}"], p[f"ln2_b_{r}"])
-            ff_h = np.tanh(s_norm2 @ p[f"W1_{r}"] + p[f"b1_{r}"])
+            ff_pre = s_norm2 @ p[f"W1_{r}"] + p[f"b1_{r}"]
+            if getattr(cfg, "ff_act", "tanh") == "silu":
+                ff_h = ff_pre * _sigmoid(ff_pre)
+            else:
+                ff_h = np.tanh(ff_pre)
             ff_out = ff_h @ p[f"W2_{r}"] + p[f"b2_{r}"]
             s_next = s_mid + ff_out
 
@@ -772,6 +932,7 @@ class MemoryTreeQKV:
                 "m_flat": m_flat,
                 "ln1_cache": ln1_cache,
                 "s_norm2": s_norm2,
+                "ff_pre": ff_pre if getattr(cfg, "ff_act", "tanh") == "silu" else None,
                 "ff_h": ff_h,
                 "ln2_cache": ln2_cache,
             })
@@ -1014,7 +1175,12 @@ class MemoryTreeQKV:
             grads[f"W2_{r}"] += ff_h.T @ ds
             grads[f"b2_{r}"] += ds.sum(axis=0)
             dff_h = ds @ p[f"W2_{r}"].T
-            dff_pre = dff_h * (1.0 - ff_h * ff_h)
+            if getattr(cfg, "ff_act", "tanh") == "silu":
+                ff_pre = hc["ff_pre"]
+                sig_ff = _sigmoid(ff_pre)
+                dff_pre = dff_h * sig_ff * (1.0 + ff_pre * (1.0 - sig_ff))
+            else:
+                dff_pre = dff_h * (1.0 - ff_h * ff_h)
             grads[f"W1_{r}"] += s_norm2.T @ dff_pre
             grads[f"b1_{r}"] += dff_pre.sum(axis=0)
             ds_norm2 = dff_pre @ p[f"W1_{r}"].T
@@ -1427,11 +1593,10 @@ class MemoryTreeQKV:
                 g_t = pos + loc
                 if g_t < t_len - 1:
                     nxt = int(arr[g_t + 1])
-                    if 0 < nxt < self.vocab_size:
-                        q_seg.append(p_idx)
-                        q_loc.append(loc)
-                        q_pos.append(g_t)
-                        q_tgt.append(nxt)
+                    q_seg.append(p_idx)
+                    q_loc.append(loc)
+                    q_pos.append(g_t)
+                    q_tgt.append(nxt if (0 < nxt < self.vocab_size) else 0)
             pos += slen
 
         if not q_pos:
@@ -1440,6 +1605,9 @@ class MemoryTreeQKV:
         q_loc_arr = np.asarray(q_loc, dtype=idx_dt)
         q_pos_arr = np.asarray(q_pos, dtype=idx_dt)
         q_tgt_arr = np.asarray(q_tgt, dtype=idx_dt)
+        n_valid = int(np.count_nonzero(q_tgt_arr > 0))
+        if n_valid == 0:
+            return None
 
         t_slice = None
         t_weight = float(teacher_weight)
@@ -1457,6 +1625,7 @@ class MemoryTreeQKV:
                 "S": n_s,
                 "L": max_l,
                 "N": len(q_pos_arr),
+                "N_valid": n_valid,
                 "seg_toks": seg_toks,
                 "seg_lens": seg_lens,
                 "seg_slices": seg_slices,
@@ -1497,6 +1666,7 @@ class MemoryTreeQKV:
             "S": n_s,
             "L": max_l,
             "N": len(q_pos_arr),
+            "N_valid": n_valid,
             "seg_toks": seg_toks,
             "seg_chunks": seg_chunks,
             "seg_lens": seg_lens,
@@ -1522,6 +1692,7 @@ class MemoryTreeQKV:
         doc: Dict[str, Any],
         *,
         dropout_rng: Optional[np.random.Generator] = None,
+        plan_override: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Single-encode shared-KV forward pass with optional local leaf QKV & 3-level sections."""
         p = self.params
@@ -1562,35 +1733,112 @@ class MemoryTreeQKV:
 
         c_mat, ln_c_cache = _layernorm_fwd(c_linked, p["ln_c_g"], p["ln_c_b"])  # (S, d)
 
-        # Optional strictly causal Level-2 Section compression (g < q_seg // M only!)
+        # Optional strictly causal Active Level-2 Macro Planner (predicts next passage hat_c from 0..p-1)
+        use_topdown = bool(getattr(cfg, "enable_topdown_plan", False))
+        plan_vec: Optional[np.ndarray] = None
+        macro_cache: Optional[Dict[str, Any]] = None
+        if use_topdown:
+            p_macro = np.zeros((n_s, d), dtype=dt)
+            u_mp = np.zeros((n_s, d), dtype=dt)
+            g_mp = np.zeros((n_s, d), dtype=dt)
+            if n_s > 1:
+                cx_u = c_mat[:-1] @ p["W_mp_x"] + p["b_mp_u"]  # (S-1, d)
+                cx_g = c_mat[:-1] @ p["W_mg_x"] + p["b_mg"]  # (S-1, d)
+                h_m = np.zeros(d, dtype=dt)
+                for p_i in range(1, n_s):
+                    x_prev = c_mat[p_i - 1]
+                    u_i = np.tanh(cx_u[p_i - 1] + h_m @ p["W_mp_h"])
+                    g_i = _sigmoid(cx_g[p_i - 1] + h_m @ p["W_mg_h"]).astype(dt, copy=False)
+                    h_m = (dt(1.0) - g_i) * h_m + g_i * (x_prev + u_i)
+                    u_mp[p_i] = u_i
+                    g_mp[p_i] = g_i
+                    p_macro[p_i] = h_m
+            plan_raw = p_macro @ p["W_plan"] + p["b_plan"]
+            plan_ln, ln_plan_cache = _layernorm_fwd(plan_raw, p["ln_plan_g"], p["ln_plan_b"])
+            plan_vec = plan_ln.copy()
+            plan_vec[0] = zero
+            if plan_override is not None and n_s > 1:
+                ov = np.asarray(plan_override, dtype=dt)
+                if ov.ndim == 1:
+                    plan_vec[1:] = ov[None, :]
+                else:
+                    plan_vec[1:] = ov[: n_s - 1]
+            macro_cache = {
+                "p_macro": p_macro,
+                "u_mp": u_mp,
+                "g_mp": g_mp,
+                "ln_plan_cache": ln_plan_cache,
+                "plan_vec": plan_vec,
+            }
+
+        # Optional strictly causal Level-2 Section compression (fixed M or autonomous surprise stages)
         sec_mat: Optional[np.ndarray] = None
         sec_cache: Optional[Dict[str, Any]] = None
         p_to_g: Optional[np.ndarray] = None
         sec_causal_mask: Optional[np.ndarray] = None
         has_sec_prior: Optional[np.ndarray] = None
         sec_rec: Optional[np.ndarray] = None
+        sec_spans: Optional[List[Tuple[int, int]]] = None
+        stage_surprise: Optional[np.ndarray] = None
+        auto_th = float(getattr(cfg, "auto_section_threshold", 0.0))
         if cfg.section_size > 0:
-            sec_mat_3d, _, sec_cache = self._build_sections_fwd(
-                c_mat[None, :, :], np.ones((1, n_s), dtype=bool),
-            )
-            sec_mat = sec_mat_3d[0]  # (G, d)
-            n_g = sec_mat.shape[0]
-            m_sec = cfg.section_size
-            p_to_g = np.arange(n_s, dtype=np.int64) // m_sec
-            q_sec = doc["q_seg"] // m_sec
-            g_idx = np.arange(n_g, dtype=np.int64)[None, :]
-            # Strictly completed prior sections only (never peeks inside query's current section!)
-            sec_causal_mask = g_idx < q_sec[:, None]  # (N, G)
-            has_sec_prior = doc["causal_mask"] & sec_causal_mask[:, p_to_g]  # (N, S)
-            # Distance from query passage to end of section g
-            sec_end_p = np.minimum((g_idx + 1) * m_sec - 1, n_s - 1)
-            sec_diff = np.maximum(doc["q_seg"][:, None] - sec_end_p, 0)
-            sec_rec = np.where(sec_causal_mask, np.log(1.0 + sec_diff.astype(np.float64)), 0.0).astype(dt)
+            if auto_th > 0.0:
+                sec_spans, stage_surprise = self._compute_auto_stage_spans(
+                    c_mat, plan_vec if use_topdown else None, cfg.section_size, auto_th,
+                )
+                sec_mat, sec_cache = self._build_sections_spans_fwd(c_mat, sec_spans)
+                n_g = len(sec_spans)
+                p_to_g = np.zeros(n_s, dtype=np.int64)
+                sec_end_arr = np.zeros(n_g, dtype=np.int64)
+                for g_i, (st, en) in enumerate(sec_spans):
+                    p_to_g[st:en] = g_i
+                    sec_end_arr[g_i] = en - 1
+                q_sec = p_to_g[doc["q_seg"]]
+                g_idx = np.arange(n_g, dtype=np.int64)[None, :]
+                sec_causal_mask = g_idx < q_sec[:, None]  # (N, G), strictly completed prior stages only!
+                has_sec_prior = doc["causal_mask"] & sec_causal_mask[:, p_to_g]
+                sec_diff = np.maximum(doc["q_seg"][:, None] - sec_end_arr[None, :], 0)
+                sec_rec = np.where(sec_causal_mask, np.log(1.0 + sec_diff.astype(np.float64)), 0.0).astype(dt)
+            else:
+                sec_mat_3d, _, sec_cache = self._build_sections_fwd(
+                    c_mat[None, :, :], np.ones((1, n_s), dtype=bool),
+                )
+                sec_mat = sec_mat_3d[0]  # (G, d)
+                n_g = sec_mat.shape[0]
+                m_sec = cfg.section_size
+                p_to_g = np.arange(n_s, dtype=np.int64) // m_sec
+                q_sec = doc["q_seg"] // m_sec
+                g_idx = np.arange(n_g, dtype=np.int64)[None, :]
+                # Strictly completed prior sections only (never peeks inside query's current section!)
+                sec_causal_mask = g_idx < q_sec[:, None]  # (N, G)
+                has_sec_prior = doc["causal_mask"] & sec_causal_mask[:, p_to_g]  # (N, S)
+                # Distance from query passage to end of section g
+                sec_end_p = np.minimum((g_idx + 1) * m_sec - 1, n_s - 1)
+                sec_diff = np.maximum(doc["q_seg"][:, None] - sec_end_p, 0)
+                sec_rec = np.where(sec_causal_mask, np.log(1.0 + sec_diff.astype(np.float64)), 0.0).astype(dt)
 
         # 2. Gather strictly causal local states for all N query positions
         q_seg = doc["q_seg"]
         seg_slices = doc["seg_slices"]
-        s = h_all[q_seg, doc["q_loc"]].copy()  # (N, d)
+        s_init = h_all[q_seg, doc["q_loc"]].copy()  # (N, d)
+        plan_q: Optional[np.ndarray] = None
+        has_plan_q: Optional[np.ndarray] = None
+        td_anchor_cache: Optional[Dict[str, Any]] = None
+        if use_topdown and plan_vec is not None:
+            plan_q = plan_vec[q_seg]  # (N, d)
+            has_plan_q = q_seg > 0
+            u_td = np.tanh(plan_q @ p["W_td_s"] + p["b_td_s"])
+            g_td = _sigmoid(s_init @ p["W_td_gs"] + plan_q @ p["W_td_gp"] + p["b_td_g"]).astype(dt, copy=False)
+            s = np.where(has_plan_q[:, None], s_init + g_td * u_td, s_init)
+            td_anchor_cache = {
+                "s_init": s_init,
+                "plan_q": plan_q,
+                "has_plan_q": has_plan_q,
+                "u_td": u_td,
+                "g_td": g_td,
+            }
+        else:
+            s = s_init
         causal_mask = doc["causal_mask"]  # (N, S)
         rec_mat = doc["rec_mat"]  # (N, S)
         local_mask = doc["local_mask"]  # (N, L)
@@ -1617,7 +1865,10 @@ class MemoryTreeQKV:
             null_b = p[f"null_{r}"]
 
             s_norm1, ln1_cache = _layernorm_fwd(s, p[f"ln1_g_{r}"], p[f"ln1_b_{r}"])
-            q_proj = (s_norm1 @ wq).reshape(n_q, h, dk)  # (N, H, dk)
+            q_raw = s_norm1 @ wq
+            if use_topdown and plan_q is not None and has_plan_q is not None:
+                q_raw = q_raw + np.where(has_plan_q[:, None], plan_q @ p[f"W_td_q_{r}"], zero)
+            q_proj = q_raw.reshape(n_q, h, dk)  # (N, H, dk)
             q_hnd = q_proj.transpose(1, 0, 2)  # (H, N, dk)
             k_all = (c_mat @ wk).reshape(n_s, h, dk).transpose(1, 0, 2)  # (H, S, dk)
             v_all = (c_mat @ wv).reshape(n_s, h, dk).transpose(1, 0, 2)  # (H, S, dk)
@@ -1739,7 +1990,12 @@ class MemoryTreeQKV:
 
             s_mid = s + u_hop
             s_norm2, ln2_cache = _layernorm_fwd(s_mid, p[f"ln2_g_{r}"], p[f"ln2_b_{r}"])
-            ff_h = np.tanh(s_norm2 @ p[f"W1_{r}"] + p[f"b1_{r}"])
+            ff_pre = s_norm2 @ p[f"W1_{r}"] + p[f"b1_{r}"]
+            use_silu = getattr(cfg, "ff_act", "tanh") == "silu"
+            if use_silu:
+                ff_h = (ff_pre * _sigmoid(ff_pre)).astype(dt, copy=False)
+            else:
+                ff_h = np.tanh(ff_pre)
             ff_out = ff_h @ p[f"W2_{r}"] + p[f"b2_{r}"]
             drop_ff_mask = None
             if dropout_rng is not None and cfg.dropout > 0.0:
@@ -1766,6 +2022,7 @@ class MemoryTreeQKV:
                 "m_flat": m_flat,
                 "ln1_cache": ln1_cache,
                 "s_norm2": s_norm2,
+                "ff_pre": ff_pre if use_silu else None,
                 "ff_h": ff_h,
                 "ln2_cache": ln2_cache,
                 "drop_attn_mask": drop_attn_mask,
@@ -1862,6 +2119,10 @@ class MemoryTreeQKV:
             "prev_cache": prev_cache,
             "sec_mat": sec_mat,
             "sec_cache": sec_cache,
+            "sec_spans": sec_spans,
+            "stage_surprise": stage_surprise,
+            "macro_cache": macro_cache,
+            "td_anchor_cache": td_anchor_cache,
             "p_to_g": p_to_g,
             "has_sec_prior": has_sec_prior,
             "sec_rec": sec_rec,
@@ -1913,13 +2174,20 @@ class MemoryTreeQKV:
 
         rows = np.arange(n_q)
         y = doc["q_tgt"]
-        p_true = np.maximum(probs[rows, y].astype(np.float64), 1e-12)
-        hard_loss = float(-np.mean(np.log(p_true)))
+        valid = (y > 0) & (y < self.vocab_size)
+        n_valid = int(np.count_nonzero(valid))
+        if n_valid == 0:
+            return 0.0, grads
+        denom = 1.0 if sum_loss else float(n_valid)
+        y_safe = np.where(valid, y, 0)
+        p_true = np.maximum(probs[rows, y_safe].astype(np.float64), 1e-12)
+        hard_loss = float(-np.sum(np.where(valid, np.log(p_true), 0.0)) / float(n_valid))
         t_probs = doc.get("teacher_probs")
         w_soft = float(doc.get("teacher_weight", 0.0)) if t_probs is not None else 0.0
         w_hard = 1.0 - w_soft
         if w_soft > 0.0 and t_probs is not None:
-            soft_loss = float(-np.mean(np.sum(t_probs.astype(np.float64) * np.log(np.maximum(p_vocab.astype(np.float64), 1e-12)), axis=-1)))
+            soft_rows = -np.sum(t_probs.astype(np.float64) * np.log(np.maximum(p_vocab.astype(np.float64), 1e-12)), axis=-1)
+            soft_loss = float(np.sum(np.where(valid, soft_rows, 0.0)) / float(n_valid))
             loss = w_hard * hard_loss + w_soft * soft_loss
         else:
             loss = hard_loss
@@ -1934,18 +2202,19 @@ class MemoryTreeQKV:
             ptr_gate = pc["ptr_gate"]
             p_copy = pc["p_copy"]
             flat_toks = pc["flat_toks"]  # (S*L,)
-            hit_mask = (flat_toks[None, :] == y[:, None]).astype(dt)  # (N, S*L)
+            hit_mask = (valid[:, None] & (flat_toks[None, :] == y_safe[:, None])).astype(dt)  # (N, S*L)
 
             if cfg.pointer_aux_weight > 0.0 and not cfg.pointer_only:
-                p_v_true = np.maximum(p_vocab[rows, y].astype(np.float64), 1e-12)
-                has_hit = (hit_mask.sum(axis=-1) > 0) & pc["has_any_leaf"]
-                p_c_true = np.maximum(p_copy[rows, y].astype(np.float64), 1e-12)
-                l_vocab = float(-np.mean(np.log(p_v_true)))
-                l_copy = float(-np.mean(np.where(has_hit, np.log(p_c_true), 0.0)))
+                p_v_true = np.maximum(p_vocab[rows, y_safe].astype(np.float64), 1e-12)
+                has_hit = valid & (hit_mask.sum(axis=-1) > 0) & pc["has_any_leaf"]
+                p_c_true = np.maximum(p_copy[rows, y_safe].astype(np.float64), 1e-12)
+                l_vocab = float(-np.sum(np.where(valid, np.log(p_v_true), 0.0)) / float(n_valid))
+                l_copy = float(-np.sum(np.where(has_hit, np.log(p_c_true), 0.0)) / float(n_valid))
                 loss = l_vocab + float(cfg.pointer_aux_weight) * l_copy
 
                 d_vlogits = p_vocab.copy()
-                d_vlogits[rows, y] -= one
+                d_vlogits[rows[valid], y_safe[valid]] -= one
+                d_vlogits = np.where(valid[:, None], d_vlogits, zero)
                 if denom != 1.0:
                     d_vlogits /= dt(denom)
                 if active_res is not None:
@@ -1957,23 +2226,24 @@ class MemoryTreeQKV:
                 coeff = np.where(has_hit, -float(cfg.pointer_aux_weight) / (denom * p_c_true), 0.0).astype(dt)
                 dw = (coeff[:, None] * hit_mask).reshape(n_q, n_s, max_l)
             else:
-                inv_n_pt = (-w_hard / (denom * p_true)).astype(dt)
-                pv_y = p_vocab[rows, y]
+                inv_n_pt = np.where(valid, -w_hard / (denom * p_true), 0.0).astype(dt)
+                pv_y = p_vocab[rows, y_safe]
                 if not cfg.pointer_only:
                     d_pv_y = inv_n_pt * (one - ptr_gate)
                     d_vlogits = -(d_pv_y * pv_y)[:, None] * p_vocab
-                    d_vlogits[rows, y] += d_pv_y * pv_y
+                    d_vlogits[rows[valid], y_safe[valid]] += (d_pv_y * pv_y)[valid]
                     if w_soft > 0.0 and t_probs is not None:
                         d_vlogits += (dt(w_soft / denom) * (p_vocab - t_probs.astype(dt, copy=False)))
+                    d_vlogits = np.where(valid[:, None], d_vlogits, zero)
                     if active_res is not None:
                         d_vlogits = np.where(active_res[:, None], d_vlogits, zero)
                     grads["W_out"] += s_final.T @ d_vlogits
                     grads["b_out"] += d_vlogits.sum(axis=0)
                     ds += d_vlogits @ p["W_out"].T
 
-                    d_gate = inv_n_pt * (p_copy[rows, y] - pv_y)
+                    d_gate = inv_n_pt * (p_copy[rows, y_safe] - pv_y)
                     d_gate_raw = np.where(
-                        pc["has_any_leaf"], d_gate * ptr_gate * (one - ptr_gate), zero,
+                        valid & pc["has_any_leaf"], d_gate * ptr_gate * (one - ptr_gate), zero,
                     )
                     grads["w_ptr_gate"] += s_final.T @ d_gate_raw
                     grads["b_ptr_gate"][0] += dt(d_gate_raw.sum())
@@ -2013,10 +2283,11 @@ class MemoryTreeQKV:
         else:
             if w_soft > 0.0 and t_probs is not None:
                 d_vlogits = p_vocab - dt(w_soft) * t_probs.astype(dt, copy=False)
-                d_vlogits[rows, y] -= dt(w_hard)
+                d_vlogits[rows[valid], y_safe[valid]] -= dt(w_hard)
             else:
                 d_vlogits = p_vocab.copy()
-                d_vlogits[rows, y] -= one
+                d_vlogits[rows[valid], y_safe[valid]] -= one
+            d_vlogits = np.where(valid[:, None], d_vlogits, zero)
             if denom != 1.0:
                 d_vlogits /= dt(denom)
             if active_res is not None:
@@ -2037,6 +2308,11 @@ class MemoryTreeQKV:
         sec_rec = cache.get("sec_rec")
 
         use_deep_local = bool(cfg.deep_local_layers and cfg.enable_local_attn)
+        use_topdown = bool(getattr(cfg, "enable_topdown_plan", False) and cache.get("td_anchor_cache") is not None)
+        td_ac = cache.get("td_anchor_cache")
+        plan_q = td_ac["plan_q"] if (use_topdown and td_ac is not None) else None
+        has_plan_q = td_ac["has_plan_q"] if (use_topdown and td_ac is not None) else None
+        dplan_q = np.zeros((n_q, d), dtype=dt) if use_topdown else None
         dh_cur = np.zeros_like(h_all) if use_deep_local else None
         for r in range(cfg.num_hops - 1, -1, -1):
             if use_deep_local and dh_cur is not None and (r + 1 < cfg.num_hops):
@@ -2068,7 +2344,12 @@ class MemoryTreeQKV:
             grads[f"W2_{r}"] += ff_h.T @ ds_ff
             grads[f"b2_{r}"] += ds_ff.sum(axis=0)
             dff_h = ds_ff @ p[f"W2_{r}"].T
-            dff_pre = dff_h * (one - ff_h * ff_h)
+            if getattr(cfg, "ff_act", "tanh") == "silu":
+                ff_pre = hc["ff_pre"]
+                sig_ff = _sigmoid(ff_pre).astype(dt, copy=False)
+                dff_pre = (dff_h * sig_ff * (one + ff_pre * (one - sig_ff))).astype(dt, copy=False)
+            else:
+                dff_pre = dff_h * (one - ff_h * ff_h)
             grads[f"W1_{r}"] += s_norm2.T @ dff_pre
             grads[f"b1_{r}"] += dff_pre.sum(axis=0)
             ds_norm2 = dff_pre @ p[f"W1_{r}"].T
@@ -2199,6 +2480,10 @@ class MemoryTreeQKV:
             dv_flat = dv_all.transpose(1, 0, 2).reshape(n_s, d)
 
             grads[f"Wq_{r}"] += s_norm1.T @ dq_flat
+            if use_topdown and plan_q is not None and has_plan_q is not None and dplan_q is not None:
+                dq_plan = np.where(has_plan_q[:, None], dq_flat, zero)
+                grads[f"W_td_q_{r}"] += plan_q.T @ dq_plan
+                dplan_q += dq_plan @ p[f"W_td_q_{r}"].T
             if cfg.symmetric_qk:
                 grads[f"Wq_{r}"] += c_mat.T @ dk_flat
             elif cfg.shared_tree_kv:
@@ -2222,7 +2507,82 @@ class MemoryTreeQKV:
 
         # Backprop from Level-2 Sections into c_mat
         if dsec_mat is not None and cache.get("sec_cache") is not None:
-            dc_mat += self._build_sections_bwd(dsec_mat[None, :, :], cache["sec_cache"], grads)[0]
+            if cache.get("sec_spans") is not None:
+                dc_mat += self._build_sections_spans_bwd(dsec_mat, cache["sec_cache"], grads)
+            else:
+                dc_mat += self._build_sections_bwd(dsec_mat[None, :, :], cache["sec_cache"], grads)[0]
+
+        # Backprop through Active Level-2 Macro Planner (top-down anchor + query demand + JEPA macro prediction)
+        if use_topdown and td_ac is not None and dplan_q is not None and cache.get("macro_cache") is not None:
+            s_init_c = td_ac["s_init"]
+            u_td_c = td_ac["u_td"]
+            g_td_c = td_ac["g_td"]
+            hp_q = td_ac["has_plan_q"]
+            ds_act = np.where(hp_q[:, None], ds, zero)
+            du_td = ds_act * g_td_c
+            dg_td = ds_act * u_td_c
+            da_td = du_td * (one - u_td_c * u_td_c)
+            dz_td = dg_td * g_td_c * (one - g_td_c)
+
+            grads["W_td_s"] += td_ac["plan_q"].T @ da_td
+            grads["b_td_s"] += da_td.sum(axis=0)
+            grads["W_td_gs"] += s_init_c.T @ dz_td
+            grads["W_td_gp"] += td_ac["plan_q"].T @ dz_td
+            grads["b_td_g"] += dz_td.sum(axis=0)
+
+            ds = ds + dz_td @ p["W_td_gs"].T
+            dplan_q += da_td @ p["W_td_s"].T + dz_td @ p["W_td_gp"].T
+
+            dplan_vec = np.zeros((n_s, d), dtype=dt)
+            np.add.at(dplan_vec, q_seg, dplan_q)
+            dplan_vec[0] = zero
+
+            mc = cache["macro_cache"]
+            macro_w = float(getattr(cfg, "macro_pred_weight", 0.0))
+            if macro_w > 0.0 and n_s > 1:
+                a_m = mc["plan_vec"][1:].astype(np.float64)
+                b_m = c_mat[1:].astype(np.float64)  # stop-gradient target!
+                a_norm = np.maximum(np.linalg.norm(a_m, axis=-1, keepdims=True), 1e-8)
+                b_norm = np.maximum(np.linalg.norm(b_m, axis=-1, keepdims=True), 1e-8)
+                a_hat = a_m / a_norm
+                b_hat = b_m / b_norm
+                cos_m = np.sum(a_hat * b_hat, axis=-1, keepdims=True)
+                macro_loss = float(np.mean(1.0 - cos_m))
+                loss += macro_w * macro_loss
+                m_scale = macro_w * (float(n_valid) if sum_loss else 1.0) / float(n_s - 1)
+                d_a_m = -m_scale * (b_hat - cos_m * a_hat) / a_norm
+                dplan_vec[1:] += d_a_m.astype(dt, copy=False)
+
+            dplan_raw, dg_pl, db_pl = _layernorm_bwd(dplan_vec, mc["ln_plan_cache"], p["ln_plan_g"])
+            grads["ln_plan_g"] += dg_pl
+            grads["ln_plan_b"] += db_pl
+            grads["W_plan"] += mc["p_macro"].T @ dplan_raw
+            grads["b_plan"] += dplan_raw.sum(axis=0)
+            dp_macro_ext = dplan_raw @ p["W_plan"].T
+
+            if n_s > 1:
+                p_macro_c = mc["p_macro"]
+                u_mp_c = mc["u_mp"]
+                g_mp_c = mc["g_mp"]
+                dh_next = np.zeros(d, dtype=dt)
+                for p_i in range(n_s - 1, 0, -1):
+                    dh_t = dp_macro_ext[p_i] + dh_next
+                    h_prev = p_macro_c[p_i - 1]
+                    x_prev = c_mat[p_i - 1]
+                    u_i = u_mp_c[p_i]
+                    g_i = g_mp_c[p_i]
+                    du_i = dh_t * g_i
+                    dg_i = dh_t * (x_prev + u_i - h_prev)
+                    dpre_u = du_i * (one - u_i * u_i)
+                    dpre_g = dg_i * g_i * (one - g_i)
+                    grads["W_mp_x"] += np.outer(x_prev, dpre_u)
+                    grads["W_mp_h"] += np.outer(h_prev, dpre_u)
+                    grads["b_mp_u"] += dpre_u
+                    grads["W_mg_x"] += np.outer(x_prev, dpre_g)
+                    grads["W_mg_h"] += np.outer(h_prev, dpre_g)
+                    grads["b_mg"] += dpre_g
+                    dc_mat[p_i - 1] += dh_t * g_i + dpre_u @ p["W_mp_x"].T + dpre_g @ p["W_mg_x"].T
+                    dh_next = dh_t * (one - g_i) + dpre_u @ p["W_mp_h"].T + dpre_g @ p["W_mg_h"].T
 
         # Backprop through passage LayerNorm & optional prev_passage link
         dc_linked, dg_c, db_c = _layernorm_bwd(dc_mat, cache["ln_c_cache"], p["ln_c_g"])
@@ -2341,7 +2701,7 @@ class MemoryTreeQKV:
                 drng = np.random.default_rng((step_seed + bi * 131) & 0x7FFFFFFF) if use_dropout else None
                 _, cache = self._forward_document(doc, dropout_rng=drng)
                 loss_d, _ = self._backward_document(cache, out_grads=g_buf, sum_loss=True)
-                n_t = doc["N"]
+                n_t = int(doc.get("N_valid", doc["N"]))
                 s_toks += n_t
                 s_loss += loss_d * float(n_t)
             return s_toks, s_loss
@@ -2420,7 +2780,8 @@ class MemoryTreeQKV:
             )
         try:
             probs, _ = self._forward_document(doc)
-            return probs, doc["q_pos"]
+            valid = doc["q_tgt"] > 0
+            return probs[valid], doc["q_pos"][valid]
         finally:
             self.config = orig_cfg
 
@@ -2493,6 +2854,8 @@ class MemoryTreeQKV:
             cos = np.sum(s_final[has_prev] * prev_passage[has_prev], axis=-1) / denom
             tree_shift[has_prev] = np.clip(1.0 - cos, 0.0, 2.0).astype(np.float32)
 
+        mc = cache.get("macro_cache")
+        plan_mat = np.asarray(mc["plan_vec"], dtype=np.float32) if (mc is not None and mc.get("plan_vec") is not None) else np.zeros_like(c_mat)
         return {
             "q_pos": doc["q_pos"].copy(),
             "probs": p32,
@@ -2504,6 +2867,10 @@ class MemoryTreeQKV:
             "abstain_mass": abstain_mass,
             "base_entropy": base_entropy,
             "tree_shift": tree_shift,
+            "c_mat": c_mat.copy(),
+            "plan_mat": plan_mat.copy(),
+            "sec_spans": cache.get("sec_spans"),
+            "stage_surprise": cache.get("stage_surprise"),
         }
 
     def predict_next_probs(
@@ -2514,6 +2881,7 @@ class MemoryTreeQKV:
         chunk_ids: Optional[Sequence[int]] = None,
         coarse_k: Optional[int] = None,
         section_k: Optional[int] = None,
+        plan_override: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Return next-token probability vector ``(V,)`` at the end of ``prefix_tokens``.
 
@@ -2641,7 +3009,7 @@ class MemoryTreeQKV:
                 section_k=orig_cfg.section_k if section_k is None else int(section_k),
             )
         try:
-            probs, _ = self._forward_document(doc)
+            probs, _ = self._forward_document(doc, plan_override=plan_override)
             return probs[-1].astype(np.float64)
         finally:
             self.config = orig_cfg

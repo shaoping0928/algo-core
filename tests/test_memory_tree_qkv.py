@@ -865,6 +865,211 @@ class TestMemoryTreeQKV(unittest.TestCase):
         self.assertTrue(all(np.isfinite(x) for x in hist))
         self.assertLess(hist[-1], hist[0])
 
+    def test_ff_mult_silu_numerical_gradients_and_gpu_parity(self) -> None:
+        import copy
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, max_segment_len=4,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=2, enable_prev_link=True, ff_mult=4, ff_act="silu",
+            weight_decay=0.0, lr=0.002, grad_clip=100.0, seed=19,
+        )
+        m = MemoryTreeQKV(vocab_size=14, config=cfg)
+        self.assertEqual(m.params["W1_0"].shape, (8, 32))
+        self.assertEqual(m.params["W2_0"].shape, (32, 8))
+
+        # 1. Exact numerical gradient on document path
+        doc_toks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4]
+        doc = m._prepare_document(doc_toks)
+        assert doc is not None
+        _, cache = m._forward_document(doc)
+        _, grads = m._backward_document(cache)
+        eps = 1e-6
+        for pname, idx in (("W1_0", (1, 17)), ("b1_0", (17,)), ("W2_0", (17, 2)), ("W1_1", (3, 25)), ("W2_1", (25, 0))):
+            arr = m.params[pname]
+            orig = float(arr[idx])
+            arr[idx] = orig + eps
+            _, cp = m._forward_document(doc)
+            lp, _ = m._backward_document(cp)
+            arr[idx] = orig - eps
+            _, cm = m._forward_document(doc)
+            lm, _ = m._backward_document(cm)
+            arr[idx] = orig
+            num_g = (lp - lm) / (2.0 * eps)
+            ana_g = float(grads[pname][idx])
+            self.assertLess(abs(num_g - ana_g), 1e-5, f"SiLU doc grad mismatch on {pname}: num={num_g}, ana={ana_g}")
+
+        # 2. Exact numerical gradient on batch path
+        batch = m._pack_batch([([[1, 2, 3], [4, 5, 6]], [7, 8])])
+        _, bcache = m._forward_batch(batch)
+        _, bgrads = m._backward_batch(np.array([9], dtype=np.int64), bcache)
+        for pname, idx in (("W1_0", (0, 12)), ("W2_1", (19, 1))):
+            arr = m.params[pname]
+            orig = float(arr[idx])
+            arr[idx] = orig + eps
+            _, cp = m._forward_batch(batch)
+            lp, _ = m._backward_batch(np.array([9], dtype=np.int64), cp)
+            arr[idx] = orig - eps
+            _, cm = m._forward_batch(batch)
+            lm, _ = m._backward_batch(np.array([9], dtype=np.int64), cm)
+            arr[idx] = orig
+            num_g = (lp - lm) / (2.0 * eps)
+            ana_g = float(bgrads[pname][idx])
+            self.assertLess(abs(num_g - ana_g), 1e-5, f"SiLU batch grad mismatch on {pname}: num={num_g}, ana={ana_g}")
+
+        # 3. Exact CPU/GPU parity for ff_mult=4, ff_act="silu"
+        if get_memory_tree_gpu_trainer() is not None:
+            rng = np.random.default_rng(77)
+            docs = [rng.integers(1, 14, size=int(rng.integers(10, 22)), dtype=np.int64) for _ in range(4)]
+            m_cpu = MemoryTreeQKV(vocab_size=14, config=cfg)
+            m_gpu = copy.deepcopy(m_cpu)
+            hc = m_cpu.fit_documents(docs, epochs=1, docs_per_step=4, seed=5, cosine_lr=False, use_gpu=False)
+            hg = m_gpu.fit_documents(docs, epochs=1, docs_per_step=4, seed=5, cosine_lr=False, use_gpu=True)
+            self.assertLess(abs(hc[0] - hg[0]), 1e-5)
+            for pname in m_cpu.params:
+                gdiff = float(np.max(np.abs(m_cpu._m[pname] - m_gpu._m[pname]))) * 10.0
+                self.assertLess(gdiff, 1e-4, f"SiLU 4x GPU grad mismatch on {pname}: {gdiff:.3e}")
+
+    def test_unk_deep_local_layers_doc_vs_next_step_parity_and_gpu_mask(self) -> None:
+        import copy
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+
+        cfg = MemoryTreeQKVConfig(
+            dim=12, num_heads=2, num_hops=2, max_segment_len=5,
+            boundary_ids=(11,), chunk_size=5, enable_prev_link=True,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=2, enable_pointer=False, weight_decay=0.0,
+            lr=0.002, grad_clip=100.0, seed=41,
+        )
+        m = MemoryTreeQKV(vocab_size=14, config=cfg)
+        # Document with multiple interior <UNK> (0) tokens spanning passages
+        doc = [1, 2, 0, 4, 11, 5, 0, 7, 8, 11, 9, 0, 2, 3, 6]
+        probs_doc, q_pos = m.predict_document_probs(doc)
+
+        # 1. Exact parity between full-doc forward and step-by-step predict_next_probs AFTER <UNK> tokens
+        for row_i, pos in enumerate(q_pos):
+            p_step = m.predict_next_probs(doc[: int(pos) + 1])
+            diff = float(np.max(np.abs(probs_doc[row_i] - p_step)))
+            self.assertLess(diff, 1e-11, f"UNK parity mismatch at pos={pos}: max_diff={diff:.3e}")
+
+        # 2. Strictly zero future dependence on whether next token is <UNK>
+        doc_no_unk = [1, 2, 3, 4, 11, 5, 6, 7, 8, 11, 9, 10, 2, 3, 6]
+        doc_mut_unk = list(doc_no_unk)
+        doc_mut_unk[6] = 0
+        raw_a = m.extract_document_signals(doc_no_unk)
+        raw_b = m.extract_document_signals(doc_mut_unk)
+        self.assertTrue(np.allclose(raw_a["probs"][:6], raw_b["probs"][:6], atol=1e-6))
+        self.assertTrue(np.allclose(raw_a["s_final"][:6], raw_b["s_final"][:6], atol=1e-6))
+
+        # 3. Exact CPU/GPU loss & gradient parity when <UNK> targets exist (plain CE + pointer CE)
+        if get_memory_tree_gpu_trainer() is not None:
+            docs_unk = [
+                np.array(doc, dtype=np.int64),
+                np.array([3, 0, 5, 6, 11, 0, 8, 9, 11, 2, 0, 4], dtype=np.int64),
+            ]
+            for use_ptr in (False, True):
+                cfg_p = MemoryTreeQKVConfig(
+                    dim=12, num_heads=2, num_hops=2, max_segment_len=5,
+                    boundary_ids=(11,), chunk_size=5, enable_prev_link=True,
+                    enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+                    section_size=2, enable_pointer=use_ptr, weight_decay=0.0,
+                    lr=0.002, grad_clip=100.0, seed=41,
+                )
+                m_cpu = MemoryTreeQKV(vocab_size=14, config=cfg_p)
+                m_gpu = copy.deepcopy(m_cpu)
+                hc = m_cpu.fit_documents(docs_unk, epochs=1, docs_per_step=2, seed=7, cosine_lr=False, use_gpu=False)
+                hg = m_gpu.fit_documents(docs_unk, epochs=1, docs_per_step=2, seed=7, cosine_lr=False, use_gpu=True)
+                self.assertLess(abs(hc[0] - hg[0]), 1e-5, f"UNK GPU loss mismatch (ptr={use_ptr}): {hc[0]} vs {hg[0]}")
+                for pname in m_cpu.params:
+                    gdiff = float(np.max(np.abs(m_cpu._m[pname] - m_gpu._m[pname]))) * 10.0
+                    self.assertLess(gdiff, 1e-4, f"UNK GPU grad mismatch (ptr={use_ptr}) on {pname}: {gdiff:.3e}")
+
+    def test_topdown_active_plan_and_auto_stages_gradients_causality_gpu_parity(self) -> None:
+        import copy
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+
+        cfg = MemoryTreeQKVConfig(
+            dim=12, num_heads=2, num_hops=2, max_segment_len=4,
+            boundary_ids=(11,), chunk_size=4, enable_prev_link=True,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=3, section_prior=0.5, enable_pointer=False,
+            enable_topdown_plan=True, macro_pred_weight=0.25, auto_section_threshold=0.55,
+            ff_mult=2, ff_act="silu", weight_decay=0.0, lr=0.002, grad_clip=100.0, seed=53,
+        )
+        m = MemoryTreeQKV(vocab_size=14, config=cfg)
+        doc_toks = [1, 2, 3, 11, 4, 5, 6, 11, 7, 8, 9, 11, 2, 4, 6, 11, 3, 5, 7]
+        doc = m._prepare_document(doc_toks)
+        assert doc is not None
+
+        # 1. Exact numerical gradient check on ALL top-down & macro planner parameters (with macro_pred_weight=0.25!)
+        # Note: macro_pred_weight uses stop-gradient on c_mat[p] target, so test all plan/macro/td weights directly
+        # (and test c_mat upstream with macro_pred_weight=0.0 to avoid discrete stage-boundary threshold flips)
+        cfg_grad = MemoryTreeQKVConfig(
+            dim=12, num_heads=2, num_hops=2, max_segment_len=4,
+            boundary_ids=(11,), chunk_size=4, enable_prev_link=True,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=3, section_prior=0.5, enable_pointer=False,
+            enable_topdown_plan=True, macro_pred_weight=0.3, auto_section_threshold=0.0,
+            ff_mult=2, ff_act="silu", weight_decay=0.0, lr=0.002, grad_clip=100.0, seed=53,
+        )
+        mg = MemoryTreeQKV(vocab_size=14, config=cfg_grad)
+        _, cache = mg._forward_document(doc)
+        _, grads = mg._backward_document(cache)
+        eps = 1e-6
+        check_params = [
+            ("W_mp_x", (0, 1)), ("W_mp_h", (1, 2)), ("b_mp_u", (3,)),
+            ("W_mg_x", (2, 0)), ("W_mg_h", (0, 3)), ("b_mg", (2,)),
+            ("W_plan", (1, 0)), ("b_plan", (4,)), ("ln_plan_g", (2,)),
+            ("W_td_s", (0, 2)), ("b_td_s", (1,)),
+            ("W_td_gs", (2, 1)), ("W_td_gp", (1, 3)), ("b_td_g", (0,)),
+            ("W_td_q_0", (1, 2)), ("W_td_q_1", (2, 0)),
+        ]
+        for pname, idx in check_params:
+            arr = mg.params[pname]
+            orig = float(arr[idx])
+            arr[idx] = orig + eps
+            _, cp = mg._forward_document(doc)
+            lp, _ = mg._backward_document(cp)
+            arr[idx] = orig - eps
+            _, cm = mg._forward_document(doc)
+            lm, _ = mg._backward_document(cm)
+            arr[idx] = orig
+            num_g = (lp - lm) / (2.0 * eps)
+            ana_g = float(grads[pname][idx])
+            self.assertLess(
+                abs(num_g - ana_g), 1e-5,
+                f"Top-down grad mismatch on {pname}: num={num_g:.6e}, ana={ana_g:.6e}",
+            )
+
+        # 2. Strict causality + doc-vs-next-step parity WITH autonomous surprise stages enabled
+        probs_doc, q_pos = m.predict_document_probs(doc_toks)
+        for row_i, pos in enumerate(q_pos):
+            p_step = m.predict_next_probs(doc_toks[: int(pos) + 1])
+            diff = float(np.max(np.abs(probs_doc[row_i] - p_step)))
+            self.assertLess(diff, 1e-11, f"Top-down+auto_stage parity mismatch at pos={pos}: {diff:.3e}")
+
+        # 3. Direct causal top-down steering: overriding plan_vec shifts predictions meaningfully
+        p_orig = m.predict_next_probs(doc_toks)
+        p_steered = m.predict_next_probs(doc_toks, plan_override=np.ones(cfg.dim) * 2.0)
+        self.assertGreater(float(np.max(np.abs(p_orig - p_steered))), 1e-3)
+
+        # 4. Exact CPU/GPU loss & gradient parity on mixed-length docs with topdown + JEPA macro loss + auto stages!
+        if get_memory_tree_gpu_trainer() is not None:
+            docs = [
+                np.array(doc_toks, dtype=np.int64),
+                np.array([5, 6, 7, 11, 8, 9, 10, 11, 2, 3, 4], dtype=np.int64),
+                np.array([2, 3, 4, 11, 5, 6, 7, 11, 8, 9, 1, 11, 3, 4, 5], dtype=np.int64),
+            ]
+            m_cpu = MemoryTreeQKV(vocab_size=14, config=cfg)
+            m_gpu = copy.deepcopy(m_cpu)
+            hc = m_cpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=False, use_gpu=False)
+            hg = m_gpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=False, use_gpu=True)
+            self.assertLess(abs(hc[0] - hg[0]), 1e-5, f"Top-down GPU loss mismatch: cpu={hc[0]} gpu={hg[0]}")
+            for pname in m_cpu.params:
+                gdiff = float(np.max(np.abs(m_cpu._m[pname] - m_gpu._m[pname]))) * 10.0
+                self.assertLess(gdiff, 1e-4, f"Top-down GPU grad mismatch on {pname}: {gdiff:.3e}")
+
 
 if __name__ == "__main__":
     unittest.main()

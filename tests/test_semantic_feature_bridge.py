@@ -70,6 +70,24 @@ class TestSemanticFeatureBridge(unittest.TestCase):
                 f"Future leakage detected in quantized concept signal {name}",
             )
 
+    def test_pack_documents_stream_masks_doc_start_transitions(self):
+        m = self._build_small_model()
+        docs = [
+            np.array([1, 2, 3, 9, 4, 5, 6], dtype=np.int64),
+            np.array([7, 8, 0, 2, 9, 3, 4], dtype=np.int64),
+            np.array([5, 6, 7, 8, 9, 1, 2], dtype=np.int64),
+        ]
+        bridge = SemanticSignalBridge(SemanticBridgeConfig(
+            n_state_concepts=4, n_topic_concepts=4, n_memory_concepts=4, seed=7,
+        )).fit(m, docs, record_examples=False)
+        stream, base_lo, sigs, targets = bridge.pack_documents_stream(m, docs, return_targets=True)
+        expected_valid = sum(int(np.count_nonzero(d[1:] > 0)) for d in docs)
+        # Raw stream[1:] would over-count 2 cross-doc "0 -> doc_start" transitions!
+        self.assertEqual(int(np.count_nonzero(stream[1:] > 0)), expected_valid + 2)
+        # Masked targets strictly match exact per-document valid positions (0 cross-doc transitions!)
+        self.assertEqual(int(np.count_nonzero(targets > 0)), expected_valid)
+        self.assertEqual(len(targets), len(base_lo))
+
     def test_neuro_symbolic_rule_proposal_composition_and_factor_fit(self):
         # Train tiny model briefly on two-regime synthetic docs so its hidden states separate regimes
         m = self._build_small_model()

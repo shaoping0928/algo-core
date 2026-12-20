@@ -1060,6 +1060,11 @@ __kernel void mt_attn_bwd_k_sec(
     int d = H * dk;
     int sp0 = sec_p_start[g];
     int sp1 = sec_p_end[g];
+    if (sp1 <= sp0) {
+        int gb = g * d + h * dk;
+        for (int k = 0; k < dk; ++k) dK_sec[gb + k] = 0.0f;
+        return;
+    }
     int p0 = seg_doc_p0[sp0];
     int p1 = seg_doc_p1[sp0];
     int qs_hi = min(p1, sp1 - 1 + max_p + 1);
@@ -1268,6 +1273,63 @@ __kernel void mt_ptr_fwd_q(
     ptr_gate_out[q] = gate;
 }
 
+// 15a. Plain Vocab Softmax CE with exact valid-target (tgt > 0) masking & inv_N_valid scaling
+__kernel void mt_vocab_softmax_ce(
+    const int N, const int V, const float inv_N_valid,
+    __global const float* b_out,
+    __global const int* q_tgt,
+    __global float* logits_and_dL,
+    __global float* row_losses
+) {
+    int row = get_group_id(0);
+    if (row >= N) return;
+    int lid = get_local_id(0);
+    int base = row * V;
+    int tgt = q_tgt[row];
+    if (tgt <= 0 || tgt >= V) {
+        if (lid == 0) row_losses[row] = 0.0f;
+        for (int c = lid; c < V; c += 256) logits_and_dL[base + c] = 0.0f;
+        return;
+    }
+    __local float smem[256];
+    float lmax = -1e30f;
+    for (int c = lid; c < V; c += 256) {
+        float v = logits_and_dL[base + c] + b_out[c];
+        logits_and_dL[base + c] = v;
+        if (v > lmax) lmax = v;
+    }
+    smem[lid] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int o = 128; o > 0; o >>= 1) {
+        if (lid < o && smem[lid + o] > smem[lid]) smem[lid] = smem[lid + o];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float rmax = smem[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float lsum = 0.0f;
+    for (int c = lid; c < V; c += 256) {
+        float ex = exp(clamp(logits_and_dL[base + c] - rmax, -30.0f, 0.0f));
+        logits_and_dL[base + c] = ex;
+        lsum += ex;
+    }
+    smem[lid] = lsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int o = 128; o > 0; o >>= 1) {
+        if (lid < o) smem[lid] += smem[lid + o];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_sum = 1.0f / fmax(smem[0], 1e-12f);
+    for (int c = lid; c < V; c += 256) {
+        float p = logits_and_dL[base + c] * inv_sum;
+        if (c == tgt) {
+            row_losses[row] = -log(fmax(p, 1e-12f));
+            p -= 1.0f;
+        }
+        logits_and_dL[base + c] = p * inv_N_valid;
+    }
+}
+
 // 15. Fused Vocab Softmax + Pointer Mixture Cross-Entropy & Exact d_vlogits (1 WG of 256 per row)
 __kernel void mt_vocab_softmax_ptr_ce(
     const int N, const int V, const float inv_N,
@@ -1287,6 +1349,15 @@ __kernel void mt_vocab_softmax_ptr_ce(
     int lid = get_local_id(0);
     int base = row * V;
     int tgt = q_tgt[row];
+    if (tgt <= 0 || tgt >= V) {
+        if (lid == 0) {
+            row_losses[row] = 0.0f;
+            d_gate_raw_out[row] = 0.0f;
+            coeff_ptr_out[row] = 0.0f;
+        }
+        for (int c = lid; c < V; c += 256) logits_and_dL[base + c] = 0.0f;
+        return;
+    }
     __local float smem[256];
     __local float s_dpvy;
 
@@ -1363,6 +1434,17 @@ __kernel void mt_vocab_softmax_soft_ce(
     int lid = get_local_id(0);
     int base = row * V;
     int tgt = q_tgt[row];
+    if (tgt <= 0 || tgt >= V) {
+        if (lid == 0) {
+            row_losses[row] = 0.0f;
+            if (use_ptr) {
+                d_gate_raw_out[row] = 0.0f;
+                coeff_ptr_out[row] = 0.0f;
+            }
+        }
+        for (int c = lid; c < V; c += 256) logits_and_dL[base + c] = 0.0f;
+        return;
+    }
     float ws = soft_w_in[row];
     float wh = 1.0f - ws;
     __local float smem[256];
@@ -1496,6 +1578,15 @@ __kernel void mt_ptr_bwd_q(
 
     int y = q_tgt[q];
     float coeff = coeff_ptr_in[q];
+    if (y <= 0 || coeff == 0.0f) {
+        for (int pi = 0; pi < max_p; ++pi) {
+            d_tree_scores_out[base_p + pi] = 0.0f;
+            int lb = (base_p + pi) * L;
+            for (int l = 0; l < L; ++l) d_leaf_scores_out[lb + l] = 0.0f;
+        }
+        d_rec_tree_rows[q] = 0.0f;
+        return;
+    }
     float inv_sd = rsqrt((float)d);
 
     float dot_tree = 0.0f;
@@ -1655,7 +1746,7 @@ class MemoryTreeGPUTrainer:
             "mt_sec_pool_fwd", "mt_sec_pool_bwd",
             "mt_unified_attn_fwd", "mt_unified_attn_bwd_q",
             "mt_attn_bwd_kv_pass", "mt_attn_bwd_k_sec", "mt_attn_bwd_kv_loc",
-            "mt_ptr_fwd_q", "mt_vocab_softmax_ptr_ce", "mt_vocab_softmax_soft_ce", "mt_ptr_bwd_q",
+            "mt_ptr_fwd_q", "mt_vocab_softmax_ce", "mt_vocab_softmax_ptr_ce", "mt_vocab_softmax_soft_ce", "mt_ptr_bwd_q",
             "mt_ptr_bwd_k_tree", "mt_ptr_bwd_k_leaf",
         ):
             err = ctypes.c_int32(0)
@@ -1743,17 +1834,28 @@ class MemoryTreeGPUTrainer:
 
         sec_p_start_list: List[int] = []
         sec_p_end_list: List[int] = []
+        doc_p0_arr = np.zeros(len(prepared_docs), dtype=np.int32)
+        doc_p1_arr = np.zeros(len(prepared_docs), dtype=np.int32)
+        seg_macro_w = np.zeros(s_tot, dtype=np.float32)
+        n_valid_tot = max(sum(int(d.get("N_valid", d["N"])) for d in prepared_docs), 1)
+        max_s_doc = 1
 
         s_off = 0
         q_off = 0
-        for d in prepared_docs:
+        for d_i, d in enumerate(prepared_docs):
             ns = int(d["S"])
             nl = int(d["L"])
             nq = int(d["N"])
+            n_val_d = int(d.get("N_valid", nq))
+            if ns > max_s_doc:
+                max_s_doc = ns
+            doc_p0_arr[d_i] = s_off
+            doc_p1_arr[d_i] = s_off + ns
             seg_toks[s_off : s_off + ns, :nl] = d["seg_toks"]
             seg_lens[s_off : s_off + ns] = d["seg_lens"]
             if ns > 1:
                 seg_has_prev[s_off + 1 : s_off + ns] = 1
+                seg_macro_w[s_off + 1 : s_off + ns] = float(n_val_d) / float((ns - 1) * n_valid_tot)
             seg_doc_p0[s_off : s_off + ns] = s_off
             seg_doc_p1[s_off : s_off + ns] = s_off + ns
 
@@ -1799,6 +1901,11 @@ class MemoryTreeGPUTrainer:
             "L": max_l,
             "N": n_tot,
             "G": len(sec_p_start_list),
+            "B": len(prepared_docs),
+            "max_S_doc": max_s_doc,
+            "doc_p0": doc_p0_arr,
+            "doc_p1": doc_p1_arr,
+            "seg_macro_w": seg_macro_w,
             "seg_toks": seg_toks,
             "seg_lens": seg_lens,
             "seg_has_prev": seg_has_prev,
@@ -1872,6 +1979,10 @@ class MemoryTreeGPUTrainer:
         use_prev = 1 if (cfg.enable_local_attn and cfg.include_prev_leaves) else 0
         use_deep = 1 if (cfg.enable_local_attn and cfg.deep_local_layers) else 0
         use_ptr = 1 if cfg.enable_pointer else 0
+        use_silu = getattr(cfg, "ff_act", "tanh") == "silu"
+        use_topdown = bool(getattr(cfg, "enable_topdown_plan", False))
+        macro_pred_w = float(getattr(cfg, "macro_pred_weight", 0.0)) if use_topdown else 0.0
+        auto_sec_th = float(getattr(cfg, "auto_section_threshold", 0.0))
         sec_sz = cfg.section_size
         sec_prior = float(cfg.section_prior)
 
@@ -1895,7 +2006,7 @@ class MemoryTreeGPUTrainer:
         # Precompute exact per-epoch batches upfront so VRAM allocation is strictly tight
         # (cuts VRAM ~8-10x on heavy-tailed corpora with zero chance of capacity overflow).
         epoch_batches: List[List[List[int]]] = []
-        max_S, max_N, max_G, max_SL = 1, 1, 1, 1
+        max_S, max_N, max_G, max_SL, max_B = 1, 1, 1, 1, 1
         for _ep in range(epochs):
             order = rng.permutation(len(prepared))
             batches_ep: List[List[int]] = []
@@ -1919,6 +2030,8 @@ class MemoryTreeGPUTrainer:
                     batches_ep.append([int(i) for i in order[st : st + step_size]])
 
             for bidx in batches_ep:
+                if len(bidx) > max_B:
+                    max_B = len(bidx)
                 bs = 0
                 bn = 0
                 bg = 0
@@ -1931,7 +2044,7 @@ class MemoryTreeGPUTrainer:
                     if int(it["L"]) > bl:
                         bl = int(it["L"])
                     if sec_sz > 0:
-                        bg += (s_i + sec_sz - 1) // sec_sz
+                        bg += s_i if auto_sec_th > 0.0 else ((s_i + sec_sz - 1) // sec_sz)
                 if bs > max_S:
                     max_S = bs
                 if bn > max_N:
@@ -1989,6 +2102,45 @@ class MemoryTreeGPUTrainer:
             b_uniq_toks = _mk_empty(V * 4)
             b_tok_offsets = _mk_empty((V + 1) * 4)
             b_occ_sl = _mk_empty(max_SL * 4)
+            b_doc_p0 = _mk_empty(max_B * 4)
+            b_doc_p1 = _mk_empty(max_B * 4)
+            b_seg_macro_w = _mk_empty(max_S * 4)
+
+            # Active Top-Down Macro Planner buffers (allocated only when enable_topdown_plan=True)
+            if use_topdown:
+                b_cx_u = _mk_empty(max_S * d * 4)
+                b_cx_g = _mk_empty(max_S * d * 4)
+                b_mp_h_cur = _mk_empty(max_B * d * 4)
+                b_mp_hu = _mk_empty(max_B * d * 4)
+                b_mp_hg = _mk_empty(max_B * d * 4)
+                b_p_macro = _mk_empty(max_S * d * 4)
+                b_u_mp = _mk_empty(max_S * d * 4)
+                b_g_mp = _mk_empty(max_S * d * 4)
+                b_plan_raw = _mk_empty(max_S * d * 4)
+                b_plan_vec = _mk_empty(max_S * d * 4)
+                b_plan_xhat = _mk_empty(max_S * d * 4)
+                b_plan_istd = _mk_empty(max_S * 4)
+                b_s_init_td = _mk_empty(max_N * d * 4)
+                b_plan_q = _mk_empty(max_N * d * 4)
+                b_u_td_pre = _mk_empty(max_N * d * 4)
+                b_g_td_pre = _mk_empty(max_N * d * 4)
+                b_u_td = _mk_empty(max_N * d * 4)
+                b_g_td = _mk_empty(max_N * d * 4)
+                b_dplan_q = _mk_empty(max_N * d * 4)
+                b_da_td = _mk_empty(max_N * d * 4)
+                b_dz_td = _mk_empty(max_N * d * 4)
+                b_dplan_vec = _mk_empty(max_S * d * 4)
+                b_dplan_raw = _mk_empty(max_S * d * 4)
+                b_dp_macro = _mk_empty(max_S * d * 4)
+                b_dpre_mp_u = _mk_empty(max_B * d * 4)
+                b_dpre_mp_g = _mk_empty(max_B * d * 4)
+                b_x_prev_b = _mk_empty(max_B * d * 4)
+                b_h_prev_b = _mk_empty(max_B * d * 4)
+                b_dh_mp_next = _mk_empty(max_B * d * 4)
+                b_macro_losses = _mk_empty(max_S * 4)
+                macro_losses_host = np.empty(max_S, dtype=np.float32)
+            else:
+                b_plan_vec = _mk_empty(4)
 
             # Segment encoder & passage buffers
             b_x_emb = _mk_empty(max_SL * d * 4)
@@ -2068,6 +2220,7 @@ class MemoryTreeGPUTrainer:
             b_ln2_xhat = [_mk_empty(max_N * d * 4) for _ in range(R)]
             b_ln2_istd = [_mk_empty(max_N * 4) for _ in range(R)]
             b_ff_h_hop = [_mk_empty(max_N * ff * 4) for _ in range(R)]
+            b_ff_pre_hop = [_mk_empty(max_N * ff * 4) for _ in range(R)] if use_silu else []
 
             # Shared backward scratch buffers
             b_s_mid = _mk_empty(max_N * d * 4)
@@ -2168,7 +2321,11 @@ class MemoryTreeGPUTrainer:
                     bdocs = [prepared[i] for i in bidx]
                     pack = self._pack_docs_batch(bdocs, sec_sz)
                     S, L, N, G = pack["S"], pack["L"], pack["N"], pack["G"]
+                    B_docs = int(pack["B"])
+                    max_S_doc = int(pack["max_S_doc"])
                     SL = S * L
+                    if sec_sz > 0 and auto_sec_th > 0.0:
+                        G = S
                     if S > max_S or N > max_N or G > max_G:
                         raise RuntimeError(f"Batch exceeded preallocated capacity: S={S}/{max_S}, N={N}/{max_N}, G={G}/{max_G}")
                     K_stride = max_p + (L if use_local else 0) + (L if use_prev else 0) + 1
@@ -2181,10 +2338,15 @@ class MemoryTreeGPUTrainer:
                     gpu.write_buffer(b_seg_doc_p1, pack["seg_doc_p1"])
                     gpu.write_buffer(b_seg_q_start, pack["seg_q_start"])
                     gpu.write_buffer(b_seg_q_end, pack["seg_q_end"])
-                    gpu.write_buffer(b_seg_to_sec, pack["seg_to_sec"])
-                    if sec_sz > 0 and G > 0:
-                        gpu.write_buffer(b_sec_p_start, pack["sec_p_start"])
-                        gpu.write_buffer(b_sec_p_end, pack["sec_p_end"])
+                    if sec_sz > 0 and auto_sec_th <= 0.0:
+                        gpu.write_buffer(b_seg_to_sec, pack["seg_to_sec"])
+                        if G > 0:
+                            gpu.write_buffer(b_sec_p_start, pack["sec_p_start"])
+                            gpu.write_buffer(b_sec_p_end, pack["sec_p_end"])
+                    gpu.write_buffer(b_doc_p0, pack["doc_p0"])
+                    gpu.write_buffer(b_doc_p1, pack["doc_p1"])
+                    if use_topdown and macro_pred_w > 0.0:
+                        gpu.write_buffer(b_seg_macro_w, pack["seg_macro_w"])
                     gpu.write_buffer(b_q_seg, pack["q_seg"])
                     gpu.write_buffer(b_q_loc, pack["q_loc"])
                     gpu.write_buffer(b_q_tgt, pack["q_tgt"])
@@ -2276,8 +2438,57 @@ class MemoryTreeGPUTrainer:
                         (ctypes.c_void_p(b_c_xhat), vp), (ctypes.c_void_p(b_c_istd), vp),
                     ])
 
-                    # 4. Optional Level-2 Sections
+                    # 3b. Optional strictly causal Active Level-2 Macro Planner
+                    if use_topdown:
+                        gpu.launch_zero_buf(S * d, b_p_macro)
+                        gpu.launch_zero_buf(S * d, b_u_mp)
+                        gpu.launch_zero_buf(S * d, b_g_mp)
+                        gpu.launch_zero_buf(B_docs * d, b_mp_h_cur)
+                        if max_S_doc > 1:
+                            gpu.launch_sgemm(S, d, d, b_c_mat, p_buf["W_mp_x"], b_cx_u)
+                            self._add_row_bias(S, d, b_cx_u, p_buf["b_mp_u"])
+                            gpu.launch_sgemm(S, d, d, b_c_mat, p_buf["W_mg_x"], b_cx_g)
+                            self._add_row_bias(S, d, b_cx_g, p_buf["b_mg"])
+                            for p_step in range(1, max_S_doc):
+                                if p_step == 1:
+                                    gpu.launch_zero_buf(B_docs * d, b_mp_hu)
+                                    gpu.launch_zero_buf(B_docs * d, b_mp_hg)
+                                else:
+                                    gpu.launch_sgemm(B_docs, d, d, b_mp_h_cur, p_buf["W_mp_h"], b_mp_hu)
+                                    gpu.launch_sgemm(B_docs, d, d, b_mp_h_cur, p_buf["W_mg_h"], b_mp_hg)
+                                self._launch_1d("mt_macro_step_fwd", B_docs * d, [
+                                    (ctypes.c_int32(B_docs), 4), (ctypes.c_int32(d), 4), (ctypes.c_int32(p_step), 4),
+                                    (ctypes.c_void_p(b_doc_p0), vp), (ctypes.c_void_p(b_doc_p1), vp),
+                                    (ctypes.c_void_p(b_c_mat), vp), (ctypes.c_void_p(b_cx_u), vp), (ctypes.c_void_p(b_cx_g), vp),
+                                    (ctypes.c_void_p(b_mp_hu), vp), (ctypes.c_void_p(b_mp_hg), vp),
+                                    (ctypes.c_void_p(b_mp_h_cur), vp), (ctypes.c_void_p(b_p_macro), vp),
+                                    (ctypes.c_void_p(b_u_mp), vp), (ctypes.c_void_p(b_g_mp), vp),
+                                ])
+                        gpu.launch_sgemm(S, d, d, b_p_macro, p_buf["W_plan"], b_plan_raw)
+                        self._add_row_bias(S, d, b_plan_raw, p_buf["b_plan"])
+                        self._launch_groups("mt_layernorm_fwd", S, 64, [
+                            (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_plan_raw), vp), (ctypes.c_void_p(p_buf["ln_plan_g"]), vp),
+                            (ctypes.c_void_p(p_buf["ln_plan_b"]), vp), (ctypes.c_void_p(b_plan_vec), vp),
+                            (ctypes.c_void_p(b_plan_xhat), vp), (ctypes.c_void_p(b_plan_istd), vp),
+                        ])
+                        self._launch_1d("mt_zero_first_seg", S * d, [
+                            (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_seg_has_prev), vp), (ctypes.c_void_p(b_plan_vec), vp),
+                        ])
+
+                    # 4. Optional Level-2 Sections (fixed M or autonomous surprise-driven stages!)
                     if sec_sz > 0 and G > 0:
+                        if auto_sec_th > 0.0:
+                            self._launch_1d("mt_auto_section_partition", B_docs, [
+                                (ctypes.c_int32(B_docs), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_int32(sec_sz), 4), (ctypes.c_float(auto_sec_th), 4),
+                                (ctypes.c_int32(1 if use_topdown else 0), 4),
+                                (ctypes.c_void_p(b_doc_p0), vp), (ctypes.c_void_p(b_doc_p1), vp),
+                                (ctypes.c_void_p(b_c_mat), vp), (ctypes.c_void_p(b_plan_vec), vp),
+                                (ctypes.c_void_p(b_seg_to_sec), vp), (ctypes.c_void_p(b_sec_p_start), vp),
+                                (ctypes.c_void_p(b_sec_p_end), vp),
+                            ])
                         self._launch_groups("mt_sec_pool_fwd", G, 64, [
                             (ctypes.c_int32(G), 4), (ctypes.c_int32(d), 4),
                             (ctypes.c_void_p(b_sec_p_start), vp), (ctypes.c_void_p(b_sec_p_end), vp),
@@ -2299,12 +2510,31 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_sec_xhat), vp), (ctypes.c_void_p(b_sec_istd), vp),
                         ])
 
-                    # 5. Gather initial query states
+                    # 5. Gather initial query states (+ optional Top-Down Gated State Anchor!)
                     self._launch_1d("mt_gather_q", N * d, [
                         (ctypes.c_int32(N), 4), (ctypes.c_int32(L), 4), (ctypes.c_int32(d), 4),
                         (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_loc), vp),
-                        (ctypes.c_void_p(b_h_all), vp), (ctypes.c_void_p(b_s_states[0]), vp),
+                        (ctypes.c_void_p(b_h_all), vp),
+                        (ctypes.c_void_p(b_s_init_td if use_topdown else b_s_states[0]), vp),
                     ])
+                    if use_topdown:
+                        self._launch_1d("mt_gather_plan_q", N * d, [
+                            (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_plan_vec), vp),
+                            (ctypes.c_void_p(b_plan_q), vp),
+                        ])
+                        gpu.launch_sgemm(N, d, d, b_plan_q, p_buf["W_td_s"], b_u_td_pre)
+                        gpu.launch_sgemm(N, d, d, b_s_init_td, p_buf["W_td_gs"], b_g_td_pre)
+                        gpu.launch_sgemm(N, d, d, b_plan_q, p_buf["W_td_gp"], b_g_td_pre, beta=1.0)
+                        self._launch_1d("mt_td_anchor_fwd", N * d, [
+                            (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_doc_p0), vp),
+                            (ctypes.c_void_p(b_s_init_td), vp),
+                            (ctypes.c_void_p(b_u_td_pre), vp), (ctypes.c_void_p(p_buf["b_td_s"]), vp),
+                            (ctypes.c_void_p(b_g_td_pre), vp), (ctypes.c_void_p(p_buf["b_td_g"]), vp),
+                            (ctypes.c_void_p(b_u_td), vp), (ctypes.c_void_p(b_g_td), vp),
+                            (ctypes.c_void_p(b_s_states[0]), vp),
+                        ])
                     if use_deep:
                         self._copy_buf(SL * d, b_h_all, b_h_layers[0])
 
@@ -2319,6 +2549,8 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_ln1_xhat[r]), vp), (ctypes.c_void_p(b_ln1_istd[r]), vp),
                         ])
                         gpu.launch_sgemm(N, d, d, b_ln1_out[r], p_buf[f"Wq_{r}"], b_Q_hop[r])
+                        if use_topdown:
+                            gpu.launch_sgemm(N, d, d, b_plan_q, p_buf[f"W_td_q_{r}"], b_Q_hop[r], beta=1.0)
                         gpu.launch_sgemm(S, d, d, b_c_mat, p_buf[wk_name], b_K_pass_hop[r])
                         gpu.launch_sgemm(S, d, d, b_c_mat, p_buf[wv_name], b_V_pass_hop[r])
                         if sec_sz > 0 and G > 0:
@@ -2369,11 +2601,18 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_ln2_xhat[r]), vp), (ctypes.c_void_p(b_ln2_istd[r]), vp),
                         ])
                         gpu.launch_sgemm(N, ff, d, b_ln2_out[r], p_buf[f"W1_{r}"], b_ff_pre)
-                        self._launch_1d("mt_add_bias_tanh_fwd", N * ff, [
-                            (ctypes.c_int32(N), 4), (ctypes.c_int32(ff), 4),
-                            (ctypes.c_void_p(b_ff_pre), vp), (ctypes.c_void_p(p_buf[f"b1_{r}"]), vp),
-                            (ctypes.c_void_p(b_ff_h_hop[r]), vp),
-                        ])
+                        if use_silu:
+                            self._launch_1d("mt_add_bias_silu_fwd", N * ff, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(ff), 4),
+                                (ctypes.c_void_p(b_ff_pre), vp), (ctypes.c_void_p(p_buf[f"b1_{r}"]), vp),
+                                (ctypes.c_void_p(b_ff_pre_hop[r]), vp), (ctypes.c_void_p(b_ff_h_hop[r]), vp),
+                            ])
+                        else:
+                            self._launch_1d("mt_add_bias_tanh_fwd", N * ff, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(ff), 4),
+                                (ctypes.c_void_p(b_ff_pre), vp), (ctypes.c_void_p(p_buf[f"b1_{r}"]), vp),
+                                (ctypes.c_void_p(b_ff_h_hop[r]), vp),
+                            ])
                         gpu.launch_sgemm(N, d, ff, b_ff_h_hop[r], p_buf[f"W2_{r}"], b_ff_out)
                         if use_dropout:
                             seed_f = (drop_step_seed ^ ((r * 2 + 2) * 0x9E3779B9)) & 0xFFFFFFFF
@@ -2413,6 +2652,8 @@ class MemoryTreeGPUTrainer:
                         gpu.launch_zero_buf(G * d, b_dsec_mat)
                     if use_deep:
                         gpu.launch_zero_buf(SL * d, b_dh_cur)
+                    if use_topdown:
+                        gpu.launch_zero_buf(N * d, b_dplan_q)
 
                     if use_ptr:
                         wk_tp_name = "Wq_tree" if cfg.symmetric_qk else "Wk_tree_ptr"
@@ -2433,6 +2674,8 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_a_tree), vp), (ctypes.c_void_p(b_hit_sum), vp),
                             (ctypes.c_void_p(b_p_copy_y), vp), (ctypes.c_void_p(b_ptr_gate), vp),
                         ])
+                    n_valid_b = int(np.count_nonzero(pack["q_tgt"] > 0))
+                    inv_n_valid = float(1.0 / max(float(n_valid_b), 1.0))
                     if has_soft:
                         q_off = 0
                         for bd in bdocs:
@@ -2449,7 +2692,7 @@ class MemoryTreeGPUTrainer:
                         gpu.write_buffer(b_teacher_probs, teacher_host[:N])
                         self._launch_groups("mt_vocab_softmax_soft_ce", N, 256, [
                             (ctypes.c_int32(N), 4), (ctypes.c_int32(V), 4),
-                            (ctypes.c_float(1.0 / max(float(N), 1.0)), 4),
+                            (ctypes.c_float(inv_n_valid), 4),
                             (ctypes.c_int32(use_ptr), 4),
                             (ctypes.c_void_p(p_buf["b_out"]), vp), (ctypes.c_void_p(b_q_tgt), vp),
                             (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_doc_p0), vp),
@@ -2461,7 +2704,7 @@ class MemoryTreeGPUTrainer:
                     elif use_ptr:
                         self._launch_groups("mt_vocab_softmax_ptr_ce", N, 256, [
                             (ctypes.c_int32(N), 4), (ctypes.c_int32(V), 4),
-                            (ctypes.c_float(1.0 / max(float(N), 1.0)), 4),
+                            (ctypes.c_float(inv_n_valid), 4),
                             (ctypes.c_void_p(p_buf["b_out"]), vp), (ctypes.c_void_p(b_q_tgt), vp),
                             (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_doc_p0), vp),
                             (ctypes.c_void_p(b_p_copy_y), vp), (ctypes.c_void_p(b_ptr_gate), vp),
@@ -2469,7 +2712,12 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_d_gate_raw), vp), (ctypes.c_void_p(b_coeff_ptr), vp),
                         ])
                     else:
-                        gpu.launch_softmax_ce_grad(N, V, p_buf["b_out"], b_q_tgt, b_logits, b_row_losses, mask_zero=False)
+                        self._launch_groups("mt_vocab_softmax_ce", N, 256, [
+                            (ctypes.c_int32(N), 4), (ctypes.c_int32(V), 4),
+                            (ctypes.c_float(inv_n_valid), 4),
+                            (ctypes.c_void_p(p_buf["b_out"]), vp), (ctypes.c_void_p(b_q_tgt), vp),
+                            (ctypes.c_void_p(b_logits), vp), (ctypes.c_void_p(b_row_losses), vp),
+                        ])
 
                     # ================= BACKWARD =================
                     gpu.launch_sgemm(d, V, N, b_s_out, b_logits, g_buf["W_out"], transA=True, beta=1.0)
@@ -2561,11 +2809,18 @@ class MemoryTreeGPUTrainer:
                         gpu.launch_sgemm(ff, d, N, b_ff_h_hop[r], b_ds_ff_in, g_buf[f"W2_{r}"], transA=True, beta=1.0)
                         gpu.launch_col_sum(N, d, b_ds_ff_in, g_buf[f"b2_{r}"])
                         gpu.launch_sgemm(N, ff, d, b_ds_ff_in, p_buf[f"W2_{r}"], b_dff_h, transB=True)
-                        self._launch_1d("mt_tanh_bwd", N * ff, [
-                            (ctypes.c_int32(N * ff), 4),
-                            (ctypes.c_void_p(b_dff_h), vp), (ctypes.c_void_p(b_ff_h_hop[r]), vp),
-                            (ctypes.c_void_p(b_dff_pre), vp),
-                        ])
+                        if use_silu:
+                            self._launch_1d("mt_silu_bwd", N * ff, [
+                                (ctypes.c_int32(N * ff), 4),
+                                (ctypes.c_void_p(b_dff_h), vp), (ctypes.c_void_p(b_ff_pre_hop[r]), vp),
+                                (ctypes.c_void_p(b_dff_pre), vp),
+                            ])
+                        else:
+                            self._launch_1d("mt_tanh_bwd", N * ff, [
+                                (ctypes.c_int32(N * ff), 4),
+                                (ctypes.c_void_p(b_dff_h), vp), (ctypes.c_void_p(b_ff_h_hop[r]), vp),
+                                (ctypes.c_void_p(b_dff_pre), vp),
+                            ])
                         gpu.launch_sgemm(d, ff, N, b_ln2_out[r], b_dff_pre, g_buf[f"W1_{r}"], transA=True, beta=1.0)
                         gpu.launch_col_sum(N, ff, b_dff_pre, g_buf[f"b1_{r}"])
                         gpu.launch_sgemm(N, d, ff, b_dff_pre, p_buf[f"W1_{r}"], b_ds_tmp, transB=True)
@@ -2632,6 +2887,9 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_dK_pass), vp), (ctypes.c_void_p(b_dV_pass), vp),
                         ])
                         gpu.launch_sgemm(d, d, N, b_ln1_out[r], b_dQ, g_buf[f"Wq_{r}"], transA=True, beta=1.0)
+                        if use_topdown:
+                            gpu.launch_sgemm(d, d, N, b_plan_q, b_dQ, g_buf[f"W_td_q_{r}"], transA=True, beta=1.0)
+                            gpu.launch_sgemm(N, d, d, b_dQ, p_buf[f"W_td_q_{r}"], b_dplan_q, transB=True, beta=1.0)
                         gpu.launch_sgemm(d, d, S, b_c_mat, b_dK_pass, g_buf[wk_name], transA=True, beta=1.0)
                         gpu.launch_sgemm(d, d, S, b_c_mat, b_dV_pass, g_buf[wv_name], transA=True, beta=1.0)
                         gpu.launch_sgemm(S, d, d, b_dK_pass, p_buf[wk_name], b_dc_mat, transB=True, beta=1.0)
@@ -2724,6 +2982,84 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_dsec_sal_logits), vp), (ctypes.c_void_p(b_c_mat), vp),
                             (ctypes.c_void_p(g_buf["w_sec_sal"]), vp),
                         ])
+
+                    # Active Level-2 Macro Planner backward (top-down anchor + query demand + JEPA cosine loss)
+                    if use_topdown:
+                        self._launch_1d("mt_td_anchor_bwd", N * d, [
+                            (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_q_seg), vp), (ctypes.c_void_p(b_q_doc_p0), vp),
+                            (ctypes.c_void_p(b_ds), vp), (ctypes.c_void_p(b_u_td), vp), (ctypes.c_void_p(b_g_td), vp),
+                            (ctypes.c_void_p(b_da_td), vp), (ctypes.c_void_p(b_dz_td), vp),
+                        ])
+                        gpu.launch_sgemm(d, d, N, b_plan_q, b_da_td, g_buf["W_td_s"], transA=True, beta=1.0)
+                        self._col_sum_add(N, d, b_da_td, g_buf["b_td_s"])
+                        gpu.launch_sgemm(d, d, N, b_s_init_td, b_dz_td, g_buf["W_td_gs"], transA=True, beta=1.0)
+                        gpu.launch_sgemm(d, d, N, b_plan_q, b_dz_td, g_buf["W_td_gp"], transA=True, beta=1.0)
+                        self._col_sum_add(N, d, b_dz_td, g_buf["b_td_g"])
+                        gpu.launch_sgemm(N, d, d, b_dz_td, p_buf["W_td_gs"], b_ds, transB=True, beta=1.0)
+                        gpu.launch_sgemm(N, d, d, b_da_td, p_buf["W_td_s"], b_dplan_q, transB=True, beta=1.0)
+                        gpu.launch_sgemm(N, d, d, b_dz_td, p_buf["W_td_gp"], b_dplan_q, transB=True, beta=1.0)
+
+                        # Deterministic gather-reduce dplan_q -> dplan_vec (zero atomics; zeros doc first seg!)
+                        self._launch_1d("mt_dplan_seg_reduce", S * d, [
+                            (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_seg_has_prev), vp),
+                            (ctypes.c_void_p(b_seg_q_start), vp), (ctypes.c_void_p(b_seg_q_end), vp),
+                            (ctypes.c_void_p(b_dplan_q), vp), (ctypes.c_void_p(b_dplan_vec), vp),
+                        ])
+                        if macro_pred_w > 0.0:
+                            self._launch_1d("mt_macro_cos_bwd", S, [
+                                (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_float(macro_pred_w), 4),
+                                (ctypes.c_void_p(b_seg_has_prev), vp), (ctypes.c_void_p(b_seg_macro_w), vp),
+                                (ctypes.c_void_p(b_plan_vec), vp), (ctypes.c_void_p(b_c_mat), vp),
+                                (ctypes.c_void_p(b_dplan_vec), vp), (ctypes.c_void_p(b_macro_losses), vp),
+                            ])
+                        self._launch_groups("mt_layernorm_bwd_dx", S, 64, [
+                            (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_dplan_vec), vp), (ctypes.c_void_p(b_plan_xhat), vp),
+                            (ctypes.c_void_p(b_plan_istd), vp), (ctypes.c_void_p(p_buf["ln_plan_g"]), vp),
+                            (ctypes.c_void_p(b_dplan_raw), vp),
+                        ])
+                        self._launch_1d("mt_layernorm_bwd_gb", d, [
+                            (ctypes.c_int32(S), 4), (ctypes.c_int32(d), 4),
+                            (ctypes.c_void_p(b_dplan_vec), vp), (ctypes.c_void_p(b_plan_xhat), vp),
+                            (ctypes.c_void_p(g_buf["ln_plan_g"]), vp), (ctypes.c_void_p(g_buf["ln_plan_b"]), vp),
+                        ])
+                        gpu.launch_sgemm(d, d, S, b_p_macro, b_dplan_raw, g_buf["W_plan"], transA=True, beta=1.0)
+                        self._col_sum_add(S, d, b_dplan_raw, g_buf["b_plan"])
+                        gpu.launch_sgemm(S, d, d, b_dplan_raw, p_buf["W_plan"], b_dp_macro, transB=True)
+
+                        if max_S_doc > 1:
+                            gpu.launch_zero_buf(B_docs * d, b_dh_mp_next)
+                            for p_step in range(max_S_doc - 1, 0, -1):
+                                self._launch_1d("mt_macro_step_bwd", B_docs * d, [
+                                    (ctypes.c_int32(B_docs), 4), (ctypes.c_int32(d), 4), (ctypes.c_int32(p_step), 4),
+                                    (ctypes.c_void_p(b_doc_p0), vp), (ctypes.c_void_p(b_doc_p1), vp),
+                                    (ctypes.c_void_p(b_c_mat), vp), (ctypes.c_void_p(b_p_macro), vp),
+                                    (ctypes.c_void_p(b_u_mp), vp), (ctypes.c_void_p(b_g_mp), vp),
+                                    (ctypes.c_void_p(b_dp_macro), vp), (ctypes.c_void_p(b_dh_mp_next), vp),
+                                    (ctypes.c_void_p(b_x_prev_b), vp), (ctypes.c_void_p(b_h_prev_b), vp),
+                                    (ctypes.c_void_p(b_dpre_mp_u), vp), (ctypes.c_void_p(b_dpre_mp_g), vp),
+                                    (ctypes.c_void_p(b_dc_mat), vp), (ctypes.c_void_p(b_mp_h_cur), vp),
+                                ])
+                                gpu.launch_sgemm(d, d, B_docs, b_x_prev_b, b_dpre_mp_u, g_buf["W_mp_x"], transA=True, beta=1.0)
+                                gpu.launch_sgemm(d, d, B_docs, b_h_prev_b, b_dpre_mp_u, g_buf["W_mp_h"], transA=True, beta=1.0)
+                                self._col_sum_add(B_docs, d, b_dpre_mp_u, g_buf["b_mp_u"])
+                                gpu.launch_sgemm(d, d, B_docs, b_x_prev_b, b_dpre_mp_g, g_buf["W_mg_x"], transA=True, beta=1.0)
+                                gpu.launch_sgemm(d, d, B_docs, b_h_prev_b, b_dpre_mp_g, g_buf["W_mg_h"], transA=True, beta=1.0)
+                                self._col_sum_add(B_docs, d, b_dpre_mp_g, g_buf["b_mg"])
+                                # Backprop dpre_mp_u / dpre_mp_g into dc_mat[s-1] and dh_mp_next
+                                gpu.launch_sgemm(B_docs, d, d, b_dpre_mp_u, p_buf["W_mp_x"], b_mp_hu, transB=True)
+                                gpu.launch_sgemm(B_docs, d, d, b_dpre_mp_g, p_buf["W_mg_x"], b_mp_hu, transB=True, beta=1.0)
+                                self._launch_1d("mt_macro_add_dc_prev", B_docs * d, [
+                                    (ctypes.c_int32(B_docs), 4), (ctypes.c_int32(d), 4), (ctypes.c_int32(p_step), 4),
+                                    (ctypes.c_void_p(b_doc_p0), vp), (ctypes.c_void_p(b_doc_p1), vp),
+                                    (ctypes.c_void_p(b_mp_hu), vp), (ctypes.c_void_p(b_dc_mat), vp),
+                                ])
+                                self._copy_buf(B_docs * d, b_mp_h_cur, b_dh_mp_next)
+                                gpu.launch_sgemm(B_docs, d, d, b_dpre_mp_u, p_buf["W_mp_h"], b_dh_mp_next, transB=True, beta=1.0)
+                                gpu.launch_sgemm(B_docs, d, d, b_dpre_mp_g, p_buf["W_mg_h"], b_dh_mp_next, transB=True, beta=1.0)
 
                     # Passage LN & prev_link backward
                     self._launch_groups("mt_layernorm_bwd_dx", S, 64, [
@@ -2872,9 +3208,12 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(v_buf[name]), vp),
                         ])
 
-                    # Only 1 tiny readback per step: scalar mean loss!
+                    # Only 1 tiny readback per step: scalar mean loss over valid (tgt > 0) targets!
                     gpu.read_buffer(b_row_losses, row_losses_host[:N])
-                    loss_val = float(np.mean(row_losses_host[:N]))
+                    loss_val = float(np.sum(row_losses_host[:N])) * inv_n_valid
+                    if use_topdown and macro_pred_w > 0.0:
+                        gpu.read_buffer(b_macro_losses, macro_losses_host[:S])
+                        loss_val += float(np.sum(macro_losses_host[:S]))
                     ep_losses.append(loss_val)
                     step_global += 1
                     if log_every > 0 and step_global % log_every == 0:
@@ -3079,12 +3418,277 @@ class MemoryTreeGPUTrainer:
             v_buf[gid] = v;
             param[gid] = param[gid] * wd_scale - lr_step * (m / (sqrt(v) + 1e-6f));
         }
+        __kernel void mt_add_bias_silu_fwd(
+            const int N, const int D,
+            __global const float* x_pre, __global const float* bias,
+            __global float* pre_out, __global float* out
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= N * D) return;
+            float x = x_pre[gid] + bias[gid % D];
+            float c = clamp(x, -30.0f, 30.0f);
+            float sig = 1.0f / (1.0f + exp(-c));
+            pre_out[gid] = x;
+            out[gid] = x * sig;
+        }
+        __kernel void mt_silu_bwd(
+            const int total,
+            __global const float* dout, __global const float* x_pre,
+            __global float* dpre
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= total) return;
+            float x = x_pre[gid];
+            float c = clamp(x, -30.0f, 30.0f);
+            float sig = 1.0f / (1.0f + exp(-c));
+            dpre[gid] = dout[gid] * sig * (1.0f + x * (1.0f - sig));
+        }
+        __kernel void mt_macro_step_fwd(
+            const int B, const int d, const int p_step,
+            __global const int* doc_p0, __global const int* doc_p1,
+            __global const float* c_mat, __global const float* cx_u, __global const float* cx_g,
+            __global const float* mh_u, __global const float* mh_g,
+            __global float* h_cur, __global float* p_macro,
+            __global float* u_mp, __global float* g_mp
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= B * d) return;
+            int k = gid % d;
+            int b = gid / d;
+            int s = doc_p0[b] + p_step;
+            if (s >= doc_p1[b]) return;
+            float hp = (p_step == 1) ? 0.0f : h_cur[gid];
+            int prev_idx = (s - 1) * d + k;
+            float xp = c_mat[prev_idx];
+            float u = tanh(cx_u[prev_idx] + mh_u[gid]);
+            float cg = clamp(cx_g[prev_idx] + mh_g[gid], -30.0f, 30.0f);
+            float g = 1.0f / (1.0f + exp(-cg));
+            float hn = (1.0f - g) * hp + g * (xp + u);
+            h_cur[gid] = hn;
+            int cur_idx = s * d + k;
+            p_macro[cur_idx] = hn;
+            u_mp[cur_idx] = u;
+            g_mp[cur_idx] = g;
+        }
+        __kernel void mt_zero_first_seg(
+            const int S, const int d,
+            __global const int* seg_has_prev, __global float* mat
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= S * d) return;
+            int s = gid / d;
+            if (!seg_has_prev[s]) mat[gid] = 0.0f;
+        }
+        __kernel void mt_auto_section_partition(
+            const int B, const int d, const int max_sec_len, const float auto_th, const int use_plan,
+            __global const int* doc_p0, __global const int* doc_p1,
+            __global const float* c_mat, __global const float* plan_vec,
+            __global int* seg_to_sec, __global int* sec_p_start, __global int* sec_p_end
+        ) {
+            int b = get_global_id(0);
+            if (b >= B) return;
+            int p0 = doc_p0[b];
+            int p1 = doc_p1[b];
+            for (int p = p0; p < p1; ++p) {
+                sec_p_start[p] = 0;
+                sec_p_end[p] = 0;
+            }
+            int g_id = p0;
+            int st = p0;
+            for (int p = p0; p < p1; ++p) {
+                float surp = 0.0f;
+                if (p > p0) {
+                    int base_c = p * d;
+                    int base_r = use_plan ? (p * d) : ((p - 1) * d);
+                    float dot = 0.0f, nc = 0.0f, nr = 0.0f;
+                    for (int k = 0; k < d; ++k) {
+                        float cv = c_mat[base_c + k];
+                        float rv = use_plan ? plan_vec[base_r + k] : c_mat[base_r + k];
+                        dot += rv * cv;
+                        nc += cv * cv;
+                        nr += rv * rv;
+                    }
+                    float denom = fmax(sqrt(nc) * sqrt(nr), 1e-8f);
+                    surp = clamp(1.0f - dot / denom, 0.0f, 2.0f);
+                }
+                seg_to_sec[p] = g_id;
+                int cur_len = p - st + 1;
+                if (cur_len >= max_sec_len || (p > st && surp > auto_th)) {
+                    sec_p_start[g_id] = st;
+                    sec_p_end[g_id] = p + 1;
+                    g_id += 1;
+                    st = p + 1;
+                }
+            }
+            if (st < p1) {
+                sec_p_start[g_id] = st;
+                sec_p_end[g_id] = p1;
+            }
+        }
+        __kernel void mt_gather_plan_q(
+            const int N, const int d,
+            __global const int* q_seg, __global const float* plan_vec, __global float* plan_q
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= N * d) return;
+            int k = gid % d;
+            int q = gid / d;
+            plan_q[gid] = plan_vec[q_seg[q] * d + k];
+        }
+        __kernel void mt_td_anchor_fwd(
+            const int N, const int d,
+            __global const int* q_seg, __global const int* q_doc_p0,
+            __global const float* s_init,
+            __global const float* u_pre, __global const float* b_td_s,
+            __global const float* g_pre, __global const float* b_td_g,
+            __global float* u_out, __global float* g_out, __global float* s_out
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= N * d) return;
+            int k = gid % d;
+            int q = gid / d;
+            float u = tanh(u_pre[gid] + b_td_s[k]);
+            float cg = clamp(g_pre[gid] + b_td_g[k], -30.0f, 30.0f);
+            float g = 1.0f / (1.0f + exp(-cg));
+            u_out[gid] = u;
+            g_out[gid] = g;
+            s_out[gid] = (q_seg[q] > q_doc_p0[q]) ? (s_init[gid] + g * u) : s_init[gid];
+        }
+        __kernel void mt_td_anchor_bwd(
+            const int N, const int d,
+            __global const int* q_seg, __global const int* q_doc_p0,
+            __global const float* ds, __global const float* u_td, __global const float* g_td,
+            __global float* da_td, __global float* dz_td
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= N * d) return;
+            int q = gid / d;
+            if (q_seg[q] > q_doc_p0[q]) {
+                float dsv = ds[gid];
+                float u = u_td[gid];
+                float g = g_td[gid];
+                da_td[gid] = dsv * g * (1.0f - u * u);
+                dz_td[gid] = dsv * u * g * (1.0f - g);
+            } else {
+                da_td[gid] = 0.0f;
+                dz_td[gid] = 0.0f;
+            }
+        }
+        __kernel void mt_dplan_seg_reduce(
+            const int S, const int d,
+            __global const int* seg_has_prev,
+            __global const int* seg_q_start, __global const int* seg_q_end,
+            __global const float* dplan_q, __global float* dplan_vec
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= S * d) return;
+            int k = gid % d;
+            int s = gid / d;
+            if (!seg_has_prev[s]) {
+                dplan_vec[gid] = 0.0f;
+                return;
+            }
+            int q0 = seg_q_start[s];
+            int q1 = seg_q_end[s];
+            float acc = 0.0f;
+            for (int q = q0; q < q1; ++q) acc += dplan_q[q * d + k];
+            dplan_vec[gid] = acc;
+        }
+        __kernel void mt_macro_cos_bwd(
+            const int S, const int d, const float macro_w,
+            __global const int* seg_has_prev, __global const float* seg_macro_w,
+            __global const float* plan_vec, __global const float* c_mat,
+            __global float* dplan_vec, __global float* macro_losses
+        ) {
+            int s = get_global_id(0);
+            if (s >= S) return;
+            if (!seg_has_prev[s]) {
+                macro_losses[s] = 0.0f;
+                return;
+            }
+            int base = s * d;
+            float na = 0.0f, nb = 0.0f, dot = 0.0f;
+            for (int k = 0; k < d; ++k) {
+                float a = plan_vec[base + k];
+                float b = c_mat[base + k];
+                na += a * a;
+                nb += b * b;
+                dot += a * b;
+            }
+            float an = fmax(sqrt(na), 1e-8f);
+            float bn = fmax(sqrt(nb), 1e-8f);
+            float cos_v = dot / (an * bn);
+            float sw = macro_w * seg_macro_w[s];
+            macro_losses[s] = sw * (1.0f - cos_v);
+            float inv_an = 1.0f / an;
+            float inv_bn = 1.0f / bn;
+            for (int k = 0; k < d; ++k) {
+                float a_hat = plan_vec[base + k] * inv_an;
+                float b_hat = c_mat[base + k] * inv_bn;
+                dplan_vec[base + k] += -sw * (b_hat - cos_v * a_hat) * inv_an;
+            }
+        }
+        __kernel void mt_macro_step_bwd(
+            const int B, const int d, const int p_step,
+            __global const int* doc_p0, __global const int* doc_p1,
+            __global const float* c_mat, __global const float* p_macro,
+            __global const float* u_mp, __global const float* g_mp,
+            __global const float* dp_macro, __global const float* dh_next,
+            __global float* x_prev_out, __global float* h_prev_out,
+            __global float* dpre_u_out, __global float* dpre_g_out,
+            __global float* dc_mat, __global float* dh_direct_out
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= B * d) return;
+            int k = gid % d;
+            int b = gid / d;
+            int s = doc_p0[b] + p_step;
+            if (s >= doc_p1[b]) {
+                x_prev_out[gid] = 0.0f;
+                h_prev_out[gid] = 0.0f;
+                dpre_u_out[gid] = 0.0f;
+                dpre_g_out[gid] = 0.0f;
+                dh_direct_out[gid] = dh_next[gid];
+                return;
+            }
+            int cur_idx = s * d + k;
+            int prev_idx = (s - 1) * d + k;
+            float dht = dp_macro[cur_idx] + dh_next[gid];
+            float xp = c_mat[prev_idx];
+            float hp = (p_step == 1) ? 0.0f : p_macro[prev_idx];
+            float u = u_mp[cur_idx];
+            float g = g_mp[cur_idx];
+            x_prev_out[gid] = xp;
+            h_prev_out[gid] = hp;
+            dpre_u_out[gid] = dht * g * (1.0f - u * u);
+            dpre_g_out[gid] = dht * (xp + u - hp) * g * (1.0f - g);
+            dc_mat[prev_idx] += dht * g;
+            dh_direct_out[gid] = dht * (1.0f - g);
+        }
+        __kernel void mt_macro_add_dc_prev(
+            const int B, const int d, const int p_step,
+            __global const int* doc_p0, __global const int* doc_p1,
+            __global const float* dx_prev, __global float* dc_mat
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= B * d) return;
+            int k = gid % d;
+            int b = gid / d;
+            int s = doc_p0[b] + p_step;
+            if (s < doc_p1[b]) {
+                dc_mat[(s - 1) * d + k] += dx_prev[gid];
+            }
+        }
         """
         prog = self._compile_program(extra)
         for name in (
             "mt_copy_buf", "mt_extract_t", "mt_add_t", "mt_add_row_bias", "mt_col_sum_add",
             "mt_dropout_res_bias_add", "mt_dropout_apply",
             "mt_grad_sum_sq", "mt_compute_clip_scale", "mt_adamw_clipped",
+            "mt_add_bias_silu_fwd", "mt_silu_bwd",
+            "mt_macro_step_fwd", "mt_zero_first_seg", "mt_auto_section_partition",
+            "mt_gather_plan_q", "mt_td_anchor_fwd", "mt_td_anchor_bwd",
+            "mt_dplan_seg_reduce", "mt_macro_cos_bwd", "mt_macro_step_bwd", "mt_macro_add_dc_prev",
         ):
             err = ctypes.c_int32(0)
             k = self._ocl.clCreateKernel(prog, name.encode("ascii"), ctypes.byref(err))

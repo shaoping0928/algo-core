@@ -551,21 +551,28 @@ class SemanticSignalBridge:
         self,
         model: MemoryTreeQKV,
         docs: Sequence[Sequence[int]],
-    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+        *,
+        return_targets: bool = False,
+    ) -> Tuple[Any, ...]:
         """Pack multiple documents with ``0``-token separators and exact per-doc neural isolation.
 
-        Returns ``(stream_tokens, base_logits[len-1, V], signals[name -> int64[len-1]])``.
-        Boundary transitions targeting ``0`` are automatically masked out by
-        ``FeatureProposalEngine`` and ``SparseFeatureFactorHead``.
+        Returns ``(stream_tokens, base_logits[len-1, V], signals[name -> int64[len-1]])``,
+        or a 4-tuple adding ``masked_targets[len-1]`` when ``return_targets=True``.
+        ``masked_targets`` sets BOTH cross-document boundary transitions
+        (``doc_end -> 0`` AND ``0 -> next_doc_start``) to ``0`` so rule fitting,
+        validation, entropy gating, and evaluation score strictly identical
+        intra-document positions as per-document backbone evaluation.
         """
         V = model.vocab_size
         spec_names = [name for name, _ in self.signal_specs()]
         tok_parts: List[np.ndarray] = []
         log_parts: List[np.ndarray] = []
+        tgt_parts: List[np.ndarray] = []
         sig_parts: Dict[str, List[np.ndarray]] = {name: [] for name in spec_names}
 
         sep_tok = np.zeros(1, dtype=np.int64)
         sep_log = np.zeros((2, V), dtype=np.float32)
+        sep_tgt = np.zeros(2, dtype=np.int64)
         sep_sig = np.full(2, -1, dtype=np.int64)
 
         valid_docs = [np.asarray(d, dtype=np.int64).reshape(-1) for d in docs if len(d) >= 2]
@@ -574,23 +581,30 @@ class SemanticSignalBridge:
             if idx > 0:
                 tok_parts.append(sep_tok)
                 log_parts.append(sep_log)
+                tgt_parts.append(sep_tgt)
                 for name in spec_names:
                     sig_parts[name].append(sep_sig)
             tok_parts.append(arr)
             log_parts.append(b_log)
+            tgt_parts.append(np.where((arr[1:] > 0) & (arr[1:] < V), arr[1:], 0).astype(np.int64))
             for name in spec_names:
                 sig_parts[name].append(sigs[name])
 
         if not tok_parts:
-            return (
+            empty_res = (
                 np.zeros(0, dtype=np.int64),
                 np.zeros((0, V), dtype=np.float32),
                 {name: np.zeros(0, dtype=np.int64) for name in spec_names},
             )
+            return (*empty_res, np.zeros(0, dtype=np.int64)) if return_targets else empty_res
         stream = np.concatenate(tok_parts, axis=0)
         base_logits = np.concatenate(log_parts, axis=0)
+        targets = np.concatenate(tgt_parts, axis=0)
         signals = {name: np.concatenate(sig_parts[name], axis=0) for name in spec_names}
         assert len(base_logits) == len(stream) - 1
+        assert len(targets) == len(stream) - 1
+        if return_targets:
+            return stream, base_logits, signals, targets
         return stream, base_logits, signals
 
     def make_live_provider(

@@ -52,17 +52,19 @@ from probes.multitopic_balanced_v2_probe import _blend_context  # noqa: E402
 
 PREV_9EP_JSON = ROOT / "results" / "structured_text" / "deep_tree_backbone_multitopic_9ep_probe.json"
 PREV_D256_JSON = ROOT / "results" / "structured_text" / "deep_tree_d256_multitopic_10ep_probe.json"
+PREV_D256_13M_JSON = ROOT / "results" / "structured_text" / "deep_tree_d256_13m_probe.json"
 PREV_V2_JSON = ROOT / "results" / "structured_text" / "multitopic_balanced_v2_probe.json"
 REF_2560_BUNDLE = ROOT / "results" / "structured_text" / "deep_tree_backbone_multitopic_9ep_model.pkl"
 OUT_BUNDLE = ROOT / "results" / "structured_text" / "deep_tree_d256_13m_model.pkl"
 OUT_JSON = ROOT / "results" / "structured_text" / "deep_tree_d256_13m_probe.json"
 
-_TRAD_MARKERS = set("們這來時會個說國為過還對學開關點實車機長門問間見聽書寫買賣錢麼隻惡讓")
+_TRAD_MARKERS = set("們這來時會個說國為過還對學開關點實車機長門問間見聽書寫買賣錢麼隻惡讓牠著")
 _BAD_SUBSTRINGS = ("http://", "https://", "```", "\\frac", "\\sum", "\\begin", "<img", "www.")
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL)
 _MD_JUNK_RE = re.compile(r"[#*`>|]+")
 _WS_RE = re.compile(r"[ \t\r]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
+_CHAPTER_LINE_RE = re.compile(r"^\s*(?:第[一二三四五六七八九十百千万零〇\d]+[章节回卷部篇节].{0,24}|[一二三四五六七八九十百千万零〇\d]{1,6})\s*$")
 
 
 def _is_cjk(ch: str) -> bool:
@@ -71,7 +73,8 @@ def _is_cjk(ch: str) -> bool:
 
 
 def _clean_text(text: str) -> str:
-    t = _WS_RE.sub(" ", text.replace("\u3000", " ").replace("\r\n", "\n").replace("\r", "\n"))
+    t = text.replace("\ufeff", "").replace("\u200b", "").replace("\u3000", " ").replace("\r\n", "\n").replace("\r", "\n")
+    t = _WS_RE.sub(" ", t)
     t = _MULTI_NL_RE.sub("\n\n", t).strip()
     return t
 
@@ -96,8 +99,13 @@ def _is_clean_modern_zh(text: str, *, min_len: int = 24, max_len: int = 420, min
 
 
 def _chunk_paragraphs(raw: str, *, min_len: int = 90, max_len: int = 340) -> List[str]:
-    """Pack consecutive clean paragraphs into 90..340-char coherent chunks."""
-    paras = [_clean_text(p) for p in raw.split("\n") if p.strip()]
+    """Pack consecutive clean paragraphs into 90..340-char coherent chunks (stripping chapter headings & BOM)."""
+    paras = []
+    for p in raw.split("\n"):
+        cp = _clean_text(p)
+        if not cp or _CHAPTER_LINE_RE.match(cp):
+            continue
+        paras.append(cp)
     out: List[str] = []
     buf: List[str] = []
     cur_len = 0
@@ -447,7 +455,14 @@ def main() -> None:
     ap.add_argument("--vocab-size", type=int, default=3840, help="Target clean vocab size")
     ap.add_argument("--dropout", type=float, default=0.10, help="Residual/FFN dropout rate")
     ap.add_argument("--lr", type=float, default=0.0009, help="Peak learning rate")
+    ap.add_argument("--ff-mult", type=int, default=1, help="FFN hidden width multiplier (e.g. 4 for 4x FFN)")
+    ap.add_argument("--ff-act", type=str, default="tanh", choices=("tanh", "silu"), help="FFN activation")
+    ap.add_argument("--out-tag", type=str, default="", help="Optional suffix tag for output model/json filenames")
+    ap.add_argument("--eval-only", type=str, default="", help="Load saved .pkl checkpoint and re-run Stage 2-4 eval only")
     args = ap.parse_args()
+
+    out_bundle = OUT_BUNDLE if not args.out_tag else ROOT / "results" / "structured_text" / f"deep_tree_d256_{args.out_tag}_model.pkl"
+    out_json = OUT_JSON if not args.out_tag else ROOT / "results" / "structured_text" / f"deep_tree_d256_{args.out_tag}_probe.json"
 
     t_all = time.perf_counter()
     print(f"=== Building Clean Zero-Leakage Chinese Corpus (smoke={args.smoke}) ===", flush=True)
@@ -481,120 +496,143 @@ def main() -> None:
             ref_vocab = pickle.load(f)["vocab"]
         ref_stoi = {ch: i for i, ch in enumerate(ref_vocab)}
 
-    tr_docs = _encode_texts(train_texts, stoi)
-    disc_tr = _encode_texts(dev_tr_texts, stoi)
-    disc_dev = _encode_texts(dev_es_texts, stoi)
-    tr_cov = sum(int(np.count_nonzero(a[1:])) for a in tr_docs) / max(sum(len(a) - 1 for a in tr_docs), 1)
-    print(f"Vocab size={len(vocab):,} (train cov={tr_cov:.3%}, H={tr_entropy:.2f} bits)", flush=True)
+    if args.eval_only:
+        ckpt_p = Path(args.eval_only)
+        with ckpt_p.open("rb") as f:
+            ck = pickle.load(f)
+        vocab = ck["vocab"]
+        model = ck["model"]
+        stoi = {ch: i for i, ch in enumerate(vocab)}
+        tr_docs = _encode_texts(train_texts, stoi)
+        disc_tr = _encode_texts(dev_tr_texts, stoi)
+        disc_dev = _encode_texts(dev_es_texts, stoi)
+        tr_cov = sum(int(np.count_nonzero(a[1:])) for a in tr_docs) / max(sum(len(a) - 1 for a in tr_docs), 1)
+        n_params = _tree_param_count(model)
+        cfg = model.config
+        n_epochs = len(ck.get("ep_metrics", []))
+        lr_max = float(args.lr)
+        ep_metrics = ck.get("ep_metrics", [])
+        loss_hist = ck.get("loss_hist", [])
+        best_dev_nll = min((m["dev_nll"] for m in ep_metrics), default=0.0)
+        train_only_sec = sum(m["train_sec"] for m in ep_metrics)
+        print(f"Loaded checkpoint {ckpt_p} ({n_params:,} params, V={len(vocab)}) for Stage 2-4 re-evaluation", flush=True)
+    else:
+        tr_docs = _encode_texts(train_texts, stoi)
+        disc_tr = _encode_texts(dev_tr_texts, stoi)
+        disc_dev = _encode_texts(dev_es_texts, stoi)
+        tr_cov = sum(int(np.count_nonzero(a[1:])) for a in tr_docs) / max(sum(len(a) - 1 for a in tr_docs), 1)
+        print(f"Vocab size={len(vocab):,} (train cov={tr_cov:.3%}, H={tr_entropy:.2f} bits)", flush=True)
 
-    boundary_ids = tuple(stoi[ch] for ch in ("\n", "。", "！", "？") if ch in stoi)
-    n_epochs = 2 if args.smoke else int(args.epochs)
-    cfg = MemoryTreeQKVConfig(
-        dim=256,
-        num_heads=8,
-        num_hops=4,
-        max_segment_len=28,
-        boundary_ids=boundary_ids,
-        chunk_size=28,
-        passage_mode="structured",
-        enable_prev_link=True,
-        enable_local_attn=True,
-        include_prev_leaves=True,
-        deep_local_layers=True,
-        symmetric_qk=False,
-        shared_tree_kv=False,
-        enable_pointer=False,
-        max_prior_passages=24,
-        section_size=6,
-        section_prior=0.5,
-        dtype="float32",
-        lr=float(args.lr),
-        weight_decay=0.002,
-        grad_clip=5.0,
-        dropout=float(args.dropout),
-        seed=23,
-    )
-    model = MemoryTreeQKV(vocab_size=len(vocab), config=cfg)
-    n_params = _tree_param_count(model)
-    print(
-        f"\n=== Stage 1: GPU Training Regularized dim=256 DeepTree ===\n"
-        f"  Params: {n_params:,} ({n_params * 4 / 1e6:.2f} MB weights) | tok/param={tot_chars / n_params:.2f}x\n"
-        f"  Config: dropout={cfg.dropout}, wd={cfg.weight_decay}, global_grad_clip={cfg.grad_clip}, "
-        f"peak_lr={cfg.lr}, epochs={n_epochs}, max_tok=2560, dps<=64",
-        flush=True,
-    )
-
-    # Step-level warmup in epoch 1, smooth epoch-to-epoch cosine schedule across epochs
-    lr_max = float(args.lr)
-    lr_min = 0.00010
-    ep_metrics = []
-    loss_hist: List[float] = []
-    best_dev_nll = float("inf")
-    best_params = None
-
-    for ep in range(1, n_epochs + 1):
-        t_ep = time.perf_counter()
-        if ep == 1:
-            wu = 10 if args.smoke else 150
-            lr_val = lr_max
-            cos_in_ep = False
-        else:
-            wu = 0
-            frac = (ep - 1) / float(max(n_epochs - 1, 1))
-            lr_val = lr_min + (lr_max - lr_min) * 0.5 * (1.0 + np.cos(np.pi * frac))
-            cos_in_ep = False
-        model.config = replace(model.config, lr=float(lr_val))
-        ep_l = model.fit_documents(
-            tr_docs,
-            epochs=1,
-            docs_per_step=64,
-            max_tokens_per_step=2560,
-            seed=23 + ep * 97,
-            cosine_lr=cos_in_ep,
-            warmup_steps=wu,
-            use_gpu=True,
-            log_every=0 if args.smoke else 1000,
+        boundary_ids = tuple(stoi[ch] for ch in ("\n", "。", "！", "？") if ch in stoi)
+        n_epochs = 2 if args.smoke else int(args.epochs)
+        cfg = MemoryTreeQKVConfig(
+            dim=256,
+            num_heads=8,
+            num_hops=4,
+            max_segment_len=28,
+            boundary_ids=boundary_ids,
+            chunk_size=28,
+            passage_mode="structured",
+            enable_prev_link=True,
+            enable_local_attn=True,
+            include_prev_leaves=True,
+            deep_local_layers=True,
+            symmetric_qk=False,
+            shared_tree_kv=False,
+            enable_pointer=False,
+            max_prior_passages=24,
+            section_size=6,
+            section_prior=0.5,
+            dtype="float32",
+            lr=float(args.lr),
+            weight_decay=0.002,
+            grad_clip=5.0,
+            dropout=float(args.dropout),
+            ff_mult=int(args.ff_mult),
+            ff_act=str(args.ff_act),
+            seed=23,
         )
-        t_train = time.perf_counter() - t_ep
-        dev_p = _tree_eval_probs(model, disc_dev)
-        m_dev, _, _, _ = _eval_docs_probs(disc_dev, dev_p)
-        dt_ep = time.perf_counter() - t_ep
-        loss_hist.append(round(ep_l[0], 4))
-        mark = ""
-        if m_dev["nll"] < best_dev_nll:
-            best_dev_nll = m_dev["nll"]
-            best_params = {k: v.copy() for k, v in model.params.items()}
-            mark = " *BEST*"
-        ep_metrics.append({
-            "epoch": ep,
-            "lr": round(float(lr_val), 5),
-            "warmup_steps": wu,
-            "train_loss": round(ep_l[0], 4),
-            "dev_nll": round(m_dev["nll"], 5),
-            "dev_ppl": round(m_dev["ppl"], 2),
-            "dev_top1": round(m_dev["top1"], 4),
-            "train_sec": round(t_train, 1),
-            "train_tok_per_sec": round(tot_chars / max(t_train, 1e-6), 0),
-        })
+        model = MemoryTreeQKV(vocab_size=len(vocab), config=cfg)
+        n_params = _tree_param_count(model)
         print(
-            f"  ep={ep:2d}/{n_epochs} (lr={lr_val:.5f}, wu={wu:3d}) train_loss={ep_l[0]:.4f} "
-            f"dev_es_nll={m_dev['nll']:.5f} dev_ppl={m_dev['ppl']:5.2f} dev_top1={m_dev['top1']:.2%} "
-            f"(GPU={t_train:.1f}s @ {tot_chars / max(t_train, 1e-6):,.0f} tok/s, tot={dt_ep:.1f}s){mark}",
+            f"\n=== Stage 1: GPU Training Regularized dim=256 DeepTree (ff={cfg.ff_mult}x {cfg.ff_act}) ===\n"
+            f"  Params: {n_params:,} ({n_params * 4 / 1e6:.2f} MB weights) | tok/param={tot_chars / n_params:.2f}x\n"
+            f"  Config: dropout={cfg.dropout}, wd={cfg.weight_decay}, global_grad_clip={cfg.grad_clip}, "
+            f"ff_mult={cfg.ff_mult}, ff_act={cfg.ff_act}, peak_lr={cfg.lr}, epochs={n_epochs}, max_tok=2560, dps<=64",
             flush=True,
         )
-        # Incremental checkpoint save on every new best so progress is never lost
-        if mark and not args.smoke:
-            with OUT_BUNDLE.open("wb") as f:
-                pickle.dump({"vocab": vocab, "model": model, "loss_hist": loss_hist, "ep_metrics": ep_metrics}, f, protocol=5)
 
-    if best_params is not None:
-        model.params = best_params
-    train_only_sec = sum(m["train_sec"] for m in ep_metrics)
-    print(
-        f"GPU {n_epochs}-epoch training done: GPU train={train_only_sec:.1f}s "
-        f"({tot_chars * n_epochs / max(train_only_sec, 1e-6):,.0f} tok/s avg, best dev_nll={best_dev_nll:.5f})",
-        flush=True,
-    )
+        # Step-level warmup in epoch 1, smooth epoch-to-epoch cosine schedule across epochs
+        lr_max = float(args.lr)
+        lr_min = 0.00010
+        ep_metrics = []
+        loss_hist: List[float] = []
+        best_dev_nll = float("inf")
+        best_params = None
+
+        for ep in range(1, n_epochs + 1):
+            t_ep = time.perf_counter()
+            if ep == 1:
+                wu = 10 if args.smoke else 150
+                lr_val = lr_max
+                cos_in_ep = False
+            else:
+                wu = 0
+                frac = (ep - 1) / float(max(n_epochs - 1, 1))
+                lr_val = lr_min + (lr_max - lr_min) * 0.5 * (1.0 + np.cos(np.pi * frac))
+                cos_in_ep = False
+            model.config = replace(model.config, lr=float(lr_val))
+            ep_l = model.fit_documents(
+                tr_docs,
+                epochs=1,
+                docs_per_step=64,
+                max_tokens_per_step=2560,
+                seed=23 + ep * 97,
+                cosine_lr=cos_in_ep,
+                warmup_steps=wu,
+                use_gpu=True,
+                log_every=0 if args.smoke else 1000,
+            )
+            t_train = time.perf_counter() - t_ep
+            dev_p = _tree_eval_probs(model, disc_dev)
+            m_dev, _, _, _ = _eval_docs_probs(disc_dev, dev_p)
+            dt_ep = time.perf_counter() - t_ep
+            loss_hist.append(round(ep_l[0], 4))
+            mark = ""
+            if m_dev["nll"] < best_dev_nll:
+                best_dev_nll = m_dev["nll"]
+                best_params = {k: v.copy() for k, v in model.params.items()}
+                mark = " *BEST*"
+            ep_metrics.append({
+                "epoch": ep,
+                "lr": round(float(lr_val), 5),
+                "warmup_steps": wu,
+                "train_loss": round(ep_l[0], 4),
+                "dev_nll": round(m_dev["nll"], 5),
+                "dev_ppl": round(m_dev["ppl"], 2),
+                "dev_top1": round(m_dev["top1"], 4),
+                "train_sec": round(t_train, 1),
+                "train_tok_per_sec": round(tot_chars / max(t_train, 1e-6), 0),
+            })
+            print(
+                f"  ep={ep:2d}/{n_epochs} (lr={lr_val:.5f}, wu={wu:3d}) train_loss={ep_l[0]:.4f} "
+                f"dev_es_nll={m_dev['nll']:.5f} dev_ppl={m_dev['ppl']:5.2f} dev_top1={m_dev['top1']:.2%} "
+                f"(GPU={t_train:.1f}s @ {tot_chars / max(t_train, 1e-6):,.0f} tok/s, tot={dt_ep:.1f}s){mark}",
+                flush=True,
+            )
+            # Incremental checkpoint save on every new best so progress is never lost
+            if mark and not args.smoke:
+                with out_bundle.open("wb") as f:
+                    pickle.dump({"vocab": vocab, "model": model, "loss_hist": loss_hist, "ep_metrics": ep_metrics}, f, protocol=5)
+
+        if best_params is not None:
+            model.params = best_params
+        train_only_sec = sum(m["train_sec"] for m in ep_metrics)
+        print(
+            f"GPU {n_epochs}-epoch training done: GPU train={train_only_sec:.1f}s "
+            f"({tot_chars * n_epochs / max(train_only_sec, 1e-6):,.0f} tok/s avg, best dev_nll={best_dev_nll:.5f})",
+            flush=True,
+        )
 
     # ---------------- Stage 2: Fit Copy16 & Optional Entropy-Gated Context ----------------
     print("\n=== Stage 2: Fitting Copy16 & Optional Entropy-Gated Context on Dev ===", flush=True)
@@ -611,10 +649,13 @@ def main() -> None:
             boundary_ids=tuple(stoi[ch] for ch in ("\n", "。") if ch in stoi),
         ),
     )
-    # Fit lightweight n-gram stats on balanced subset (up to 2.5M chars to stay compact & fast)
+    # Fit lightweight n-gram stats on a strictly SHUFFLED balanced subset across ALL 9 domains (fixes domain-order skew!)
     ctx_cap = 250_000 if args.smoke else 2_500_000
+    ctx_rng = np.random.default_rng(101)
+    ctx_order = ctx_rng.permutation(len(tr_docs))
     ctx_tot = 0
-    for a in tr_docs:
+    for idx_c in ctx_order:
+        a = tr_docs[int(idx_c)]
         ctx_model.fit(a)
         ctx_tot += len(a)
         if ctx_tot >= ctx_cap:
@@ -646,18 +687,19 @@ def main() -> None:
     )
 
     if not args.smoke:
-        with OUT_BUNDLE.open("wb") as f:
+        with out_bundle.open("wb") as f:
             pickle.dump(
                 {"vocab": vocab, "model": model, "copy_head": copy_pure, "loss_hist": loss_hist, "ep_metrics": ep_metrics},
                 f, protocol=5,
             )
-        print(f"Saved regularized dim=256 13M DeepTree bundle to {OUT_BUNDLE} ({OUT_BUNDLE.stat().st_size / 1e6:.1f} MB)", flush=True)
+        print(f"Saved regularized dim=256 DeepTree bundle to {out_bundle} ({out_bundle.stat().st_size / 1e6:.1f} MB)", flush=True)
 
     # ---------------- Stage 3: Full 6-Topic Blind Evaluation ----------------
-    print("\n=== Stage 3: 6-Topic Blind Evaluation (d256_13M vs d256_1.68M vs d128_9ep vs Old 9M RC-v2) ===", flush=True)
+    print("\n=== Stage 3: 6-Topic Blind Evaluation (New vs 1x-tanh 13M vs d128_9ep vs Old 9M RC-v2) ===", flush=True)
     v2_topics = json.loads(PREV_V2_JSON.read_text(encoding="utf-8")).get("topics", {}) if PREV_V2_JSON.is_file() else {}
     ep9_topics = json.loads(PREV_9EP_JSON.read_text(encoding="utf-8")).get("topics", {}) if PREV_9EP_JSON.is_file() else {}
     d256_old_topics = json.loads(PREV_D256_JSON.read_text(encoding="utf-8")).get("topics", {}) if PREV_D256_JSON.is_file() else {}
+    d256_13m_topics = json.loads(PREV_D256_13M_JSON.read_text(encoding="utf-8")).get("topics", {}) if PREV_D256_13M_JSON.is_file() else {}
 
     topic_results: Dict[str, dict] = {}
     for key, desc, texts in test_topics:
@@ -680,6 +722,7 @@ def main() -> None:
         ep9_tr = ep9_topics.get(key, {}).get("deep_tree_9ep", {}).get("ppl")
         ep9_fl = ep9_topics.get(key, {}).get("deep_tree_9ep_full", {}).get("ppl")
         d256_old_tr = d256_old_topics.get(key, {}).get("d256_pure", {}).get("ppl")
+        d256_13m_tr = d256_13m_topics.get(key, {}).get("d256_13m_pure", {}).get("ppl")
         v2_fl = v2_topics.get(key, {}).get("full_stack", {}).get("ppl")
 
         topic_results[key] = {
@@ -689,13 +732,15 @@ def main() -> None:
             "d256_13m_pure_on_v2560_pos": m_shared,
             "d256_13m_copy16": m_cp,
             "d256_13m_full": m_fl,
+            "d256_13m_1xtanh_pure_ppl": d256_13m_tr,
             "d256_1p68m_pure_ppl": d256_old_tr,
             "d128_9ep_pure_ppl": ep9_tr,
             "d128_9ep_full_ppl": ep9_fl,
             "v2_full_ppl": v2_fl,
         }
         sh_s = f" (on V2560={m_shared['ppl']:6.2f})" if m_shared is not None else ""
-        ref_s = f" | d256_1.68M={d256_old_tr:6.2f} | d128_9ep={ep9_tr:6.2f}/{ep9_fl:6.2f} | Old9M={v2_fl:6.2f}" if (ep9_tr and d256_old_tr and v2_fl) else ""
+        t1x_s = f" | 1xTanh13M={d256_13m_tr:6.2f}" if d256_13m_tr is not None else ""
+        ref_s = f"{t1x_s} | d128_9ep={ep9_tr:6.2f}/{ep9_fl:6.2f} | Old9M={v2_fl:6.2f}" if (ep9_tr and v2_fl) else t1x_s
         print(
             f"  [{key:17s}] cov={cov:5.1%} | pure={m_tr['ppl']:6.2f}({m_tr['top1']:5.2%}){sh_s} | "
             f"+Copy16={m_cp['ppl']:6.2f}({m_cp['top1']:5.2%}) | +Full={m_fl['ppl']:6.2f}{ref_s}",
@@ -727,8 +772,8 @@ def main() -> None:
 
     if not args.smoke:
         out = {
-            "model_bundle_path": str(OUT_BUNDLE),
-            "model_bundle_mb": round(OUT_BUNDLE.stat().st_size / 1e6, 2),
+            "model_bundle_path": str(out_bundle),
+            "model_bundle_mb": round(out_bundle.stat().st_size / 1e6, 2),
             "params": n_params,
             "vocab_size": len(vocab),
             "train_docs": len(tr_docs),
@@ -738,6 +783,7 @@ def main() -> None:
             "mix_stats": mix_stats,
             "config": {
                 "dim": cfg.dim, "num_heads": cfg.num_heads, "num_hops": cfg.num_hops,
+                "ff_mult": cfg.ff_mult, "ff_act": cfg.ff_act,
                 "dropout": cfg.dropout, "weight_decay": cfg.weight_decay,
                 "grad_clip": cfg.grad_clip, "peak_lr": lr_max, "epochs": n_epochs,
             },
@@ -751,8 +797,8 @@ def main() -> None:
             "live_continuations": conts,
             "elapsed_sec": round(time.perf_counter() - t_all, 1),
         }
-        OUT_JSON.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\nSaved {OUT_JSON} (total {out['elapsed_sec']}s)", flush=True)
+        out_json.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\nSaved {out_json} (total {out['elapsed_sec']}s)", flush=True)
     else:
         print(f"\nSmoke test PASSED cleanly in {time.perf_counter() - t_all:.1f}s!", flush=True)
 
