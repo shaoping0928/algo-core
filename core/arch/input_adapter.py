@@ -177,11 +177,14 @@ class NeuralTextFeatureAdapter:
                     "p_prev": cur_prv,
                     "p_shift": sh_bin,
                     "p_st_t0": (cur_st << 13) | t0,
+                    "p_mem_t0": (cur_mem << 13) | t0,
+                    "p_st_bg01": (cur_st << 26) | (t1 << 13) | t0,
                 }
                 if self.config.include_surface:
                     f["t0"] = t0
                     f["t1"] = t1
                     f["bg01"] = (t1 << 13) | t0
+                    f["tg012"] = (t2 << 26) | (t1 << 13) | t0
                 feats_out.append(f)
                 tgts_out.append(y)
 
@@ -218,7 +221,13 @@ class RawSurfaceTextAdapter:
             t0 = int(arr[pos])
             t1 = int(arr[pos - 1]) if pos >= 1 else 0
             t2 = int(arr[pos - 2]) if pos >= 2 else 0
-            feats_out.append({"t0": t0, "t1": t1, "t2": t2, "bg01": (t1 << 13) | t0})
+            feats_out.append({
+                "t0": t0,
+                "t1": t1,
+                "t2": t2,
+                "bg01": (t1 << 13) | t0,
+                "tg012": (t2 << 26) | (t1 << 13) | t0,
+            })
             tgts_out.append(y)
             ek: List[Tuple[Any, ...]] = []
             if pos >= 3:
