@@ -1830,6 +1830,7 @@ class MemoryTreeGPUTrainer:
         max_tokens_per_step: int = 0,
         seed: Optional[int] = None,
         cosine_lr: bool = True,
+        warmup_steps: int = 0,
         log_every: int = 0,
     ) -> List[float]:
         """Train ``MemoryTreeQKV`` fully resident on OpenCL GPU (float32)."""
@@ -1848,7 +1849,9 @@ class MemoryTreeGPUTrainer:
         for i, d_toks in enumerate(docs):
             t_prb = None if teacher_probs_list is None else teacher_probs_list[i]
             t_wt = 1.0 if (t_prb is not None and teacher_weights is None) else (0.0 if teacher_weights is None else float(teacher_weights[i]))
-            item = model._prepare_document(d_toks, teacher_probs=t_prb, teacher_weight=t_wt)
+            item = model._prepare_document(
+                d_toks, teacher_probs=t_prb, teacher_weight=t_wt, lightweight=True,
+            )
             if item is not None:
                 if item.get("teacher_probs") is not None and item.get("teacher_weight", 0.0) > 0.0:
                     has_soft = True
@@ -1880,7 +1883,14 @@ class MemoryTreeGPUTrainer:
 
         step_size = max(int(docs_per_step), 1)
         tok_budget = int(max_tokens_per_step)
-        rng = np.random.default_rng(cfg.seed if seed is None else seed)
+        base_seed = int(cfg.seed if seed is None else seed)
+        rng = np.random.default_rng(base_seed)
+        drop_p = float(cfg.dropout)
+        use_dropout = drop_p > 0.0
+        drop_inv_keep = float(1.0 / (1.0 - drop_p)) if use_dropout else 1.0
+        wu_steps = max(int(warmup_steps), 0)
+        if "mt_adamw_clipped" not in self._kernels:
+            self._compile_extra_timestep_kernels()
 
         # Precompute exact per-epoch batches upfront so VRAM allocation is strictly tight
         # (cuts VRAM ~8-10x on heavy-tailed corpora with zero chance of capacity overflow).
@@ -2121,18 +2131,40 @@ class MemoryTreeGPUTrainer:
 
             row_losses_host = np.empty(max_N, dtype=np.float32)
 
+            # Global L2 gradient-norm reduction buffers (zero host sync!)
+            p_norm_groups: Dict[str, Tuple[int, int]] = {}
+            total_norm_slots = 0
+            for name, sz in p_sizes.items():
+                ng = max(1, min(32, (sz + 4095) // 4096))
+                p_norm_groups[name] = (total_norm_slots, ng)
+                total_norm_slots += ng
+            b_grad_sq = _mk_empty(max(total_norm_slots, 1) * 4)
+            b_clip_scale = _mk_empty(4)
+
             history: List[float] = []
             total_steps_est = max(sum(len(b) for b in epoch_batches), 1)
             step_global = 0
 
             for ep in range(epochs):
                 if cosine_lr and epochs > 1:
-                    lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
+                    ep_lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
                 else:
-                    lr_scale = 1.0
+                    ep_lr_scale = 1.0
                 ep_losses: List[float] = []
 
                 for bidx in epoch_batches[ep]:
+                    if wu_steps > 0:
+                        if step_global < wu_steps:
+                            lr_scale = float(step_global + 1) / float(wu_steps)
+                        elif cosine_lr:
+                            rem = max(total_steps_est - wu_steps - 1, 1)
+                            frac = min(float(step_global - wu_steps) / float(rem), 1.0)
+                            lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * frac))
+                        else:
+                            lr_scale = 1.0
+                    else:
+                        lr_scale = ep_lr_scale
+                    drop_step_seed = ((base_seed * 2654435761 + step_global * 2246822519 + 1) & 0xFFFFFFFF)
                     bdocs = [prepared[i] for i in bidx]
                     pack = self._pack_docs_batch(bdocs, sec_sz)
                     S, L, N, G = pack["S"], pack["L"], pack["N"], pack["G"]
@@ -2315,11 +2347,21 @@ class MemoryTreeGPUTrainer:
                         ])
 
                         gpu.launch_sgemm(N, d, d, b_M_hop[r], p_buf[f"Wo_{r}"], b_u_hop)
-                        self._launch_1d("mt_res_bias_add", N * d, [
-                            (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
-                            (ctypes.c_void_p(b_s_states[r]), vp), (ctypes.c_void_p(b_u_hop), vp),
-                            (ctypes.c_void_p(p_buf[f"bo_{r}"]), vp), (ctypes.c_void_p(b_s_mid), vp),
-                        ])
+                        if use_dropout:
+                            seed_a = (drop_step_seed ^ ((r * 2 + 1) * 0x9E3779B9)) & 0xFFFFFFFF
+                            self._launch_1d("mt_dropout_res_bias_add", N * d, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_uint32(seed_a), 4),
+                                (ctypes.c_float(drop_p), 4), (ctypes.c_float(drop_inv_keep), 4),
+                                (ctypes.c_void_p(b_s_states[r]), vp), (ctypes.c_void_p(b_u_hop), vp),
+                                (ctypes.c_void_p(p_buf[f"bo_{r}"]), vp), (ctypes.c_void_p(b_s_mid), vp),
+                            ])
+                        else:
+                            self._launch_1d("mt_res_bias_add", N * d, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_void_p(b_s_states[r]), vp), (ctypes.c_void_p(b_u_hop), vp),
+                                (ctypes.c_void_p(p_buf[f"bo_{r}"]), vp), (ctypes.c_void_p(b_s_mid), vp),
+                            ])
                         self._launch_groups("mt_layernorm_fwd", N, 64, [
                             (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
                             (ctypes.c_void_p(b_s_mid), vp), (ctypes.c_void_p(p_buf[f"ln2_g_{r}"]), vp),
@@ -2333,11 +2375,21 @@ class MemoryTreeGPUTrainer:
                             (ctypes.c_void_p(b_ff_h_hop[r]), vp),
                         ])
                         gpu.launch_sgemm(N, d, ff, b_ff_h_hop[r], p_buf[f"W2_{r}"], b_ff_out)
-                        self._launch_1d("mt_res_bias_add", N * d, [
-                            (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
-                            (ctypes.c_void_p(b_s_mid), vp), (ctypes.c_void_p(b_ff_out), vp),
-                            (ctypes.c_void_p(p_buf[f"b2_{r}"]), vp), (ctypes.c_void_p(b_s_states[r + 1]), vp),
-                        ])
+                        if use_dropout:
+                            seed_f = (drop_step_seed ^ ((r * 2 + 2) * 0x9E3779B9)) & 0xFFFFFFFF
+                            self._launch_1d("mt_dropout_res_bias_add", N * d, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_uint32(seed_f), 4),
+                                (ctypes.c_float(drop_p), 4), (ctypes.c_float(drop_inv_keep), 4),
+                                (ctypes.c_void_p(b_s_mid), vp), (ctypes.c_void_p(b_ff_out), vp),
+                                (ctypes.c_void_p(p_buf[f"b2_{r}"]), vp), (ctypes.c_void_p(b_s_states[r + 1]), vp),
+                            ])
+                        else:
+                            self._launch_1d("mt_res_bias_add", N * d, [
+                                (ctypes.c_int32(N), 4), (ctypes.c_int32(d), 4),
+                                (ctypes.c_void_p(b_s_mid), vp), (ctypes.c_void_p(b_ff_out), vp),
+                                (ctypes.c_void_p(p_buf[f"b2_{r}"]), vp), (ctypes.c_void_p(b_s_states[r + 1]), vp),
+                            ])
                         if use_deep and (r + 1 < R):
                             self._copy_buf(SL * d, b_h_layers[r], b_h_layers[r + 1])
                             self._launch_1d("mt_scatter_q_overwrite", N * d, [
@@ -2494,10 +2546,21 @@ class MemoryTreeGPUTrainer:
                         wk_name = f"Wq_{r}" if cfg.symmetric_qk else ("Wk_tree" if cfg.shared_tree_kv else f"Wk_{r}")
                         wv_name = "Wv_tree" if cfg.shared_tree_kv else f"Wv_{r}"
 
-                        # FFN backward
-                        gpu.launch_sgemm(ff, d, N, b_ff_h_hop[r], b_ds, g_buf[f"W2_{r}"], transA=True, beta=1.0)
-                        gpu.launch_col_sum(N, d, b_ds, g_buf[f"b2_{r}"])
-                        gpu.launch_sgemm(N, ff, d, b_ds, p_buf[f"W2_{r}"], b_dff_h, transB=True)
+                        # FFN backward (reuse dead b_u_hop as dropout-masked gradient buffer when dropout > 0)
+                        if use_dropout:
+                            seed_f = (drop_step_seed ^ ((r * 2 + 2) * 0x9E3779B9)) & 0xFFFFFFFF
+                            self._launch_1d("mt_dropout_apply", N * d, [
+                                (ctypes.c_int32(N * d), 4),
+                                (ctypes.c_uint32(seed_f), 4),
+                                (ctypes.c_float(drop_p), 4), (ctypes.c_float(drop_inv_keep), 4),
+                                (ctypes.c_void_p(b_ds), vp), (ctypes.c_void_p(b_u_hop), vp),
+                            ])
+                            b_ds_ff_in = b_u_hop
+                        else:
+                            b_ds_ff_in = b_ds
+                        gpu.launch_sgemm(ff, d, N, b_ff_h_hop[r], b_ds_ff_in, g_buf[f"W2_{r}"], transA=True, beta=1.0)
+                        gpu.launch_col_sum(N, d, b_ds_ff_in, g_buf[f"b2_{r}"])
+                        gpu.launch_sgemm(N, ff, d, b_ds_ff_in, p_buf[f"W2_{r}"], b_dff_h, transB=True)
                         self._launch_1d("mt_tanh_bwd", N * ff, [
                             (ctypes.c_int32(N * ff), 4),
                             (ctypes.c_void_p(b_dff_h), vp), (ctypes.c_void_p(b_ff_h_hop[r]), vp),
@@ -2520,9 +2583,20 @@ class MemoryTreeGPUTrainer:
                         gpu.launch_vec_add(N * d, b_ds, b_ds_mid, b_ds_mid)
 
                         # Wo backward
-                        gpu.launch_sgemm(d, d, N, b_M_hop[r], b_ds_mid, g_buf[f"Wo_{r}"], transA=True, beta=1.0)
-                        gpu.launch_col_sum(N, d, b_ds_mid, g_buf[f"bo_{r}"])
-                        gpu.launch_sgemm(N, d, d, b_ds_mid, p_buf[f"Wo_{r}"], b_dM, transB=True)
+                        if use_dropout:
+                            seed_a = (drop_step_seed ^ ((r * 2 + 1) * 0x9E3779B9)) & 0xFFFFFFFF
+                            self._launch_1d("mt_dropout_apply", N * d, [
+                                (ctypes.c_int32(N * d), 4),
+                                (ctypes.c_uint32(seed_a), 4),
+                                (ctypes.c_float(drop_p), 4), (ctypes.c_float(drop_inv_keep), 4),
+                                (ctypes.c_void_p(b_ds_mid), vp), (ctypes.c_void_p(b_u_hop), vp),
+                            ])
+                            b_ds_u_in = b_u_hop
+                        else:
+                            b_ds_u_in = b_ds_mid
+                        gpu.launch_sgemm(d, d, N, b_M_hop[r], b_ds_u_in, g_buf[f"Wo_{r}"], transA=True, beta=1.0)
+                        gpu.launch_col_sum(N, d, b_ds_u_in, g_buf[f"bo_{r}"])
+                        gpu.launch_sgemm(N, d, d, b_ds_u_in, p_buf[f"Wo_{r}"], b_dM, transB=True)
 
                         # Unified attention backward
                         self._launch_1d("mt_unified_attn_bwd_q", N * h, [
@@ -2765,7 +2839,7 @@ class MemoryTreeGPUTrainer:
                         (ctypes.c_void_p(b_dx_emb), vp), (ctypes.c_void_p(g_buf["E"]), vp),
                     ])
 
-                    # ================= GPU ADAMW UPDATE =================
+                    # ================= GPU GLOBAL L2 CLIP + ADAMW UPDATE =================
                     model._step += 1
                     lr_cur = cfg.lr * lr_scale
                     bc1 = 1.0 - 0.9 ** model._step
@@ -2773,11 +2847,30 @@ class MemoryTreeGPUTrainer:
                     lr_step = float(lr_cur * np.sqrt(bc2) / bc1)
                     wd_scale = float(max(0.0, 1.0 - lr_cur * cfg.weight_decay))
                     for name in p_buf:
-                        gpu.launch_clip_grad(p_sizes[name], cfg.grad_clip, g_buf[name])
-                        gpu.launch_adamw_update(
-                            p_sizes[name], lr_step, wd_scale if p_is_2d[name] else 1.0,
-                            p_buf[name], g_buf[name], m_buf[name], v_buf[name],
-                        )
+                        slot_off, ng = p_norm_groups[name]
+                        self._launch_groups("mt_grad_sum_sq", ng, 256, [
+                            (ctypes.c_int32(p_sizes[name]), 4),
+                            (ctypes.c_int32(slot_off), 4),
+                            (ctypes.c_void_p(g_buf[name]), vp),
+                            (ctypes.c_void_p(b_grad_sq), vp),
+                        ])
+                    self._launch_groups("mt_compute_clip_scale", 1, 256, [
+                        (ctypes.c_int32(total_norm_slots), 4),
+                        (ctypes.c_float(float(cfg.grad_clip)), 4),
+                        (ctypes.c_void_p(b_grad_sq), vp),
+                        (ctypes.c_void_p(b_clip_scale), vp),
+                    ])
+                    for name in p_buf:
+                        self._launch_1d("mt_adamw_clipped", p_sizes[name], [
+                            (ctypes.c_int32(p_sizes[name]), 4),
+                            (ctypes.c_float(lr_step), 4),
+                            (ctypes.c_float(wd_scale if p_is_2d[name] else 1.0), 4),
+                            (ctypes.c_void_p(b_clip_scale), vp),
+                            (ctypes.c_void_p(p_buf[name]), vp),
+                            (ctypes.c_void_p(g_buf[name]), vp),
+                            (ctypes.c_void_p(m_buf[name]), vp),
+                            (ctypes.c_void_p(v_buf[name]), vp),
+                        ])
 
                     # Only 1 tiny readback per step: scalar mean loss!
                     gpu.read_buffer(b_row_losses, row_losses_host[:N])
@@ -2903,9 +2996,96 @@ class MemoryTreeGPUTrainer:
             for (int r = 0; r < N; ++r) acc += mat[r * d + k];
             out[k] += acc;
         }
+        inline float mt_drop_scale(uint idx, uint seed, float drop_p, float inv_keep) {
+            uint x = idx ^ (seed * 0x9E3779B9u);
+            x ^= x >> 16;
+            x *= 0x85EBCA6Bu;
+            x ^= x >> 13;
+            x *= 0xC2B2AE35u;
+            x ^= x >> 16;
+            float r = (float)(x & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            return (r >= drop_p) ? inv_keep : 0.0f;
+        }
+        __kernel void mt_dropout_res_bias_add(
+            const int N, const int d, const uint seed, const float drop_p, const float inv_keep,
+            __global const float* res, __global const float* u, __global const float* bias,
+            __global float* out
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= N * d) return;
+            float m = mt_drop_scale((uint)gid, seed, drop_p, inv_keep);
+            out[gid] = res[gid] + (u[gid] + bias[gid % d]) * m;
+        }
+        __kernel void mt_dropout_apply(
+            const int total, const uint seed, const float drop_p, const float inv_keep,
+            __global const float* inp, __global float* out
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= total) return;
+            out[gid] = inp[gid] * mt_drop_scale((uint)gid, seed, drop_p, inv_keep);
+        }
+        __kernel void mt_grad_sum_sq(
+            const int n, const int slot_off,
+            __global const float* g, __global float* partials
+        ) {
+            int lid = get_local_id(0);
+            int grp = get_group_id(0);
+            int stride = get_num_groups(0) * 256;
+            float acc = 0.0f;
+            for (int i = grp * 256 + lid; i < n; i += stride) {
+                float v = g[i];
+                acc += v * v;
+            }
+            __local float smem[256];
+            smem[lid] = acc;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int off = 128; off > 0; off >>= 1) {
+                if (lid < off) smem[lid] += smem[lid + off];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (lid == 0) partials[slot_off + grp] = smem[0];
+        }
+        __kernel void mt_compute_clip_scale(
+            const int n_slots, const float grad_clip,
+            __global const float* partials, __global float* out_scale
+        ) {
+            int lid = get_local_id(0);
+            float acc = 0.0f;
+            for (int i = lid; i < n_slots; i += 256) acc += partials[i];
+            __local float smem[256];
+            smem[lid] = acc;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int off = 128; off > 0; off >>= 1) {
+                if (lid < off) smem[lid] += smem[lid + off];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (lid == 0) {
+                float norm = sqrt(fmax(smem[0], 0.0f));
+                out_scale[0] = (norm > grad_clip) ? (grad_clip / norm) : 1.0f;
+            }
+        }
+        __kernel void mt_adamw_clipped(
+            const int n, const float lr_step, const float wd_scale,
+            __global const float* clip_scale_buf,
+            __global float* param, __global const float* grad,
+            __global float* m_buf, __global float* v_buf
+        ) {
+            int gid = get_global_id(0);
+            if (gid >= n) return;
+            float g = grad[gid] * clip_scale_buf[0];
+            float m = 0.9f * m_buf[gid] + 0.1f * g;
+            float v = 0.999f * v_buf[gid] + 0.001f * g * g;
+            m_buf[gid] = m;
+            v_buf[gid] = v;
+            param[gid] = param[gid] * wd_scale - lr_step * (m / (sqrt(v) + 1e-6f));
+        }
         """
         prog = self._compile_program(extra)
-        for name in ("mt_copy_buf", "mt_extract_t", "mt_add_t", "mt_add_row_bias", "mt_col_sum_add"):
+        for name in (
+            "mt_copy_buf", "mt_extract_t", "mt_add_t", "mt_add_row_bias", "mt_col_sum_add",
+            "mt_dropout_res_bias_add", "mt_dropout_apply",
+            "mt_grad_sum_sq", "mt_compute_clip_scale", "mt_adamw_clipped",
+        ):
             err = ctypes.c_int32(0)
             k = self._ocl.clCreateKernel(prog, name.encode("ascii"), ctypes.byref(err))
             if err.value != 0 or not k:

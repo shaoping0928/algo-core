@@ -793,6 +793,78 @@ class TestMemoryTreeQKV(unittest.TestCase):
                     f"GPU grad mismatch on {label}.{pname}: max_diff={grad_diff:.3e}",
                 )
 
+    def test_dropout_numerical_gradient_and_deterministic_inference(self) -> None:
+        cfg = MemoryTreeQKVConfig(
+            dim=8, num_heads=2, num_hops=2, max_segment_len=4,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=2, enable_prev_link=True, dropout=0.25, seed=13,
+        )
+        m = MemoryTreeQKV(vocab_size=12, config=cfg)
+        doc_toks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4]
+        doc = m._prepare_document(doc_toks)
+        assert doc is not None
+
+        # 1. Exact numerical gradient with fixed dropout mask seed
+        _, cache = m._forward_document(doc, dropout_rng=np.random.default_rng(99))
+        _, grads = m._backward_document(cache)
+        eps = 1e-6
+        for pname in ("Wo_0", "W2_0", "Wo_1", "W2_1", "Wq_1", "W1_1"):
+            arr = m.params[pname]
+            orig = float(arr[0, 0])
+            arr[0, 0] = orig + eps
+            _, c_p = m._forward_document(doc, dropout_rng=np.random.default_rng(99))
+            l_p, _ = m._backward_document(c_p)
+            arr[0, 0] = orig - eps
+            _, c_m = m._forward_document(doc, dropout_rng=np.random.default_rng(99))
+            l_m, _ = m._backward_document(c_m)
+            arr[0, 0] = orig
+            num_g = (l_p - l_m) / (2.0 * eps)
+            ana_g = float(grads[pname][0, 0])
+            self.assertLess(abs(num_g - ana_g), 1e-5, f"Dropout grad mismatch on {pname}: num={num_g}, ana={ana_g}")
+
+        # 2. Inference must be strictly deterministic and unaffected by dropout > 0
+        p1, _ = m.predict_document_probs(doc_toks)
+        p2, _ = m.predict_document_probs(doc_toks)
+        np.testing.assert_array_equal(p1, p2)
+
+    def test_gpu_global_norm_clip_parity_and_dropout_warmup(self) -> None:
+        import copy
+        from core.arch.memory_tree_gpu import get_memory_tree_gpu_trainer
+
+        if get_memory_tree_gpu_trainer() is None:
+            self.skipTest("OpenCL GPU not available")
+
+        rng = np.random.default_rng(2026)
+        docs = [rng.integers(1, 24, size=int(rng.integers(10, 26)), dtype=np.int64) for _ in range(6)]
+        # Tight grad_clip=0.05 forces global L2 norm clipping to engage on BOTH CPU & GPU!
+        cfg = MemoryTreeQKVConfig(
+            dim=16, num_heads=2, num_hops=2, max_segment_len=4,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=2, enable_prev_link=True, weight_decay=0.0,
+            lr=0.003, grad_clip=0.05, seed=31,
+        )
+        m_cpu = MemoryTreeQKV(vocab_size=24, config=cfg)
+        m_gpu = copy.deepcopy(m_cpu)
+        h_cpu = m_cpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=True, warmup_steps=2, use_gpu=False)
+        h_gpu = m_gpu.fit_documents(docs, epochs=1, docs_per_step=3, seed=7, cosine_lr=True, warmup_steps=2, use_gpu=True)
+        self.assertLess(abs(h_cpu[0] - h_gpu[0]), 1e-5)
+        for pname in m_cpu.params:
+            diff_m = float(np.max(np.abs(m_cpu._m[pname] - m_gpu._m[pname])))
+            self.assertLess(diff_m, 1e-5, f"Global-clipped GPU _m mismatch on {pname}: {diff_m:.3e}")
+
+        # Verify GPU training with dropout=0.2 + warmup_steps=3 decreases loss cleanly without NaNs
+        cfg_d = MemoryTreeQKVConfig(
+            dim=16, num_heads=2, num_hops=2, max_segment_len=4,
+            enable_local_attn=True, include_prev_leaves=True, deep_local_layers=True,
+            section_size=2, enable_prev_link=True, dropout=0.2,
+            weight_decay=0.002, lr=0.004, grad_clip=2.0, seed=31,
+        )
+        m_drop = MemoryTreeQKV(vocab_size=24, config=cfg_d)
+        hist = m_drop.fit_documents(docs, epochs=6, docs_per_step=3, seed=11, cosine_lr=True, warmup_steps=3, use_gpu=True)
+        self.assertEqual(len(hist), 6)
+        self.assertTrue(all(np.isfinite(x) for x in hist))
+        self.assertLess(hist[-1], hist[0])
+
 
 if __name__ == "__main__":
     unittest.main()

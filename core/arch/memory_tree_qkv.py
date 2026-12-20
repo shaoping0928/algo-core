@@ -112,6 +112,7 @@ class MemoryTreeQKVConfig:
     lr: float = 0.004
     weight_decay: float = 1e-3
     grad_clip: float = 5.0
+    dropout: float = 0.0
     seed: int = 7
 
     def __post_init__(self) -> None:
@@ -143,6 +144,8 @@ class MemoryTreeQKVConfig:
             raise ValueError("weight_decay must be non-negative and finite")
         if not isfinite(self.grad_clip) or self.grad_clip <= 0.0:
             raise ValueError("grad_clip must be positive and finite")
+        if not isfinite(self.dropout) or self.dropout < 0.0 or self.dropout >= 1.0:
+            raise ValueError("dropout must be finite and in [0.0, 1.0)")
         object.__setattr__(
             self, "boundary_ids", tuple(sorted(set(int(b) for b in self.boundary_ids))),
         )
@@ -1377,8 +1380,14 @@ class MemoryTreeQKV:
         chunk_ids: Optional[Sequence[int]] = None,
         teacher_probs: Optional[np.ndarray] = None,
         teacher_weight: float = 0.0,
+        lightweight: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Segment one document once for shared-KV multi-hop causal rollout."""
+        """Segment one document once for shared-KV multi-hop causal rollout.
+
+        When ``lightweight=True`` (used by the OpenCL GPU trainer), dense CPU
+        attention masks/recency matrices are skipped and index arrays are stored
+        as ``int32``, reducing host RAM ~10x on multi-million-token corpora.
+        """
         cfg = self.config
         arr = np.asarray(doc_tokens, dtype=np.int64).reshape(-1)
         t_len = len(arr)
@@ -1398,9 +1407,10 @@ class MemoryTreeQKV:
         if n_s == 0:
             return None
         max_l = max(len(s) for s in segs)
-        seg_toks = np.zeros((n_s, max_l), dtype=np.int64)
-        seg_chunks = np.zeros((n_s, max_l), dtype=np.int64) if c_arr is not None else None
-        seg_lens = np.zeros(n_s, dtype=np.int64)
+        idx_dt = np.int32 if lightweight else np.int64
+        seg_toks = np.zeros((n_s, max_l), dtype=idx_dt)
+        seg_chunks = np.zeros((n_s, max_l), dtype=idx_dt) if c_arr is not None else None
+        seg_lens = np.zeros(n_s, dtype=idx_dt)
 
         q_seg: List[int] = []
         q_loc: List[int] = []
@@ -1426,10 +1436,37 @@ class MemoryTreeQKV:
 
         if not q_pos:
             return None
-        q_seg_arr = np.asarray(q_seg, dtype=np.int64)
-        q_loc_arr = np.asarray(q_loc, dtype=np.int64)
-        q_pos_arr = np.asarray(q_pos, dtype=np.int64)
-        q_tgt_arr = np.asarray(q_tgt, dtype=np.int64)
+        q_seg_arr = np.asarray(q_seg, dtype=idx_dt)
+        q_loc_arr = np.asarray(q_loc, dtype=idx_dt)
+        q_pos_arr = np.asarray(q_pos, dtype=idx_dt)
+        q_tgt_arr = np.asarray(q_tgt, dtype=idx_dt)
+
+        t_slice = None
+        t_weight = float(teacher_weight)
+        if teacher_probs is not None and t_weight > 0.0:
+            t_arr = np.asarray(teacher_probs, dtype=self._dtype)
+            t_slice = t_arr[q_pos_arr]
+
+        # Precompute zero-copy contiguous segment query slices [a, b) for fast per-segment BLAS / GPU packing
+        seg_starts = np.searchsorted(q_seg_arr, np.arange(n_s, dtype=idx_dt), side="left")
+        seg_ends = np.searchsorted(q_seg_arr, np.arange(n_s, dtype=idx_dt), side="right")
+        seg_slices = [(int(seg_starts[s]), int(seg_ends[s])) for s in range(n_s)]
+
+        if lightweight:
+            return {
+                "S": n_s,
+                "L": max_l,
+                "N": len(q_pos_arr),
+                "seg_toks": seg_toks,
+                "seg_lens": seg_lens,
+                "seg_slices": seg_slices,
+                "q_seg": q_seg_arr,
+                "q_loc": q_loc_arr,
+                "q_tgt": q_tgt_arr,
+                "teacher_probs": t_slice,
+                "teacher_weight": t_weight if t_slice is not None else 0.0,
+            }
+
         diff = q_seg_arr[:, None] - np.arange(n_s, dtype=np.int64)[None, :]
         causal_mask = (diff > 0) & (diff <= cfg.max_prior_passages)
         rec_mat = np.where(causal_mask, np.log(1.0 + np.maximum(diff, 0.0)), 0.0)
@@ -1438,12 +1475,6 @@ class MemoryTreeQKV:
         if base_logits is not None:
             b_arr = np.asarray(base_logits, dtype=self._dtype)
             b_slice = b_arr[q_pos_arr]
-
-        t_slice = None
-        t_weight = float(teacher_weight)
-        if teacher_probs is not None and t_weight > 0.0:
-            t_arr = np.asarray(teacher_probs, dtype=self._dtype)
-            t_slice = t_arr[q_pos_arr]
 
         # Precompute strictly causal within-passage leaf mask & recency
         loc_idx = np.arange(max_l, dtype=np.int64)[None, :]
@@ -1461,11 +1492,6 @@ class MemoryTreeQKV:
         prev_loc_rec = np.where(
             prev_loc_mask, np.log(1.0 + np.maximum(prev_dist, 0.0)), 0.0,
         ).astype(self._dtype)
-
-        # Precompute zero-copy contiguous segment query slices [a, b) for fast per-segment BLAS
-        seg_starts = np.searchsorted(q_seg_arr, np.arange(n_s, dtype=np.int64), side="left")
-        seg_ends = np.searchsorted(q_seg_arr, np.arange(n_s, dtype=np.int64), side="right")
-        seg_slices = [(int(seg_starts[s]), int(seg_ends[s])) for s in range(n_s)]
 
         return {
             "S": n_s,
@@ -1492,7 +1518,10 @@ class MemoryTreeQKV:
         }
 
     def _forward_document(
-        self, doc: Dict[str, Any],
+        self,
+        doc: Dict[str, Any],
+        *,
+        dropout_rng: Optional[np.random.Generator] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Single-encode shared-KV forward pass with optional local leaf QKV & 3-level sections."""
         p = self.params
@@ -1702,11 +1731,21 @@ class MemoryTreeQKV:
 
             m_flat = m_heads.reshape(n_q, d)
             u_hop = m_flat @ wo + bo
+            drop_attn_mask = None
+            if dropout_rng is not None and cfg.dropout > 0.0:
+                inv_keep = dt(1.0 / (1.0 - cfg.dropout))
+                drop_attn_mask = (dropout_rng.random((n_q, d)) >= cfg.dropout).astype(dt) * inv_keep
+                u_hop = u_hop * drop_attn_mask
 
             s_mid = s + u_hop
             s_norm2, ln2_cache = _layernorm_fwd(s_mid, p[f"ln2_g_{r}"], p[f"ln2_b_{r}"])
             ff_h = np.tanh(s_norm2 @ p[f"W1_{r}"] + p[f"b1_{r}"])
             ff_out = ff_h @ p[f"W2_{r}"] + p[f"b2_{r}"]
+            drop_ff_mask = None
+            if dropout_rng is not None and cfg.dropout > 0.0:
+                inv_keep = dt(1.0 / (1.0 - cfg.dropout))
+                drop_ff_mask = (dropout_rng.random((n_q, d)) >= cfg.dropout).astype(dt) * inv_keep
+                ff_out = ff_out * drop_ff_mask
             s_next = s_mid + ff_out
 
             hop_caches.append({
@@ -1729,6 +1768,8 @@ class MemoryTreeQKV:
                 "s_norm2": s_norm2,
                 "ff_h": ff_h,
                 "ln2_cache": ln2_cache,
+                "drop_attn_mask": drop_attn_mask,
+                "drop_ff_mask": drop_ff_mask,
             })
             s = s_next
             if use_deep_local and (r + 1 < cfg.num_hops):
@@ -2022,9 +2063,11 @@ class MemoryTreeQKV:
             wv = p["Wv_tree"] if cfg.shared_tree_kv else p[f"Wv_{r}"]
             wo = p[f"Wo_{r}"]
 
-            grads[f"W2_{r}"] += ff_h.T @ ds
-            grads[f"b2_{r}"] += ds.sum(axis=0)
-            dff_h = ds @ p[f"W2_{r}"].T
+            drop_ff_mask = hc.get("drop_ff_mask")
+            ds_ff = ds * drop_ff_mask if drop_ff_mask is not None else ds
+            grads[f"W2_{r}"] += ff_h.T @ ds_ff
+            grads[f"b2_{r}"] += ds_ff.sum(axis=0)
+            dff_h = ds_ff @ p[f"W2_{r}"].T
             dff_pre = dff_h * (one - ff_h * ff_h)
             grads[f"W1_{r}"] += s_norm2.T @ dff_pre
             grads[f"b1_{r}"] += dff_pre.sum(axis=0)
@@ -2034,9 +2077,11 @@ class MemoryTreeQKV:
             grads[f"ln2_b_{r}"] += db2
             ds_mid = ds + ds_mid_ln
 
-            grads[f"Wo_{r}"] += m_flat.T @ ds_mid
-            grads[f"bo_{r}"] += ds_mid.sum(axis=0)
-            dm_heads = (ds_mid @ wo.T).reshape(n_q, h, dk)
+            drop_attn_mask = hc.get("drop_attn_mask")
+            ds_u = ds_mid * drop_attn_mask if drop_attn_mask is not None else ds_mid
+            grads[f"Wo_{r}"] += m_flat.T @ ds_u
+            grads[f"bo_{r}"] += ds_u.sum(axis=0)
+            dm_heads = (ds_u @ wo.T).reshape(n_q, h, dk)
             dm_hnd = dm_heads.transpose(1, 0, 2)  # (H, N, dk)
 
             # Fast batched BLAS backward for prior passages
@@ -2226,6 +2271,7 @@ class MemoryTreeQKV:
         num_workers: int = 1,
         seed: Optional[int] = None,
         cosine_lr: bool = True,
+        warmup_steps: int = 0,
         use_gpu: bool = False,
         log_every: int = 0,
     ) -> List[float]:
@@ -2248,6 +2294,7 @@ class MemoryTreeQKV:
                 max_tokens_per_step=max_tokens_per_step,
                 seed=seed,
                 cosine_lr=cosine_lr,
+                warmup_steps=warmup_steps,
                 log_every=log_every,
             )
 
@@ -2265,11 +2312,16 @@ class MemoryTreeQKV:
                 prepared.append(item)
         if not prepared:
             return []
-        rng = np.random.default_rng(self.config.seed if seed is None else seed)
+        base_seed = self.config.seed if seed is None else int(seed)
+        rng = np.random.default_rng(base_seed)
         history: List[float] = []
         step_size = max(int(docs_per_step), 1)
         workers = max(int(num_workers), 1)
         param_names = list(self.params.keys())
+        use_dropout = self.config.dropout > 0.0
+        wu_steps = max(int(warmup_steps), 0)
+        steps_per_ep = max((len(prepared) + step_size - 1) // step_size, 1)
+        total_steps = max(epochs * steps_per_ep, 1)
 
         # Pre-allocate one reusable gradient dict per worker (eliminates per-doc malloc/free!)
         worker_bufs: List[Dict[str, np.ndarray]] = [
@@ -2277,8 +2329,8 @@ class MemoryTreeQKV:
             for _ in range(workers)
         ]
 
-        def _shard_grad(args_w: Tuple[int, List[int]]) -> Tuple[int, float]:
-            w_id, shard_idx = args_w
+        def _shard_grad(args_w: Tuple[int, List[int], int]) -> Tuple[int, float]:
+            w_id, shard_idx, step_seed = args_w
             g_buf = worker_bufs[w_id]
             for name in param_names:
                 g_buf[name].fill(0)
@@ -2286,7 +2338,8 @@ class MemoryTreeQKV:
             s_loss = 0.0
             for bi in shard_idx:
                 doc = prepared[bi]
-                _, cache = self._forward_document(doc)
+                drng = np.random.default_rng((step_seed + bi * 131) & 0x7FFFFFFF) if use_dropout else None
+                _, cache = self._forward_document(doc, dropout_rng=drng)
                 loss_d, _ = self._backward_document(cache, out_grads=g_buf, sum_loss=True)
                 n_t = doc["N"]
                 s_toks += n_t
@@ -2294,23 +2347,36 @@ class MemoryTreeQKV:
             return s_toks, s_loss
 
         pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        step_global = 0
         try:
             for ep in range(epochs):
                 if cosine_lr and epochs > 1:
-                    lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
+                    ep_lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * ep / float(epochs - 1)))
                 else:
-                    lr_scale = 1.0
+                    ep_lr_scale = 1.0
                 order = rng.permutation(len(prepared))
                 ep_losses = []
                 for start in range(0, len(order), step_size):
+                    if wu_steps > 0:
+                        if step_global < wu_steps:
+                            lr_scale = float(step_global + 1) / float(wu_steps)
+                        elif cosine_lr:
+                            rem = max(total_steps - wu_steps - 1, 1)
+                            frac = min(float(step_global - wu_steps) / float(rem), 1.0)
+                            lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * frac))
+                        else:
+                            lr_scale = 1.0
+                    else:
+                        lr_scale = ep_lr_scale
+                    step_seed = (base_seed * 1000003 + step_global * 9176) & 0x7FFFFFFF
                     batch_idx = [int(i) for i in order[start : start + step_size]]
                     n_active = min(workers, len(batch_idx))
                     if pool is not None and n_active > 1:
-                        shards = [(w, batch_idx[w::n_active]) for w in range(n_active)]
+                        shards = [(w, batch_idx[w::n_active], step_seed) for w in range(n_active)]
                         results_w = list(pool.map(_shard_grad, shards))
                     else:
                         n_active = 1
-                        results_w = [_shard_grad((0, batch_idx))]
+                        results_w = [_shard_grad((0, batch_idx, step_seed))]
                     tot_toks = sum(r[0] for r in results_w)
                     tot_loss = sum(r[1] for r in results_w)
                     if tot_toks > 0:
@@ -2324,6 +2390,7 @@ class MemoryTreeQKV:
                             acc_grads[name] *= inv_t
                         self._adam_step(acc_grads, lr_scale=lr_scale)
                         ep_losses.append(tot_loss / float(tot_toks))
+                    step_global += 1
                 if ep_losses:
                     history.append(float(np.mean(ep_losses)))
         finally:
