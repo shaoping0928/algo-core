@@ -1221,3 +1221,195 @@ class ModularPeerSystem:
             episode_memory=EpisodeMemory.from_dict(data["episode_memory"]),
             arbiter=PeerEvidenceArbiter.from_dict(data["arbiter"]),
         )
+
+
+class OutcomeRuleHead:
+    """Self-validated nonlinear explicit rule head for immediate action outcomes inside ``RidgeWorldModel``.
+
+    Uses ``StandaloneRuleKB`` (Depth-1..3 with ambiguous-seed splitting & BIC gating) over
+    automatically discretized ``state`` features to predict which action succeeds
+    (``target = action`` conditioned on positive-outcome transitions ``dopamine > 0.5``).
+    Mapping ``state -> action`` instead of ``(state, action) -> binary`` keeps every rule
+    one full conjunction depth shallower (e.g. 2-bit XOR is Depth-2 instead of Depth-3,
+    3-attribute logic is Depth-3 instead of Depth-4) with ``|A|x`` denser statistical support.
+    Self-validates strictly against the linear ridge outcome baseline on an internal held-out
+    25% split and activates ONLY when verified rules strictly reduce outcome MSE.
+    """
+
+    def __init__(self, *, max_depth: int = 3, min_bic_gain: float = 0.8) -> None:
+        self.max_depth = max(int(max_depth), 2)
+        self.min_bic_gain = float(min_bic_gain)
+        self.kb: Optional[StandaloneRuleKB] = None
+        self._col_specs: List[Tuple[int, str, np.ndarray]] = []
+        self._action_to_idx: Dict[int, int] = {}
+        self.active: bool = False
+        self.val_mse_ridge: float = 0.0
+        self.val_mse_blended: float = 0.0
+
+    def _fit_discretizer(self, states: np.ndarray) -> None:
+        self._col_specs = []
+        n, d = states.shape
+        for j in range(d):
+            col = states[:, j]
+            if float(np.std(col)) < 1e-8:
+                continue
+            uniq = np.unique(np.round(col, 6))
+            if len(uniq) <= 12:
+                self._col_specs.append((j, "discrete", uniq))
+            else:
+                edges = np.unique(np.quantile(col, [0.25, 0.50, 0.75]))
+                if len(edges) > 0:
+                    self._col_specs.append((j, "edges", edges))
+
+    def _row_feats(self, state_row: np.ndarray) -> Dict[str, int]:
+        feats: Dict[str, int] = {}
+        for j, kind, arr in self._col_specs:
+            v = float(state_row[j])
+            if kind == "discrete":
+                idx = int(np.argmin(np.abs(arr - v)))
+                feats[f"s{j}"] = idx
+            else:
+                feats[f"s{j}"] = int(np.searchsorted(arr, v, side="right"))
+        return feats
+
+    def fit(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        rewards: np.ndarray,
+        ridge_rewards: np.ndarray,
+    ) -> Dict[str, Any]:
+        states = np.asarray(states, dtype=np.float64)
+        actions = np.asarray(actions, dtype=np.int64).reshape(-1)
+        rewards = np.asarray(rewards, dtype=np.float64).reshape(-1)
+        ridge_rewards = np.asarray(ridge_rewards, dtype=np.float64).reshape(-1)
+        n = len(rewards)
+        self.active = False
+        self.kb = None
+        if n < 32:
+            return {"active": False, "reason": "too_few_samples"}
+        y_bin = (rewards > 0.5).astype(np.int64)
+        pos_rate = float(np.mean(y_bin))
+        if pos_rate < 0.02 or pos_rate > 0.98:
+            return {"active": False, "reason": "degenerate_outcome"}
+
+        uniq_acts = sorted({int(a) for a in actions})
+        if len(uniq_acts) < 2:
+            return {"active": False, "reason": "single_action"}
+        self._action_to_idx = {a: i for i, a in enumerate(uniq_acts)}
+        n_act = len(uniq_acts)
+
+        self._fit_discretizer(states)
+        if not self._col_specs:
+            return {"active": False, "reason": "constant_state"}
+
+        # Strict 3-way split (60% fit / 20% rule-select / 20% UNTOUCHED gate-eval) so rule
+        # selection bias can NEVER fool the self-validation gate into activating noisy rules!
+        # Group by unique state whenever state space is rich/continuous (>= 40 distinct states).
+        rng = np.random.default_rng(17)
+        state_groups: Dict[Tuple[float, ...], List[int]] = defaultdict(list)
+        for i in range(n):
+            skey = tuple(np.round(states[i], 4).tolist())
+            state_groups[skey].append(i)
+        if len(state_groups) >= 40:
+            g_keys = list(state_groups.keys())
+            g_order = rng.permutation(len(g_keys))
+            c1 = max(int(0.60 * len(g_keys)), 1)
+            c2 = max(int(0.80 * len(g_keys)), c1 + 1)
+            tr_idx = np.array([i for gi in g_order[:c1] for i in state_groups[g_keys[int(gi)]]], dtype=np.int64)
+            sel_idx = np.array([i for gi in g_order[c1:c2] for i in state_groups[g_keys[int(gi)]]], dtype=np.int64)
+            gate_idx = np.array([i for gi in g_order[c2:] for i in state_groups[g_keys[int(gi)]]], dtype=np.int64)
+        else:
+            order = rng.permutation(n)
+            c1 = max(int(0.60 * n), 16)
+            c2 = max(int(0.80 * n), c1 + 4)
+            tr_idx, sel_idx, gate_idx = order[:c1], order[c1:c2], order[c2:]
+        if len(tr_idx) < 16 or len(sel_idx) < 6 or len(gate_idx) < 6:
+            return {"active": False, "reason": "small_val"}
+
+        # Induce StandaloneRuleKB(state -> winning_action) strictly on tr_idx / sel_idx positives
+        pos_tr = [i for i in tr_idx if y_bin[i] == 1]
+        pos_sel = [i for i in sel_idx if y_bin[i] == 1]
+        if len(pos_tr) < 12 or len(pos_sel) < 4:
+            return {"active": False, "reason": "too_few_positives"}
+
+        tr_f = [self._row_feats(states[i]) for i in pos_tr]
+        tr_y = [self._action_to_idx[int(actions[i])] for i in pos_tr]
+        sel_f = [self._row_feats(states[i]) for i in pos_sel]
+        sel_y = [self._action_to_idx[int(actions[i])] for i in pos_sel]
+
+        kb = StandaloneRuleKB(num_classes=n_act, alpha=0.25, evidence_prior_k=2.5)
+        kb.discover_depth1(
+            tr_f, tr_y, sel_f, sel_y,
+            min_train_support=3, min_val_support=2,
+            min_precision=max(1.0 / n_act + 0.12, 0.35),
+            min_prior_gain=0.02,
+            max_rules=200,
+        )
+        for src_d in range(1, self.max_depth):
+            kb.discover_recursive_compositions(
+                tr_f, tr_y, sel_f, sel_y,
+                source_depth=src_d,
+                min_train_support=3,
+                min_val_support=2,
+                min_precision=max(1.0 / n_act + 0.20, 0.50) if src_d == 1 else 0.70,
+                min_parent_prec_gain=0.05,
+                min_parent_nll_gain=0.03,
+                max_new_rules=250,
+                max_parents=180,
+                include_ambiguous_seeds=(src_d == 1),
+                max_ambiguous_seeds=48,
+                min_bic_gain=self.min_bic_gain,
+            )
+
+        if not kb.active_rules():
+            return {"active": False, "reason": "no_rules_promoted"}
+
+        # Self-validate strictly on UNTOUCHED gate_idx (zero selection bias!)
+        va_ridge = np.clip(ridge_rewards[gate_idx], 0.0, 1.0)
+        va_true = y_bin[gate_idx].astype(np.float64)
+        va_blend = va_ridge.copy()
+        for k, i in enumerate(gate_idx):
+            a_idx = self._action_to_idx.get(int(actions[i]))
+            if a_idx is None:
+                continue
+            pr = kb.predict(self._row_feats(states[i]))
+            if pr.has_evidence and pr.evidence_strength >= 0.45:
+                w = float(np.clip(pr.evidence_strength, 0.0, 1.0))
+                p_win = float(pr.probs[a_idx])
+                va_blend[k] = (1.0 - w) * va_ridge[k] + w * p_win
+
+        mse_r = float(np.mean((va_ridge - va_true) ** 2))
+        mse_b = float(np.mean((va_blend - va_true) ** 2))
+        self.val_mse_ridge = mse_r
+        self.val_mse_blended = mse_b
+        if mse_b < mse_r - 0.015:
+            self.kb = kb
+            self.active = True
+        return {
+            "active": self.active,
+            "rules": len(kb.active_rules()),
+            "val_mse_ridge": round(mse_r, 5),
+            "val_mse_blended": round(mse_b, 5),
+        }
+
+    def apply_batch(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        ridge_rewards: np.ndarray,
+    ) -> np.ndarray:
+        if not self.active or self.kb is None:
+            return ridge_rewards
+        out = np.asarray(ridge_rewards, dtype=np.float64).copy()
+        states_arr = np.asarray(states, dtype=np.float64)
+        act_arr = np.asarray(actions, dtype=np.int64).reshape(-1)
+        for i in range(len(out)):
+            a_idx = self._action_to_idx.get(int(act_arr[i]))
+            if a_idx is None:
+                continue
+            pr = self.kb.predict(self._row_feats(states_arr[i]))
+            if pr.has_evidence and pr.evidence_strength >= 0.45:
+                w = float(np.clip(pr.evidence_strength, 0.0, 1.0))
+                out[i] = (1.0 - w) * out[i] + w * float(pr.probs[a_idx])
+        return out

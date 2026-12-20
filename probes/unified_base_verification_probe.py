@@ -164,8 +164,9 @@ class RealChineseIntentWorld:
         return self.obs(), (1.0 if self._last_ok else 0.0), self.dead
 
 
-def _extract_crosswoz_intent_turns(rows: Sequence[dict], stoi: Dict[str, int], max_per_class: int = 120) -> List[Tuple[np.ndarray, int]]:
-    """Extract unambiguous single-domain real Chinese user turns from CrossWOZ."""
+def _extract_crosswoz_intent_turns(rows: Sequence[dict], stoi: Dict[str, int], max_per_class: int = 120, min_len: int = 24) -> List[Tuple[np.ndarray, int]]:
+    """Extract unambiguous single-domain real Chinese user turns of length >= min_len
+    (strictly zero leading-zero padding so raw IdentityEncoder cannot exploit utterance length!)."""
     dom_kws = [
         ("景点", "门票", "游玩"),
         ("餐馆", "人均", "推荐菜", "吃饭", "菜"),
@@ -176,7 +177,7 @@ def _extract_crosswoz_intent_turns(rows: Sequence[dict], stoi: Dict[str, int], m
     out: List[Tuple[np.ndarray, int]] = []
     for r in rows:
         for turn in r.get("turns", ()):
-            if len(turn) < 12 or len(turn) > 70:
+            if len(turn) < min_len or len(turn) > 70:
                 continue
             hits = [c for c, kws in enumerate(dom_kws) if any(kw in turn for kw in kws)]
             if len(hits) == 1:
@@ -281,14 +282,31 @@ def _run_world_logic() -> Dict[str, Any]:
     def env_factory(seed: int):
         return connect_world(LogicCompositionWorld(seed=int(seed), cap=1), action_space=(0, 1, 2, 3), lag=0)
 
-    cfg = SystemConfig(rounds=4, steps_per_round=320, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=11)
-    sys_u = build_search_system(env_factory, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, augment_quadratic=True)
-    sys_u.run()
-    ev = sys_u.evaluate(worlds=120, seed_base=500)
-    acc = round(float(ev["mean_return"]), 4)
+    cfg = SystemConfig(rounds=4, steps_per_round=400, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=11)
+    sys_lin = build_search_system(env_factory, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
+    sys_lin.run()
+    ev_lin = sys_lin.evaluate(worlds=120, seed_base=500)
+    acc_lin = round(float(ev_lin["mean_return"]), 4)
+
+    sys_kb = build_search_system(env_factory, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
+    sys_kb.run()
+    ev_kb = sys_kb.evaluate(worlds=120, seed_base=500)
+    acc_kb = round(float(ev_kb["mean_return"]), 4)
+    kb_rules = len(sys_kb.world._outcome_kb.kb.active_rules()) if (sys_kb.world._outcome_kb is not None and sys_kb.world._outcome_kb.kb is not None) else 0
+
     dt = round(time.perf_counter() - t0, 1)
-    res = {"eval_accuracy": acc, "random_baseline": 0.25, "sec": dt}
-    print(f"  Unified Base (IdentityEncoder, ZERO NN): eval_acc={acc*100:.1f}% (rand=25.0%, {dt}s)", flush=True)
+    res = {
+        "linear_outcome_acc": acc_lin,
+        "outcome_rule_kb_acc": acc_kb,
+        "promoted_outcome_rules": kb_rules,
+        "random_baseline": 0.25,
+        "sec": dt,
+    }
+    print(
+        f"  Unified Base (Linear Outcome):      eval_acc={acc_lin*100:.1f}% (rand=25.0%)\n"
+        f"  Unified Base (+ outcome_rule_kb):   eval_acc={acc_kb*100:.1f}% (rules={kb_rules}, lift={(acc_kb-acc_lin)*100:+.1f}pp, {dt}s)",
+        flush=True,
+    )
     return res
 
 
@@ -336,12 +354,20 @@ def _run_world_real_chinese_text() -> Dict[str, Any]:
     ev_raw = sys_raw.evaluate(worlds=120, seed_base=700)
     acc_raw = round(float(ev_raw["mean_return"]), 4)
 
-    # Arm B: EXACT SAME build_search_system + NeuralPerceptualEncoder (feature extractor ONLY, ZERO NN logits!)
-    sys_per = build_search_system(make_factory(tr_samples), cfg, encoder=percept_enc, value_aggregation="path", value_weight=10.0, risk_weight=0.0)
+    # Arm B1: EXACT SAME build_search_system + NeuralPerceptualEncoder (outcome_rule_kb=False)
+    sys_per_lin = build_search_system(make_factory(tr_samples), cfg, encoder=percept_enc, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
+    sys_per_lin.run()
+    sys_per_lin.env_factory = make_factory(te_samples)
+    ev_per_lin = sys_per_lin.evaluate(worlds=120, seed_base=700)
+    acc_per_lin = round(float(ev_per_lin["mean_return"]), 4)
+
+    # Arm B2: EXACT SAME build_search_system + NeuralPerceptualEncoder (+ outcome_rule_kb=True, group-split gated!)
+    sys_per = build_search_system(make_factory(tr_samples), cfg, encoder=percept_enc, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
     sys_per.run()
     sys_per.env_factory = make_factory(te_samples)
     ev_per = sys_per.evaluate(worlds=120, seed_base=700)
     acc_per = round(float(ev_per["mean_return"]), 4)
+    kb_active = bool(sys_per.world._outcome_kb is not None and sys_per.world._outcome_kb.active)
 
     dt = round(time.perf_counter() - t0, 1)
     res = {
@@ -349,14 +375,17 @@ def _run_world_real_chinese_text() -> Dict[str, Any]:
         "blind_test_turns": len(te_samples),
         "pca_stats": pca_stats,
         "unified_base_raw_char_encoder_acc": acc_raw,
-        "unified_base_neural_perceptual_encoder_acc": acc_per,
+        "unified_base_neural_perceptual_encoder_linear_acc": acc_per_lin,
+        "unified_base_neural_perceptual_encoder_rule_kb_acc": acc_per,
+        "outcome_rule_kb_activated_on_continuous_pca": kb_active,
         "lift_from_perceptual_feature_extractor": round(acc_per - acc_raw, 4),
         "random_baseline": 0.25,
         "sec": dt,
     }
     print(
-        f"  [Unified Base + IdentityEncoder (raw chars)]           blind_test_acc={acc_raw*100:.1f}% (rand=25.0%)\n"
-        f"  [Unified Base + NeuralPerceptualEncoder (0 NN logits)] blind_test_acc={acc_per*100:.1f}% (lift={(acc_per-acc_raw)*100:+.1f}pp, {dt}s)",
+        f"  [Unified Base + IdentityEncoder (raw 24-char, 0 padding)]         blind_test_acc={acc_raw*100:.1f}% (rand=25.0%)\n"
+        f"  [Unified Base + NeuralPerceptualEncoder (linear outcome)]         blind_test_acc={acc_per_lin*100:.1f}% (lift={(acc_per_lin-acc_raw)*100:+.1f}pp)\n"
+        f"  [Unified Base + NeuralPerceptualEncoder (+ outcome_rule_kb)]      blind_test_acc={acc_per*100:.1f}% (kb_active={kb_active}, {dt}s)",
         flush=True,
     )
     return res

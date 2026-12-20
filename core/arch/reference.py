@@ -382,6 +382,7 @@ class RidgeWorldModel:
         gpu_min_batch: int = 1024,
         residual_width: int = 0,
         transition_patches: bool = False,
+        outcome_rule_kb: bool = False,
     ):
         self._state_dim = int(state_dim)
         if not 0 <= residual_width <= (obs_dim or state_dim):
@@ -409,6 +410,8 @@ class RidgeWorldModel:
         self.memory_step_fn = memory_step_fn if self.obs_dim is not None else None
         self.ridge = float(ridge)
         self.outcomes = bool(outcomes)
+        self.outcome_rule_kb = bool(outcome_rule_kb)
+        self._outcome_kb = None
         self.outcome_ridge = float(outcome_ridge)
         self.positive_weight = float(positive_weight)
         self.weights = None
@@ -717,6 +720,14 @@ class RidgeWorldModel:
                     @ (column_weights * signals[:, column]),
                 )
             self.signal_reference = (float(signals[:, 0].mean()), float(signals[:, 2].mean()))
+            if self.outcome_rule_kb:
+                from .peer_knowledge import OutcomeRuleHead
+                ridge_r = np.maximum((signal_features @ self.signal_weights)[:, 0], 0.0)
+                head = OutcomeRuleHead(max_depth=4)
+                head.fit(all_states, all_actions, signals[:, 0], ridge_r)
+                self._outcome_kb = head if head.active else None
+            else:
+                self._outcome_kb = None
             self.signal_version += 1
         if control is not None:
             # One version for the full fit, including robust and replay refits.
@@ -733,7 +744,10 @@ class RidgeWorldModel:
             return np.zeros(len(states)), np.zeros(len(states))
         x = self._signal_features(states, actions, histories)
         raw = x @ self.signal_weights
-        return np.maximum(raw[:, 0], 0.), np.clip(raw[:, 2], 0., 1.)
+        rew = np.maximum(raw[:, 0], 0.)
+        if self._outcome_kb is not None and self._outcome_kb.active:
+            rew = self._outcome_kb.apply_batch(states, actions, rew)
+        return rew, np.clip(raw[:, 2], 0., 1.)
 
     def predict_signal(
         self, state: State, action: int, history: np.ndarray,
@@ -744,8 +758,15 @@ class RidgeWorldModel:
             state.as_array()[None], np.asarray([int(action)]), [history],
         )
         raw = (features @ self.signal_weights).reshape(-1)
+        dop = max(0.0, float(raw[0]))
+        if self._outcome_kb is not None and self._outcome_kb.active:
+            dop = float(
+                self._outcome_kb.apply_batch(
+                    state.as_array()[None], np.asarray([int(action)]), np.asarray([dop]),
+                )[0]
+            )
         return Signal(
-            dopamine=max(0.0, float(raw[0])),
+            dopamine=dop,
             pain=float(np.clip(raw[1], 0.0, 1.0)),
             done=bool(raw[2] >= 0.5),
         )

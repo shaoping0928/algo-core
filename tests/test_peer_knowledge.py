@@ -220,6 +220,45 @@ class TestPeerKnowledge(unittest.TestCase):
         ev = sys_u.evaluate(worlds=2, seed_base=101)
         self.assertGreater(ev["mean_steps"], 0.0)
 
+    def test_outcome_rule_kb_inside_unified_build_search_system_solves_xor(self) -> None:
+        from core.arch import SystemConfig, build_search_system, connect_world
+
+        class XorWorld:
+            action_space = (0, 1)
+
+            def __init__(self, seed: int = 0) -> None:
+                self.rng = np.random.RandomState(seed & 0xFFFFFFFF)
+                self._s = np.zeros(2, dtype=np.float32)
+                self._y = 0
+                self._ok = False
+                self.reset()
+
+            def reset(self):
+                a, b = int(self.rng.randint(0, 2)), int(self.rng.randint(0, 2))
+                self._s = np.array([float(a), float(b)], dtype=np.float32)
+                self._y = a ^ b
+                self._ok = False
+                return self._s.copy()
+
+            def obs(self):
+                return self._s.copy()
+
+            def feedback(self):
+                return {"dopamine": 1.0 if self._ok else 0.0, "pain": 0.0 if self._ok else 1.0}
+
+            def step(self, action: int):
+                self._ok = (int(action) == self._y)
+                return self._s.copy(), (1.0 if self._ok else 0.0), True
+
+        def fac(seed: int):
+            return connect_world(XorWorld(seed), action_space=(0, 1))
+
+        cfg = SystemConfig(rounds=3, steps_per_round=120, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=7)
+        sys_kb = build_search_system(fac, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
+        sys_kb.run()
+        ev = sys_kb.evaluate(worlds=60, seed_base=900)
+        self.assertGreaterEqual(ev["mean_return"], 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -459,6 +459,7 @@ def build_search_system(
     event_rule_online_review_pairs: int = 12,
     stage_dyadic_view: bool = False,
     encoder: Encoder | None = None,
+    outcome_rule_kb: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
@@ -579,7 +580,8 @@ def build_search_system(
         use_gpu=bool(node_circuit_gpu),
         residual_width=encoder.dim if world_residual else 0,
         transition_patches=transition_patches,
-        outcomes=path_tie_break or value_aggregation == "path" or search_monitor is not None,
+        outcomes=path_tie_break or value_aggregation == "path" or search_monitor is not None or outcome_rule_kb,
+        outcome_rule_kb=outcome_rule_kb,
         positive_weight=1.0,
     )
     world.concept_growth = concept_growth
