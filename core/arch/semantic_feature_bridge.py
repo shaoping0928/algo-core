@@ -89,6 +89,139 @@ def _spherical_kmeans(
     return _l2_normalize(centers)
 
 
+def _residual_guided_spherical_kmeans(
+    vectors: np.ndarray,
+    errors: np.ndarray,
+    k_target: int,
+    *,
+    k_init: int,
+    min_split_count: int = 64,
+    n_iter: int = 12,
+    max_samples: int = 24000,
+    seed: int = 0,
+) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+    """Grow spherical prototypes on-demand by splitting highest error-mass concept buckets.
+
+    Starts from ``k_init`` coarse prototypes and iteratively splits the bucket with the
+    largest prediction-error mass (``sum(err_i)``) using error-weighted spherical 2-means.
+    Low-error regions stay coarse (preserving statistical support), while high-error
+    regions allocate finer concept resolution — strictly fit on training data only.
+    """
+    if len(vectors) == 0 or k_target < 1:
+        d = vectors.shape[1] if vectors.ndim == 2 else 1
+        return np.zeros((0, d), dtype=np.float32), []
+    rng = np.random.default_rng(seed)
+    x = np.asarray(vectors, dtype=np.float32)
+    w = np.asarray(errors, dtype=np.float32).reshape(-1)
+    if len(x) > max_samples:
+        idx = rng.choice(len(x), size=max_samples, replace=False)
+        x = x[idx]
+        w = w[idx]
+    x = _l2_normalize(x)
+    w = np.maximum(w, 1e-4)
+    n, d = x.shape
+    k_goal = min(int(k_target), n)
+    k0 = max(2, min(int(k_init), k_goal))
+
+    centers = _spherical_kmeans(x, k0, n_iter=n_iter, max_samples=n, seed=seed)
+    labels = np.argmax(x @ centers.T, axis=1)
+    min_child = max(int(min_split_count) // 3, 12)
+    blocked: set[int] = set()
+    trace: List[Dict[str, float]] = []
+
+    step = 0
+    while len(centers) < k_goal:
+        # Rank eligible buckets by total prediction error mass = count * mean_err
+        best_c = -1
+        best_pressure = -1.0
+        for c in range(len(centers)):
+            if c in blocked:
+                continue
+            mask = labels == c
+            cnt = int(np.sum(mask))
+            if cnt < min_split_count:
+                blocked.add(c)
+                continue
+            pressure = float(np.sum(w[mask]))
+            if pressure > best_pressure:
+                best_pressure = pressure
+                best_c = c
+        if best_c < 0:
+            break
+
+        mask = labels == best_c
+        xc = x[mask]
+        wc = w[mask]
+        # Error-weighted orthogonal variance seed for deterministic 2-means split
+        mu = (wc[:, None] * xc).sum(axis=0)
+        mu_n = float(np.linalg.norm(mu))
+        mu = (mu / mu_n) if mu_n > 1e-8 else centers[best_c]
+        proj = xc @ mu
+        ortho_sq = np.maximum(1.0 - proj * proj, 0.0)
+        i1 = int(np.argmax(wc * ortho_sq))
+        c0 = xc[i1].copy()
+        i2 = int(np.argmin(xc @ c0))
+        c1 = xc[i2].copy()
+        if float(np.dot(c0, c1)) > 0.9999:
+            blocked.add(best_c)
+            continue
+
+        # 8 iterations of error-weighted spherical 2-means inside parent bucket
+        sub_lbl = np.zeros(len(xc), dtype=np.int32)
+        for _ in range(8):
+            s0 = xc @ c0
+            s1 = xc @ c1
+            sub_lbl = (s1 > s0).astype(np.int32)
+            m0 = sub_lbl == 0
+            m1 = ~m0
+            if not np.any(m0) or not np.any(m1):
+                break
+            v0 = (wc[m0, None] * xc[m0]).sum(axis=0)
+            v1 = (wc[m1, None] * xc[m1]).sum(axis=0)
+            n0, n1 = float(np.linalg.norm(v0)), float(np.linalg.norm(v1))
+            if n0 > 1e-8:
+                c0 = (v0 / n0).astype(np.float32)
+            if n1 > 1e-8:
+                c1 = (v1 / n1).astype(np.float32)
+
+        cnt0 = int(np.sum(sub_lbl == 0))
+        cnt1 = int(np.sum(sub_lbl == 1))
+        if cnt0 < min_child or cnt1 < min_child:
+            blocked.add(best_c)
+            continue
+
+        step += 1
+        trace.append({
+            "step": step,
+            "parent_bucket": int(best_c),
+            "parent_count": int(len(xc)),
+            "parent_mean_nll": round(float(np.mean(wc)), 4),
+            "child0_count": cnt0,
+            "child0_mean_nll": round(float(np.mean(wc[sub_lbl == 0])), 4),
+            "child1_count": cnt1,
+            "child1_mean_nll": round(float(np.mean(wc[sub_lbl == 1])), 4),
+        })
+        centers = np.vstack([centers, c1[None, :]])
+        centers[best_c] = c0
+        blocked.discard(best_c)
+        labels = np.argmax(x @ centers.T, axis=1)
+
+    # Brief error-weighted global Lloyd polish on unit sphere
+    for _ in range(3):
+        sims = x @ centers.T
+        labels = np.argmax(sims, axis=1)
+        new_c = centers.copy()
+        for c in range(len(centers)):
+            m = labels == c
+            if np.any(m):
+                v = (w[m, None] * x[m]).sum(axis=0)
+                nv = float(np.linalg.norm(v))
+                if nv > 1e-8:
+                    new_c[c] = (v / nv).astype(np.float32)
+        centers = new_c
+    return _l2_normalize(centers), trace
+
+
 @dataclass(frozen=True)
 class SemanticBridgeConfig:
     """Configuration for unsupervised neural-to-symbolic concept quantization."""
@@ -100,17 +233,21 @@ class SemanticBridgeConfig:
     abstain_empty_threshold: float = 0.85
     kmeans_iters: int = 15
     max_fit_samples: int = 24000
+    residual_guided_split: bool = False
+    min_split_count: int = 64
     seed: int = 13
 
     def __post_init__(self) -> None:
         for name in (
             "n_state_concepts", "n_topic_concepts",
             "n_memory_concepts", "n_scalar_regimes",
-            "kmeans_iters", "max_fit_samples",
+            "kmeans_iters", "max_fit_samples", "min_split_count",
         ):
             val = getattr(self, name)
             if type(val) is not int or val < 2:
                 raise ValueError(f"{name} must be an integer >= 2")
+        if type(self.residual_guided_split) is not bool:
+            raise ValueError("residual_guided_split must be a bool")
         if not (0.0 < float(self.abstain_empty_threshold) <= 1.0):
             raise ValueError("abstain_empty_threshold must be in (0, 1]")
 
@@ -136,6 +273,7 @@ class SemanticSignalBridge:
         self.shift_edges: Optional[np.ndarray] = None
         self.abstain_edges: Optional[np.ndarray] = None
         self.concept_examples: Dict[str, Dict[int, List[str]]] = {}
+        self.split_trace: Dict[str, List[Dict[str, float]]] = {}
         self._fitted: bool = False
 
     @property
@@ -171,8 +309,11 @@ class SemanticSignalBridge:
         """Fit unsupervised prototypes & quantile edges strictly on ``fit_docs``."""
         cfg = self.config
         s_list: List[np.ndarray] = []
+        s_err_list: List[np.ndarray] = []
         p_list: List[np.ndarray] = []
+        p_err_list: List[np.ndarray] = []
         m_list: List[np.ndarray] = []
+        m_err_list: List[np.ndarray] = []
         ent_list: List[np.ndarray] = []
         sh_list: List[np.ndarray] = []
         ab_list: List[np.ndarray] = []
@@ -180,22 +321,32 @@ class SemanticSignalBridge:
 
         for doc in fit_docs:
             sig = model.extract_document_signals(doc)
-            if len(sig["q_pos"]) == 0:
+            q_pos = sig["q_pos"]
+            if len(q_pos) == 0:
                 continue
+            arr_d = np.asarray(doc, dtype=np.int64).reshape(-1)
+            tgts = arr_d[q_pos + 1]
+            rows = np.arange(len(q_pos))
+            p_true = np.maximum(sig["probs"][rows, np.clip(tgts, 0, model.vocab_size - 1)], 1e-12)
+            pos_err = (-np.log(p_true)).astype(np.float32)
+
             s_list.append(sig["s_final"])
+            s_err_list.append(pos_err)
             has_p = sig["has_prev_passage"]
             if np.any(has_p):
                 p_list.append(sig["prev_passage"][has_p])
+                p_err_list.append(pos_err[has_p])
                 sh_list.append(sig["tree_shift"][has_p])
             mem_norms = np.linalg.norm(sig["retrieved_mem"], axis=-1)
             active_m = (sig["abstain_mass"] < cfg.abstain_empty_threshold) & (mem_norms > 1e-5)
             if np.any(active_m):
                 m_list.append(sig["retrieved_mem"][active_m])
+                m_err_list.append(pos_err[active_m])
             ent_list.append(sig["base_entropy"])
             ab_list.append(sig["abstain_mass"])
             if record_examples and vocab is not None and len(raw_snippets) < 2500:
                 raw_snippets.append((
-                    sig["q_pos"], sig["s_final"], sig["prev_passage"],
+                    q_pos, sig["s_final"], sig["prev_passage"],
                     sig["has_prev_passage"], sig["retrieved_mem"], doc,
                 ))
 
@@ -203,28 +354,58 @@ class SemanticSignalBridge:
             raise ValueError("fit_docs produced zero valid prediction positions")
 
         all_s = np.concatenate(s_list, axis=0)
+        all_s_err = np.concatenate(s_err_list, axis=0)
         all_ent = np.concatenate(ent_list, axis=0)
         all_ab = np.concatenate(ab_list, axis=0)
 
-        self.state_centers = _spherical_kmeans(
-            all_s, cfg.n_state_concepts,
-            n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed,
-        )
-        if p_list:
-            self.topic_centers = _spherical_kmeans(
-                np.concatenate(p_list, axis=0), cfg.n_topic_concepts,
-                n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 1,
+        self.split_trace = {}
+        if cfg.residual_guided_split:
+            self.state_centers, self.split_trace["sem_state"] = _residual_guided_spherical_kmeans(
+                all_s, all_s_err, cfg.n_state_concepts,
+                k_init=max(4, cfg.n_state_concepts // 4),
+                min_split_count=cfg.min_split_count,
+                n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed,
             )
+            if p_list:
+                self.topic_centers, self.split_trace["sem_topic"] = _residual_guided_spherical_kmeans(
+                    np.concatenate(p_list, axis=0), np.concatenate(p_err_list, axis=0),
+                    cfg.n_topic_concepts,
+                    k_init=max(3, cfg.n_topic_concepts // 4),
+                    min_split_count=cfg.min_split_count,
+                    n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 1,
+                )
+            else:
+                self.topic_centers = np.zeros((0, model.config.dim), dtype=np.float32)
+            if m_list:
+                self.mem_centers, self.split_trace["sem_mem"] = _residual_guided_spherical_kmeans(
+                    np.concatenate(m_list, axis=0), np.concatenate(m_err_list, axis=0),
+                    cfg.n_memory_concepts,
+                    k_init=max(3, cfg.n_memory_concepts // 4),
+                    min_split_count=cfg.min_split_count,
+                    n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 2,
+                )
+            else:
+                self.mem_centers = np.zeros((0, model.config.dim), dtype=np.float32)
         else:
-            self.topic_centers = np.zeros((0, model.config.dim), dtype=np.float32)
+            self.state_centers = _spherical_kmeans(
+                all_s, cfg.n_state_concepts,
+                n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed,
+            )
+            if p_list:
+                self.topic_centers = _spherical_kmeans(
+                    np.concatenate(p_list, axis=0), cfg.n_topic_concepts,
+                    n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 1,
+                )
+            else:
+                self.topic_centers = np.zeros((0, model.config.dim), dtype=np.float32)
 
-        if m_list:
-            self.mem_centers = _spherical_kmeans(
-                np.concatenate(m_list, axis=0), cfg.n_memory_concepts,
-                n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 2,
-            )
-        else:
-            self.mem_centers = np.zeros((0, model.config.dim), dtype=np.float32)
+            if m_list:
+                self.mem_centers = _spherical_kmeans(
+                    np.concatenate(m_list, axis=0), cfg.n_memory_concepts,
+                    n_iter=cfg.kmeans_iters, max_samples=cfg.max_fit_samples, seed=cfg.seed + 2,
+                )
+            else:
+                self.mem_centers = np.zeros((0, model.config.dim), dtype=np.float32)
 
         q = cfg.n_scalar_regimes
         probs_q = np.linspace(0.0, 1.0, q + 1)[1:-1]

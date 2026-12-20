@@ -192,6 +192,57 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         for a, b in zip(j_cpu, j_gpu):
             self.assertLess(float(np.max(np.abs(a.W - b.W))), 1e-5)
 
+    def test_residual_guided_concept_split_and_entropy_gate(self):
+        from core.arch.feature_factors import apply_gated_factors, tune_entropy_gate
+
+        m = self._build_small_model()
+        vocab = [f"t{i}" for i in range(12)]
+        rng = np.random.default_rng(31)
+        fit_docs = [rng.integers(1, 11, size=24).tolist() for _ in range(30)]
+
+        bridge = SemanticSignalBridge(SemanticBridgeConfig(
+            n_state_concepts=10, n_topic_concepts=6, n_memory_concepts=6,
+            n_scalar_regimes=4, residual_guided_split=True, min_split_count=20, seed=7,
+        ))
+        bridge.fit(m, fit_docs, vocab=vocab)
+        self.assertTrue(bridge.is_fitted)
+        self.assertGreater(len(bridge.split_trace.get("sem_state", [])), 0)
+        self.assertLessEqual(bridge.state_centers.shape[0], 10)
+
+        # Verify strict causality after residual-guided splitting!
+        doc = fit_docs[0]
+        _, sig_a = bridge.transform_document(m, doc)
+        doc_mut = list(doc)
+        doc_mut[12:] = [10] * (len(doc) - 12)
+        _, sig_b = bridge.transform_document(m, doc_mut)
+        for name in sig_a:
+            self.assertTrue(np.array_equal(sig_a[name][:12], sig_b[name][:12]))
+
+        # Verify entropy-gated factor application: low-entropy confident row is untouched!
+        base = np.zeros((4, 8), dtype=np.float32)
+        base[0, 2] = 12.0  # very confident (H ~ 0.001)
+        base[1] = 0.0      # uniform uncertain (H = log(8) ~ 2.08)
+        base[2, 3] = 10.0  # confident (H ~ 0.003)
+        base[3] = 0.1      # uniform uncertain
+        head = SparseFeatureFactorHead(8, 2)
+        head.W[:] = 1.5
+        bkts = np.array([0, 1, 0, 1], dtype=np.int64)
+        gated = apply_gated_factors(base, [head], [bkts], entropy_threshold=0.5, entropy_scale=1.0, residual_scale=1.0)
+        # Confident rows (0, 2) must be bit-identical to base!
+        self.assertTrue(np.allclose(gated[0], base[0], atol=1e-7))
+        self.assertTrue(np.allclose(gated[2], base[2], atol=1e-7))
+        # Uncertain rows (1, 3) get full residual (+1.5)!
+        self.assertTrue(np.allclose(gated[1], base[1] + 1.5, atol=1e-6))
+        self.assertTrue(np.allclose(gated[3], base[3] + 1.5, atol=1e-6))
+        # Default ungated matches base + W
+        ungated = apply_gated_factors(base, [head], [bkts])
+        self.assertTrue(np.allclose(ungated, base + 1.5, atol=1e-6))
+        # tune_entropy_gate returns valid finite dictionary
+        tgts = np.array([2, 4, 3, 5], dtype=np.int64)
+        tuned = tune_entropy_gate(base, tgts, [head], [bkts])
+        self.assertIn("entropy_threshold", tuned)
+        self.assertTrue(np.isfinite(tuned["val_nll"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -320,3 +320,104 @@ def joint_fit_factors(
                 cfg.support_shrinkage, p_base_valid=p_base_valid,
             )
     return factors
+
+
+def apply_gated_factors(
+    base_logits,
+    factors: list[SparseFeatureFactorHead],
+    buckets_list: list[np.ndarray],
+    *,
+    entropy_threshold: float = 0.0,
+    entropy_scale: float = 0.0,
+    residual_scale: float = 1.0,
+) -> np.ndarray:
+    """Apply additive sparse factor residuals with optional causal base-entropy gating.
+
+    When ``entropy_scale > 0``:
+        ``gate(t) = residual_scale * clip((H_base(t) - entropy_threshold) / entropy_scale, 0, 1)``
+    so rules stay conservative when the neural backbone is already confident (low entropy)
+    and fire at full strength when the backbone is uncertain or out-of-domain (high entropy).
+    Default ``entropy_scale = 0.0, residual_scale = 1.0`` matches ungated additive application.
+    """
+    base = np.asarray(base_logits, dtype=np.float32)
+    if not factors or residual_scale == 0.0:
+        return base.copy()
+    if len(factors) != len(buckets_list):
+        raise ValueError("factors and buckets_list length mismatch")
+    res = np.zeros_like(base, dtype=np.float32)
+    for factor, buckets in zip(factors, buckets_list):
+        idx = factor._validate(buckets, len(base))
+        res += factor.W[idx]
+    if entropy_scale > 0.0:
+        sh = base - base.max(axis=1, keepdims=True)
+        ex = np.exp(np.clip(sh, -30.0, 0.0))
+        p = ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)
+        ent = -np.sum(p * np.log(np.maximum(p, 1e-12)), axis=1)
+        gate = np.clip((ent - float(entropy_threshold)) / float(entropy_scale), 0.0, 1.0)
+        gate = (gate * float(residual_scale)).astype(np.float32)
+        return base + gate[:, None] * res
+    if residual_scale != 1.0:
+        return base + float(residual_scale) * res
+    return base + res
+
+
+def tune_entropy_gate(
+    val_base_logits,
+    val_targets,
+    factors: list[SparseFeatureFactorHead],
+    val_buckets_list: list[np.ndarray],
+    *,
+    thresholds: tuple[float, ...] = (0.0, 1.0, 1.5, 2.0, 2.5, 3.0),
+    scales: tuple[float, ...] = (0.0, 1.5, 2.5, 3.5),
+    residual_scales: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
+) -> dict[str, float]:
+    """Tune conservative causal entropy gate ``(threshold, scale, residual_scale)`` on validation only."""
+    base = np.asarray(val_base_logits, dtype=np.float32)
+    tgts = np.asarray(val_targets, dtype=np.int64).reshape(-1)
+    vocab = base.shape[1]
+    valid = (tgts > 0) & (tgts < vocab)
+    idx = np.nonzero(valid)[0]
+    if len(idx) == 0 or not factors:
+        return {"entropy_threshold": 0.0, "entropy_scale": 0.0, "residual_scale": 0.0, "val_nll": float("nan")}
+    b_v = base[idx]
+    y_v = tgts[idx]
+    res_v = np.zeros_like(b_v, dtype=np.float32)
+    for factor, buckets in zip(factors, val_buckets_list):
+        bi = factor._validate(buckets, len(base))[idx]
+        res_v += factor.W[bi]
+
+    sh_b = b_v - b_v.max(axis=1, keepdims=True)
+    ex_b = np.exp(np.clip(sh_b, -30.0, 0.0))
+    p_b = ex_b / np.maximum(ex_b.sum(axis=1, keepdims=True), 1e-12)
+    ent_v = -np.sum(p_b * np.log(np.maximum(p_b, 1e-12)), axis=1)
+    rows = np.arange(len(idx))
+
+    best = {
+        "entropy_threshold": 0.0,
+        "entropy_scale": 0.0,
+        "residual_scale": 0.0,
+        "val_nll": float(-np.mean(np.log(np.maximum(p_b[rows, y_v], 1e-12)))),
+    }
+    for rs in residual_scales:
+        if rs == 0.0:
+            continue
+        for sc in scales:
+            th_list = (0.0,) if sc == 0.0 else thresholds
+            for th in th_list:
+                if sc > 0.0:
+                    g = (np.clip((ent_v - th) / sc, 0.0, 1.0) * rs).astype(np.float32)
+                    lo = b_v + g[:, None] * res_v
+                else:
+                    lo = b_v + float(rs) * res_v
+                sh = lo - lo.max(axis=1, keepdims=True)
+                ex = np.exp(np.clip(sh, -30.0, 0.0))
+                p = ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)
+                nll = float(-np.mean(np.log(np.maximum(p[rows, y_v], 1e-12))))
+                if nll < best["val_nll"] - 1e-6:
+                    best = {
+                        "entropy_threshold": float(th),
+                        "entropy_scale": float(sc),
+                        "residual_scale": float(rs),
+                        "val_nll": nll,
+                    }
+    return best
