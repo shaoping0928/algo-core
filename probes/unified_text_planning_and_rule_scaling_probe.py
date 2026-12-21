@@ -11,7 +11,7 @@ Two complementary experiments:
     - A1: Real CrossWOZ 6-Act Dialogue Strategy & Termination World
           (Recommend / Address / Info / Nearby / Taxi / Close_Dialogue — directly testing
            whether the unified base learns explicit dialogue termination instead of looping!)
-    - A2: 4-Genre Discrimination including 100%-Unseen OOD ``wiki_zhihu_prose``
+    - A2: Supervised 4-Genre Discrimination including ``wiki_zhihu_prose``
           (exact fixed 24-char slices, ZERO leading-zero length shortcuts!)
 
   Part B — Non-Neural Core Scaling Law on Real Chinese Text (ZERO Neural Output Head!):
@@ -56,7 +56,7 @@ from core.arch.peer_knowledge import (  # noqa: E402
 )
 from probes.architecture_independence_diagnostic import MODEL_A_579M, _metrics_from_probs  # noqa: E402
 from probes.crosswoz_full_stack_scale_probe import _load_jsonl  # noqa: E402
-from probes.multitopic_balanced_full_stack_probe import _build_balanced_splits  # noqa: E402
+from probes.multitopic_balanced_full_stack_probe import DATA_DIR, _build_balanced_splits, _disjoint_pools  # noqa: E402
 
 OUT_JSON = ROOT / "results" / "structured_text" / "unified_text_planning_and_rule_scaling_probe.json"
 
@@ -189,6 +189,7 @@ def _eval_per_class_on_system(sys_u, samples: Sequence[Tuple[np.ndarray, int]], 
     res: Dict[str, Any] = {
         "n": len(samples),
         "acc": round(hits / n, 4),
+        "per_class_n": dict(enumerate(per_tot)),
         "per_class_acc": {i: round(per_hit[i] / max(per_tot[i], 1), 3) for i in range(n_act)},
     }
     if n_act == 6:
@@ -198,6 +199,31 @@ def _eval_per_class_on_system(sys_u, samples: Sequence[Tuple[np.ndarray, int]], 
         res["termination_recall"] = round(rec, 4)
         res["termination_f1"] = round(2 * prec * rec / max(prec + rec, 1e-9), 4)
     return res
+
+
+def _genre_windows(train, test, stoi, n_train, n_test):
+    """Hold out distinct model inputs, reserving every test prefix before fitting."""
+    seen = set()
+
+    def collect(pools, limit):
+        out = []
+        for g_id, docs in enumerate(pools):
+            count = 0
+            for txt in docs:
+                clean = txt.replace("\n", " ").strip()
+                key = tuple(stoi.get(ch, 0) for ch in clean[:24])
+                if len(key) < 24 or 0 in key or key in seen:
+                    continue
+                seen.add(key)
+                if count < limit:
+                    out.append((np.array(key, dtype=np.int32), g_id))
+                    count += 1
+            if count == 0:
+                raise ValueError(f"No distinct 24-token windows for genre {g_id}")
+        return out
+
+    held = collect(test, n_test)
+    return collect(train, n_train), held
 
 
 def _run_part_a(encoder, vocab: List[str], stoi: Dict[str, int], splits: Dict[str, Any], smoke: bool) -> Dict[str, Any]:
@@ -220,11 +246,11 @@ def _run_part_a(encoder, vocab: List[str], stoi: Dict[str, int], splits: Dict[st
         return lambda seed: connect_world(FixedWindowTextWorld(samples, V, 6, ctx_len=ctx_len, seed=int(seed)), action_space=tuple(range(6)))
 
     cfg_a1 = SystemConfig(rounds=4 if not smoke else 2, steps_per_round=420 if not smoke else 150, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=19)
-    sys_a1_raw = build_search_system(mk_a1(a1_tr), cfg_a1, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0)
+    sys_a1_raw = build_search_system(mk_a1(a1_tr), cfg_a1, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_a1_raw.run()
     m_a1_raw = _eval_per_class_on_system(sys_a1_raw, a1_te, V, ctx_len, 6)
 
-    sys_a1_per = build_search_system(mk_a1(a1_tr), cfg_a1, encoder=pe_a1, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
+    sys_a1_per = build_search_system(mk_a1(a1_tr), cfg_a1, encoder=pe_a1, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_a1_per.run()
     m_a1_per = _eval_per_class_on_system(sys_a1_per, a1_te, V, ctx_len, 6)
 
@@ -236,27 +262,17 @@ def _run_part_a(encoder, vocab: List[str], stoi: Dict[str, int], splits: Dict[st
         flush=True,
     )
 
-    # --- A2: 4-Genre Discrimination Including 100%-Unseen OOD wiki_zhihu_prose (ZERO padding!) ---
-    topic_map = {item[0]: item[-1] for item in splits["test_topics"]}
-    # Use strictly disjoint halves of each genre (first half train, second half blind test) — exact 24-char slices!
+    # A2 is supervised. Wikipedia/Zhihu is unseen only in the separate generation probe.
     genres = ["crosswoz_test", "tianji_etiquette", "stories", "wiki_zhihu_prose"]
-    a2_tr, a2_te = [], []
-    n_g_tr = 30 if smoke else 80
-    n_g_te = 20 if smoke else 45
-    for g_id, g_name in enumerate(genres):
-        chunks: List[np.ndarray] = []
-        for txt in topic_map[g_name]:
-            clean = txt.replace("\n", " ").strip()
-            if len(clean) >= 28:
-                arr = np.array([stoi.get(ch, 0) for ch in clean[:24]], dtype=np.int32)
-                if np.all(arr > 0):
-                    chunks.append(arr)
-            if len(chunks) >= n_g_tr + n_g_te:
-                break
-        for arr in chunks[:n_g_tr]:
-            a2_tr.append((arr, g_id))
-        for arr in chunks[n_g_tr : n_g_tr + n_g_te]:
-            a2_te.append((arr, g_id))
+    topic_map = {item[0]: item[-1] for item in splits["test_topics"]}
+    pools = splits["train_by_domain"]
+    with (DATA_DIR / "wiki_zhihu" / "corpus_full.txt").open(encoding="utf-8") as fh:
+        wiki_train = fh.read(360 * 300)
+    a2_tr, a2_te = _genre_windows(
+        [pools["crosswoz"], pools["tianji"], pools["stories"],
+         [wiki_train[i:i + 360] for i in range(0, len(wiki_train), 360)]],
+        [topic_map[k] for k in genres], stoi, 30 if smoke else 80, 20 if smoke else 45,
+    )
 
     pe_a2 = NeuralPerceptualEncoder(encoder, vocab_size=V, ctx_len=24, proj_dim=16, obs_is_normalized=True, append_raw_tail=1, max_window=24)
     pca_a2 = pe_a2.fit_unsupervised([t for t, _ in a2_tr[:200]])
@@ -265,29 +281,31 @@ def _run_part_a(encoder, vocab: List[str], stoi: Dict[str, int], splits: Dict[st
         return lambda seed: connect_world(FixedWindowTextWorld(samples, V, 4, ctx_len=24, seed=int(seed)), action_space=(0, 1, 2, 3))
 
     cfg_a2 = SystemConfig(rounds=4 if not smoke else 2, steps_per_round=320 if not smoke else 120, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=23)
-    sys_a2_raw = build_search_system(mk_a2(a2_tr), cfg_a2, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0)
+    sys_a2_raw = build_search_system(mk_a2(a2_tr), cfg_a2, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_a2_raw.run()
     m_a2_raw = _eval_per_class_on_system(sys_a2_raw, a2_te, V, 24, 4)
 
-    sys_a2_per = build_search_system(mk_a2(a2_tr), cfg_a2, encoder=pe_a2, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
+    sys_a2_per = build_search_system(mk_a2(a2_tr), cfg_a2, encoder=pe_a2, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_a2_per.run()
     m_a2_per = _eval_per_class_on_system(sys_a2_per, a2_te, V, 24, 4)
 
     print(
-        f"  [A2 4-Genre incl. 100%-Unseen OOD Wiki (exact 24-char, 0 pad)] train={len(a2_tr)}, test={len(a2_te)} (rand=25.0%)\n"
-        f"    IdentityEncoder (raw 24-char):       acc={m_a2_raw['acc']*100:.1f}% | OOD-Wiki recall={m_a2_raw['per_class_acc'][3]*100:.1f}%\n"
+        f"  [A2 Supervised 4-Genre incl. Wiki (exact 24-char, 0 pad)] train={len(a2_tr)}, test={len(a2_te)} (rand=25.0%)\n"
+        f"    IdentityEncoder (raw 24-char):       acc={m_a2_raw['acc']*100:.1f}% | Wiki recall={m_a2_raw['per_class_acc'][3]*100:.1f}%\n"
         f"    NeuralPerceptualEncoder (0 logits):  acc={m_a2_per['acc']*100:.1f}% (+{(m_a2_per['acc']-m_a2_raw['acc'])*100:.1f}pp) | "
-        f"OOD-Wiki recall={m_a2_per['per_class_acc'][3]*100:.1f}%",
+        f"Wiki recall={m_a2_per['per_class_acc'][3]*100:.1f}%",
         flush=True,
     )
     return {
+        "outcome_rule_kb": False,
         "A1_crosswoz_6act_termination": {
+            "label_source": "keyword-derived reply act",
             "act_names": ACT_NAMES,
             "pca": pca_a1,
             "identity_encoder": m_a1_raw,
             "neural_perceptual_encoder": m_a1_per,
         },
-        "A2_4genre_incl_ood_wiki": {
+        "A2_4genre_supervised": {
             "genres": genres,
             "pca": pca_a2,
             "identity_encoder": m_a2_raw,
@@ -362,9 +380,11 @@ def _run_part_b(encoder, vocab: List[str], stoi: Dict[str, int], splits: Dict[st
     V = len(vocab)
     # Build clean balanced train pool (disjoint from all 6 blind test topics!)
     rng_s = np.random.default_rng(77)
-    tr_pool = list(splits["train"])
+    tr, va = _disjoint_pools(splits, stoi)
+    tr_pool = [t for docs in tr.values() for t in docs]
     rng_s.shuffle(tr_pool)
-    va_pool = list(splits["dev_es"])
+    va_pool = [t for docs in va.values() for t in docs]
+    rng_s.shuffle(va_pool)
 
     def _take_docs(pool: Sequence[str], target_chars: int) -> List[np.ndarray]:
         out, tot = [], 0
@@ -520,6 +540,8 @@ def main() -> None:
     with MODEL_A_579M.open("rb") as f:
         bundle = pickle.load(f)
     encoder = bundle["model"]
+    encoder.params.pop("W_out", None)
+    encoder.params.pop("b_out", None)
     vocab: List[str] = bundle["vocab"]
     stoi = {ch: i for i, ch in enumerate(vocab)}
     splits = _build_balanced_splits()

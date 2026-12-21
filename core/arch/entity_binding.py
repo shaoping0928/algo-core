@@ -29,8 +29,8 @@ that plugs directly into ``PeerEvidenceArbiter`` and ``HierarchicalStageControll
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -38,10 +38,14 @@ from .peer_knowledge import PeerPrediction
 
 
 TokenSpan = Tuple[int, ...]
+FactKey = Tuple[TokenSpan, str]
 
 
 def _clean_span(tokens: Sequence[int]) -> TokenSpan:
-    return tuple(int(t) for t in tokens if int(t) > 0)
+    # An unknown symbol cannot identify an entity or be copied as a fact.
+    # Dropping it would turn (a, UNK, b) into an unrelated known (a, b).
+    span = tuple(map(int, tokens))
+    return span if all(t > 0 for t in span) else ()
 
 
 @dataclass
@@ -76,6 +80,7 @@ class SlotBindingMemory:
     ) -> TokenSpan:
         span = _clean_span(tokens)
         if not span:
+            self.slots.pop(slot_name, None)
             return ()
         prev = self.slots.get(slot_name)
         if slot_name == "$X" and prev is not None and prev.tokens != span:
@@ -105,6 +110,16 @@ class FactQueryResult:
     alternatives: int = 0
 
 
+@dataclass(frozen=True)
+class _Derivation:
+    value: TokenSpan
+    confidence: float
+    rule_id: str
+    support: int = 1
+    # Transitive dependency keys, including intermediate conclusions.
+    premises: FrozenSet[FactKey] = frozenset()
+
+
 class RelationalFactKB:
     """Two-tier explicit ``(entity, relation) -> value`` symbolic knowledge base.
 
@@ -117,18 +132,26 @@ class RelationalFactKB:
     def __init__(self, *, min_long_term_support: int = 1, prior_k: float = 0.4) -> None:
         self.min_long_term_support = max(int(min_long_term_support), 1)
         self.prior_k = max(float(prior_k), 0.1)
-        self._episode: Dict[Tuple[TokenSpan, str], TokenSpan] = {}
-        self._derived: Dict[Tuple[TokenSpan, str], Tuple[TokenSpan, float, str]] = {}
+        self._episode: Dict[FactKey, TokenSpan] = {}
+        self._derived: Dict[FactKey, _Derivation] = {}
         self._long_term: Dict[Tuple[TokenSpan, str], Counter[TokenSpan]] = defaultdict(Counter)
 
     def reset_episode(self) -> None:
         self._episode.clear()
         self._derived.clear()
 
+    def _invalidate(self, key: FactKey) -> None:
+        self._derived.pop(key, None)
+        for dep in [k for k, d in self._derived.items() if key in d.premises]:
+            del self._derived[dep]
+
     def assert_episode_fact(self, entity: Sequence[int], relation: str, value: Sequence[int]) -> None:
         e, v = _clean_span(entity), _clean_span(value)
         if e and v and relation:
-            self._episode[(e, str(relation))] = v
+            key = (e, str(relation))
+            if self._episode.get(key) != v:
+                self._invalidate(key)
+                self._episode[key] = v
 
     def assert_derived_fact(
         self,
@@ -143,8 +166,9 @@ class RelationalFactKB:
         if e and v and relation:
             key = (e, str(relation))
             cur = self._derived.get(key)
-            if cur is None or float(confidence) > cur[1]:
-                self._derived[key] = (v, float(confidence), str(rule_id))
+            if key not in self._episode and (cur is None or float(confidence) > cur.confidence):
+                self._invalidate(key)
+                self._derived[key] = _Derivation(v, float(confidence), str(rule_id))
 
     def record_long_term_fact(
         self,
@@ -188,7 +212,8 @@ class RelationalFactKB:
         der = self._derived.get(key)
         if der is not None:
             return FactQueryResult(
-                found=True, value=der[0], tier="derived", support=1, confidence=float(np.clip(der[1], 0.0, 0.97)), alternatives=1
+                found=True, value=der.value, tier="derived", support=der.support,
+                confidence=float(np.clip(der.confidence, 0.0, 0.97)), alternatives=1,
             )
 
         # 3. Long-term empirical KB
@@ -305,23 +330,20 @@ class RelationalRuleKB:
         r2: str,
         mode: str,
     ) -> List[Tuple[TokenSpan, TokenSpan]]:
+        # A repeated fact or a second path to the same target in one episode
+        # does not constitute an independent observation of that target.
+        clean = [(_clean_span(a), rel, _clean_span(b)) for a, rel, b in triples]
         by_r2: Dict[TokenSpan, List[TokenSpan]] = defaultdict(list)
-        for a, rel, b in triples:
-            if rel == r2:
+        for a, rel, b in clean:
+            if rel == r2 and a and b:
                 by_r2[a].append(b)
-        out: List[Tuple[TokenSpan, TokenSpan]] = []
-        for a, rel, b in triples:
-            if rel != r1:
-                continue
-            if mode == "chain":
-                # r1(X=a, Y=b) & r2(Y=b, Z=z) -> (X=a, Z=z)
-                for z in by_r2.get(b, ()):
-                    out.append((a, z))
-            else:
-                # r1(Y=a, X=b) & r2(Y=a, Z=z) -> (X=b, Z=z)
-                for z in by_r2.get(a, ()):
-                    out.append((b, z))
-        return out
+        out = set()
+        for a, rel, b in clean:
+            if rel == r1 and a and b:
+                x, y = (a, b) if mode == "chain" else (b, a)
+                for z in by_r2.get(y, ()):
+                    out.add((x, z))
+        return sorted(out)
 
     def discover_from_episodes(
         self,
@@ -401,31 +423,61 @@ class RelationalRuleKB:
         return added
 
     def infer_into_kb(self, fact_kb: RelationalFactKB, *, max_rounds: int = 2) -> int:
-        """Apply all active relational rules forward-chaining onto ``fact_kb`` episode facts."""
-        total_new = 0
+        """Recompute episode conclusions in parallel rounds, returning the number changed."""
+        previous = fact_kb._derived
+        # Rebuild from original facts, so a withdrawn rule cannot support its own
+        # conclusion. Explicitly supplied derivations have no rule dependencies.
+        seeds = {k: d for k, d in previous.items() if not d.premises}
+        resolved = seeds
         for _ in range(max(int(max_rounds), 1)):
-            triples = list(fact_kb.all_episode_triples())
-            # Also include previously derived facts for >2-hop chaining
-            for (e, r), (v, _c, _rid) in fact_kb._derived.items():
-                triples.append((e, r, v))
-            round_new = 0
+            facts = {k: d.value for k, d in resolved.items()}
+            facts.update(fact_kb._episode)
+            candidates: Dict[FactKey, List[_Derivation]] = defaultdict(list)
             for rule in self.rules:
                 if not rule.active:
                     continue
-                for x, z in self._join_2hop(triples, rule.r1, rule.r2, rule.mode):
-                    if (x, rule.target_rel) not in fact_kb._episode and (x, rule.target_rel) not in fact_kb._derived:
-                        fact_kb.assert_derived_fact(
-                            x,
-                            rule.target_rel,
-                            z,
-                            confidence=float(rule.validated_precision),
-                            rule_id=rule.rule_id,
-                        )
-                        round_new += 1
-            total_new += round_new
-            if round_new == 0:
+                for left, b in facts.items():
+                    a, rel = left
+                    if rel != rule.r1:
+                        continue
+                    x, y = (a, b) if rule.mode == "chain" else (b, a)
+                    right = (y, rule.r2)
+                    key = (x, rule.target_rel)
+                    if right not in facts or key in fact_kb._episode:
+                        continue
+                    premises = {left, right}
+                    conf = rule.validated_precision
+                    support = max(rule.validated_support, 1)
+                    for source in (left, right):
+                        parent = resolved.get(source)
+                        if parent is not None:
+                            premises.update(parent.premises)
+                            conf = min(conf, parent.confidence)
+                            support = min(support, parent.support)
+                    if key not in premises:
+                        candidates[key].append(_Derivation(
+                            facts[right], conf, rule.rule_id, support, frozenset(premises),
+                        ))
+
+            winners = seeds.copy()
+            for key, options in candidates.items():
+                if key in seeds:
+                    options.append(seeds[key])
+                score = max((d.confidence, d.support) for d in options)
+                best = [d for d in options if (d.confidence, d.support) == score]
+                if len({d.value for d in best}) == 1:
+                    winners[key] = min(best, key=lambda d: (len(d.premises), d.rule_id, sorted(d.premises)))
+                else:
+                    # Equally credible contradictory evidence: abstain.
+                    winners.pop(key, None)
+            if winners == resolved:
                 break
-        return total_new
+            # Discard proofs using a premise superseded in this same round,
+            # including on the final iteration of the bounded search.
+            changed = {k for k, d in resolved.items() if winners.get(k) != d}
+            resolved = {k: d for k, d in winners.items() if d.premises.isdisjoint(changed)}
+        fact_kb._derived = resolved
+        return sum(previous.get(k) != d for k, d in resolved.items())
 
     def to_dict(self) -> Dict[str, Any]:
         return {"rules": [r.to_dict() for r in self.rules]}
@@ -518,7 +570,11 @@ class TokenAnchorExtractor:
                     if tok in boundary_tokens or tok in self.bad_entity_tokens:
                         break
                     start_e -= 1
-                cand = self._trim_entity(_clean_span(seq[start_e:end_e]))
+                raw = _clean_span(seq[start_e:end_e])
+                if start_e < end_e and not raw:
+                    # A new, unresolvable subject invalidates the previous slot.
+                    return (), rel
+                cand = self._trim_entity(raw)
                 if self._valid_entity(cand, 2, 18):
                     return cand, rel
         return None, ""
@@ -566,7 +622,7 @@ class TokenAnchorExtractor:
             ent_s, rel_q = self._match_entity_before_suffix(arr, i, bset)
             if ent_s is not None:
                 slot_mem.bind("$X", ent_s, source="attr_subject", step=i)
-                extracted_entities += 1
+                extracted_entities += int(bool(ent_s))
                 if rel_q:
                     last_queried_rel = rel_q
 
@@ -580,8 +636,11 @@ class TokenAnchorExtractor:
                         j += 1
                     # Require a closed boundary (or end-of-prefix with enough tokens)
                     if j > i + 1 and (j < n or (j - (i + 1)) >= tmpl.min_len):
-                        cand = self._trim_entity(_clean_span(arr[i + 1 : j]))
-                        if self._valid_entity(cand, tmpl.min_len, tmpl.max_len):
+                        raw = _clean_span(arr[i + 1 : j])
+                        cand = self._trim_entity(raw)
+                        if not raw:
+                            slot_mem.bind("$X", ())
+                        elif self._valid_entity(cand, tmpl.min_len, tmpl.max_len):
                             slot_mem.bind("$X", cand, source="intro_template", step=i)
                             extracted_entities += 1
                     break

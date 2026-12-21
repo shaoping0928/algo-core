@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -30,6 +30,9 @@ from .peer_knowledge import (
     StandaloneRuleKB,
 )
 from .peer_planner import TransitionRuleKB
+
+StageDecision = Union[Tuple[int, int], Tuple[int, int, float]]
+StagePredictor = Callable[[Sequence[int]], StageDecision]
 
 
 class ScopedEpisodeMemory:
@@ -153,6 +156,8 @@ class StageTraceEntry:
     next_macro_stage: int
     next_sub_stage: int
     source_counts: Dict[str, int] = field(default_factory=dict)
+    macro_confidence: Optional[float] = None
+    is_ood: bool = False
 
 
 class HierarchicalStageController:
@@ -315,9 +320,9 @@ class HierarchicalStageController:
         macro_stage: int,
         sub_stage: int,
         *,
-        stage_predictor: Optional[Callable[[Sequence[int]], Tuple[int, int]]] = None,
+        stage_predictor: Optional[StagePredictor] = None,
         seq_tokens: Sequence[int] = (),
-    ) -> Tuple[int, int]:
+    ) -> StageDecision:
         """Level 1/2 handoff: when current stage finishes, predict the NEXT (macro_stage, sub_stage)."""
         # 1. If a learned unified-base stage predictor is supplied (e.g. build_search_system), query it!
         if stage_predictor is not None:
@@ -336,7 +341,8 @@ class HierarchicalStageController:
         *,
         init_macro_stage: int,
         init_sub_stage: int = 0,
-        stage_predictor: Optional[Callable[[Sequence[int]], Tuple[int, int]]] = None,
+        macro_confidence: Optional[float] = None,
+        stage_predictor: Optional[StagePredictor] = None,
         max_stages: int = 4,
         max_total_tokens: int = 120,
         temperature: float = 0.35,
@@ -348,10 +354,16 @@ class HierarchicalStageController:
         Whenever a stage reaches a boundary token (e.g. sentence/turn end) or stage-len cap,
         Level 0 STOPS extending that stage and hands control up to Level 1/2 to enter the NEXT
         stage — terminating cleanly only when a terminal top-level stage itself completes!
+
+        A predictor may return a third element with the new routing margin. A
+        two-element response never transfers confidence to a different scope.
         """
         rng = np.random.default_rng(seed)
         seq = [int(t) for t in prompt_tokens]
         self.scoped_memory.reset_episode()
+        reset_peer = getattr(self.entity_peer, "reset_episode", None)
+        if reset_peer is not None:
+            reset_peer()
         # Prime short-term episode memory strictly from the prompt (zero future leakage)
         for pos in range(1, len(seq)):
             _, ek_p = extract_step_fn(seq[:pos])
@@ -368,6 +380,7 @@ class HierarchicalStageController:
             stage_gen: List[int] = []
             src_cnt: Dict[str, int] = {"rule_kb": 0, "episode": 0, "prior": 0}
             reason = "max_stage_len"
+            is_ood = False
 
             for step_in_stage in range(self.max_stage_len):
                 if len(all_gen) >= max_total_tokens:
@@ -379,10 +392,12 @@ class HierarchicalStageController:
                     ek,
                     macro_stage=cur_macro,
                     sub_stage=cur_sub,
+                    macro_confidence=macro_confidence,
                     prefix_seq=seq,
                     allow_fallback_kb=allow_fallback_kb,
                     allow_global_ep_fallback=False,
                 )
+                is_ood = trace["is_ood"]
                 ent_det = trace.get("entity_detail") or {}
                 # Anti-hallucination guard: if an active entity $X is queried for an UNKNOWN fact,
                 # emit explicit abstention span instead of letting generic rules fabricate another entity's value!
@@ -391,10 +406,13 @@ class HierarchicalStageController:
                     and int(ent_det.get("emitted_len", 0)) == 0
                     and self.unknown_fact_abstention_tokens
                 ):
-                    src_cnt["entity_abstain"] = src_cnt.get("entity_abstain", 0) + len(self.unknown_fact_abstention_tokens)
-                    for ab_tok in self.unknown_fact_abstention_tokens:
+                    for i, ab_tok in enumerate(self.unknown_fact_abstention_tokens):
                         if len(all_gen) >= max_total_tokens:
                             break
+                        if i:
+                            _, ek = extract_step_fn(seq)
+                        self.scoped_memory.record_short_term(ek, ab_tok)
+                        src_cnt["entity_abstain"] = src_cnt.get("entity_abstain", 0) + 1
                         seq.append(ab_tok)
                         stage_gen.append(ab_tok)
                         all_gen.append(ab_tok)
@@ -464,14 +482,17 @@ class HierarchicalStageController:
                         next_macro_stage=cur_macro,
                         next_sub_stage=-1,
                         source_counts=src_cnt,
+                        macro_confidence=macro_confidence,
+                        is_ood=is_ood,
                     )
                 )
                 break
 
             # Otherwise predict & enter the NEXT stage (Level 1 / Level 2 transition!)
-            next_macro, next_sub = self.predict_next_stage(
+            decision = self.predict_next_stage(
                 cur_macro, cur_sub, stage_predictor=stage_predictor, seq_tokens=seq,
             )
+            next_macro, next_sub = decision[:2]
             traces.append(
                 StageTraceEntry(
                     stage_index=st_idx,
@@ -482,8 +503,14 @@ class HierarchicalStageController:
                     next_macro_stage=next_macro,
                     next_sub_stage=next_sub,
                     source_counts=src_cnt,
+                    macro_confidence=macro_confidence,
+                    is_ood=is_ood,
                 )
             )
+            if len(decision) == 3:
+                macro_confidence = decision[2]
+            elif next_macro != cur_macro:
+                macro_confidence = None
             cur_macro, cur_sub = next_macro, next_sub
             if cur_sub < 0:
                 break

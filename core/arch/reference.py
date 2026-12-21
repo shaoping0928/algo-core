@@ -562,6 +562,11 @@ class RidgeWorldModel:
         gram = features.T @ features + self.ridge * np.eye(features.shape[1])
         return np.linalg.solve(gram, features.T @ targets)
 
+    def _solve_signal_column(self, features, targets, weights):
+        weighted = features * weights[:, None]
+        gram = features.T @ weighted + self.outcome_ridge * np.eye(features.shape[1])
+        return np.linalg.solve(gram, features.T @ (weights * targets))
+
     def _embed_no_history_weights(
         self, weights_no_hist: np.ndarray, base_cols: int,
     ) -> np.ndarray:
@@ -703,31 +708,42 @@ class RidgeWorldModel:
             signal_features = self._signal_features(
                 all_states, all_actions, all_histories,
             )
+            self._outcome_kb = None
+            if self.outcome_rule_kb:
+                from .peer_knowledge import OutcomeRuleHead
+
+                # A replay sampler can repeat real transitions. Keep only one
+                # copy during rule discovery and validation, including the ridge
+                # comparison. Hand-built rows may lack episode/step identifiers.
+                unique = {(r.episode, r.step): i for i, r in enumerate(transitions)}
+                if len(unique) == 1 and (0, 0) in unique:
+                    unique = {id(r): i for i, r in enumerate(transitions)}
+                real_idx = np.fromiter(unique.values(), dtype=int)
+
+                def fit_gate_ridge(fit_idx, gate_idx):
+                    train = real_idx[fit_idx]
+                    coef = self._solve_signal_column(
+                        signal_features[train], signals[train, 0], weights[train, 0],
+                    )
+                    return signal_features[real_idx[gate_idx]] @ coef
+
+                head = OutcomeRuleHead(max_depth=4)
+                head.fit(
+                    all_states[real_idx], all_actions[real_idx], signals[real_idx, 0],
+                    fit_gate_ridge=fit_gate_ridge,
+                )
+                if head.active:
+                    self._outcome_kb = head
+
+            # Deployment still uses the original full replay fit for every signal.
             self.signal_weights = np.zeros(
                 (signal_features.shape[1], 3), dtype=float,
             )
             for column in range(3):
-                column_weights = weights[:, column]
-                weighted = signal_features * column_weights[:, None]
-                gram = (
-                    signal_features.T @ weighted
-                    + self.outcome_ridge
-                    * np.eye(signal_features.shape[1])
-                )
-                self.signal_weights[:, column] = np.linalg.solve(
-                    gram,
-                    signal_features.T
-                    @ (column_weights * signals[:, column]),
+                self.signal_weights[:, column] = self._solve_signal_column(
+                    signal_features, signals[:, column], weights[:, column],
                 )
             self.signal_reference = (float(signals[:, 0].mean()), float(signals[:, 2].mean()))
-            if self.outcome_rule_kb:
-                from .peer_knowledge import OutcomeRuleHead
-                ridge_r = np.maximum((signal_features @ self.signal_weights)[:, 0], 0.0)
-                head = OutcomeRuleHead(max_depth=4)
-                head.fit(all_states, all_actions, signals[:, 0], ridge_r)
-                self._outcome_kb = head if head.active else None
-            else:
-                self._outcome_kb = None
             self.signal_version += 1
         if control is not None:
             # One version for the full fit, including robust and replay refits.

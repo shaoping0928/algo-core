@@ -7,6 +7,48 @@ from core.arch.peer_planner import BidirectionalPeerPlanner, TransitionRuleKB
 
 
 class TestPeerPlanner(unittest.TestCase):
+    def test_action_mask_filters_direct_demands_and_later_steps(self) -> None:
+        planner = BidirectionalPeerPlanner()
+        kb = planner.transition_kb
+        kb.observe_transition((0,), 1, (9,))
+        kb.observe_transition((0,), 0, (1,))
+        kb.observe_transition((1,), 1, (9,))
+        res = planner.plan((0,), [(9,)], [0], use_neural=False)
+        self.assertFalse(res.meeting_found)
+        self.assertEqual(res.best_action, 0)
+        empty = planner.plan((0,), [(9,)], [], use_neural=False)
+        self.assertIsNone(empty.best_action)
+        self.assertFalse(empty.meeting_found)
+        self.assertEqual(empty.forward_nodes_expanded + empty.backward_nodes_expanded, 0)
+
+        kb.observe_transition((1,), 0, (2,))
+        kb.observe_transition((2,), 0, (9,))
+        res = planner.plan((0,), [(9,)], [0], max_forward_depth=1, max_backward_depth=2)
+        self.assertTrue(res.meeting_found)
+        self.assertEqual(res.action_plan, [0, 0, 0])
+        self.assertEqual(res.state_plan, [(0,), (1,), (2,), (9,)])
+
+    def test_count_expansions_after_an_early_meeting(self) -> None:
+        planner = BidirectionalPeerPlanner()
+        for s, a, ns in [(0, 0, 9), (0, 1, 1), (1, 1, 2), (2, 1, 3)]:
+            planner.transition_kb.observe_transition((s,), a, (ns,))
+        res = planner.plan((0,), [(9,)], [0, 1], use_neural=False, max_backward_depth=1)
+        self.assertEqual(res.action_plan, [0])
+        self.assertEqual(res.backward_nodes_expanded, 1)
+        self.assertEqual(res.forward_nodes_expanded, 3)
+
+    def test_pending_states_have_no_reserved_names_or_unverified_meetings(self) -> None:
+        planner = BidirectionalPeerPlanner()
+        planner.transition_kb.observe_transition((0,), 3, ("FAIL",))
+        planner.transition_kb.observe_transition(("FAIL",), 1, (9,))
+        planner.transition_kb.observe_transition((0,), 0, (9,))
+        result = planner.plan((0,), [(9,)], [0, 1], pending_actions=[3])
+        self.assertEqual(result.state_plan, [("FAIL",), (9,)])
+        self.assertEqual(result.best_action, 1)
+        unknown = planner.plan((0,), [(9,)], [0, 1], pending_actions=[3, 2])
+        self.assertFalse(unknown.meeting_found)
+        self.assertEqual(unknown.chosen_source, "fallback")
+
     def _build_two_route_world(self, *, bridge_broken: bool = False):
         """6-step two-route graph:
         Route A (short, 4 steps): (0,) -a0-> (1,) -a0-> (2,) -a0-> (3,) -a0-> (9,) [GOAL]

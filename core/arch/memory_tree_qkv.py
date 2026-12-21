@@ -1693,6 +1693,7 @@ class MemoryTreeQKV:
         *,
         dropout_rng: Optional[np.random.Generator] = None,
         plan_override: Optional[np.ndarray] = None,
+        perceptual_only: bool = False,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Single-encode shared-KV forward pass with optional local leaf QKV & 3-level sections."""
         p = self.params
@@ -2036,6 +2037,12 @@ class MemoryTreeQKV:
 
         # 4. Final readout (optional residual over frozen base_logits!)
         s_out, ln_out_cache = _layernorm_fwd(s, p["ln_out_g"], p["ln_out_b"])
+        if perceptual_only:
+            # No token scores, pointer readout or V-wide allocations on this path.
+            return np.empty((n_q, 0), dtype=dt), {
+                "s_final": s_out, "c_mat": c_mat, "hop_caches": hop_caches,
+                "macro_cache": macro_cache, "sec_spans": sec_spans, "stage_surprise": stage_surprise,
+            }
         tree_logits = s_out @ p["W_out"] + p["b_out"]
         use_res_mask = bool(
             cfg.bypass_empty_memory
@@ -2785,12 +2792,19 @@ class MemoryTreeQKV:
         finally:
             self.config = orig_cfg
 
+    def extract_perceptual_signals(
+        self, doc_tokens: Sequence[int], *, chunk_ids: Optional[Sequence[int]] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Expose the causal encoder features without requiring an output head."""
+        return self.extract_document_signals(doc_tokens, chunk_ids=chunk_ids, perceptual_only=True)
+
     def extract_document_signals(
         self,
         doc_tokens: Sequence[int],
         *,
         base_logits: Optional[np.ndarray] = None,
         chunk_ids: Optional[Sequence[int]] = None,
+        perceptual_only: bool = False,
     ) -> Dict[str, np.ndarray]:
         """Extract strictly causal internal neural representations & tree signals for one document.
 
@@ -2804,25 +2818,29 @@ class MemoryTreeQKV:
           - ``abstain_mass`` (N,): last-hop mean null-slot abstain weight across heads
           - ``base_entropy`` (N,): Shannon entropy of ``probs``
           - ``tree_shift`` (N,): causal cosine jump ``1 - cos(s_final, prev_passage)``
+
+        When perceptual_only is true, skip decoding and omit probs, logits and base_entropy.
         """
         doc = self._prepare_document(doc_tokens, base_logits=base_logits, chunk_ids=chunk_ids)
         d = self.config.dim
         if doc is None:
-            return {
+            signals = {
                 "q_pos": np.zeros(0, dtype=np.int64),
-                "probs": np.zeros((0, self.vocab_size), dtype=np.float32),
-                "logits": np.zeros((0, self.vocab_size), dtype=np.float32),
                 "s_final": np.zeros((0, d), dtype=np.float32),
                 "prev_passage": np.zeros((0, d), dtype=np.float32),
                 "has_prev_passage": np.zeros(0, dtype=bool),
                 "retrieved_mem": np.zeros((0, d), dtype=np.float32),
                 "abstain_mass": np.zeros(0, dtype=np.float32),
-                "base_entropy": np.zeros(0, dtype=np.float32),
                 "tree_shift": np.zeros(0, dtype=np.float32),
             }
-        probs, cache = self._forward_document(doc)
-        p32 = np.asarray(probs, dtype=np.float32)
-        logits = np.log(np.maximum(p32, 1e-12)).astype(np.float32)
+            if not perceptual_only:
+                signals.update(
+                    probs=np.zeros((0, self.vocab_size), dtype=np.float32),
+                    logits=np.zeros((0, self.vocab_size), dtype=np.float32),
+                    base_entropy=np.zeros(0, dtype=np.float32),
+                )
+            return signals
+        probs, cache = self._forward_document(doc, perceptual_only=perceptual_only)
         s_final = np.asarray(cache["s_final"], dtype=np.float32)
         c_mat = np.asarray(cache["c_mat"], dtype=np.float32)
         q_seg = doc["q_seg"]
@@ -2843,8 +2861,6 @@ class MemoryTreeQKV:
             retrieved_mem = np.zeros((n_q, d), dtype=np.float32)
             abstain_mass = np.ones(n_q, dtype=np.float32)
 
-        base_entropy = (-np.sum(p32 * np.log(np.maximum(p32, 1e-12)), axis=-1)).astype(np.float32)
-
         # Strictly causal topic/stage shift: 1 - cos(s_final, prev_passage) when a prior passage exists
         tree_shift = np.zeros(n_q, dtype=np.float32)
         if np.any(has_prev):
@@ -2856,22 +2872,24 @@ class MemoryTreeQKV:
 
         mc = cache.get("macro_cache")
         plan_mat = np.asarray(mc["plan_vec"], dtype=np.float32) if (mc is not None and mc.get("plan_vec") is not None) else np.zeros_like(c_mat)
-        return {
+        signals = {
             "q_pos": doc["q_pos"].copy(),
-            "probs": p32,
-            "logits": logits,
             "s_final": s_final.copy(),
             "prev_passage": prev_passage,
             "has_prev_passage": has_prev.copy(),
             "retrieved_mem": retrieved_mem.copy(),
             "abstain_mass": abstain_mass,
-            "base_entropy": base_entropy,
             "tree_shift": tree_shift,
             "c_mat": c_mat.copy(),
             "plan_mat": plan_mat.copy(),
             "sec_spans": cache.get("sec_spans"),
             "stage_surprise": cache.get("stage_surprise"),
         }
+        if not perceptual_only:
+            p32 = np.asarray(probs, dtype=np.float32)
+            logits = np.log(np.maximum(p32, 1e-12)).astype(np.float32)
+            signals.update(probs=p32, logits=logits, base_entropy=-np.sum(p32 * logits, axis=-1))
+        return signals
 
     def predict_next_probs(
         self,

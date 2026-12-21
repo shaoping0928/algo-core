@@ -282,6 +282,9 @@ class DemandNode:
     steps_to_goal: int
     reliability: float
     rule_chain: Tuple[str, ...] = ()
+    # Keep the exact suffix whose reliability and depth were evaluated. A
+    # better path to the successor may be discovered later at a greater depth.
+    successor: Optional[DemandNode] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -438,9 +441,11 @@ class BidirectionalPeerPlanner:
         *,
         max_depth: int = 4,
         min_reliability: Optional[float] = None,
+        available_actions: Optional[Iterable[int]] = None,
     ) -> Tuple[Dict[StateKey, DemandNode], int]:
         """Goal-Backward Demand Propagation through verified explicit TransitionRuleKB."""
         th = self.min_demand_reliability if min_reliability is None else float(min_reliability)
+        allowed = None if available_actions is None else {int(a) for a in available_actions}
         demands: Dict[StateKey, DemandNode] = {}
         queue: deque[StateKey] = deque()
         for g in goal_states:
@@ -463,6 +468,8 @@ class BidirectionalPeerPlanner:
                 continue
             expanded += 1
             for rule in self.transition_kb.rules_to(cur, min_reliability=th):
+                if allowed is not None and rule.action not in allowed:
+                    continue
                 pre = rule.state_key
                 new_steps = d_cur.steps_to_goal + 1
                 new_rel = d_cur.reliability * rule.reliability
@@ -480,6 +487,7 @@ class BidirectionalPeerPlanner:
                         steps_to_goal=new_steps,
                         reliability=new_rel,
                         rule_chain=(rule.rule_id,) + d_cur.rule_chain,
+                        successor=d_cur,
                     )
                     queue.append(pre)
         return demands, expanded
@@ -507,19 +515,28 @@ class BidirectionalPeerPlanner:
         — the exact future state where the newly chosen action will actually take effect!
         """
         s0 = tuple(current_state)
+        pending_known = True
         for a_pend in pending_actions:
             ns_p, pr_p, _, _ = self.predict_transition(
                 s0, int(a_pend), neural_predictor=neural_predictor, use_neural=use_neural,
             )
-            if ns_p is None or pr_p <= 1e-4 or ns_p == ("FAIL",):
+            if ns_p is None or pr_p <= 1e-4:
+                # The effective state is unknown. Do not claim a verified plan
+                # from a partially rolled-out prefix of the committed actions.
+                pending_known = False
                 break
             s0 = ns_p
         goals = {tuple(g) for g in goal_states}
         actions = [int(a) for a in available_actions]
 
         # 1. Backward Demand Pass from Goals
-        if allow_backward and max_backward_depth > 0:
-            demands, back_exp = self.compute_backward_demands(goals, max_depth=max_backward_depth)
+        can_search = bool(actions) and pending_known
+        if not can_search:
+            demands, back_exp = {}, 0
+        elif allow_backward and max_backward_depth > 0:
+            demands, back_exp = self.compute_backward_demands(
+                goals, max_depth=max_backward_depth, available_actions=actions,
+            )
         else:
             demands = {
                 g: DemandNode(g, None, None, 0, 1.0, ())
@@ -535,7 +552,6 @@ class BidirectionalPeerPlanner:
             fwd_rules: List[str],
             fwd_rel: float,
             chosen_src: str,
-            fwd_exp: int,
         ) -> None:
             nonlocal best_plan
             meet_s = fwd_states[-1]
@@ -545,20 +561,16 @@ class BidirectionalPeerPlanner:
             # Reconstruct backward suffix from demand chain
             full_actions = list(fwd_actions)
             full_states = list(fwd_states)
-            cur_s = meet_s
+            dn = d_node
             seen_b = set(full_states)
-            guard = 0
-            while cur_s in demands and demands[cur_s].action_to_take is not None and guard <= max_backward_depth + 1:
-                dn = demands[cur_s]
-                assert dn.action_to_take is not None and dn.expected_next is not None
+            while dn.action_to_take is not None:
+                if dn.successor is None or dn.expected_next in seen_b:
+                    return
                 full_actions.append(dn.action_to_take)
-                cur_s = dn.expected_next
-                full_states.append(cur_s)
-                if cur_s in seen_b:
-                    break
-                seen_b.add(cur_s)
-                guard += 1
-            if not full_actions:
+                dn = dn.successor
+                full_states.append(dn.needed_state)
+                seen_b.add(dn.needed_state)
+            if not full_actions or full_states[-1] not in goals:
                 return
             tot_steps = len(full_actions)
             tot_rel = fwd_rel * d_node.reliability
@@ -577,14 +589,14 @@ class BidirectionalPeerPlanner:
                     state_plan=full_states,
                     rule_chain=list(fwd_rules) + list(d_node.rule_chain),
                     demands_generated=len(demands),
-                    forward_nodes_expanded=fwd_exp,
+                    forward_nodes_expanded=0,  # Final work count set after beam search.
                     backward_nodes_expanded=back_exp,
                     chosen_source=chosen_src,
                 )
 
         # Direct demand hit at s0 (0 forward steps needed!)
         if s0 in demands and demands[s0].action_to_take is not None:
-            _consider_meeting([s0], [], [], 1.0, "backward_demand", 0)
+            _consider_meeting([s0], [], [], 1.0, "backward_demand")
 
         # 2. Forward Beam Search from s0 using Peer-Arbitrated Transitions
         # Frontier item: (priority, state, actions, states, rules, reliability, first_source)
@@ -594,7 +606,7 @@ class BidirectionalPeerPlanner:
         visited_best_rel: Dict[StateKey, float] = {s0: 1.0}
         fwd_exp = 0
 
-        for depth in range(1, max_forward_depth + 1):
+        for depth in range(1, max_forward_depth + 1 if can_search else 1):
             next_frontier: List[Tuple[float, StateKey, List[int], List[StateKey], List[str], float, str]] = []
             for _, cur_s, path_a, path_s, path_r, cur_rel, first_src in frontier:
                 fwd_exp += 1
@@ -617,7 +629,7 @@ class BidirectionalPeerPlanner:
                     new_r = path_r + [r_tag]
 
                     if ns in demands:
-                        _consider_meeting(new_s, new_a, new_r, new_rel, src_tag, fwd_exp)
+                        _consider_meeting(new_s, new_a, new_r, new_rel, src_tag)
                     else:
                         visited_best_rel[ns] = max(visited_best_rel.get(ns, 0.0), new_rel)
                         # Neural heuristic ONLY guides beam ordering of non-meeting frontier nodes
@@ -633,6 +645,7 @@ class BidirectionalPeerPlanner:
             frontier = next_frontier[:beam_width]
 
         if best_plan is not None:
+            best_plan.forward_nodes_expanded = fwd_exp
             return best_plan
 
         # Fallback if no complete meeting path exists yet: pick highest-heuristic or first feasible action

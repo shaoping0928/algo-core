@@ -4,11 +4,56 @@ import unittest
 import numpy as np
 
 from core.arch.hierarchical_stage import HierarchicalStageController, ScopedEpisodeMemory
-from core.arch.peer_knowledge import StandaloneRuleKB
+from core.arch.peer_knowledge import PeerPrediction, StandaloneRuleKB
 from core.arch.peer_planner import TransitionRuleKB
 
 
 class TestHierarchicalStage(unittest.TestCase):
+    def test_abstention_only_records_symbols_actually_emitted(self) -> None:
+        class UnknownPeer:
+            def predict_next_token(self, prefix, *, prior_probs):
+                return PeerPrediction(
+                    source="entity_binding", probs=prior_probs, has_evidence=False,
+                    evidence_strength=0.0, support_count=0, detail={"unknown_fact": True},
+                )
+
+        mem = ScopedEpisodeMemory(8)
+        ctrl = HierarchicalStageController(
+            8, scoped_kbs={}, fallback_kb=StandaloneRuleKB(8),
+            scoped_memory=mem, entity_peer=UnknownPeer(),
+            unknown_fact_abstention_tokens=(3, 4, 5), boundary_tokens={4},
+        )
+        tokens, traces = ctrl.generate_multistage(
+            [2], lambda seq: ({}, [tuple(seq)]), init_macro_stage=0, max_stages=1,
+        )
+        self.assertEqual(tokens, [3, 4])
+        self.assertEqual(traces[0].source_counts["entity_abstain"], 2)
+        self.assertEqual(mem.predict([(2,)]).top1, 3)
+        self.assertEqual(mem.predict([(2, 3)]).top1, 4)
+        self.assertFalse(mem.predict([(2, 3, 4)]).has_evidence)
+
+    def test_generation_uses_margin_and_refreshes_it_after_handoff(self) -> None:
+        scoped = StandaloneRuleKB(5)
+        global_kb = StandaloneRuleKB(5)
+        for kb, token in ((scoped, 2), (global_kb, 3)):
+            kb.add_or_update_rule(
+                (("f", 1),), {token: 100}, validated_precision=1.0,
+                validated_support=50, validated_gain_vs_prior=1.0,
+            )
+        ctrl = HierarchicalStageController(
+            5, scoped_kbs={0: scoped}, fallback_kb=global_kb,
+            scoped_memory=ScopedEpisodeMemory(5), ood_margin_threshold=0.8,
+            max_stage_len=1, min_stage_len=1,
+        )
+        tokens, traces = ctrl.generate_multistage(
+            [1], lambda seq: ({"f": 1}, []), init_macro_stage=0,
+            macro_confidence=0.1, stage_predictor=lambda seq: (0, 1, 1.2),
+            max_stages=2, temperature=0.05,
+        )
+        self.assertEqual([3, 2], tokens)
+        self.assertEqual([True, False], [tr.is_ood for tr in traces])
+        self.assertEqual([0.1, 1.2], [tr.macro_confidence for tr in traces])
+
     def test_scoped_episode_memory_prevents_cross_regime_hijacking(self) -> None:
         mem = ScopedEpisodeMemory(num_classes=20)
         # Scope 0 has 50 heavy repetitions of key ("s2", 3, 4) -> 10 (e.g. CrossWOZ dominant phrase)

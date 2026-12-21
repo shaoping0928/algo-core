@@ -13,6 +13,59 @@ from core.arch.peer_knowledge import (
 
 
 class TestPeerKnowledge(unittest.TestCase):
+    def test_joint_support_counts_each_observation_once_in_both_orders(self) -> None:
+        def rows(counts, reverse):
+            feats, targets = [], []
+            for (a, b), n in zip(((0, 0), (0, 1), (1, 0), (1, 1)), counts):
+                feats.extend([{"b": b, "a": a} if reverse else {"a": a, "b": b}] * n)
+                targets.extend([a ^ b] * n)
+            return feats, targets
+
+        for reverse in (True, False):
+            kb = StandaloneRuleKB(2)
+            rules = kb.discover_recursive_compositions(
+                *rows((2, 10, 10, 10), reverse), *rows((5, 10, 10, 10), reverse),
+                min_train_support=4,
+            )
+            self.assertEqual(len(rules), 3)
+            for rule in rules:
+                self.assertNotEqual(rule.conditions, (("a", 0), ("b", 0)))
+                self.assertEqual(rule.support, 10)
+                self.assertEqual(rule.validated_support, 10)
+                self.assertEqual(len(rule.parent_ids), 2)
+
+    def test_specialization_competes_with_strongest_parent_even_outside_budget(self) -> None:
+        for feats in ({"a": 1, "b": 1}, {"b": 1, "a": 1}):
+            kb = StandaloneRuleKB(2)
+            kb.add_or_update_rule((("a", 1),), {0: 20, 1: 10}, validated_precision=0.6)
+            kb.add_or_update_rule((("b", 1),), {1: 100}, validated_precision=1.0)
+            # The weaker parent alone can propose a child. The stronger parent
+            # already predicts these rows better, so the child should not win.
+            rules = kb.discover_recursive_compositions(
+                [feats] * 8, [1] * 8, [feats] * 9, [1] * 9, max_parents=1,
+            )
+            self.assertEqual(rules, [])
+
+    def test_rank_calibration_survives_json_without_current_episode(self) -> None:
+        system = ModularPeerSystem(num_classes=2)
+        mem = system.episode_memory
+        keys = [("specific", 1), ("general", 1)]
+        mem.record(keys[1:], 1, episodic=False, long_term=True)
+        mem.record([("transient",)], 0, episodic=True)
+        prior = np.array([0.6, 0.4])
+        pred = mem.predict(keys, prior_probs=prior)
+        for _ in range(10):
+            mem.update_feedback(pred, 0)
+        before = mem.predict(keys, prior_probs=prior)
+        other = ModularPeerSystem.from_knowledge_json(system.export_knowledge_json())
+        after = other.episode_memory.predict(keys, prior_probs=prior)
+        np.testing.assert_allclose(after.probs, before.probs)
+        self.assertEqual(after.evidence_strength, before.evidence_strength)
+        self.assertFalse(other.episode_memory.predict([("transient",)]).has_evidence)
+        legacy = mem.to_dict()
+        legacy.pop("rank_stats")
+        self.assertTrue(EpisodeMemory.from_dict(legacy).predict(keys).has_evidence)
+
     def test_standalone_discovery_preservation_and_zero_ce_immunity(self) -> None:
         kb = StandaloneRuleKB(num_classes=5)
         # Depth-1 pattern: f0=1 -> y=1 (80% general), exception (f0=1 & f1=1) -> y=4 (100%)
@@ -219,6 +272,45 @@ class TestPeerKnowledge(unittest.TestCase):
         sys_u.run()
         ev = sys_u.evaluate(worlds=2, seed_base=101)
         self.assertGreater(ev["mean_steps"], 0.0)
+
+    def test_outcome_gate_uses_only_non_gate_rows_then_refits_for_deployment(self) -> None:
+        from dataclasses import replace
+        from core.arch.reference import RidgeWorldModel
+        from core.arch.types import Signal, State, StateTransition
+
+        n = 400
+        gate = np.random.default_rng(17).permutation(n)[int(0.8 * n):]
+        rows = []
+        for i in range(n):
+            a, b, action = i % 2, (i // 2) % 2, (i // 4) % 2
+            win = float(action == (a ^ b))
+            # A feature useful exclusively on gate rows makes an in-sample
+            # baseline spuriously strong and must not enter the discretizer.
+            s = State([a, b, win if i in gate else 0.0])
+            rows.append(StateTransition(s, action, s, Signal(dopamine=win), episode=i))
+        replay = rows + [replace(rows[i]) for i in gate]
+        model = RidgeWorldModel(3, (0, 1), outcomes=True, outcome_rule_kb=True)
+        model.fit(replay)
+        head = model._outcome_kb
+        self.assertIsNotNone(head)
+        self.assertNotIn(2, [j for j, _, _ in head._col_specs])
+        self.assertLess(head.val_mse_blended, head.val_mse_ridge)
+
+        baseline = RidgeWorldModel(3, (0, 1), outcomes=True)
+        states = np.stack([rows[i].state.as_array() for i in gate])
+        actions = np.array([rows[i].action for i in gate])
+        actual = np.array([rows[i].signal.dopamine for i in gate])
+
+        def ridge_mse(fit_rows):
+            baseline.fit(fit_rows)
+            pred, _ = baseline.predict_signal_batch(states, actions)
+            return float(np.mean((np.clip(pred, 0., 1.) - actual) ** 2))
+
+        honest = ridge_mse([r for i, r in enumerate(rows) if i not in gate])
+        self.assertAlmostEqual(head.val_mse_ridge, honest)
+        self.assertLess(ridge_mse(replay), honest)
+        np.testing.assert_array_equal(model.signal_weights, baseline.signal_weights)
+        self.assertIsNone(baseline._outcome_kb)
 
     def test_outcome_rule_kb_inside_unified_build_search_system_solves_xor(self) -> None:
         from core.arch import SystemConfig, build_search_system, connect_world

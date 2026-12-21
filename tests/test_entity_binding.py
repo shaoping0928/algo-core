@@ -7,6 +7,7 @@ import unittest
 
 from core.arch.entity_binding import (
     EntityGroundedPeer,
+    MultiHopRelationalRule,
     RelationalFactKB,
     RelationalRuleKB,
     SlotBindingMemory,
@@ -37,6 +38,88 @@ def _dec(toks, vocab) -> str:
 
 
 class TestEntityBindingAndOODGate(unittest.TestCase):
+    def test_correction_invalidates_only_dependent_conclusions(self) -> None:
+        facts = RelationalFactKB()
+        rules = RelationalRuleKB()
+        rules.rules.extend([
+            MultiHopRelationalRule("r1", "a", "b", "c", validated_precision=0.8),
+            MultiHopRelationalRule("r2", "c", "d", "e", validated_precision=1.0),
+        ])
+        facts.assert_episode_fact((1,), "a", (2,))
+        facts.assert_episode_fact((2,), "b", (3,))
+        facts.assert_episode_fact((3,), "d", (5,))
+        facts.assert_episode_fact((4,), "d", (6,))
+        facts.assert_episode_fact((7,), "a", (8,))
+        facts.assert_episode_fact((8,), "b", (9,))
+        self.assertEqual(rules.infer_into_kb(facts), 3)
+        self.assertEqual(rules.infer_into_kb(facts), 0)
+        self.assertEqual(facts.query((1,), "e").value, (5,))
+        self.assertAlmostEqual(facts.query((1,), "e").confidence, 0.8)
+
+        facts.assert_episode_fact((2,), "b", (4,))
+        self.assertFalse(facts.query((1,), "c").found)
+        self.assertFalse(facts.query((1,), "e").found)
+        self.assertEqual(facts.query((7,), "c").value, (9,))
+        rules.infer_into_kb(facts)
+        self.assertEqual(facts.query((1,), "c").value, (4,))
+        self.assertEqual(facts.query((1,), "e").value, (6,))
+
+        # Explicit observations supersede an inferred intermediate fact.
+        facts.assert_episode_fact((1,), "c", (3,))
+        self.assertFalse(facts.query((1,), "e").found)
+        rules.infer_into_kb(facts)
+        self.assertEqual(facts.query((1,), "c").tier, "episode")
+        self.assertEqual(facts.query((1,), "e").value, (5,))
+        rules.rules[1].active = False
+        rules.infer_into_kb(facts)
+        self.assertFalse(facts.query((1,), "e").found)
+
+    def test_rule_evidence_not_insertion_order_resolves_conflicts(self) -> None:
+        for reverse in (True, False):
+            with self.subTest(reverse=reverse):
+                facts = RelationalFactKB()
+                facts.assert_episode_fact((1,), "a", (2,))
+                facts.assert_episode_fact((2,), "b", (3,))
+                facts.assert_episode_fact((4,), "l", (1,))
+                facts.assert_episode_fact((4,), "r", (5,))
+                rules = RelationalRuleKB()
+                weak = MultiHopRelationalRule("r1", "a", "b", "c", validated_precision=0.85)
+                strong = MultiHopRelationalRule("r2", "l", "r", "c", mode="inv_first", validated_precision=1.0)
+                rules.rules.extend([strong, weak] if reverse else [weak, strong])
+                self.assertEqual(rules.infer_into_kb(facts), 1)
+                self.assertEqual(facts.query((1,), "c").value, (5,))
+                weak.validated_precision = 1.0
+                rules.infer_into_kb(facts)
+                self.assertFalse(facts.query((1,), "c").found)
+                weak.validated_support = 4
+                rules.infer_into_kb(facts)
+                self.assertEqual(facts.query((1,), "c").value, (3,))
+
+    def test_repeated_paths_are_one_piece_of_evidence(self) -> None:
+        ctx = [((1,), "a", (2,)), ((2,), "b", (3,))] * 3
+        episode = (ctx, [((1,), "c", (3,))])
+        rules = RelationalRuleKB()
+        self.assertEqual(rules.discover_from_episodes([episode], [episode], min_train_support=2), 0)
+
+    def test_unknown_symbols_never_collapse_to_known_entity_or_value(self) -> None:
+        facts = RelationalFactKB()
+        facts.record_long_term_fact((1, 2), "r", (4,))
+        self.assertFalse(facts.query((1, 0, 2), "r").found)
+        facts.assert_episode_fact((1, 0, 2), "r", (9,))
+        facts.assert_episode_fact((1, 2), "r", (6, 0, 7))
+        self.assertEqual(facts.query((1, 2), "r").value, (4,))
+
+        slot = SlotBindingMemory()
+        slot.bind("$X", (1, 2))
+        extractor = TokenAnchorExtractor([
+            SpanTemplate("entity", "", (3,), (8,)),
+            SpanTemplate("relation_assert", "r", (5,), (8,)),
+        ])
+        result = extractor.scan_causal([3, 1, 0, 2, 8, 5, 6, 7, 8], slot, facts)
+        self.assertIsNone(result["active_entity"])
+        self.assertEqual(result["extracted_facts"], 0)
+        self.assertEqual(facts.query((1, 2), "r").value, (4,))
+
     def test_zero_shot_entity_slot_binding_episode_override_and_anti_hallucination(self) -> None:
         vocab, stoi = _build_toy_vocab()
         V = len(vocab)

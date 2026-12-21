@@ -360,7 +360,7 @@ class StandaloneRuleKB:
             score = float(v_sup) * float(v_gain)
             scored.append((score, cond, dict(tc), v_sup, v_prec, v_gain))
 
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (-x[0], x[1]))
         promoted: List[ExplicitRule] = []
         for _, cond, tc, v_sup, v_prec, v_gain in scored[:max_rules]:
             r = self.add_or_update_rule(
@@ -402,15 +402,16 @@ class StandaloneRuleKB:
         upright-balance states requiring a second variable to resolve!).
         """
         prior_p = self.prior_probs
+        source_rules = self.active_rules(min_depth=source_depth, max_depth=source_depth)
         parents = [
-            r for r in self.active_rules(min_depth=source_depth, max_depth=source_depth)
+            r for r in source_rules
             if r.validated_precision < 0.995 or r.counterexamples > 0
         ]
         # Focus budget on parents with highest residual error mass (support * (1 - prec))
-        parents.sort(
-            key=lambda r: float(max(r.validated_support, r.support)) * (1.0 - r.validated_precision + 0.05),
-            reverse=True,
-        )
+        parents.sort(key=lambda r: (
+            -max(r.validated_support, r.support) * (1.0 - r.validated_precision + 0.05),
+            r.conditions,
+        ))
         parents = parents[:max_parents]
 
         virtual_parents: Dict[str, ExplicitRule] = {}
@@ -440,7 +441,7 @@ class StandaloneRuleKB:
                 purity = float(mode_c / sup)
                 # Ambiguity mass: support * (1 - purity)
                 ambig_scored.append((float(sup) * (1.0 - purity), cond, dict(tc)))
-            ambig_scored.sort(key=lambda x: x[0], reverse=True)
+            ambig_scored.sort(key=lambda x: (-x[0], x[1]))
             for _, cond, tc in ambig_scored[:max_ambiguous_seeds]:
                 sup = sum(tc.values())
                 mode_c = max(tc.values())
@@ -472,7 +473,9 @@ class StandaloneRuleKB:
 
         # Collect candidate extensions: parent.conditions + (extra_k, extra_v)
         cand_tr: Dict[Tuple[Tuple[str, int], ...], Dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        cand_parents: Dict[Tuple[Tuple[str, int], ...], Tuple[str, ...]] = {}
+        # Include verified parents outside the proposal budget in the comparison.
+        by_condition = {pr.conditions: pr for pr in source_rules}
+        by_condition.update((pr.conditions, pr) for pr in virtual_parents.values())
         for feats, y in zip(train_feats, train_targets):
             yi = int(y)
             if yi < 0 or yi >= self.num_classes:
@@ -485,22 +488,18 @@ class StandaloneRuleKB:
             if not matched_p:
                 continue
             f_items = [(str(k), int(v)) for k, v in feats.items()]
+            # A+B and B+A are different derivations of the same observation.
+            seen_extensions = set()
             for pr in matched_p:
                 p_keys = {ck for ck, _ in pr.conditions}
                 for fk, fv in f_items:
                     if fk in p_keys:
                         continue
                     new_cond = tuple(sorted(pr.conditions + ((fk, fv),)))
-                    if new_cond in self._cond_to_id:
+                    if new_cond in self._cond_to_id or new_cond in seen_extensions:
                         continue
+                    seen_extensions.add(new_cond)
                     cand_tr[new_cond][yi] += 1
-                    if new_cond not in cand_parents:
-                        # Also record if (fk, fv) itself is an existing rule!
-                        other_id = self._cond_to_id.get(((fk, fv),))
-                        if other_id is not None:
-                            cand_parents[new_cond] = (pr.rule_id, other_id)
-                        else:
-                            cand_parents[new_cond] = (pr.rule_id,)
 
         # Filter candidates meeting min_train_support before scanning val
         eligible_conds = {c: dict(tc) for c, tc in cand_tr.items() if sum(tc.values()) >= min_train_support}
@@ -529,12 +528,20 @@ class StandaloneRuleKB:
             v_sup, v_prec, v_gain_prior = self._eval_candidate_on_val(tc, vt, prior_p)
             if v_prec < min_precision or v_gain_prior <= 0.0:
                 continue
-            pids = cand_parents[c]
-            parent_rule = self.rules.get(pids[0]) or virtual_parents[pids[0]]
-            # Compare directly against parent rule on the EXACT same validation subset vt!
-            p_sup_v, p_prec_v, p_gain_v = self._eval_candidate_on_val(parent_rule.target_counts, vt, prior_p)
-            nll_gain_vs_parent = v_gain_prior - p_gain_v
-            prec_gain_vs_parent = v_prec - p_prec_v
+            # Compare each metric against its strongest parent on identical rows.
+            # Recover the parents only after filtering to bound memory consumption.
+            matching = []
+            for i in range(len(c)):
+                parent = by_condition.get(c[:i] + c[i + 1:])
+                if parent is not None:
+                    matching.append(parent)
+            pids = tuple(pr.rule_id for pr in matching)
+            parent_metrics = [
+                self._eval_candidate_on_val(pr.target_counts, vt, prior_p)
+                for pr in matching
+            ]
+            nll_gain_vs_parent = v_gain_prior - max(m[2] for m in parent_metrics)
+            prec_gain_vs_parent = v_prec - max(m[1] for m in parent_metrics)
             if prec_gain_vs_parent < min_parent_prec_gain and nll_gain_vs_parent < min_parent_nll_gain:
                 continue
             if nll_gain_vs_parent <= 0.0:
@@ -544,7 +551,7 @@ class StandaloneRuleKB:
                 continue
             scored.append((score, c, tc, pids, v_sup, v_prec, v_gain_prior))
 
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (-x[0], x[1]))
         promoted: List[ExplicitRule] = []
         for _, c, tc, pids, v_sup, v_prec, v_gain_prior in scored[:max_new_rules]:
             r = self.add_or_update_rule(
@@ -854,6 +861,11 @@ class EpisodeMemory:
             "prior_k": self.prior_k,
             "ep_hits": self.ep_hits,
             "ep_total": self.ep_total,
+            "rank_stats": [
+                {"scope": scope, "rank": rank, "total": total,
+                 "hits": self._rank_hits.get((scope, rank), 0.0)}
+                for (scope, rank), total in sorted(self._rank_total.items())
+            ],
             "long_term": lt,
         }
 
@@ -866,6 +878,10 @@ class EpisodeMemory:
         )
         mem.ep_hits = int(data.get("ep_hits", 0))
         mem.ep_total = int(data.get("ep_total", 0))
+        for row in data.get("rank_stats", ()):
+            key = (str(row["scope"]), int(row["rank"]))
+            mem._rank_hits[key] = float(row["hits"])
+            mem._rank_total[key] = float(row["total"])
         for item in data.get("long_term", ()):
             ck = tuple(item["key"])
             mem._long_term[ck] = defaultdict(int, {int(t): int(c) for t, c in item["counts"].items()})
@@ -1232,8 +1248,8 @@ class OutcomeRuleHead:
     Mapping ``state -> action`` instead of ``(state, action) -> binary`` keeps every rule
     one full conjunction depth shallower (e.g. 2-bit XOR is Depth-2 instead of Depth-3,
     3-attribute logic is Depth-3 instead of Depth-4) with ``|A|x`` denser statistical support.
-    Self-validates strictly against the linear ridge outcome baseline on an internal held-out
-    25% split and activates ONLY when verified rules strictly reduce outcome MSE.
+    Keeps distinct fit, rule-selection and activation splits (60/20/20).
+    Both predictors must be fitted without the activation split.
     """
 
     def __init__(self, *, max_depth: int = 3, min_bic_gain: float = 0.8) -> None:
@@ -1277,34 +1293,26 @@ class OutcomeRuleHead:
         states: np.ndarray,
         actions: np.ndarray,
         rewards: np.ndarray,
-        ridge_rewards: np.ndarray,
+        *,
+        fit_gate_ridge: Callable[[np.ndarray, np.ndarray], np.ndarray],
     ) -> Dict[str, Any]:
+        """Compare against a fresh ridge trained on fit + selection rows only.
+
+        ``fit_gate_ridge(fit_indices, gate_indices)`` returns one prediction per
+        gate row. In-sample predictions from a full replay fit are not valid here.
+        """
         states = np.asarray(states, dtype=np.float64)
         actions = np.asarray(actions, dtype=np.int64).reshape(-1)
         rewards = np.asarray(rewards, dtype=np.float64).reshape(-1)
-        ridge_rewards = np.asarray(ridge_rewards, dtype=np.float64).reshape(-1)
         n = len(rewards)
         self.active = False
         self.kb = None
+        self.val_mse_ridge = self.val_mse_blended = 0.0
+        self._col_specs = []
+        self._action_to_idx = {}
         if n < 32:
             return {"active": False, "reason": "too_few_samples"}
-        y_bin = (rewards > 0.5).astype(np.int64)
-        pos_rate = float(np.mean(y_bin))
-        if pos_rate < 0.02 or pos_rate > 0.98:
-            return {"active": False, "reason": "degenerate_outcome"}
 
-        uniq_acts = sorted({int(a) for a in actions})
-        if len(uniq_acts) < 2:
-            return {"active": False, "reason": "single_action"}
-        self._action_to_idx = {a: i for i, a in enumerate(uniq_acts)}
-        n_act = len(uniq_acts)
-
-        self._fit_discretizer(states)
-        if not self._col_specs:
-            return {"active": False, "reason": "constant_state"}
-
-        # Strict 3-way split (60% fit / 20% rule-select / 20% UNTOUCHED gate-eval) so rule
-        # selection bias can NEVER fool the self-validation gate into activating noisy rules!
         # Group by unique state whenever state space is rich/continuous (>= 40 distinct states).
         rng = np.random.default_rng(17)
         state_groups: Dict[Tuple[float, ...], List[int]] = defaultdict(list)
@@ -1326,6 +1334,20 @@ class OutcomeRuleHead:
             tr_idx, sel_idx, gate_idx = order[:c1], order[c1:c2], order[c2:]
         if len(tr_idx) < 16 or len(sel_idx) < 6 or len(gate_idx) < 6:
             return {"active": False, "reason": "small_val"}
+
+        y_bin = (rewards > 0.5).astype(np.int64)
+        pos_rate = float(np.mean(y_bin[tr_idx]))
+        if pos_rate < 0.02 or pos_rate > 0.98:
+            return {"active": False, "reason": "degenerate_outcome"}
+        fit_idx = np.sort(np.concatenate((tr_idx, sel_idx)))
+        uniq_acts = sorted({int(a) for a in actions[fit_idx]})
+        if len(uniq_acts) < 2:
+            return {"active": False, "reason": "single_action"}
+        self._action_to_idx = {a: i for i, a in enumerate(uniq_acts)}
+        n_act = len(uniq_acts)
+        self._fit_discretizer(states[tr_idx])
+        if not self._col_specs:
+            return {"active": False, "reason": "constant_state"}
 
         # Induce StandaloneRuleKB(state -> winning_action) strictly on tr_idx / sel_idx positives
         pos_tr = [i for i in tr_idx if y_bin[i] == 1]
@@ -1365,8 +1387,10 @@ class OutcomeRuleHead:
         if not kb.active_rules():
             return {"active": False, "reason": "no_rules_promoted"}
 
-        # Self-validate strictly on UNTOUCHED gate_idx (zero selection bias!)
-        va_ridge = np.clip(ridge_rewards[gate_idx], 0.0, 1.0)
+        gate_pred = np.asarray(fit_gate_ridge(fit_idx, gate_idx), dtype=float)
+        if gate_pred.shape != gate_idx.shape or not np.isfinite(gate_pred).all():
+            raise ValueError("expected one finite ridge prediction per gate row")
+        va_ridge = np.clip(gate_pred, 0.0, 1.0)
         va_true = y_bin[gate_idx].astype(np.float64)
         va_blend = va_ridge.copy()
         for k, i in enumerate(gate_idx):

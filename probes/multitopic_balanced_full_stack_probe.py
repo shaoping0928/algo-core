@@ -91,6 +91,28 @@ def _load_tianji_file(name: str) -> List[str]:
     return out
 
 
+def _disjoint_pools(splits, stoi):
+    """Keep whole, unique encoded documents. Test has priority over dev and train."""
+    def key(t):
+        return np.asarray([stoi.get(c, 0) for c in t], dtype=np.int32).tobytes()
+
+    seen = {key(t) for _, _, texts in splits["test_topics"] for t in texts}
+
+    def unique(pool):
+        result = {}
+        for name, docs in pool.items():
+            result[name] = []
+            for t in docs:
+                k = key(t)
+                if k not in seen:
+                    seen.add(k)
+                    result[name].append(t)
+        return result
+
+    dev = unique(splits["dev_es_by_domain"])
+    return unique(splits["train_by_domain"]), dev
+
+
 def _build_balanced_splits() -> Dict[str, object]:
     rng = np.random.default_rng(7)
 
@@ -169,6 +191,14 @@ def _build_balanced_splits() -> Dict[str, object]:
         "train": train_texts,
         "dev_tr": dev_tr_texts,
         "dev_es": dev_es_texts,
+        "train_by_domain": {
+            "crosswoz": cw_train, "c3": c3_train, "tianji": tj_train,
+            "stories": st_train, "simple": sm_train,
+        },
+        "dev_es_by_domain": {
+            "crosswoz": cw_dev_es, "c3": c3_dev_es, "tianji": tj_dev_es,
+            "stories": st_dev_es, "simple": sm_dev_es,
+        },
         "train_mix_stats": train_mix_stats,
         "test_topics": test_topics,
     }

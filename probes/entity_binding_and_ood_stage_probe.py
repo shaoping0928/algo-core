@@ -1,29 +1,12 @@
-"""Entity Slot Binding ($X), Multi-Hop Relational Rules, 5-Macro Routing & OOD Gate Probe.
+"""Compare flat and scoped rule/memory predictors on six Chinese text domains.
 
-Directly addresses all 3 diagnostic gaps exposed by ``hierarchical_stage_text_probe.py``
-under the STRICT two-system non-neural discipline (``W_out`` stripped, ZERO neural logits):
+Both arms share the same observed prefixes and frozen perception, with the
+neural output head removed. Training domain labels and reply-act heuristics
+supervise routing. The entity arm additionally uses supplied span templates,
+training-dialogue facts and a configured abstention sequence. The separate
+synthetic relation check measures composition on already extracted triples.
 
-  1. **5-Macro Separation**: Splits ``stories`` (macro 3) and ``simple`` (macro 4) cleanly
-     instead of merging 300-char narrative stories with 9-char simple sentences.
-  2. **Causal Level-2 OOD Uncertainty Gate**: Computes exact action-cost margin from the
-     unified ``build_search_system`` planner (``second_best_cost - best_cost``), calibrated
-     strictly on in-domain ``dev_es`` (ZERO peeking at OOD ``wiki_zhihu_prose``!). Low-margin
-     OOD docs cleanly fall back to global KB + global long-term memory instead of getting
-     trapped in a wrong narrow scope.
-  3. **Task-Agnostic Entity Slot Binding ($X) + Train-Only RelationalFactKB + Multi-Hop
-     RelationalRuleKB + Anti-Hallucination Abstention**:
-       - Part A: Induces real ``(entity, relation) -> value`` facts purely causally from
-         ``CrossWOZ`` training dialogues (ZERO test leakage!) and evaluates factual grounding
-         on held-out ``crosswoz_test`` + live multi-stage continuations on:
-           (i)  ``八达岭长城`` (known training entity -> grounded real address/phone, NOT 天坛路!),
-           (ii) ``星辰湖`` WITH episode-local assertion -> 100% zero-shot episode recall,
-           (iii)``星辰湖`` WITHOUT address -> explicit anti-hallucination abstention!
-       - Part B: Zero-shot multi-hop relational reasoning (``RelationalRuleKB``) on unseen
-         Chinese entity chains.
-       - Part C: Full 6-Genre blind benchmark (``Flat`` vs ``Hier5Macro+OODGate+EntityKB``)
-         with live ``小猫钓鱼`` & ``敬酒礼仪`` generations verifying clean story routing!
-
-Supports ``--smoke`` for fast ~45s verification before full run.
+Use --smoke for a smaller run or --output to keep an independent full report.
 """
 from __future__ import annotations
 
@@ -69,12 +52,14 @@ from core.arch.peer_knowledge import (  # noqa: E402
 from probes.architecture_independence_diagnostic import MODEL_A_579M, _metrics_from_probs  # noqa: E402
 from probes.crosswoz_full_stack_scale_probe import _load_jsonl  # noqa: E402
 from probes.hierarchical_stage_text_probe import (  # noqa: E402
-    _annotate_crosswoz_substage,
+    PrefixRouter,
     _extract_stream,
-    _split_train_by_macro,
+    _fresh_memory,
+    _scored_prefixes,
+    _rule_streams,
     _take_docs,
 )
-from probes.multitopic_balanced_full_stack_probe import _build_balanced_splits  # noqa: E402
+from probes.multitopic_balanced_full_stack_probe import _build_balanced_splits, _disjoint_pools  # noqa: E402
 from probes.unified_text_planning_and_rule_scaling_probe import (  # noqa: E402
     ACT_NAMES,
     FixedWindowTextWorld,
@@ -265,17 +250,20 @@ def _run_multihop_chinese_verification(stoi: Dict[str, int], vocab: List[str]) -
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true", help="Fast ~55s verification")
+    ap.add_argument("--output", type=Path, default=OUT_JSON, help="Full evaluation JSON output path")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
     with MODEL_A_579M.open("rb") as f:
         bundle = pickle.load(f)
     encoder = bundle["model"]  # Strictly perceptual feature extractor ONLY; W_out NEVER used!
+    encoder.params.pop("W_out", None)
+    encoder.params.pop("b_out", None)
     vocab: List[str] = bundle["vocab"]
     stoi = {ch: i for i, ch in enumerate(vocab)}
     V = len(vocab)
     splits = _build_balanced_splits()
-    by_macro = _split_train_by_macro(splits)
+    by_macro, dev = _disjoint_pools(splits, stoi)
 
     # =========================================================================
     # 1. Train 5-Macro Level-2 Classifier on Unified build_search_system (0 NN logits!)
@@ -295,7 +283,7 @@ def main() -> None:
         cnt = 0
         min_len = 8 if m_id == 4 else 16
         for txt in pool:
-            clean = txt.replace("\n", " ").strip()
+            clean = txt
             if len(clean) >= min_len:
                 arr = np.array([stoi.get(c, 0) for c in clean[:ctx_l2]], dtype=np.int32)
                 l2_samples.append((arr, m_id))
@@ -314,8 +302,8 @@ def main() -> None:
 
     # Calibrate Level-2 OOD margin threshold STRICTLY on in-domain dev_es (ZERO peeking at OOD wiki!)
     dev_margins: List[float] = []
-    for txt in splits["dev_es"][: (80 if args.smoke else 240)]:
-        clean = txt.replace("\n", " ").strip()
+    for txt in [d for pool in dev.values() for d in pool[:(16 if args.smoke else 48)]]:
+        clean = txt
         if len(clean) >= 12:
             toks = [stoi.get(c, 0) for c in clean[:ctx_l2]]
             _, mg = _predict_system_action_with_margin(sys_l2, toks, V, ctx_l2, 5)
@@ -379,7 +367,7 @@ def main() -> None:
     # 4. Build Shared Perceptual Adapter + Flat vs 5-Macro Scoped+OOD+Entity Cores
     # =========================================================================
     print("=== [Level 0] Building Flat vs 5-Macro Scoped+OOD+Entity Non-Neural Cores (0 NN logits!) ===", flush=True)
-    # Exact same ~300k total budget across 5 macros (60k each; stories uses all ~36k available + 60k simple)
+    # Identical training documents for both arms, up to 60k per domain.
     c_each = 5000 if args.smoke else 60000
     docs_by_macro: Dict[int, List[np.ndarray]] = {
         0: _take_docs(by_macro["crosswoz"], stoi, c_each),
@@ -388,27 +376,31 @@ def main() -> None:
         3: _take_docs(by_macro["stories"], stoi, c_each),
         4: _take_docs(by_macro["simple"], stoi, c_each),
     }
-    cw_tr_texts = by_macro["crosswoz"][: len(docs_by_macro[0])]
     all_tr_docs = [d for m_id in range(5) for d in docs_by_macro[m_id]]
-    va_docs = _take_docs(splits["dev_es"], stoi, 5000 if args.smoke else 24000)
+    validation = {
+        i: _take_docs(dev[name], stoi, 1000 if args.smoke else 5000)
+        for i, name in enumerate(("crosswoz", "c3", "tianji", "stories", "simple"))
+    }
 
     k_st = 48 if args.smoke else 192
     adapter = NeuralTextFeatureAdapter(
         encoder,
         TextAdapterConfig(k_state=k_st, k_mem=32 if args.smoke else 64, k_prev_seg=16 if args.smoke else 32, max_fit_samples=32000, seed=19, include_surface=True),
     )
-    ad_stats = adapter.fit_unsupervised(all_tr_docs[:400])
+    idx = np.random.default_rng(19).permutation(len(all_tr_docs))[:400]
+    ad_stats = adapter.fit_unsupervised([all_tr_docs[i] for i in idx])
     print(f"  Perceptual Adapter (0 W_out): {ad_stats}", flush=True)
 
     wl = ("t0", "bg01", "tg012", "p_state", "p_mem", "p_prev", "p_st_t0", "p_mem_t0", "p_st_bg01")
     wl_cw = wl + ("_sub_t0",)
-    va_f_all, va_y_all, _ = _extract_stream(adapter, va_docs)
-
-    macro_streams = {m_id: _extract_stream(adapter, docs_by_macro[m_id]) for m_id in range(5)}
-    _annotate_crosswoz_substage(cw_tr_texts, docs_by_macro[0], macro_streams[0][0], V)
-    flat_tr_f = [x for m_id in range(5) for x in macro_streams[m_id][0]]
-    flat_tr_y = [x for m_id in range(5) for x in macro_streams[m_id][1]]
-    flat_tr_eks = [x for m_id in range(5) for x in macro_streams[m_id][2]]
+    router = PrefixRouter(
+        lambda x: _predict_system_action_with_margin(sys_l2, x, V, ctx_l2, 5),
+        lambda x: _predict_system_action_with_margin(sys_l1, x, V, ctx_l1, 6)[0],
+        ctx_l2, ctx_l1, stoi.get("\n", -1),
+    )
+    macro_streams, val_streams = _rule_streams(adapter, docs_by_macro, validation, router, V)
+    flat_tr_f, flat_tr_y, flat_tr_eks = macro_streams["flat"]
+    va_f_all, va_y_all, _ = val_streams["flat"]
 
     # --- Arm A: Flat Global ---
     kb_flat = StandaloneRuleKB(num_classes=V, alpha=2.5, evidence_prior_k=6.0)
@@ -434,15 +426,15 @@ def main() -> None:
     scoped_mem = ScopedEpisodeMemory(V, alpha=0.25, prior_k=2.0)
     for m_id in range(5):
         mf, my, meks = macro_streams[m_id]
-        cut = max(int(0.80 * len(my)), 10)
+        vf, vy, _ = val_streams[m_id]
         kb_m = StandaloneRuleKB(num_classes=V, alpha=2.5, evidence_prior_k=6.0)
         kb_m.discover_depth1(
-            mf[:cut], my[:cut], mf[cut:], my[cut:],
+            mf, my, vf, vy,
             min_train_support=3, min_val_support=2, min_precision=0.20, min_prior_gain=0.12,
             max_rules=350 if args.smoke else 2800, feature_whitelist=(wl_cw if m_id == 0 else wl),
         )
         kb_m.discover_recursive_compositions(
-            mf[:cut], my[:cut], mf[cut:], my[cut:],
+            mf, my, vf, vy,
             source_depth=1, min_train_support=3, min_val_support=2, min_precision=0.45,
             min_parent_prec_gain=0.06, min_parent_nll_gain=0.08,
             max_new_rules=120 if args.smoke else 700, max_parents=180, min_bic_gain=1.5,
@@ -476,16 +468,12 @@ def main() -> None:
         g_docs = _take_docs(g_texts, stoi, 2000 if args.smoke else 6000)
         te_f, te_y, te_eks = _extract_stream(adapter, g_docs)
 
+        # Only the last actually scored route per document is used in the histogram.
         doc_pred_macro: Dict[int, int] = {}
         doc_pred_margin: Dict[int, float] = {}
-        for d_i, seq in enumerate(g_docs):
-            m_p, mg_p = _predict_system_action_with_margin(sys_l2, seq[:ctx_l2], V, ctx_l2, 5)
-            doc_pred_macro[d_i] = m_p
-            doc_pred_margin[d_i] = mg_p
 
         # Arm A: Flat Global
-        ep_a = EpisodeMemory(V, alpha=0.25, prior_k=2.0)
-        ep_a._long_term = ep_flat_lt._long_term
+        ep_a = _fresh_memory(ep_flat_lt)
         sys_a = ModularPeerSystem(V, rule_kb=kb_flat, episode_memory=ep_a, arbiter=PeerEvidenceArbiter(ema_decay=0.98))
         p_a: List[np.ndarray] = []
         prev_d = -1
@@ -504,40 +492,26 @@ def main() -> None:
             V,
             scoped_kbs=scoped_kbs,
             fallback_kb=kb_flat,
-            scoped_memory=scoped_mem,
+            scoped_memory=_fresh_memory(scoped_mem),
             terminal_sub_stages={5},
             boundary_tokens={t for t in (nl_tok,) if t > 0},
             entity_peer=entity_peer,
             ood_margin_threshold=ood_thresh,
         )
         p_b: List[np.ndarray] = []
-        valid_pos_by_doc = [[p for p in range(len(s) - 1) if int(s[p + 1]) > 0] for s in g_docs]
         prev_d = -1
-        cur_sub_eval: int | None = None
-        doc_k = 0
-        turn_idx = 0
-        ood_docs = sum(1 for mg in doc_pred_margin.values() if mg < ood_thresh)
-
-        for idx_pos, (feats, y, (d_i, ek)) in enumerate(zip(te_f, te_y, te_eks)):
+        for feats, y, (d_i, ek), (raw_id, prefix_seq) in zip(
+            te_f, te_y, te_eks, _scored_prefixes(g_docs), strict=True
+        ):
+            assert d_i == raw_id
             if d_i != prev_d:
                 ctrl_b.scoped_memory.reset_episode()
                 entity_peer.reset_episode()
                 prev_d = d_i
-                doc_k = 0
-                turn_idx = 0
-                cur_sub_eval = 6 if doc_pred_macro[d_i] == 0 else None
-            m_pred = doc_pred_macro[d_i]
-            mg_pred = doc_pred_margin[d_i]
-            raw_p = valid_pos_by_doc[d_i][doc_k]
-            prefix_seq = g_docs[d_i][: raw_p + 1]
-            if m_pred == 0 and feats.get("t0") == nl_tok:
-                turn_idx += 1
-                if turn_idx % 2 == 1:
-                    cur_sub_eval = _predict_system_action_with_margin(sys_l1, prefix_seq[-ctx_l1:], V, ctx_l1, 6)[0]
-                else:
-                    cur_sub_eval = 6
-
-            # Pass prefix_seq for entity grounding on CrossWOZ dialogues (saves O(L^2) scanning on prose)
+            m_pred, cur_sub, mg_pred = router(prefix_seq)
+            doc_pred_macro[d_i] = m_pred
+            doc_pred_margin[d_i] = mg_pred
+            cur_sub_eval = cur_sub if m_pred == 0 else None
             pr, preds, tr_b = ctrl_b.predict_next_symbol(
                 feats,
                 ek,
@@ -551,7 +525,11 @@ def main() -> None:
             if tr_b.get("chosen_source") == "entity_binding":
                 ent_eval_stats["fires"] += 1
                 b_ok = int(np.argmax(pr)) == int(y)
-                a_ok = int(np.argmax(p_a[idx_pos])) == int(y)
+                # Same scope, same history and arbiter, removing just the entity peer.
+                no_entity, _, _ = ctrl_b.predict_next_symbol(
+                    feats, ek, macro_stage=m_pred, sub_stage=cur_sub_eval, macro_confidence=mg_pred,
+                )
+                a_ok = int(np.argmax(no_entity)) == int(y)
                 ent_eval_stats["hits"] += int(b_ok)
                 if b_ok and not a_ok:
                     ent_eval_stats["overrides_right"] += 1
@@ -559,17 +537,18 @@ def main() -> None:
                     ent_eval_stats["overrides_wrong"] += 1
             p_b.append(pr)
             ctrl_b.observe_symbol_feedback(y, preds, ek, macro_stage=m_pred)
-            doc_k += 1
 
+        assert len(p_a) == len(p_b) == len(te_y)
         m_b = _metrics_from_probs(p_b, te_y)
         m_b["ppl"] = round(math.exp(min(m_b["nll"], 20.0)), 2)
 
+        ood_docs = sum(mg < ood_thresh for mg in doc_pred_margin.values())
         route_hist = {MACRO_NAMES_5[m]: sum(1 for v in doc_pred_macro.values() if v == m) for m in range(5)}
         eval_report[g_name] = {
             "tokens": len(te_y),
             "level2_causal_routing": route_hist,
             "ood_gated_docs": ood_docs,
-            "total_docs": len(g_docs),
+            "total_docs": len(doc_pred_macro),
             "mean_l2_margin": round(float(np.mean(list(doc_pred_margin.values()))), 4),
             "flat_global": m_a,
             "hier5_ood_entity": m_b,
@@ -593,7 +572,7 @@ def main() -> None:
     macro_flat_ppl = round(math.exp(min(tot_flat_nll / max(tot_n, 1), 20.0)), 2)
     macro_hier_ppl = round(math.exp(min(tot_hier_nll / max(tot_n, 1), 20.0)), 2)
     print(
-        f"\n  6-Genre Macro: Flat={macro_flat_acc*100:.2f}% (GeoPPL {macro_flat_ppl:.1f}) -> "
+        f"\n  6-Genre pooled: Flat={macro_flat_acc*100:.2f}% (GeoPPL {macro_flat_ppl:.1f}) -> "
         f"Hier5+OOD+Ent={macro_hier_acc*100:.2f}% (GeoPPL {macro_hier_ppl:.1f}, hits={tot_hier_h-tot_flat_h:+d}) | "
         f"EntityPeer blind fires={ent_eval_stats}",
         flush=True,
@@ -608,10 +587,6 @@ def main() -> None:
         fl, _, ekl = adapter.extract_document(list(seq_toks) + [1])
         return fl[-1], ekl[-1]
 
-    def stage_handoff_predictor(seq_toks: Sequence[int]) -> Tuple[int, int]:
-        sub_id, _ = _predict_system_action_with_margin(sys_l1, seq_toks[-ctx_l1:], V, ctx_l1, 6)
-        return 0, sub_id
-
     abstain_toks = _enc("暂未查到相关信息。\n", stoi) or _enc("暂未查到。", stoi)
     ctrl_gen_dlg = HierarchicalStageController(
         V,
@@ -621,6 +596,7 @@ def main() -> None:
         terminal_sub_stages={5},
         boundary_tokens={t for t in (nl_tok,) if t > 0},
         entity_peer=entity_peer,
+        ood_margin_threshold=ood_thresh,
         unknown_fact_abstention_tokens=abstain_toks,
         max_stage_len=36,
         min_stage_len=4,
@@ -631,36 +607,35 @@ def main() -> None:
         fallback_kb=kb_flat,
         scoped_memory=scoped_mem,
         terminal_sub_stages=set(),
+        ood_margin_threshold=ood_thresh,
         boundary_tokens={t for t in (period_tok, q_tok, ex_tok, nl_tok) if t > 0},
         max_stage_len=28,
         min_stage_len=6,
     )
 
     live_prompts = [
-        ("crosswoz_grounded_bdl_phone", "你好，我想找一个景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的电话是多少？\n电话是", True),
-        ("crosswoz_grounded_bdl_address", "你好，我想找一个景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的地址在哪？\n地址是", True),
-        ("crosswoz_unseen_episode_fact", "星辰湖的地址在云海区星光路88号。\n推荐您去星辰湖游玩。\n这个景点的地址在哪？\n地址在", True),
-        ("crosswoz_unseen_abstain", "你好，给我推荐一个景点吧。\n推荐您去星辰湖游玩。\n这个景点的地址在哪？\n地址是", True),
-        ("story_cat_fishing", "从前有一只小猫去河边钓鱼，它看见一条大鱼游了过来，", False),
-        ("tianji_etiquette", "领导给我敬酒时我应该怎么回敬才显得得体？\n", False),
+        ("crosswoz_grounded_bdl_phone", "你好，我想找一个景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的电话是多少？\n电话是"),
+        ("crosswoz_grounded_bdl_address", "你好，我想找一个景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的地址在哪？\n地址是"),
+        ("crosswoz_unseen_episode_fact", "星辰湖的地址在云海区星光路88号。\n推荐您去星辰湖游玩。\n这个景点的地址在哪？\n地址在"),
+        ("crosswoz_unseen_abstain", "你好，给我推荐一个景点吧。\n推荐您去星辰湖游玩。\n这个景点的地址在哪？\n地址是"),
+        ("story_cat_fishing", "从前有一只小猫去河边钓鱼，它看见一条大鱼游了过来，"),
+        ("tianji_etiquette", "领导给我敬酒时我应该怎么回敬才显得得体？\n"),
     ]
 
     gen_records = []
-    for name, prompt, is_dialogue in live_prompts:
+    for name, prompt in live_prompts:
         ptoks = [stoi.get(c, 0) for c in prompt]
-        init_m, init_mg = _predict_system_action_with_margin(sys_l2, ptoks[:ctx_l2], V, ctx_l2, 5)
-        if is_dialogue:
-            init_m = 0  # Dialogue test cases explicitly test CrossWOZ entity grounding & stage handoff
-            init_s = _predict_system_action_with_margin(sys_l1, ptoks[-ctx_l1:], V, ctx_l1, 6)[0]
-        else:
-            init_s = 0
+        init_m, init_s, init_mg = router(ptoks)
+        is_dialogue = init_m == 0
         c_use = ctrl_gen_dlg if is_dialogue else ctrl_gen_prose
         gen_ids, traces = c_use.generate_multistage(
             ptoks,
             extract_step,
             init_macro_stage=init_m,
             init_sub_stage=init_s,
-            stage_predictor=stage_handoff_predictor if is_dialogue else None,
+            macro_confidence=init_mg,
+            stage_predictor=router,
+            allow_fallback_kb=True,
             max_stages=2 if is_dialogue else 3,
             max_total_tokens=72,
             temperature=0.35,
@@ -671,6 +646,7 @@ def main() -> None:
             {
                 "stage": tr.stage_index,
                 "macro": MACRO_NAMES_5[tr.macro_stage],
+                "ood_fallback": tr.is_ood,
                 "sub": ACT_NAMES[tr.sub_stage] if is_dialogue and 0 <= tr.sub_stage < len(ACT_NAMES) else tr.sub_stage,
                 "text": "".join(vocab[t] for t in tr.generated_tokens).replace("\n", " / "),
                 "handoff": tr.handoff_reason,
@@ -695,10 +671,21 @@ def main() -> None:
 
     summary = {
         "mode": "smoke" if args.smoke else "full",
+        "evaluation": {
+            "routing": "observed_prefix_only",
+            "route_histogram": "last_scored_prefix_per_document",
+            "fit_positions": len(flat_tr_y),
+            "validation_positions": len(va_y_all),
+            "validation_source": "disjoint_dev_es_by_domain",
+            "positions": tot_n,
+            "stage_supervision": "source domain and dialogue act labels",
+        },
         "elapsed_sec": round(time.perf_counter() - t_all, 1),
         "ood_margin_threshold": round(ood_thresh, 4),
         "entity_fact_induction": ent_induce_stats,
         "entity_blind_eval_stats": ent_eval_stats,
+        "entity_comparator": "identical scoped prediction without entity peer",
+        "entity_supervision": "provided span templates, relation names and abstention phrase",
         "multihop_relational_rules": multihop_res,
         "macro_summary": {
             "flat_top1": macro_flat_acc,
@@ -712,9 +699,9 @@ def main() -> None:
     }
     print(f"\n=== COMPLETED IN {summary['elapsed_sec']}s ===", flush=True)
     if not args.smoke:
-        OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-        OUT_JSON.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"Saved -> {OUT_JSON}", flush=True)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Saved -> {args.output}", flush=True)
 
 
 if __name__ == "__main__":

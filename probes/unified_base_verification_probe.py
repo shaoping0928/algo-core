@@ -1,33 +1,24 @@
-"""Unified Single-Base Verification: ONE ``core.arch.build_search_system`` Across ALL Real Worlds.
-
-Rectifies the split-architecture drift by running the EXACT SAME universal non-neural base
-(``core.arch.build_search_system`` -> ``System`` with ``NodeBank``, ``RidgeWorldModel``,
-``LocalForestValue`` + ``BoundaryRuleSet``, ``SequenceSearchPlanner``) across FIVE distinct
-real worlds:
+"""Verify the shared build_search_system entrypoint on five worlds.
 
   1. Real DelayedCartPole (lag=2, cap=500)       — IdentityEncoder (ZERO NN)
   2. Real DelayedPendulum (lag=2, cap=400)       — IdentityEncoder (ZERO NN)
   3. Real Flappy Bird (cap=600)                  — IdentityEncoder (ZERO NN)
-  4. Multi-Depth Logical Composition (D1+D2+D3)  — IdentityEncoder (ZERO NN)
-  5. Real Chinese Text Intent Decision (CrossWOZ 4 real domains, held-out blind test):
-       - Arm A: IdentityEncoder (raw char IDs ONLY, ZERO NN)
-       - Arm B: NeuralPerceptualEncoder (frozen neural perceptual feature extractor ONLY,
-                W_out COMPLETELY STRIPPED — ZERO neural logits in decision!)
+  4. Logical composition: fresh seeds and the full 16-input truth table
+  5. CrossWOZ four-way intent: every held-out turn once, with keyword-derived labels
 
-Proves:
-  - Our universal learning system is ONE unified base (fixing the lag=2 DelayedCartPole
-    and DelayedPendulum regression immediately on the real continuous-transition base!).
-  - Neural networks act STRICTLY as external perceptual input adapters (``Encoder``)
-    supplying features to the unified non-neural system.
+The first three use the default stack with outcome_rule_kb disabled. The last
+two compare that stack with an opt-in, self-validated outcome rule head.
 """
 from __future__ import annotations
 
 import json
+from collections import Counter
+from itertools import product
 from pathlib import Path
 import pickle
 import sys
 import time
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -55,8 +46,9 @@ class LogicCompositionWorld:
 
     action_space = (0, 1, 2, 3)
 
-    def __init__(self, seed: int = 0, cap: int = 40) -> None:
+    def __init__(self, seed: int = 0, cap: int = 40, *, fixed_input: Optional[Tuple[int, int, int]] = None) -> None:
         self.seed = int(seed)
+        self.fixed_input = fixed_input
         self.max_t = int(cap)
         self.rng = np.random.RandomState(self.seed & 0xFFFFFFFF)
         self._cur = np.zeros(4, dtype=np.float32)
@@ -68,9 +60,12 @@ class LogicCompositionWorld:
         self.reset()
 
     def _sample_state(self) -> None:
-        a0 = int(self.rng.randint(0, 4))
-        a1 = int(self.rng.choice([0, 1], p=[0.6, 0.4]))
-        a2 = int(self.rng.choice([0, 1], p=[0.6, 0.4]))
+        if self.fixed_input is None:
+            a0 = int(self.rng.randint(0, 4))
+            a1 = int(self.rng.choice([0, 1], p=[0.6, 0.4]))
+            a2 = int(self.rng.choice([0, 1], p=[0.6, 0.4]))
+        else:
+            a0, a1, a2 = self.fixed_input
         y = a0
         if a1 == 1:
             y = (a0 + 1) % 4
@@ -110,7 +105,7 @@ class LogicCompositionWorld:
 class RealChineseIntentWorld:
     """Real Chinese CrossWOZ multi-domain utterance world (standard obs/step/feedback protocol).
 
-    Each step presents a real Chinese user turn encoded ONLY as normalized raw character IDs
+    Each step presents a real Chinese dialogue turn encoded as normalized raw character IDs
     ``obs = [tok_0/V, ..., tok_{W-1}/V, step_frac]``. The unified system decides the domain
     action ``0=Attraction, 1=Restaurant, 2=Hotel, 3=Taxi`` purely from ``Encoder(obs)``!
     """
@@ -165,8 +160,7 @@ class RealChineseIntentWorld:
 
 
 def _extract_crosswoz_intent_turns(rows: Sequence[dict], stoi: Dict[str, int], max_per_class: int = 120, min_len: int = 24) -> List[Tuple[np.ndarray, int]]:
-    """Extract unambiguous single-domain real Chinese user turns of length >= min_len
-    (strictly zero leading-zero padding so raw IdentityEncoder cannot exploit utterance length!)."""
+    """Assign a weak label to turns matching keywords from exactly one domain."""
     dom_kws = [
         ("景点", "门票", "游玩"),
         ("餐馆", "人均", "推荐菜", "吃饭", "菜"),
@@ -193,6 +187,7 @@ def _extract_crosswoz_intent_turns(rows: Sequence[dict], stoi: Dict[str, int], m
 # Run ALL 5 Worlds on the EXACT SAME ``core.arch.build_search_system`` Base!
 # =============================================================================
 _STD_SEARCH_KW = dict(
+    outcome_rule_kb=False,
     beam_width=48,
     step_stride=2,
     ridge=1e-6,
@@ -215,6 +210,33 @@ _STD_SEARCH_KW = dict(
 )
 
 
+def _evaluate_cases(system, cases: Sequence[Any], make_world: Callable, *, seed_base: int) -> List[int]:
+    """Use the normal evaluation path, one fresh single-step world per fixed case."""
+    if not len(cases):
+        raise ValueError("evaluation requires at least one case")
+    old_factory = system.env_factory
+    try:
+        system.env_factory = lambda seed: make_world(cases[seed - seed_base], seed)
+        result = system.evaluate(worlds=len(cases), seed_base=seed_base, details=True)
+    finally:
+        system.env_factory = old_factory
+    return [int(x) for x in result["world_returns"]]
+
+
+def _control_results(system, seed_base: int, cap: int, t0: float) -> Dict[str, Any]:
+    # The default control configuration collects consecutive episodes.
+    seed_base = max(seed_base, system.config.seed + system._episode_counter)
+    ev = system.evaluate(worlds=10, seed_base=seed_base)
+    return {
+        "mean_survival": round(float(ev["mean_steps"]), 2),
+        "cap": cap,
+        "eval_seed_base": seed_base,
+        "outcome_rule_kb_enabled": system.world.outcome_rule_kb,
+        "outcome_rule_kb_active": bool(system.world._outcome_kb is not None and system.world._outcome_kb.active),
+        "sec": round(time.perf_counter() - t0, 1),
+    }
+
+
 def _run_world_cartpole_lag2() -> Dict[str, Any]:
     print("\n--- [World 1] DelayedCartPole (lag=2, cap=500) on Unified build_search_system (ZERO NN) ---", flush=True)
     t0 = time.perf_counter()
@@ -228,10 +250,8 @@ def _run_world_cartpole_lag2() -> Dict[str, Any]:
     )
     sys_u = build_search_system(env_factory, cfg, **_STD_SEARCH_KW)
     sys_u.run()
-    ev = sys_u.evaluate(worlds=10, seed_base=200)
-    dt = round(time.perf_counter() - t0, 1)
-    res = {"mean_survival": round(float(ev["mean_steps"]), 2), "cap": 500, "sec": dt}
-    print(f"  Unified Base (IdentityEncoder, ZERO NN): mean_survival={res['mean_survival']} / 500 ({dt}s)", flush=True)
+    res = _control_results(sys_u, 200, 500, t0)
+    print(f"  Default control: mean_survival={res['mean_survival']} / 500 ({res['sec']}s)", flush=True)
     return res
 
 
@@ -248,10 +268,8 @@ def _run_world_pendulum_lag2() -> Dict[str, Any]:
     )
     sys_u = build_search_system(env_factory, cfg, **_STD_SEARCH_KW)
     sys_u.run()
-    ev = sys_u.evaluate(worlds=10, seed_base=300)
-    dt = round(time.perf_counter() - t0, 1)
-    res = {"mean_survival": round(float(ev["mean_steps"]), 2), "cap": 400, "sec": dt}
-    print(f"  Unified Base (IdentityEncoder, ZERO NN): mean_survival={res['mean_survival']} / 400 ({dt}s)", flush=True)
+    res = _control_results(sys_u, 300, 400, t0)
+    print(f"  Default control: mean_survival={res['mean_survival']} / 400 ({res['sec']}s)", flush=True)
     return res
 
 
@@ -268,10 +286,8 @@ def _run_world_flappy() -> Dict[str, Any]:
     )
     sys_u = build_search_system(env_factory, cfg, **_STD_SEARCH_KW)
     sys_u.run()
-    ev = sys_u.evaluate(worlds=10, seed_base=400)
-    dt = round(time.perf_counter() - t0, 1)
-    res = {"mean_survival": round(float(ev["mean_steps"]), 2), "cap": 600, "sec": dt}
-    print(f"  Unified Base (IdentityEncoder, ZERO NN): mean_survival={res['mean_survival']} / 600 ({dt}s)", flush=True)
+    res = _control_results(sys_u, 400, 600, t0)
+    print(f"  Default control: mean_survival={res['mean_survival']} / 600 ({res['sec']}s)", flush=True)
     return res
 
 
@@ -285,26 +301,49 @@ def _run_world_logic() -> Dict[str, Any]:
     cfg = SystemConfig(rounds=4, steps_per_round=400, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=11)
     sys_lin = build_search_system(env_factory, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_lin.run()
-    ev_lin = sys_lin.evaluate(worlds=120, seed_base=500)
-    acc_lin = round(float(ev_lin["mean_return"]), 4)
 
     sys_kb = build_search_system(env_factory, cfg, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
     sys_kb.run()
-    ev_kb = sys_kb.evaluate(worlds=120, seed_base=500)
+    train_stop = cfg.seed + max(sys_lin._episode_counter, sys_kb._episode_counter)
+    eval_base = max(100_000, train_stop)
+    eval_n = 120
+    ev_lin = sys_lin.evaluate(worlds=eval_n, seed_base=eval_base)
+    ev_kb = sys_kb.evaluate(worlds=eval_n, seed_base=eval_base)
+    acc_lin = round(float(ev_lin["mean_return"]), 4)
     acc_kb = round(float(ev_kb["mean_return"]), 4)
     kb_rules = len(sys_kb.world._outcome_kb.kb.active_rules()) if (sys_kb.world._outcome_kb is not None and sys_kb.world._outcome_kb.kb is not None) else 0
 
+    # Fresh seeds still draw the same 16 possible states, with unequal probabilities.
+    # Report equal-weight coverage separately from seeded accuracy.
+    cases = list(product(range(4), range(2), range(2)))
+    def fixed_world(case, seed):
+        world = LogicCompositionWorld(seed=seed, cap=1, fixed_input=case)
+        return connect_world(world, action_space=world.action_space, lag=0)
+
+    truth_table = {"count": len(cases)}
+    for name, system in (("linear", sys_lin), ("outcome_rule_kb", sys_kb)):
+        correct = _evaluate_cases(system, cases, fixed_world, seed_base=eval_base + eval_n)
+        truth_table[name] = {
+            "hits": sum(correct),
+            "accuracy": sum(correct) / len(cases),
+            "missed_inputs": [list(row) for row, ok in zip(cases, correct) if not ok],
+        }
     dt = round(time.perf_counter() - t0, 1)
     res = {
+        "train_seeds_half_open": [cfg.seed, train_stop],
+        "eval_seeds_half_open": [eval_base, eval_base + eval_n],
+        "truth_table": truth_table,
         "linear_outcome_acc": acc_lin,
         "outcome_rule_kb_acc": acc_kb,
+        "outcome_rule_kb_active": bool(sys_kb.world._outcome_kb is not None and sys_kb.world._outcome_kb.active),
         "promoted_outcome_rules": kb_rules,
         "random_baseline": 0.25,
         "sec": dt,
     }
     print(
         f"  Unified Base (Linear Outcome):      eval_acc={acc_lin*100:.1f}% (rand=25.0%)\n"
-        f"  Unified Base (+ outcome_rule_kb):   eval_acc={acc_kb*100:.1f}% (rules={kb_rules}, lift={(acc_kb-acc_lin)*100:+.1f}pp, {dt}s)",
+        f"  Unified Base (+ outcome_rule_kb):   eval_acc={acc_kb*100:.1f}% (rules={kb_rules}, lift={(acc_kb-acc_lin)*100:+.1f}pp, {dt}s)\n"
+        f"  Truth table (16 inputs): {truth_table['linear']['hits']} -> {truth_table['outcome_rule_kb']['hits']} correct",
         flush=True,
     )
     return res
@@ -316,6 +355,8 @@ def _run_world_real_chinese_text() -> Dict[str, Any]:
     with MODEL_A_579M.open("rb") as f:
         bundle = pickle.load(f)
     neural_enc = bundle["model"]
+    neural_enc.params.pop("W_out", None)
+    neural_enc.params.pop("b_out", None)
     vocab: List[str] = bundle["vocab"]
     stoi = {ch: i for i, ch in enumerate(vocab)}
     V = len(vocab)
@@ -324,7 +365,7 @@ def _run_world_real_chinese_text() -> Dict[str, Any]:
     te_rows = _load_jsonl(REAL_ZH / "dialogues" / "crosswoz_test.jsonl")
     tr_samples = _extract_crosswoz_intent_turns(tr_rows[:800], stoi, max_per_class=90)
     te_samples = _extract_crosswoz_intent_turns(te_rows[:500], stoi, max_per_class=45)
-    print(f"  Real Chinese CrossWOZ turns: train={len(tr_samples)}, blind_test={len(te_samples)} (4 balanced domains)", flush=True)
+    print(f"  CrossWOZ, keyword-derived labels: train={len(tr_samples)}, test={len(te_samples)}", flush=True)
 
     ctx_len = 24
     # Fit NeuralPerceptualEncoder strictly UNSUPERVISED (PCA on unlabeled s_final; ZERO W_out logits, ZERO labels!)
@@ -347,45 +388,66 @@ def _run_world_real_chinese_text() -> Dict[str, Any]:
 
     cfg = SystemConfig(rounds=4, steps_per_round=240, max_episode_steps=1, horizon=1, gamma=0.0, max_history=1, seed=17)
 
+    # Feed each test row once. A one-row world makes permutation sampling a no-op.
+    def fixed_world(sample, seed):
+        world = RealChineseIntentWorld([sample], V, ctx_len=ctx_len, seed=seed, cap=1)
+        return connect_world(world, action_space=world.action_space, lag=0)
+
+    # Also quantify exact input overlap after the model's truncation to 24 tokens.
+    train_windows = {tuple(t[-ctx_len:]) for t, _ in tr_samples}
+    test_windows = [tuple(t[-ctx_len:]) for t, _ in te_samples]
+    multiplicity = Counter(test_windows)
+    distinct_hits = {}
+    def score(system, name):
+        correct = _evaluate_cases(system, te_samples, fixed_world, seed_base=100_000)
+        distinct_hits[name] = sum(
+            hit / multiplicity[key] for key, hit in zip(test_windows, correct) if key not in train_windows
+        )
+        return round(sum(correct) / len(te_samples), 4)
+
     # Arm A: Unified build_search_system + IdentityEncoder (raw char IDs ONLY, ZERO NN)
-    sys_raw = build_search_system(make_factory(tr_samples), cfg, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0)
+    sys_raw = build_search_system(make_factory(tr_samples), cfg, encoder=None, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_raw.run()
-    sys_raw.env_factory = make_factory(te_samples)
-    ev_raw = sys_raw.evaluate(worlds=120, seed_base=700)
-    acc_raw = round(float(ev_raw["mean_return"]), 4)
+    acc_raw = score(sys_raw, "raw")
 
     # Arm B1: EXACT SAME build_search_system + NeuralPerceptualEncoder (outcome_rule_kb=False)
     sys_per_lin = build_search_system(make_factory(tr_samples), cfg, encoder=percept_enc, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=False)
     sys_per_lin.run()
-    sys_per_lin.env_factory = make_factory(te_samples)
-    ev_per_lin = sys_per_lin.evaluate(worlds=120, seed_base=700)
-    acc_per_lin = round(float(ev_per_lin["mean_return"]), 4)
+    acc_per_lin = score(sys_per_lin, "perceptual_linear")
 
     # Arm B2: EXACT SAME build_search_system + NeuralPerceptualEncoder (+ outcome_rule_kb=True, group-split gated!)
     sys_per = build_search_system(make_factory(tr_samples), cfg, encoder=percept_enc, value_aggregation="path", value_weight=10.0, risk_weight=0.0, outcome_rule_kb=True)
     sys_per.run()
-    sys_per.env_factory = make_factory(te_samples)
-    ev_per = sys_per.evaluate(worlds=120, seed_base=700)
-    acc_per = round(float(ev_per["mean_return"]), 4)
+    acc_per = score(sys_per, "perceptual_rule_kb")
     kb_active = bool(sys_per.world._outcome_kb is not None and sys_per.world._outcome_kb.active)
 
+    unseen_n = len(set(test_windows) - train_windows)
     dt = round(time.perf_counter() - t0, 1)
     res = {
         "train_turns": len(tr_samples),
         "blind_test_turns": len(te_samples),
+        "label_source": "keyword-derived, both speakers",
+        "decoder_removed": "W_out" not in neural_enc.params and "b_out" not in neural_enc.params,
+        "test_class_counts": np.bincount([y for _, y in te_samples], minlength=4).tolist(),
+        "distinct_test_windows": len(multiplicity),
+        "distinct_nonoverlap_windows": unseen_n,
+        "nonoverlap_window_accuracy": {
+            name: round(hit / unseen_n, 4) if unseen_n else None for name, hit in distinct_hits.items()
+        },
         "pca_stats": pca_stats,
         "unified_base_raw_char_encoder_acc": acc_raw,
         "unified_base_neural_perceptual_encoder_linear_acc": acc_per_lin,
         "unified_base_neural_perceptual_encoder_rule_kb_acc": acc_per,
         "outcome_rule_kb_activated_on_continuous_pca": kb_active,
-        "lift_from_perceptual_feature_extractor": round(acc_per - acc_raw, 4),
+        "lift_from_perceptual_feature_extractor": round(acc_per_lin - acc_raw, 4),
+        "lift_from_outcome_rule_kb": round(acc_per - acc_per_lin, 4),
         "random_baseline": 0.25,
         "sec": dt,
     }
     print(
-        f"  [Unified Base + IdentityEncoder (raw 24-char, 0 padding)]         blind_test_acc={acc_raw*100:.1f}% (rand=25.0%)\n"
-        f"  [Unified Base + NeuralPerceptualEncoder (linear outcome)]         blind_test_acc={acc_per_lin*100:.1f}% (lift={(acc_per_lin-acc_raw)*100:+.1f}pp)\n"
-        f"  [Unified Base + NeuralPerceptualEncoder (+ outcome_rule_kb)]      blind_test_acc={acc_per*100:.1f}% (kb_active={kb_active}, {dt}s)",
+        f"  [Unified Base + IdentityEncoder (raw 24-char, 0 padding)]         test_acc={acc_raw*100:.1f}% (rand=25.0%)\n"
+        f"  [Unified Base + NeuralPerceptualEncoder (linear outcome)]         test_acc={acc_per_lin*100:.1f}% (lift={(acc_per_lin-acc_raw)*100:+.1f}pp)\n"
+        f"  [Unified Base + NeuralPerceptualEncoder (+ outcome_rule_kb)]      test_acc={acc_per*100:.1f}% (kb_active={kb_active}, {dt}s)",
         flush=True,
     )
     return res

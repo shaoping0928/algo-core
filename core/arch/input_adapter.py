@@ -23,6 +23,14 @@ from .semantic_feature_bridge import _l2_normalize, _spherical_kmeans
 from .types import State, Transition
 
 
+def _perceptual_signals(encoder: Any, tokens: np.ndarray) -> Dict[str, np.ndarray]:
+    """Prefer a headless pass. Older external encoders expose only document signals."""
+    extract = getattr(encoder, "extract_perceptual_signals", None)
+    if extract is None:
+        extract = encoder.extract_document_signals
+    return extract(tokens)
+
+
 class InputFeatureAdapter(Protocol):
     """Strict perception-only interface: raw input -> discrete perceptual features (NO logits!)."""
 
@@ -72,7 +80,7 @@ class NeuralTextFeatureAdapter:
         arr = np.asarray(seq, dtype=np.int64).reshape(-1)
         if len(arr) < 2:
             return {"q_pos": np.zeros(0, dtype=np.int64)}
-        raw = self._encoder.extract_document_signals(arr)
+        raw = _perceptual_signals(self._encoder, arr)
         # Deliberately strip out 'probs' and 'logits' so nothing downstream can EVER read them!
         return {
             "q_pos": np.asarray(raw["q_pos"], dtype=np.int64),
@@ -307,10 +315,17 @@ class NeuralPerceptualEncoder:
     def reset(self) -> None:
         self._history_toks.clear()
 
+    def snapshot_history(self) -> Tuple[int, ...]:
+        """Bounded incoming prefix needed when replay starts mid-episode."""
+        return tuple(self._history_toks)
+
+    def restore_history(self, tokens: Sequence[int]) -> None:
+        self._history_toks = list(tokens[-self.max_window:])
+
     def _raw_perceptual_last(self, seq_ids: Sequence[int]) -> Tuple[np.ndarray, float]:
         """Run perceptual encoder on prefix ``seq_ids`` and return ONLY (s_final[-1], tree_shift[-1])."""
         arr = np.asarray(seq_ids, dtype=np.int64).reshape(-1)
-        if len(arr) < 2:
+        if not len(arr):
             d = int(self._encoder.config.dim)
             return np.zeros(d, dtype=np.float64), 0.0
         # Append a dummy target token (never read causally by prefix positions!) so extract_document_signals
@@ -318,7 +333,7 @@ class NeuralPerceptualEncoder:
         ext = np.empty(len(arr) + 1, dtype=np.int64)
         ext[:-1] = arr
         ext[-1] = 1
-        raw = self._encoder.extract_document_signals(ext)
+        raw = _perceptual_signals(self._encoder, ext)
         # Explicitly ignore raw['probs'] and raw['logits']!
         s_vec = np.asarray(raw["s_final"][-1], dtype=np.float64)
         sh_val = float(raw["tree_shift"][-1]) if len(raw["tree_shift"]) > 0 else 0.0
@@ -331,7 +346,7 @@ class NeuralPerceptualEncoder:
             arr = np.asarray(d, dtype=np.int64).reshape(-1)
             if len(arr) < 2:
                 continue
-            raw = self._encoder.extract_document_signals(arr)
+            raw = _perceptual_signals(self._encoder, arr)
             # Explicitly discard logits/probs; keep ONLY perceptual hidden vector s_final
             vecs.append(np.asarray(raw["s_final"], dtype=np.float64))
         if not vecs:
@@ -397,9 +412,11 @@ class NeuralPerceptualEncoder:
             self._history_toks = list(toks)
         else:
             # Append latest observed token if stream stepped by 1, else sync window
-            if len(toks) >= 2 and len(self._history_toks) >= len(toks) - 1 and self._history_toks[-(len(toks) - 1):] == toks[:-1]:
+            if len(toks) == 1 or (
+                len(toks) >= 2 and self._history_toks[-(len(toks) - 1):] == toks[:-1]
+            ):
                 self._history_toks.append(toks[-1])
-            else:
+            elif self._history_toks[-len(toks):] != toks:
                 self._history_toks = list(toks)
             if len(self._history_toks) > self.max_window:
                 self._history_toks = self._history_toks[-self.max_window:]

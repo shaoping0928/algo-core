@@ -25,7 +25,7 @@ import numpy as np
 from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
-from .reference import CircuitMemory, EpsilonGreedy, PlannerPolicy, WindowMemory
+from .reference import CircuitMemory, EpsilonGreedy, IdentityEncoder, PlannerPolicy, WindowMemory
 from .self_observation import RecentObservations
 from .decision_registers import DecisionRegisters
 from .register_feedback import operation_predictions, prediction_support
@@ -346,7 +346,8 @@ class System:
 
     # ---- state composition -------------------------------------------------
     def _observed(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
-        return self.encoder.encode(obs, history).as_array()
+        # A custom encoder may return a view of a reusable work buffer.
+        return self.encoder.encode(obs, history).as_array().copy()
 
     def _predicted_observed(self, predicted: State) -> np.ndarray:
         mask = predicted.observed_mask
@@ -426,16 +427,11 @@ class System:
         signal=None,
         annotate_inputs: bool = True,
     ) -> State:
-        encoded = self.encoder.encode(obs, history)
-        belief = np.asarray(self.memory.vector(), dtype=float).reshape(-1)
-        vector = encoded.as_array()
-        if belief.size:
-            vector = np.concatenate([vector, belief])
-        if self.node_bank is not None and vector.size < self.node_bank.dim:
-            vector = np.pad(
-                vector, (0, int(self.node_bank.dim) - vector.size),
-            )
-        state = self._annotate(State(vector))
+        return self._state_from_observed(self._observed(obs, history), signal, annotate_inputs)
+
+    def _state_from_observed(self, observed, signal=None, annotate_inputs=True) -> State:
+        """Reuse one causal encoding of each frame for the state and its feedback."""
+        state = self._compose(observed)
         if getattr(self.world, "rule_bank", None) is not None and isinstance(self.memory, WindowMemory):
             # Zero-filled history slots are not observations. Simulated
             # branches acquire one more usable slot per predicted step.
@@ -464,11 +460,13 @@ class System:
             )
         return self._annotate(State(vector))
 
-    def _encode_for_circuit(self, obs: np.ndarray) -> np.ndarray:
-        arr = np.asarray(obs, dtype=float).reshape(-1)
-        if arr.size != int(self.encoder.dim):
-            arr = self.encoder.encode(arr, np.zeros(0, dtype=float)).as_array()
-        return arr
+    def _start_episode(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
+        self.encoder.reset()
+        self.memory.reset()
+        observed = self._observed(obs, history)
+        self.memory.update(observed)
+        self._reset_node_circuit(observed)
+        return observed
 
     def _reset_node_circuit(self, obs: np.ndarray) -> None:
         if self.node_bank is None:
@@ -478,7 +476,7 @@ class System:
             reset_fn()
         step_fn = getattr(self.node_bank, "step_circuit", None)
         if callable(step_fn):
-            step_fn(self._compose(self._encode_for_circuit(obs)).as_array(), self.edge_bank)
+            step_fn(self._compose(obs).as_array(), self.edge_bank)
 
     def _observe_world_residual(self, observed, predicted, baseline=None):
         bias = getattr(self.world, "residual_bias", None)
@@ -502,7 +500,7 @@ class System:
     def _step_node_circuit(self, obs: np.ndarray, *, predicted=None) -> None:
         if self.node_bank is None or getattr(self.node_bank, "circuit_field", None) is None:
             return
-        actual = self._compose(self._encode_for_circuit(obs)).as_array()
+        actual = self._compose(obs).as_array()
         # The committed frame uses the same RC parameters as its forecast.
         # Evidence from this transition can only change future dynamics.
         step_fn = getattr(self.node_bank, "step_circuit", None)
@@ -624,29 +622,30 @@ class System:
                 # already globally increasing and also provide reproducible seeds.
                 env = self.env_factory(seed)
                 self._episode_counter += 1
-                obs = np.asarray(env.reset(), dtype=float)
-                self.encoder.reset()
-                self.memory.reset()
-                self.memory.update(obs)
-                self._reset_node_circuit(obs)
+                obs = np.array(env.reset(), dtype=float, copy=True)
+                history = np.zeros(0, dtype=float)
+                observed = self._start_episode(obs, history)
+                snapshot_history = getattr(self.encoder, "snapshot_history", None)
+                incoming_history = None
                 if bias is not None:
                     bias.reset()
                 if novelty is not None:
-                    novelty.observe(obs)
+                    novelty.observe(observed)
                 if self.local_learner is not None:
                     self.local_learner.reset()
                 begin_ep = getattr(self.behavior, "begin_episode", None)
                 if callable(begin_ep):
                     begin_ep()
-                self._begin_stage_demand(obs)
+                self._begin_stage_demand(observed)
                 fast = getattr(self.value, "arrival_feedback", lambda: None)()
-                history = np.zeros(0, dtype=float)
                 last_signal = None
                 last_transition = None
                 inquiry_budget = int(getattr(self, "active_inquiry_budget", 0))
                 for step in range(self.config.max_episode_steps):
                     snapshot = self._replay_snapshot()
-                    state = self.state(obs, history, signal=last_signal)
+                    if incoming_history is not None:
+                        snapshot["encoder_history"] = incoming_history
+                    state = self._state_from_observed(observed, signal=last_signal)
                     if observer is not None:
                         observer.observe(state)
                     if session is not None:
@@ -663,7 +662,7 @@ class System:
                         )
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
-                    self._preview_stages(state, obs)
+                    self._preview_stages(state, observed)
                     query = (recall.prepare(tree, episode, state, self.stage_bridge.demand)
                              if recall else None)
                     action = int(self.behavior.act(state, history=history))
@@ -766,8 +765,11 @@ class System:
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
-                    next_obs = np.asarray(next_obs, dtype=float)
+                    # The environment is free to reuse this buffer at the next step.
+                    next_obs = np.array(next_obs, dtype=float, copy=True)
                     next_history = advance_action_history(history, action, self.config.max_history)
+                    if snapshot_history is not None:
+                        incoming_history = snapshot_history()
                     observed_next = self._observed(next_obs, next_history)
                     baseline = rule_feedback = None
                     if rules is not None and rules.baseline is not None:
@@ -787,19 +789,19 @@ class System:
                             baseline = self._predicted_observed(predicted)
                         patches.observe((episode, step), self.world.concept_inputs(state.as_array()[None]),
                                         action, baseline, observed_next)
-                    self._advance_stage_demand(next_obs)
+                    self._advance_stage_demand(observed_next)
                     hits = ()
                     if self.entry_advisor is not None:
-                        self.entry_advisor.observe(obs, next_obs, signal, done)
+                        self.entry_advisor.observe(observed, observed_next, signal, done)
                     if self.stage_bridge is not None:
-                        hits = self.stage_bridge.observe_step(obs, next_obs, signal, done, action=action)
+                        hits = self.stage_bridge.observe_step(observed, observed_next, signal, done, action=action)
                     prediction_error = 0.0
                     if self.predictive_memory:
                         self.memory.correct(
                             self._memory_state(predicted), observed_next,
                         )
                     else:
-                        self.memory.update(next_obs, signal)
+                        self.memory.update(observed_next, signal)
                     if predicted is not None:
                         prediction_error = float(np.linalg.norm(
                             observed_next - self._predicted_observed(predicted)
@@ -811,14 +813,14 @@ class System:
                             discount=float(getattr(self.value, "gamma", 1.0)),
                         )
                     raw_error = self._observe_world_residual(observed_next, predicted, baseline)
-                    self._step_node_circuit(next_obs, predicted=predicted)
+                    self._step_node_circuit(observed_next, predicted=predicted)
                     next_circuit = (
                         self.node_bank.circuit_snapshot()
                         if self.node_bank is not None and hasattr(self.node_bank, "circuit_snapshot")
                         else None
                     )
                     if novelty is not None:
-                        novelty.observe(next_obs)
+                        novelty.observe(observed_next)
                     if local_prediction is not None:
                         self.local_learner.observe(
                             local_prediction, self._compose(observed_next),
@@ -863,7 +865,7 @@ class System:
                     if recall is not None and "stage_query_skip" in state.info:
                         info["stage_recall_skip"] = dict(state.info["stage_query_skip"])
                     transition = Transition(
-                        obs=obs.copy(),
+                        obs=obs,
                         action=action,
                         next_obs=next_obs.copy(),
                         signal=signal,
@@ -942,6 +944,7 @@ class System:
                     self.encoder.observe(transition)
                     history = next_history
                     obs = next_obs
+                    observed = observed_next
                     if done or len(transitions) >= budget:
                         break
         finally:
@@ -983,6 +986,11 @@ class System:
             self.encoder.reset()
             self.memory.reset()
             stop = int(rows[0].step)
+            if stop and "encoder_history" in rows[0].info:
+                restore = getattr(self.encoder, "restore_history", None)
+                if restore is not None:
+                    restore(rows[0].info["encoder_history"])
+            observed = self._observed(rows[0].obs, rows[0].history)
             missing = stop if self.memory.dim else 0
             if isinstance(self.memory, WindowMemory):
                 missing = min(stop, self.memory.history - 1)
@@ -1005,12 +1013,10 @@ class System:
                 self.memory.restore(cap, integral)
                 missing = 0
             else:
-                self.memory.update(rows[0].obs)
+                self.memory.update(observed)
             last_signal = None
             for row in rows:
-                state = self.state(
-                    row.obs, row.history, annotate_inputs=False,
-                )
+                state = self._state_from_observed(observed, annotate_inputs=False)
                 if missing:
                     state.info["history_truncated"] = True
                     if isinstance(self.memory, WindowMemory):
@@ -1038,7 +1044,7 @@ class System:
                         self._memory_state(predicted), observed_next,
                     )
                 else:
-                    self.memory.update(row.next_obs, row.signal)
+                    self.memory.update(observed_next, row.signal)
                 if predicted is not None:
                     prediction_error = float(np.linalg.norm(
                         observed_next - self._predicted_observed(predicted)
@@ -1122,6 +1128,7 @@ class System:
                     history=np.asarray(row.history, dtype=float).reshape(-1).copy(),
                 ))
                 last_signal = row.signal
+                observed = observed_next
         if (
             observe_edges
             and self.edge_bank is not None
@@ -1438,6 +1445,18 @@ class System:
                 registers.review(self.value, encoded, fitted_rows=value_encoded)
         if self.termination is not None:
             self.termination.fit(encoded)
+        # Search, stage cuts and novelty all see encoded coordinates online.
+        # Reuse the matching replay states; the original records stay raw.
+        if type(self.encoder) is not IdentityEncoder and (
+            self.config.stage_wiring or self.stage_bridge is not None
+            or getattr(self, "virtual_bridge", None) is not None
+            or getattr(self.novelty, "mask_drift", False)
+        ):
+            transitions = [
+                replace(raw, obs=self._predicted_observed(row.state),
+                        next_obs=self._predicted_observed(row.next_state))
+                for raw, row in zip(transitions, encoded)
+            ]
         if self.config.stage_wiring:
             self._install_stage_wiring(transitions)
         if self.stage_bridge is not None:
@@ -1696,16 +1715,13 @@ class System:
                             if register_observer is not None and session is None else None)
                 env = self.env_factory(seed_base + world)
                 obs = np.asarray(env.reset(), dtype=float)
-                self.encoder.reset()
-                self.memory.reset()
-                self.memory.update(obs)
-                self._reset_node_circuit(obs)
+                history = np.zeros(0, dtype=float)
+                observed = self._start_episode(obs, history)
                 if bias is not None:
                     bias.reset()
-                self._begin_stage_demand(obs)
+                self._begin_stage_demand(observed)
                 recall = getattr(self._search_planner(), "stage_recall", None)
                 scratch = ExperienceTree() if recall else None
-                history = np.zeros(0, dtype=float)
                 last_signal = None
                 steps = 0
                 controlled = interventions = 0
@@ -1731,14 +1747,14 @@ class System:
                         self.value.fast_risk_intervened = False
                     if event_review and self.event_guard is not None:
                         self.event_guard.intervened = False
-                    state = self.state(obs, history, signal=last_signal)
+                    state = self._state_from_observed(observed, signal=last_signal)
                     if observer is not None:
                         observer.observe(state)
                     if session is not None:
                         state, decision = session.decide(state, register_observer)
                         if register_trace is not None:
                             register_trace(decision)
-                    self._preview_stages(state, obs)
+                    self._preview_stages(state, observed)
                     query = (recall.prepare(scratch, world, state, self.stage_bridge.demand)
                              if recall else None)
                     if rule_review is not None:
@@ -1781,18 +1797,19 @@ class System:
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
                     next_obs = np.asarray(next_obs, dtype=float)
-                    self._advance_stage_demand(next_obs)
+                    next_history = advance_action_history(history, action, self.config.max_history)
+                    observed_next = self._observed(next_obs, next_history)
+                    self._advance_stage_demand(observed_next)
                     if self.stage_bridge is not None:
                         bridge = self.stage_bridge
                         demand = bridge.demand
                         if self.entry_advisor is not None:
-                            self.entry_advisor.observe(obs, next_obs, signal, done)
-                        hits = bridge.observe_step(obs, next_obs, signal, done)
+                            self.entry_advisor.observe(observed, observed_next, signal, done)
+                        hits = bridge.observe_step(observed, observed_next, signal, done)
                         if scratch is not None:
                             scratch.append(Transition(
                                 self._predicted_observed(state), action,
-                                self._observed(next_obs, advance_action_history(
-                                    history, action, self.config.max_history)), signal, world, steps),
+                                observed_next, signal, world, steps),
                                 cut=hits[0] if hits else None)
                         plan = getattr(self.policy, "last_plan", None) if details else None
                         scores = plan.components if plan is not None else {}
@@ -1825,8 +1842,6 @@ class System:
                     episode_return += reward
                     net_return += reward - pain
                     world_pain = world_pain or pain > 0.5
-                    next_history = advance_action_history(history, action, self.config.max_history)
-                    observed_next = self._observed(next_obs, next_history)
                     if shadow is not None:
                         shadow.observe_frozen(observed_next, signal)
                     if self.predictive_memory:
@@ -1834,14 +1849,14 @@ class System:
                             self._memory_state(predicted), observed_next,
                         )
                     else:
-                        self.memory.update(next_obs, signal)
+                        self.memory.update(observed_next, signal)
                     if predicted is not None:
                         errors.append(float(np.linalg.norm(
                             observed_next - self._predicted_observed(predicted)
                         )))
                     self._observe_world_residual(observed_next, predicted)
                     # Advance transient potentials without fitting R/C on eval data.
-                    self._step_node_circuit(next_obs)
+                    self._step_node_circuit(observed_next)
                     if calibration is not None:
                         arrival = self._compose(observed_next)
                         snapshot = getattr(self.node_bank, "circuit_snapshot", None)
@@ -1849,7 +1864,7 @@ class System:
                             arrival.info["circuit"] = snapshot()
                         calibration.observe(arrival, signal)
                     history = next_history
-                    obs = next_obs
+                    observed = observed_next
                     if done:
                         # Terminal pain takes precedence over reward. Without
                         # a termination reason, neutral endings count as timeouts.

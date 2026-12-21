@@ -1,26 +1,16 @@
-"""Hierarchical Multi-Stage Closed-Loop Chinese Text Probe (Level 2 -> Level 1 -> Level 0).
+"""Compare global and four-scope rule/memory predictors on six Chinese domains.
 
-Connects our unified ``core.arch.build_search_system`` (Level 2 macro-regime detection +
-Level 1 within-stage sub-act & completion handoff) directly to our 100%-non-neural
-``HierarchicalStageController`` (Level 0 scoped ``StandaloneRuleKB`` + ``ScopedEpisodeMemory``)
-— with ZERO neural output head (``W_out`` completely stripped!).
+The two arms share frozen neural perception without the decoder. A supervised
+domain classifier routes each observed prefix. Reply-act labels train the
+second classifier, but only its predictions are available to the symbol rules.
+A separate rollout traces stage handoff after the prompt.
 
-Head-to-head A/B on ALL 6 real Chinese blind test genres:
-  - Arm A (Flat Global Non-Neural): single mixed KB + global long-term phrase bank
-  - Arm B (Hierarchical Scoped Non-Neural): Level 2 detects macro-regime causally from prefix
-    (NO ground-truth genre label leaked!) -> scopes Level 0 KB + long-term memory + Level 1
-    stage-completion handoff -> next stage transition!
-
-Also runs live unedited multi-stage generations (ZERO neural logits) testing:
-  1. ``Stories`` ("小猫钓鱼") — verifies elimination of CrossWOZ/全聚德 cross-regime hijacking!
-  2. ``CrossWOZ`` ("八达岭长城") — shows explicit stage-by-stage handoff trace & clean completion!
-  3. ``Tianji`` (敬酒礼仪) — shows clean regime-scoped continuation!
-
-Supports ``--smoke`` for fast ~20s verification before full run.
+Use --smoke for a smaller run or --output to keep an independent full report.
 """
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -52,14 +42,12 @@ from core.arch.peer_knowledge import (  # noqa: E402
     PeerEvidenceArbiter,
     StandaloneRuleKB,
 )
-from core.arch.peer_planner import TransitionRuleKB  # noqa: E402
 from probes.architecture_independence_diagnostic import MODEL_A_579M, _metrics_from_probs  # noqa: E402
 from probes.crosswoz_full_stack_scale_probe import _load_jsonl  # noqa: E402
-from probes.multitopic_balanced_full_stack_probe import _build_balanced_splits  # noqa: E402
+from probes.multitopic_balanced_full_stack_probe import _build_balanced_splits, _disjoint_pools  # noqa: E402
 from probes.unified_text_planning_and_rule_scaling_probe import (  # noqa: E402
     ACT_NAMES,
     FixedWindowTextWorld,
-    _classify_sys_reply_act,
     _extract_crosswoz_dialogue_act_pairs,
 )
 
@@ -67,60 +55,48 @@ OUT_JSON = ROOT / "results" / "structured_text" / "hierarchical_stage_text_probe
 MACRO_NAMES = ["crosswoz", "c3_daily", "tianji", "stories_simple"]
 
 
-def _split_train_by_macro(splits: Dict[str, Any]) -> Dict[str, List[str]]:
-    """Recover the exact per-corpus slices from ``splits['train']`` using ``train_mix_stats``."""
-    mix = splits["train_mix_stats"]
-    tr = splits["train"]
-    c0 = mix["crosswoz"]["docs"]
-    c1 = c0 + mix["c3"]["docs"]
-    c2 = c1 + mix["tianji"]["docs"]
-    c3 = c2 + mix["stories_x3"]["docs"]
-    return {
-        "crosswoz": list(tr[:c0]),
-        "c3": list(tr[c0:c1]),
-        "tianji": list(tr[c1:c2]),
-        "stories": list(tr[c2:c3]),
-        "simple": list(tr[c3:]),
-    }
+class PrefixRouter:
+    """Cache predictions for identical observed prefixes only, never by document ID."""
+
+    def __init__(self, macro_fn, sub_fn, macro_len, sub_len, newline):
+        self.macro = lru_cache(maxsize=16384)(macro_fn)
+        self.sub = lru_cache(maxsize=4096)(sub_fn)
+        self.macro_len, self.sub_len, self.newline = macro_len, sub_len, newline
+
+    def dialogue_act(self, prefix):
+        # Classify a reply from the preceding turn. Never read the reply's label.
+        turns = np.flatnonzero(np.asarray(prefix) == self.newline)
+        if len(turns) % 2 == 0:
+            return len(ACT_NAMES)
+        end = int(turns[-1])
+        return self.sub(tuple(prefix[max(0, end - self.sub_len):end]))
+
+    def __call__(self, prefix):
+        macro, margin = self.macro(tuple(prefix[:self.macro_len]))
+        return macro, self.dialogue_act(prefix) if macro == 0 else 0, margin
 
 
-def _annotate_crosswoz_substage(
-    docs_text: Sequence[str],
-    docs_toks: Sequence[np.ndarray],
-    feats_list: List[Dict[str, int]],
-    V: int,
-) -> None:
-    """Attach explicit Level-1 sub-stage (``_sub``, ``_sub_t0``) onto CrossWOZ training turns.
-
-    Every character inside a system turn receives its dialogue-act stage (0..5),
-    so Level-0 scoped rules learn stage-conditioned phrasing (e.g. ``Close_Dialogue``
-    immediately after ``\\n`` -> ``不客气！祝您生活愉快！``).
-    """
-    idx = 0
-    for txt, seq in zip(docs_text, docs_toks):
-        n = len(seq) - 1
-        if n <= 0:
-            continue
-        lines = txt.split("\n")
-        char_sub: List[int] = []
-        for li, line in enumerate(lines):
-            sub_id = _classify_sys_reply_act(line) if (li % 2 == 1) else 6
-            # Position predicting the char at p uses the sub-stage of the line being generated!
-            char_sub.extend([sub_id] * len(line))
-            if li < len(lines) - 1:
-                # The '\n' itself ends the current line
-                char_sub.append(sub_id)
-        for p in range(n):
-            if int(seq[p + 1]) <= 0:
-                continue
-            # feats_list[idx] predicts seq[p + 1] given seq[:p + 1]
-            s_tgt = char_sub[p + 1] if (p + 1) < len(char_sub) else 6
-            f = feats_list[idx]
-            f["_sub"] = int(s_tgt)
-            if "t0" in f:
-                f["_sub_t0"] = int(s_tgt) * V + int(f["t0"])
-            idx += 1
-    assert idx == len(feats_list), f"substage alignment mismatch: {idx} vs {len(feats_list)}"
+def _rule_streams(adapter, train, dev, router, vocab_size):
+    """Both arms use the same disjoint fit/validation documents."""
+    tr = {k: _extract_stream(adapter, docs) for k, docs in train.items()}
+    va = {k: _extract_stream(adapter, docs) for k, docs in dev.items()}
+    for streams, docs in ((tr, train), (va, dev)):
+        streams["flat"] = tuple(
+            [v for k in docs for v in streams[k][col]] for col in range(3)
+        )
+        # Add predicted sub-stages only to the dialogue arm, not the shared inputs.
+        feats = [f.copy() for f in streams[0][0]]
+        streams[0] = (feats, *streams[0][1:])
+        i = 0
+        for seq in docs[0]:
+            for p in np.flatnonzero(seq[1:] > 0):
+                f = feats[i]
+                sub = router.dialogue_act(seq[:p + 1])
+                f["_sub"] = sub
+                f["_sub_t0"] = sub * vocab_size + f["t0"]
+                i += 1
+        assert i == len(feats)
+    return tr, va
 
 
 def _take_docs(texts: Sequence[str], stoi: Dict[str, int], target_chars: int) -> List[np.ndarray]:
@@ -143,6 +119,25 @@ def _extract_stream(ad: NeuralTextFeatureAdapter, docs: Sequence[np.ndarray]):
     return fs, ys, eks
 
 
+def _scored_prefixes(docs):
+    """Match extract_document's valid targets, including short docs and OOV gaps."""
+    for doc_id, seq in enumerate(docs):
+        for pos in np.flatnonzero(seq[1:] > 0):
+            yield doc_id, seq[:pos + 1]
+
+
+def _fresh_memory(memory):
+    """Share trained records read-only, with fresh calibration for each test genre."""
+    if isinstance(memory, ScopedEpisodeMemory):
+        view = ScopedEpisodeMemory(memory.num_classes, alpha=memory.alpha, prior_k=memory.prior_k)
+        view._global_long = _fresh_memory(memory._global_long)
+        view._scoped_long = {k: _fresh_memory(m) for k, m in memory._scoped_long.items()}
+    else:
+        view = EpisodeMemory(memory.num_classes, alpha=memory.alpha, prior_k=memory.prior_k)
+        view._long_term = memory._long_term
+    return view
+
+
 def _predict_system_action(sys_u, toks: Sequence[int], V: int, ctx_len: int, n_act: int) -> int:
     win = np.zeros(ctx_len, dtype=np.float32)
     arr = np.asarray(toks, dtype=np.int32)[-ctx_len:]
@@ -159,17 +154,20 @@ def _predict_system_action(sys_u, toks: Sequence[int], V: int, ctx_len: int, n_a
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true", help="Fast ~20s verification")
+    ap.add_argument("--output", type=Path, default=OUT_JSON, help="Full evaluation JSON output path")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
     with MODEL_A_579M.open("rb") as f:
         bundle = pickle.load(f)
     encoder = bundle["model"]  # Strictly perceptual feature extractor ONLY; W_out NEVER used!
+    encoder.params.pop("W_out", None)
+    encoder.params.pop("b_out", None)
     vocab: List[str] = bundle["vocab"]
     stoi = {ch: i for i, ch in enumerate(vocab)}
     V = len(vocab)
     splits = _build_balanced_splits()
-    by_macro = _split_train_by_macro(splits)
+    by_macro, dev = _disjoint_pools(splits, stoi)
 
     # =========================================================================
     # 1. Train Level-2 Macro-Regime Classifier on Unified build_search_system (0 NN logits!)
@@ -186,7 +184,7 @@ def main() -> None:
     for m_id, pool in macro_pools.items():
         cnt = 0
         for txt in pool:
-            clean = txt.replace("\n", " ").strip()
+            clean = txt
             if len(clean) >= 16:
                 arr = np.array([stoi.get(c, 0) for c in clean[:ctx_l2]], dtype=np.int32)
                 l2_samples.append((arr, m_id))
@@ -197,7 +195,7 @@ def main() -> None:
     for sub_pool, need in ((by_macro["stories"], n_per_m // 2), (by_macro["simple"], n_per_m - n_per_m // 2)):
         cnt = 0
         for txt in sub_pool:
-            clean = txt.replace("\n", " ").strip()
+            clean = txt
             if len(clean) >= 10:
                 arr = np.array([stoi.get(c, 0) for c in clean[:ctx_l2]], dtype=np.int32)
                 l2_samples.append((arr, 3))
@@ -233,7 +231,7 @@ def main() -> None:
     # 3. Build Shared Perceptual Adapter + Flat Global vs Hierarchical Scoped Level-0 Cores!
     # =========================================================================
     print("=== [Level 0] Building Flat Global vs Hierarchical Scoped Non-Neural Cores (0 NN logits!) ===", flush=True)
-    chars_per_macro = 6000 if args.smoke else 75000  # 4 x 75k = 300k total (exact same budget as Flat!)
+    chars_per_macro = 6000 if args.smoke else 75000  # Limit per scope, subject to available unique docs.
     docs_by_macro: Dict[int, List[np.ndarray]] = {
         0: _take_docs(by_macro["crosswoz"], stoi, chars_per_macro),
         1: _take_docs(by_macro["c3"], stoi, chars_per_macro),
@@ -241,29 +239,32 @@ def main() -> None:
         3: _take_docs(by_macro["stories"], stoi, chars_per_macro // 2)
         + _take_docs(by_macro["simple"], stoi, chars_per_macro - chars_per_macro // 2),
     }
-    cw_tr_texts = by_macro["crosswoz"][: len(docs_by_macro[0])]
     all_tr_docs = [d for m_id in range(4) for d in docs_by_macro[m_id]]
-    va_docs = _take_docs(splits["dev_es"], stoi, 5000 if args.smoke else 24000)
+    validation = {
+        i: _take_docs(dev[name], stoi, 1000 if args.smoke else 5000)
+        for i, name in enumerate(("crosswoz", "c3", "tianji", "stories", "simple"))
+    }
+    validation[3].extend(validation.pop(4))
 
     k_st = 48 if args.smoke else 192
     adapter = NeuralTextFeatureAdapter(
         encoder,
         TextAdapterConfig(k_state=k_st, k_mem=32 if args.smoke else 64, k_prev_seg=16 if args.smoke else 32, max_fit_samples=32000, seed=19, include_surface=True),
     )
-    ad_stats = adapter.fit_unsupervised(all_tr_docs[:400])
+    idx = np.random.default_rng(19).permutation(len(all_tr_docs))[:400]
+    ad_stats = adapter.fit_unsupervised([all_tr_docs[i] for i in idx])
     print(f"  Perceptual Adapter (0 W_out): {ad_stats}", flush=True)
 
     wl = ("t0", "bg01", "tg012", "p_state", "p_mem", "p_prev", "p_st_t0", "p_mem_t0", "p_st_bg01")
     wl_cw = wl + ("_sub_t0",)
-    va_f_all, va_y_all, _ = _extract_stream(adapter, va_docs)
-
-    # Extract per-macro training streams ONCE
-    macro_streams = {m_id: _extract_stream(adapter, docs_by_macro[m_id]) for m_id in range(4)}
-    # Annotate CrossWOZ stream with Level-1 sub-stages so Level-0 rules learn sub-stage realization!
-    _annotate_crosswoz_substage(cw_tr_texts, docs_by_macro[0], macro_streams[0][0], V)
-    flat_tr_f = [x for m_id in range(4) for x in macro_streams[m_id][0]]
-    flat_tr_y = [x for m_id in range(4) for x in macro_streams[m_id][1]]
-    flat_tr_eks = [x for m_id in range(4) for x in macro_streams[m_id][2]]
+    router = PrefixRouter(
+        lambda x: (_predict_system_action(sys_l2, x, V, ctx_l2, 4), 1.0),
+        lambda x: _predict_system_action(sys_l1, x, V, ctx_l1, 6),
+        ctx_l2, ctx_l1, stoi.get("\n", -1),
+    )
+    macro_streams, val_streams = _rule_streams(adapter, docs_by_macro, validation, router, V)
+    flat_tr_f, flat_tr_y, flat_tr_eks = macro_streams["flat"]
+    va_f_all, va_y_all, _ = val_streams["flat"]
 
     # --- Arm A: Flat Global Non-Neural (mixed KB + mixed Long-Term Episode Bank) ---
     kb_flat = StandaloneRuleKB(num_classes=V, alpha=2.5, evidence_prior_k=6.0)
@@ -285,20 +286,19 @@ def main() -> None:
             ep_flat_lt.record(lk, y_i, episodic=False, long_term=True)
 
     # --- Arm B: Hierarchical Scoped Non-Neural (Per-Regime Scoped KB + Scoped Long-Term Bank!) ---
-    # Split each macro's own data 80/20 internally for per-regime rule discovery (zero test leakage!)
     scoped_kbs: Dict[int, StandaloneRuleKB] = {}
     scoped_mem = ScopedEpisodeMemory(V, alpha=0.25, prior_k=2.0)
     for m_id in range(4):
         mf, my, meks = macro_streams[m_id]
-        cut = max(int(0.80 * len(my)), 10)
+        vf, vy, _ = val_streams[m_id]
         kb_m = StandaloneRuleKB(num_classes=V, alpha=2.5, evidence_prior_k=6.0)
         kb_m.discover_depth1(
-            mf[:cut], my[:cut], mf[cut:], my[cut:],
+            mf, my, vf, vy,
             min_train_support=3, min_val_support=2, min_precision=0.20, min_prior_gain=0.12,
             max_rules=350 if args.smoke else 2800, feature_whitelist=(wl_cw if m_id == 0 else wl),
         )
         kb_m.discover_recursive_compositions(
-            mf[:cut], my[:cut], mf[cut:], my[cut:],
+            mf, my, vf, vy,
             source_depth=1, min_train_support=3, min_val_support=2, min_precision=0.45,
             min_parent_prec_gain=0.06, min_parent_nll_gain=0.08,
             max_new_rules=120 if args.smoke else 700, max_parents=180, min_bic_gain=1.5,
@@ -338,14 +338,11 @@ def main() -> None:
         g_docs = _take_docs(g_texts, stoi, 2000 if args.smoke else 6000)
         te_f, te_y, te_eks = _extract_stream(adapter, g_docs)
 
-        # Predict macro_stage CAUSALLY for each doc using ONLY its first 24 chars (NO ground-truth genre label!)
+        # Only the last actually scored route per document is used in the histogram.
         doc_pred_macro: Dict[int, int] = {}
-        for d_i, seq in enumerate(g_docs):
-            doc_pred_macro[d_i] = _predict_system_action(sys_l2, seq[:ctx_l2], V, ctx_l2, 4)
 
         # Arm A: Flat Global
-        ep_a = EpisodeMemory(V, alpha=0.25, prior_k=2.0)
-        ep_a._long_term = ep_flat_lt._long_term
+        ep_a = _fresh_memory(ep_flat_lt)
         sys_a = ModularPeerSystem(V, rule_kb=kb_flat, episode_memory=ep_a, arbiter=PeerEvidenceArbiter(ema_decay=0.98))
         p_a: List[np.ndarray] = []
         prev_d = -1
@@ -364,39 +361,28 @@ def main() -> None:
             V,
             scoped_kbs=scoped_kbs,
             fallback_kb=kb_flat,
-            scoped_memory=scoped_mem,
+            scoped_memory=_fresh_memory(scoped_mem),
             terminal_sub_stages={5},
             boundary_tokens={t for t in (nl_tok,) if t > 0},
         )
         p_b: List[np.ndarray] = []
-        valid_pos_by_doc = [[p for p in range(len(s) - 1) if int(s[p + 1]) > 0] for s in g_docs]
         prev_d = -1
-        cur_sub_eval: int | None = None
-        doc_k = 0
-        turn_idx = 0
-        for feats, y, (d_i, ek) in zip(te_f, te_y, te_eks):
+        for feats, y, (d_i, ek), (raw_id, prefix_seq) in zip(
+            te_f, te_y, te_eks, _scored_prefixes(g_docs), strict=True
+        ):
+            assert d_i == raw_id
             if d_i != prev_d:
                 ctrl_b.scoped_memory.reset_episode()
                 prev_d = d_i
-                doc_k = 0
-                turn_idx = 0
-                cur_sub_eval = 6 if doc_pred_macro[d_i] == 0 else None
-            m_pred = doc_pred_macro[d_i]
-            # On CrossWOZ dialogue, when a turn ends at '\n', Level 1 predicts the NEXT system sub-stage causally!
-            if m_pred == 0 and feats.get("t0") == nl_tok:
-                turn_idx += 1
-                if turn_idx % 2 == 1:
-                    raw_p = valid_pos_by_doc[d_i][doc_k]
-                    prefix_seq = g_docs[d_i][: raw_p + 1]
-                    cur_sub_eval = _predict_system_action(sys_l1, prefix_seq[-ctx_l1:], V, ctx_l1, 6)
-                else:
-                    cur_sub_eval = 6
+            m_pred, cur_sub, _ = router(prefix_seq)
+            doc_pred_macro[d_i] = m_pred
+            cur_sub_eval = cur_sub if m_pred == 0 else None
             pr, preds, _ = ctrl_b.predict_next_symbol(
                 feats, ek, macro_stage=m_pred, sub_stage=cur_sub_eval, allow_fallback_kb=True, allow_global_ep_fallback=False,
             )
             p_b.append(pr)
             ctrl_b.observe_symbol_feedback(y, preds, ek, macro_stage=m_pred)
-            doc_k += 1
+        assert len(p_a) == len(p_b) == len(te_y)
         m_b = _metrics_from_probs(p_b, te_y)
         m_b["ppl"] = round(math.exp(min(m_b["nll"], 20.0)), 2)
 
@@ -427,7 +413,7 @@ def main() -> None:
     macro_flat_ppl = round(math.exp(min(tot_flat_nll / max(tot_n, 1), 20.0)), 2)
     macro_hier_ppl = round(math.exp(min(tot_hier_nll / max(tot_n, 1), 20.0)), 2)
     print(
-        f"\n  6-Genre Macro: Flat={macro_flat_acc*100:.2f}% (GeoPPL {macro_flat_ppl:.1f}) -> "
+        f"\n  6-Genre pooled: Flat={macro_flat_acc*100:.2f}% (GeoPPL {macro_flat_ppl:.1f}) -> "
         f"HierScoped={macro_hier_acc*100:.2f}% (GeoPPL {macro_hier_ppl:.1f}, hits={tot_hier_h-tot_flat_h:+d})",
         flush=True,
     )
@@ -440,14 +426,6 @@ def main() -> None:
     def extract_step(seq_toks: Sequence[int]):
         fl, _, ekl = adapter.extract_document(list(seq_toks) + [1])
         return fl[-1], ekl[-1]
-
-    def stage_handoff_predictor(seq_toks: Sequence[int]) -> Tuple[int, int]:
-        # Re-evaluate Level 2 macro regime + Level 1 sub-stage causally from the generated dialogue!
-        m_id = _predict_system_action(sys_l2, seq_toks[:ctx_l2], V, ctx_l2, 4)
-        if m_id == 0:  # CrossWOZ multi-turn dialogue: Level 1 predicts next response strategy / Close_Dialogue!
-            sub_id = _predict_system_action(sys_l1, seq_toks[-ctx_l1:], V, ctx_l1, 6)
-            return m_id, sub_id
-        return m_id, 0
 
     ctrl_gen = HierarchicalStageController(
         V,
@@ -471,22 +449,24 @@ def main() -> None:
     )
 
     live_prompts = [
-        ("crosswoz_dialogue", "你好，我想找一个评分4.5分以上的景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的", True),
-        ("story_cat_fishing", "从前有一只小猫去河边钓鱼，它看见一条大鱼游了过来，", False),
-        ("tianji_etiquette", "领导给我敬酒时我应该怎么回敬才显得得体？\n", False),
+        ("crosswoz_dialogue", "你好，我想找一个评分4.5分以上的景点游玩，给我推荐一个吧。\n推荐您去八达岭长城游玩。\n这个景点的"),
+        ("story_cat_fishing", "从前有一只小猫去河边钓鱼，它看见一条大鱼游了过来，"),
+        ("tianji_etiquette", "领导给我敬酒时我应该怎么回敬才显得得体？\n"),
     ]
     gen_records = []
-    for name, prompt, is_dialogue in live_prompts:
+    for name, prompt in live_prompts:
         ptoks = [stoi.get(c, 0) for c in prompt]
-        init_m = _predict_system_action(sys_l2, ptoks[:ctx_l2], V, ctx_l2, 4)
-        init_s = _predict_system_action(sys_l1, ptoks[-ctx_l1:], V, ctx_l1, 6) if is_dialogue else 0
+        init_m, init_s, init_mg = router(ptoks)
+        is_dialogue = init_m == 0
         c_use = ctrl_gen if is_dialogue else ctrl_gen_prose
         gen_ids, traces = c_use.generate_multistage(
             ptoks,
             extract_step,
             init_macro_stage=init_m,
             init_sub_stage=init_s,
-            stage_predictor=stage_handoff_predictor if is_dialogue else None,
+            macro_confidence=init_mg,
+            stage_predictor=router,
+            allow_fallback_kb=True,
             max_stages=4,
             max_total_tokens=90,
             temperature=0.35,
@@ -514,6 +494,15 @@ def main() -> None:
 
     summary = {
         "mode": "smoke" if args.smoke else "full",
+        "evaluation": {
+            "routing": "observed_prefix_only",
+            "route_histogram": "last_scored_prefix_per_document",
+            "fit_positions": len(flat_tr_y),
+            "validation_positions": len(va_y_all),
+            "validation_source": "disjoint_dev_es_by_domain",
+            "positions": tot_n,
+            "stage_supervision": "source domain and dialogue act labels",
+        },
         "elapsed_sec": round(time.perf_counter() - t_all, 1),
         "macro_summary": {
             "flat_top1": macro_flat_acc,
@@ -527,9 +516,9 @@ def main() -> None:
     }
     print(f"\n=== COMPLETED IN {summary['elapsed_sec']}s ===", flush=True)
     if not args.smoke:
-        OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-        OUT_JSON.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"Saved -> {OUT_JSON}", flush=True)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Saved -> {args.output}", flush=True)
 
 
 if __name__ == "__main__":
