@@ -7,6 +7,7 @@ from core.arch import (
     ContextProfile,
     FuzzyPointerConfig,
     FuzzyReferenceController,
+    PointerSearchConfig,
     RationalityScorer,
     ReferenceRuleController,
     default_loss,
@@ -182,6 +183,34 @@ class FuzzyPointerTests(unittest.TestCase):
         result = model.forecast((1,), profile, baseline="fallback")
         self.assertEqual(result.value, "fallback")
         self.assertEqual(result.reason, "conflict")
+
+    def test_exact_path_uses_the_same_baseline_without_learning_twice(self):
+        for mode in ("incremental", "conditional"):
+            for trained_against in (None, 0):
+                with self.subTest(mode=mode, trained_against=trained_against):
+                    exact = ReferenceRuleController(
+                        path_search=PointerSearchConfig(evaluation=mode))
+                    exact.focus(exact.remember_leaf((1, 2)))
+                    for _ in range(3):
+                        exact.forecast((1,), baseline=trained_against, learn=True)
+                        exact.observe_result((1,), 2)
+                    fuzzy = FuzzyReferenceController(
+                        exact=exact, config=FuzzyPointerConfig(use_experience=False))
+                    # Fuzzy settlement must leave the exact learner's own
+                    # factual forecast untouched, even when the two coexist.
+                    exact.forecast((1,), baseline=trained_against, learn=True)
+                    pending = exact.rules.pending
+                    for baseline in (None, 0, 2):
+                        result = fuzzy.forecast((1,), baseline=baseline, learn=True)
+                        values = [item.candidate.content for item in result.scored
+                                  if item.candidate.exact]
+                        admitted = (baseline is None) == (trained_against is None)
+                        self.assertEqual(values, [2] if admitted else [])
+                        self.assertEqual(result.value, 2 if admitted else baseline)
+                        fuzzy.settle(2)
+                        self.assertIs(exact.rules.pending, pending)
+                    exact.observe_result((1,), 2)
+                    self.assertEqual(next(iter(exact.rules.evidence.values())).hits, 3)
 
     def test_shared_tree_and_scorer_can_be_injected(self):
         base = FuzzyReferenceController()

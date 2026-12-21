@@ -21,6 +21,7 @@ import numpy as np
 
 from .memory_nodes import MemoryGraph, MemoryNode
 from .memory_runtime import MemoryRuntime
+from .pointer_search import PointerSearch
 from .rationality import (
     CandidateScore,
     ContextProfile,
@@ -341,7 +342,7 @@ class FuzzyReferenceController:
         return (nodes, paths, order), None
 
     def _regions_and_candidates(
-        self, context, query_profile: ContextProfile | None,
+        self, context, query_profile: ContextProfile | None, *, baseline=None,
     ):
         scanned, reason = self._scan()
         if scanned is None:
@@ -404,7 +405,13 @@ class FuzzyReferenceController:
                     return regions, (), "budget"
         if (self.exact is not None and self.config.use_exact
                 and context is not None):
-            exact_value = self.exact.predict(context)
+            if isinstance(self.exact.rules, PointerSearch):
+                # A path must be authorized against this comparator. On
+                # abstention the returned baseline carries no exact support.
+                forecast = self.exact.forecast(context, baseline=baseline, learn=False)
+                exact_value = forecast.value if forecast.path is not None else None
+            else:
+                exact_value = self.exact.predict(context)
             if exact_value is not None:
                 candidates.append(PointerCandidate(
                     content=exact_value,
@@ -443,7 +450,7 @@ class FuzzyReferenceController:
         if profile is not None and not isinstance(profile, ContextProfile):
             raise TypeError("profile must be a ContextProfile or None")
         regions, candidates, reason = self._regions_and_candidates(
-            context, profile,
+            context, profile, baseline=baseline,
         )
         scored = []
         if reason is None:

@@ -7,14 +7,19 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import copy, deepcopy
-from dataclasses import dataclass
-from itertools import islice
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from itertools import chain, islice
 from math import isfinite, log2
 
 from .concepts import ConceptGraph
+from .derived_pointer import PointerFormula, apply_formula, derive, formula_window
 from .feature_relay import ConceptLink, RelayIndex, RelayPolicy, retained_graph
 from .relay_control import RelayControlConfig
 from .relay_structure import StructuralMemory
+from .rule_demand import DiscoveryDemand, same_symbol, symbol_key
+from .rule_discovery import DiscoveryAssociations, DiscoveryConfig, DiscoveryState
+from .rule_evaluation import TrialWindow, review_usage
 
 
 @dataclass(frozen=True)
@@ -41,14 +46,30 @@ class PointerSearchConfig:
     evidence_retention: bool = False
     min_precision: float = 0.0
     reliability_arbitration: bool = False
+    max_guards_per_hop: int = 1
+    balanced_frontier: bool = False
+    context_priority: bool = False
+    evidence_capacity: int = 0  # evaluations of non-resident paths
+    evaluation: str = "individual"
+    evaluation_window: int = 4096  # factual steps with at least one resolved trial
+    discovery: DiscoveryConfig | None = None
 
     def __post_init__(self):
         for name, value in vars(self).items():
+            if name == "discovery":
+                if value is not None and not isinstance(value, DiscoveryConfig):
+                    raise ValueError("invalid discovery configuration")
+                continue
+            if name == "evaluation":
+                if not isinstance(value, str) or value not in ("individual", "paired", "incremental", "conditional"):
+                    raise ValueError("unknown evaluation policy")
+                continue
             if name == "window":
                 if value is not None and (type(value) is not int or value < 1):
                     raise ValueError("window must be a positive integer or None")
                 continue
-            if name in ("evidence_retention", "reliability_arbitration"):
+            if name in ("evidence_retention", "reliability_arbitration", "balanced_frontier",
+                        "context_priority"):
                 if type(value) is not bool:
                     raise ValueError(f"{name} must be a boolean")
                 continue
@@ -69,7 +90,7 @@ class PointerSearchConfig:
                                           or not self.relay_width or not self.relay_beam):
                     raise ValueError("internal search needs relay width and beam")
                 continue
-            minimum = 0 if name in ("max_specializations", "relay_width", "relay_beam",
+            minimum = 0 if name in ("evidence_capacity", "max_specializations", "relay_width", "relay_beam",
                                     "structure_width", "reuse_window") else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
@@ -79,6 +100,8 @@ class PointerSearchConfig:
             raise ValueError("reuse and diversity require structural operands")
         if self.evidence_retention and not self.min_evidence_bits:
             raise ValueError("evidence retention needs terminal evidence")
+        if self.evaluation != "individual" and self.evaluation_window < self.min_confirmations:
+            raise ValueError("evaluation window cannot hold the required confirmations")
 
 
 @dataclass(frozen=True)
@@ -93,8 +116,11 @@ class PointerPath:
     offsets: tuple[int, ...]
     guards: tuple[tuple[int, int, int], ...] = ()
     link: ConceptLink | None = None
+    formula: PointerFormula | None = None
 
     def __post_init__(self):
+        if self.formula is not None and not isinstance(self.formula, PointerFormula):
+            raise ValueError("invalid pointer formula")
         if type(self.query_offset) is not int or self.query_offset >= 0:
             raise ValueError("expected a negative query offset")
         if not isinstance(self.offsets, tuple) or not self.offsets or any(
@@ -136,6 +162,8 @@ class _Evidence:
     improvement: int = 0
     bits: float = 0.0
     borrowed: tuple[str, ...] = ()
+    needs_recheck: bool = False
+    usage: TrialWindow = TrialWindow()
 
 
 class _Snapshot:
@@ -144,11 +172,18 @@ class _Snapshot:
     def __init__(self, tree, context, config, concepts, policy, learn):
         self.context = context
         self.resolve_width = config.resolve_width
+        self.max_guards_per_hop = config.max_guards_per_hop
+        self.guard_budget = config.max_expansions
         self.records = {}
         self.terminal_counts = {}
+        self.trial_conditions = {}
         self.proposal_count = 0
         self.contributors = ()
         self.forward = None
+        self.known = self.recalled = ()
+        self.scanned = 0
+        self.associations = {}
+        self.preferred = frozenset()
         self.index = defaultdict(list)
         self.overflow = False
         root = tree.focused_record()
@@ -187,7 +222,7 @@ class _Snapshot:
             if node in used:
                 continue
             record = self.records[node]
-            if 0 <= pos + offset < len(record):
+            if 0 <= pos + offset < len(record) and same_symbol(token, record[pos]):
                 yield PointerHop(node, pos, pos + offset)
 
     def continuations(self, token, rule, hop, used):
@@ -203,7 +238,7 @@ class _Snapshot:
         record = self.records[edge.record]
         return (-query_offset <= len(self.context) and 0 <= pos < len(record)
                 and self.context[query_offset] is not None
-                and self.context[query_offset] == record[pos])
+                and same_symbol(self.context[query_offset], record[pos]))
 
     def resolve(self, rule):
         if -rule.query_offset > len(self.context):
@@ -231,7 +266,29 @@ class _Snapshot:
         if len(frontier) != 1:
             return None
         value, _, _, trace = frontier[0]
+        if rule.formula is not None:
+            value = apply_formula(rule.formula, value, self)
+            if value is None:
+                return None
         return PointerPrediction(value, rule, trace, "resolved")
+
+    def context_matches(self, trial):
+        """Compare visible fields aligned at the query anchor, omitting the read.
+
+        Fields can lie on either side of the retrieved slot. Missing query
+        fields do not supply evidence. Both outcomes earn authority separately.
+        """
+        edge = trial.trace[0]
+        record = self.records[edge.record]
+        anchor = edge.source - int(edge.target < edge.source)
+        for q, value in enumerate(self.context, -len(self.context)):
+            if value is None:
+                continue
+            pos = anchor + q - trial.path.query_offset
+            pos += int(pos >= edge.target)
+            if pos < 0 or pos >= len(record) or not same_symbol(record[pos], value):
+                return False
+        return True
 
     def terminal_pool(self, trial, *, uncovered=False):
         """Count matching and eligible slots before the final content lookup.
@@ -270,9 +327,56 @@ class _Snapshot:
                     other = self.relays.fingerprints[self.relays.rows[source]]
                     if tuple(sorted((origin, other))) in known:
                         continue
+                if rule.formula is not None:
+                    value = apply_formula(rule.formula, value, self)
+                    if value is None:
+                        continue
                 total += 1
-                matches += int(value == trial.value)
+                matches += int(same_symbol(value, trial.value))
         return matches, total
+
+    def _guard_chain(self, hop, edge, alternatives, max_extra):
+        """Grow conjunctions without enumerating subsets of shared positions.
+
+        Prefer the test excluding most remaining alternatives. Ties favor
+        equal relative distance from the two endpoints. A guard never reads
+        the answer slot; the proposal must still resolve on the frozen index.
+        """
+        remaining = alternatives
+        required, extra = [], []
+        options = []
+        for q in range(-1, -len(self.context) - 1, -1):
+            for node, p in self.index.get(self.context[q], ()):
+                if node != edge.record or p in (edge.source, edge.target):
+                    continue
+                options.append((hop, q, p - edge.source))
+                if len(options) >= self.guard_budget:
+                    break
+            if len(options) >= self.guard_budget:
+                break
+        delta = edge.target - edge.source
+        options.sort(key=lambda g: (abs(g[2] - delta - g[1]), -g[1], abs(g[2])))
+        while options and len(required) + len(extra) < self.max_guards_per_hop:
+            selected = options[0]
+            if remaining:
+                fewest = len(remaining)
+                for g in options:
+                    matches = sum(self.matches(e, g[1], g[2]) for e in remaining)
+                    if matches < fewest:
+                        selected, fewest = g, matches
+                        if not fewest:
+                            break
+                if fewest == len(remaining):
+                    break
+                required.append(selected)
+                remaining = [e for e in remaining if self.matches(e, selected[1], selected[2])]
+            elif len(extra) < max_extra:
+                extra.append(selected)
+            else:
+                break
+            # Do not count a repeated observation as independent specificity.
+            options = [g for g in options if g[1] != selected[1] and g[2] != selected[2]]
+        return required, extra
 
     def generalize(self, query_offset, trace, max_specializations, link=None):
         """Try shared context both for disambiguation and for applicability."""
@@ -289,12 +393,19 @@ class _Snapshot:
                 sources = (record[edge.source],)
             alternatives = [e for source in sources
                             for e in self.edges(source, delta, used) if e != edge]
+            if self.max_guards_per_hop > 1:
+                required, extra = self._guard_chain(
+                    i, edge, alternatives, max_specializations - len(optional))
+                guards.extend(required)
+                optional.extend(extra)
+                used.add(edge.record)
+                continue
             shared = (
                 (i, q, p - edge.source)
                 for q in range(-1, -len(self.context) - 1, -1)
                 for p, value in enumerate(record)
                 if p not in (edge.source, edge.target) and value is not None
-                and self.context[q] == value
+                and same_symbol(self.context[q], value)
                 and not any(self.matches(e, q, p - edge.source) for e in alternatives)
             )
             if alternatives:
@@ -306,9 +417,20 @@ class _Snapshot:
                 # the general and conditioned hypotheses independently.
                 optional.extend(islice(shared, max_specializations - len(optional)))
             used.add(edge.record)
+        if self.max_guards_per_hop > 1:
+            # The same conjunction can be discovered in a different order
+            # on another record. It must still share one evidence history.
+            guards.sort()
         yield PointerPath(query_offset, tuple(offsets), tuple(guards), link)
         for guard in optional:
-            yield PointerPath(query_offset, tuple(offsets), tuple(sorted([*guards, guard])), link)
+            # In multi-guard mode extend the previous hypothesis. Each
+            # specialization is still a separate path with its own evidence.
+            if self.max_guards_per_hop > 1:
+                guards.append(guard)
+                variant = guards
+            else:
+                variant = [*guards, guard]
+            yield PointerPath(query_offset, tuple(offsets), tuple(sorted(variant)), link)
 
 
 @dataclass(frozen=True)
@@ -318,35 +440,90 @@ class _Walk:
     trace: tuple[PointerHop, ...] = ()
 
 
+def _extensions(snapshot, walks, alignment):
+    """Yield one item per inspected slot. Even a rejected slot costs budget."""
+    for walk in walks:
+        for node, pos in snapshot.index.get(walk.values[-1], ()):
+            if any(edge.record == node for edge in walk.trace):
+                continue
+            if alignment is not None:
+                # On a single hop, each query position visits each occurrence
+                # once. Equal shifts imply agreement at the same relative
+                # offsets. Reuse the scan instead of rescanning long contexts.
+                alignment[node, pos - walk.query] += 1
+            for target, value in enumerate(snapshot.records[node]):
+                if value is None or value in walk.values:
+                    yield None
+                    continue
+                edge = PointerHop(node, pos, target)
+                yield _Walk(walk.query, walk.values + (value,), walk.trace + (edge,))
+
+
+def _query_groups(snapshot, walks):
+    """Group by original query position even after several hops."""
+    groups = defaultdict(list)
+    for walk in walks:
+        groups[walk.query].append(walk)
+    # If the budget is too small for a complete round, prefer rarer anchors.
+    return sorted(groups.values(), key=lambda g: (
+        -getattr(snapshot, "associations", {}).get(g[0].query, 0.),
+        len(snapshot.index[g[0].values[0]]), -g[0].query,
+    ))
+
+
+def _round_robin(groups):
+    from collections import deque
+
+    pending = deque(map(iter, groups))
+    while pending:
+        group = pending.popleft()
+        try:
+            item = next(group)
+        except StopIteration:
+            continue
+        yield item
+        pending.append(group)
+
+
 def _fronts(snapshot, starts, depth, cfg, allowance):
     """Keep several explanations for the same value, including rare bridges."""
     current = starts
     layers = [current]
+    balanced = cfg.balanced_frontier and len(starts) > 1
+    # Multi-hop proposals still need bridge tokens that occur in other records.
+    alignment = defaultdict(int) if cfg.context_priority and cfg.max_hops == 1 else None
+    associations = getattr(snapshot, "associations", {})
+    preferred = getattr(snapshot, "preferred", ())
     for _ in range(depth):
+        if balanced:
+            groups = _query_groups(snapshot, current)
+            steps = _round_robin(_extensions(snapshot, group, alignment) for group in groups)
+        else:
+            steps = _extensions(snapshot, current, alignment)
         candidates = []
-        for walk in current:
-            for node, pos in snapshot.index.get(walk.values[-1], ()):
-                if any(edge.record == node for edge in walk.trace):
-                    continue
-                for target, value in enumerate(snapshot.records[node]):
-                    if not allowance:
-                        break
-                    allowance -= 1
-                    if value is None or value in walk.values:
-                        continue
-                    edge = PointerHop(node, pos, target)
-                    candidates.append(_Walk(walk.query, walk.values + (value,),
-                                            walk.trace + (edge,)))
-                if not allowance:
-                    break
-            if not allowance:
-                break
+        for trial in islice(steps, allowance):
+            allowance -= 1
+            if trial is not None:
+                candidates.append(trial)
         # Prefer a usable bridge over a dead end or a very frequent hub.
         def priority(walk):
             freq = len(snapshot.index[walk.values[-1]])
-            return (freq == 1, freq, -walk.query)
+            edge = walk.trace[0]
+            preference = ()
+            if associations or preferred:
+                reuse = (walk.query, edge.target - edge.source) in preferred
+                preference = (-associations.get(walk.query, 0.), not reuse)
+            if alignment is not None:
+                support = alignment[edge.record, edge.source - walk.query]
+                return (-support, *preference, abs(edge.target - edge.source), freq == 1, freq, -walk.query)
+            return (*preference, freq == 1, freq, -walk.query)
 
-        current = sorted(candidates, key=priority)[:cfg.beam]
+        if balanced:
+            groups = _query_groups(snapshot, candidates)
+            beam = _round_robin(sorted(group, key=priority) for group in groups)
+            current = list(islice(beam, cfg.beam))
+        else:
+            current = sorted(candidates, key=priority)[:cfg.beam]
         layers.append(current)
         if not current or not allowance:
             break
@@ -371,7 +548,7 @@ def _meetings(forward, reverse, snapshot, cfg):
                 continue
             for a in forward[left]:
                 for b in reverse[right]:
-                    equal = a.values[-1] == b.values[-1]
+                    equal = same_symbol(a.values[-1], b.values[-1])
                     if equal and left != middle:
                         continue
                     if not equal and (not right or snapshot.relays is None):
@@ -404,6 +581,8 @@ def _forward(snapshot, cfg):
               if snapshot.context[q] in snapshot.index]
     if not starts:
         return []
+    if getattr(snapshot, "associations", None):
+        starts.sort(key=lambda w: -snapshot.associations.get(w.query, 0.))
     reverse_budget = cfg.max_expansions // 2 if cfg.max_hops > 1 else 0
     extra = cfg.max_hops - 1 if snapshot.relays is not None else 0
     snapshot.forward = _fronts(snapshot, starts, max(extra, (cfg.max_hops + 1) // 2),
@@ -429,7 +608,7 @@ def _propose(snapshot, actual, cfg):
             seen.add(rule)
             # Verify executability without giving resolve the goal.
             trial = snapshot.resolve(rule)
-            if trial is not None and trial.value == actual:
+            if trial is not None and same_symbol(trial.value, actual):
                 if link and snapshot.relays.session:
                     index = snapshot.relays
                     # A shared answer may conceal a deeper join. Spend the
@@ -448,6 +627,110 @@ def _propose(snapshot, actual, cfg):
                 return
 
 
+def _extend_known(snapshot, demand, cfg):
+    """Join a previously verified read with another record in the same view."""
+    targets = snapshot.index.get(demand.actual, ())
+    if not targets:
+        return
+    remaining = cfg.discovery.combinations
+    for trial in snapshot.known:
+        parent = trial.path
+        if (parent.formula is not None or len(trial.trace) >= cfg.max_hops
+                or same_symbol(trial.value, demand.actual)):
+            continue
+        used = {edge.record for edge in trial.trace}
+        for node, pos in snapshot.index.get(trial.value, ()):
+            if node in used:
+                continue
+            for record, target in targets:
+                if not remaining:
+                    return
+                remaining -= 1
+                if record == node and target != pos:
+                    yield replace(parent, offsets=(*parent.offsets, target - pos))
+
+
+def _operands(snapshot, cfg):
+    """Resolve each primary read without using the observed target."""
+    seen = set()
+    for known in snapshot.known:
+        if known.path.formula is None:
+            seen.add(known.path)
+            yield known
+    walks = chain.from_iterable(_forward(snapshot, cfg)[1:])
+    for walk in islice(walks, cfg.discovery.combinations):
+        path = next(snapshot.generalize(walk.query, walk.trace, 0))
+        if path not in seen:
+            seen.add(path)
+            trial = snapshot.resolve(path)
+            if trial is not None:
+                yield trial
+
+
+def _discover(snapshot, demand, cfg, state):
+    options = cfg.discovery
+    ordinary = _propose(snapshot, demand.actual, cfg)
+    if options is None:
+        yield from ordinary
+        return
+
+    def replay(paths, kind):
+        for path in paths:
+            trial = snapshot.resolve(path)
+            if trial is not None and same_symbol(trial.value, demand.actual):
+                state.stats[kind] += 1
+                yield path
+
+    groups = [ordinary]
+    if snapshot.known and cfg.max_hops > 1:
+        groups.append(replay(_extend_known(snapshot, demand, cfg), "extended"))
+    if options.operators:
+        formulas = derive(snapshot, demand, _operands(snapshot, cfg), snapshot.known,
+                          options.operators, options.combinations, options.depth)
+        groups.append(replay(formulas, "derived"))
+    seen = set()
+    for path in _round_robin(groups):
+        if path not in seen:
+            seen.add(path)
+            yield path
+            if len(seen) >= cfg.beam:
+                return
+
+
+def _weight(path, stat):
+    prec = (stat.hits + 0.5) / (stat.hits + stat.misses + 1.0)
+    return prec * (1.0 + 0.15 * len(path.guards))
+
+
+def _arbitrate(ballot, weights):
+    """The same decision on live values and historical equality classes."""
+    by_value = defaultdict(list)
+    for item in ballot:
+        by_value[item[1]].append(item)
+    scored = []
+    for group in by_value.values():
+        best = max(group, key=lambda v: (weights[v[0]], -len(v[0].offsets)))
+        scored.append((weights[best[0]], sum(weights[v[0]] for v in group),
+                       -len(best[0].offsets), best))
+    scored.sort(key=lambda x: x[:3], reverse=True)
+    if len(scored) >= 2 and all(abs(scored[0][i] - scored[1][i]) <= 1e-6 for i in (0, 1)):
+        return None
+    return scored[0][3]
+
+
+@lru_cache(maxsize=8)
+def _usage_plan(eligible, step, config, unopposed):
+    """Cache only immutable inputs, without retaining controllers or records."""
+    weights = {p: w for p, _, w in eligible}
+    windows = ((p, history) for p, history, _ in eligible)
+    return review_usage(windows, step=step, width=config.evaluation_window,
+                        conditional=config.evaluation == "conditional",
+                        unopposed=unopposed, confirmations=config.min_confirmations,
+                        arbitrate=(lambda votes: _arbitrate(votes, weights))
+                        if config.reliability_arbitration else None,
+                        independent=config.evaluation == "paired")
+
+
 class PointerSearch:
     """Online path proposals with separate prequential validation and use."""
 
@@ -464,6 +747,11 @@ class PointerSearch:
         self.window = config.window if window is None else window
         self.max_rules = max_rules
         self.evidence = {}
+        self.discovery_state = DiscoveryState()
+        self.discovery_binding = None
+        self._usage_step = 0
+        # Evicted paths retain statistics only, never a vote or a live graph root.
+        self.evidence_archive: dict[PointerPath, _Evidence] = {}
         self.concepts = ConceptGraph()
         self.structure = (StructuralMemory(config.structure_width, config.structure_confirmations,
                                            max_rules, config.reuse_window, config.structure_search)
@@ -477,12 +765,23 @@ class PointerSearch:
             return context
         return context[-self.window:]
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_usage_step", 0)
+        self.__dict__.setdefault("evidence_archive", {})
+        self.__dict__.setdefault("discovery_state", DiscoveryState())
+        self.__dict__.setdefault("discovery_binding", None)
+
+    @property
+    def discovery_stats(self):
+        return dict(self.discovery_state.stats)
+
     @staticmethod
     def _path_window(path):
         needed = -path.query_offset
         for _, query_offset, _ in path.guards:
             needed = max(needed, -query_offset)
-        return needed
+        return max(needed, formula_window(path.formula))
 
     def _check_window(self):
         if self.window is None:
@@ -499,39 +798,68 @@ class PointerSearch:
             raise ValueError("enable relay_control to bind a node graph")
         control.bind(bank, node_ids, self.config.relay_width)
 
+    def bind_discovery_associations(self, bank, node_ids):
+        if self.config.discovery is None:
+            raise ValueError("enable discovery to bind associations")
+        self.discovery_binding = DiscoveryAssociations(bank, node_ids)
+
     def verified(self, path, evidence=None):
         stat = (self.evidence if evidence is None else evidence)[path]
+        if stat.needs_recheck:
+            return False
         if self.config.min_precision > 0.0:
             total = stat.hits + stat.misses
             if total <= 0 or (stat.hits / total) < self.config.min_precision:
                 return False
+        # In layered modes this is eligibility as knowledge. Authority to
+        # change a forecast is reviewed separately for the current situation.
         return (stat.hits - stat.misses >= self.config.min_confirmations
-                and stat.improvement > 0
+                and (self.config.evaluation != "individual" or stat.improvement > 0)
                 and (not self.config.min_evidence_bits
                      or stat.bits >= self.config.min_evidence_bits))
 
+    def usage_review(self, *, unopposed=False):
+        """Read-only marginal gains by (path, condition) for the current pool."""
+        if self.config.evaluation == "individual":
+            return {}
+        return dict(self._review(self.evidence, self._usage_step, unopposed))
+
+    def _review(self, evidence, step, unopposed):
+        eligible = tuple((p, s.usage, _weight(p, s)) for p, s in evidence.items()
+                         if self.verified(p, evidence))
+        return _usage_plan(eligible, step, self.config, unopposed)
+
     def _arbitrate_votes(self, votes):
         """Reliability-weighted arbitration across conflicting verified pointer votes."""
-        by_value = defaultdict(list)
-        for v in votes:
-            by_value[v.value].append(v)
+        weights = {v.path: _weight(v.path, self.evidence[v.path]) for v in votes}
+        winner = _arbitrate(((v.path, symbol_key(v.value), v) for v in votes), weights)
+        return winner[2] if winner is not None else None
 
-        def vote_weight(v):
-            stat = self.evidence[v.path]
-            prec = (stat.hits + 0.5) / (stat.hits + stat.misses + 1.0)
-            spec = 1.0 + 0.15 * len(v.path.guards)
-            return prec * spec
-
-        scored = []
-        for val, vlist in by_value.items():
-            weights = [vote_weight(v) for v in vlist]
-            best_i = max(range(len(vlist)), key=lambda i: (weights[i], -len(vlist[i].trace)))
-            scored.append((weights[best_i], sum(weights), -len(vlist[best_i].trace), vlist[best_i]))
-        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        # Require strict separation over the runner-up value; true ties abstain cleanly
-        if len(scored) >= 2 and abs(scored[0][0] - scored[1][0]) <= 1e-6 and abs(scored[0][1] - scored[1][1]) <= 1e-6:
-            return None
-        return scored[0][3]
+    def _vote_contributors(self, snapshot, votes, result):
+        """Identify necessary operands using only the frozen, pre-feedback votes."""
+        support = [v for v in votes if same_symbol(v.value, result.value)]
+        if len(support) == len(votes):
+            # Unanimous votes change only if all paths are removed.
+            needed = set(self.evidence[result.path].borrowed)
+            for v in support:
+                needed.intersection_update(self.evidence[v.path].borrowed)
+        else:
+            # Re-arbitrate without each operand, including any opposing paths
+            # using it. A tie falls back to the already distinct baseline.
+            needed = set()
+            roots = {k for v in support for k in self.evidence[v.path].borrowed}
+            for root in roots:
+                remaining = [v for v in votes if root not in self.evidence[v.path].borrowed]
+                other = self._arbitrate_votes(remaining) if remaining else None
+                if other is None or not same_symbol(other.value, result.value):
+                    needed.add(root)
+        if needed:
+            counts = snapshot.terminal_counts
+            for v in support:
+                same, total = counts[v.path] if v.path in counts else snapshot.terminal_pool(v)
+                if same >= total:
+                    return ()
+        return tuple(sorted(needed))
 
     def forecast(self, tree, context, *, baseline=None, learn=False):
         if learn and self.pending is not None:
@@ -539,6 +867,13 @@ class PointerSearch:
         self._check_window()
         snapshot = _Snapshot(tree, self._slice_context(context), self.config,
                              self.concepts, self.relay_policy, learn)
+        discovery = self.config.discovery if learn else None
+        known = []
+        if discovery:
+            if self.discovery_binding is not None:
+                snapshot.associations = self.discovery_binding.scores(snapshot)
+            snapshot.preferred = frozenset(
+                (p.query_offset, p.offsets[0]) for p in self.evidence if self.verified(p))
         if learn and self.structure:
             index = snapshot.relays
             anchors = tuple(dict.fromkeys(
@@ -546,42 +881,56 @@ class PointerSearch:
                 for w in layer if w.values[-1] in index.rows))
             self.structure.inspect(index, anchors)
         votes, trials = [], {}
+        layered = self.config.evaluation != "individual"
+        review = None
         for path in self.evidence:
             active = self.verified(path)
             if not active and not learn:
                 continue
             trial = snapshot.resolve(path)
             if trial is not None:
+                if discovery and active:
+                    known.append(trial)
                 trials[path] = trial.value
                 if learn and self.config.min_evidence_bits:
                     snapshot.terminal_counts[path] = snapshot.terminal_pool(trial)
+                if layered:
+                    condition = (snapshot.context_matches(trial)
+                                 if self.config.evaluation == "conditional" else None)
+                    if learn:
+                        snapshot.trial_conditions[path] = condition
+                    if active:
+                        if review is None:
+                            review = self.usage_review(unopposed=baseline is None)
+                        permit = review.get((path, condition))
+                        active = permit is not None and permit.admitted
                 if active:
                     votes.append(trial)
+        if discovery:
+            snapshot.known = tuple(known)
+            for trial in self.discovery_state.preview(
+                    snapshot, trials, discovery, self.max_rules - len(trials)):
+                if self.config.min_evidence_bits:
+                    snapshot.terminal_counts[trial.path] = snapshot.terminal_pool(trial)
+                if layered:
+                    snapshot.trial_conditions[trial.path] = (
+                        snapshot.context_matches(trial) if self.config.evaluation == "conditional" else None)
         if snapshot.overflow:
             result = PointerPrediction(baseline, reason="budget")
         elif not votes:
             result = PointerPrediction(baseline)
-        elif len({v.value for v in votes}) != 1:
+        elif len({symbol_key(v.value) for v in votes}) != 1:
             if self.config.reliability_arbitration:
                 winner = self._arbitrate_votes(votes)
-                result = winner if winner is not None else PointerPrediction(baseline, reason="conflict")
+                result = (PointerPrediction(winner.value, winner.path, winner.trace, "arbitrated")
+                          if winner is not None else PointerPrediction(baseline, reason="conflict"))
             else:
                 result = PointerPrediction(baseline, reason="conflict")
         else:
             result = min(votes, key=lambda v: len(v.trace))
         if learn:
-            if self.config.reuse_window and result.path and result.value != baseline:
-                # Hold all other votes fixed. If removing a dependency leaves
-                # any independent vote, the decision would not change.
-                common = set(self.evidence[result.path].borrowed)
-                for vote in votes:
-                    common.intersection_update(self.evidence[vote.path].borrowed)
-                if common:
-                    counts = snapshot.terminal_counts
-                    if all(a < b for a, b in (
-                            counts[v.path] if v.path in counts else snapshot.terminal_pool(v)
-                            for v in votes)):
-                        snapshot.contributors = tuple(sorted(common))
+            if self.config.reuse_window and result.path and not same_symbol(result.value, baseline):
+                snapshot.contributors = self._vote_contributors(snapshot, votes, result)
             self.pending = snapshot, baseline, result, trials
         return result
 
@@ -687,6 +1036,62 @@ class PointerSearch:
         if control.innovation is not None:
             control.innovation.history = innovation
 
+    def _prune(self, evidence, usage_step=None, scores=None, recalled=()):
+        """Use one rank layout for all combinations of retention and precision."""
+        cfg = self.config
+
+        def rank(path):
+            stat = evidence[path]
+            if stat.needs_recheck and path not in self.evidence:
+                # Rediscovery can earn a trial like any new proposal. Previous
+                # failures must not prevent even a single new observation.
+                return False, 0, 0, 0, 0
+            total = stat.hits + stat.misses
+            precision = stat.hits / total if total else 1.0
+            # An untested candidate always outranks a failed precision check,
+            # even if it carries zero information bits and the old rule has many.
+            if precision < cfg.min_precision:
+                return False, -1, precision, stat.improvement, stat.hits - stat.misses
+            if cfg.evidence_retention and stat.bits <= 0:
+                return False, -int(stat.bits < 0), 0, 0, stat.bits
+            if (self.structure is not None and cfg.min_evidence_bits
+                    and not stat.bits and not stat.misses):
+                return False, 0, 0, 0, 0
+            verified = self.verified(path, evidence)
+            quality = precision if verified and cfg.min_precision else 0
+            return verified, 0, quality, stat.improvement, stat.hits - stat.misses
+
+        def priority(path):
+            # Only untried paths receive a replay tie-breaker.
+            stat = evidence[path]
+            hint = (0, 0) if stat.hits or stat.misses else scores.get(path, (0, 0))
+            return (*rank(path), *hint)
+
+        order = sorted(reversed(evidence), key=priority if scores else rank, reverse=True)
+        keep = set(order[:self.max_rules])
+        if (cfg.evaluation != "individual" and usage_step is not None
+                and all(self.verified(p, evidence) for p in keep)):
+            # Knowledge that never earns authority cannot lock all trial slots.
+            # Only rotate under pressure; keep dormant concepts otherwise.
+            admitted = {path for unopposed in (False, True)
+                        for (path, _), item in self._review(evidence, usage_step, unopposed).items()
+                        if item.admitted}
+            inactive = next((p for p in reversed(order[:self.max_rules]) if p not in admitted), None)
+            if inactive is not None:
+                keep.remove(inactive)
+                keep.add(next((p for p in order[self.max_rules:] if p in admitted),
+                              order[self.max_rules]))
+        # Only store paths that actually received subsequent factual evidence.
+        # Stage these changes until the rest of settlement has succeeded.
+        retired = {}
+        if cfg.evidence_capacity:
+            retired = {
+                p: replace(s, borrowed=(), needs_recheck=True)
+                for p, s in evidence.items()
+                if p not in keep and (p in self.evidence or p in recalled) and (s.hits or s.misses)
+            }
+        return {p: s for p, s in evidence.items() if p in keep}, retired
+
     def settle(
         self, context, actual, *, prediction=None, rule=None,
     ) -> tuple[PointerPath, ...]:
@@ -694,14 +1099,22 @@ class PointerSearch:
         if self.pending is None:
             raise RuntimeError("a factual forecast is required before settlement")
         snapshot, baseline, result, trials = self.pending
-        if (self._slice_context(context) != snapshot.context
-                or (prediction is not None and prediction != result.value)
+        observed = self._slice_context(context)
+        if (len(observed) != len(snapshot.context)
+                or any(not same_symbol(x, y) for x, y in zip(observed, snapshot.context))
+                or (prediction is not None and not same_symbol(prediction, result.value))
                 or (rule is not None and rule != result.path) or actual is None):
             raise ValueError("observation does not match the pending forecast")
         self._check_window()
         policy_checkpoint = self._policy_checkpoint()
         relay_checkpoint = self._relay_checkpoint(snapshot.relays)
         structure_copy = deepcopy(self.structure) if self.structure is not None else None
+        conditions = getattr(snapshot, "trial_conditions", {})
+        usage_step = self._usage_step + int(bool(conditions))
+        options = self.config.discovery
+        discovery = self.discovery_state.stage() if options else None
+        recalled = snapshot.recalled if options else ()
+        demand = DiscoveryDemand("next", result.value, actual, int(not same_symbol(actual, result.value)))
         try:
             self.relay_policy.trace = []
             self.relay_policy.evaluations = 0
@@ -710,68 +1123,64 @@ class PointerSearch:
             if self.config.relay_beam:
                 self.relay_policy.observe(self.concepts, trials, actual)
             evidence = {path: copy(stat) for path, stat in self.evidence.items()}
+            for path in recalled:
+                evidence[path] = _Evidence()
+            groups = {}
             for path, value in trials.items():
                 stat = evidence.get(path)
                 if stat is None:
                     continue
-                hit = int(value == actual)
+                hit = int(same_symbol(value, actual))
+                if hit:
+                    stat.needs_recheck = False
                 stat.hits += hit
                 stat.misses += 1 - hit
-                stat.improvement += hit - int(baseline == actual)
+                gain = hit - int(same_symbol(baseline, actual))
+                stat.improvement += gain
+                if path in conditions:
+                    stat.usage = stat.usage.record(
+                        usage_step, self.config.evaluation_window, gain,
+                        bool(conditions[path]), baseline is None,
+                        groups.setdefault(symbol_key(value), len(groups)))
                 if path in snapshot.terminal_counts:
                     # Compare an equal mixture of rule and background to the
                     # background alone. A miss halves their likelihood ratio.
                     same, total = snapshot.terminal_counts[path]
                     stat.bits += log2((total + same) / (2 * same)) if hit else -1.0
             proposed = []
-            if actual != result.value:
-                for path in _propose(snapshot, actual, self.config):
+            if demand.needed:
+                if discovery:
+                    discovery.stats["demands"] += 1
+                for path in _discover(snapshot, demand, self.config, discovery):
                     if path not in evidence:
                         borrowed = (snapshot.relays.borrowed(path.link.root)
                                     if path.link and self.config.reuse_window else ())
-                        evidence[path] = _Evidence(borrowed=borrowed)
+                        previous = self.evidence_archive.get(path) if self.config.evidence_capacity else None
+                        evidence[path] = (replace(previous, borrowed=borrowed) if previous is not None
+                                          else _Evidence(borrowed=borrowed))
                         proposed.append(path)
             snapshot.proposal_count = len(proposed)
             control = self.relay_policy.control
             if control and control.trace and "stop" not in control.trace[-1]:
                 # A proposal limit can close the generator between two yields.
                 control.trace.append(dict(stop="beam", remaining=snapshot.relays.session.remaining))
-            # Conflicting evidence retires a candidate before mere non-use.
-            # At equal support, rotate unverified proposals under capacity pressure.
-            def rank(path):
-                stat = evidence[path]
-                if self.config.evidence_retention and stat.bits <= 0:
-                    # A missing baseline makes even an ambiguous hit a positive
-                    # improvement. Negative evidence must not beat a fresh trial.
-                    return False, -int(stat.bits < 0), stat.bits
-                if (structure_copy is not None and self.config.min_evidence_bits
-                        and not stat.bits and not stat.misses):
-                    # Hits shared by every alternative may teach structure,
-                    # but should not monopolize the path validation slots.
-                    return False, 0, 0
-                if self.config.min_precision > 0.0:
-                    total = stat.hits + stat.misses
-                    prec = (stat.hits / total) if total > 0 else 1.0
-                    is_ver = self.verified(path, evidence)
-                    healthy = (total == 0) or (prec >= self.config.min_precision)
-                    return (
-                        is_ver,
-                        healthy,
-                        round(prec, 4) if is_ver else 0.0,
-                        stat.improvement,
-                        stat.hits - stat.misses,
-                    )
-                return (self.verified(path, evidence), stat.improvement,
-                        stat.hits - stat.misses)
-
+            retired = {}
+            scores = {}
+            before = evidence
             if len(evidence) > self.max_rules:
-                keep = sorted(reversed(evidence), key=rank, reverse=True)[:self.max_rules]
-                evidence = {p: s for p, s in evidence.items() if p in keep}
+                if discovery:
+                    scores = discovery.potential(proposed, snapshot, options)
+                evidence, retired = self._prune(evidence, usage_step, scores, recalled)
+            if discovery:
+                untried = (p for p, stat in before.items()
+                           if p not in evidence and not stat.hits and not stat.misses)
+                discovery.rotate(snapshot, options, untried, evidence, actual, trials, scores)
+                discovery.remember(snapshot, demand, options)
             if structure_copy is not None:
                 published = {p.link.root for p in evidence
                              if p.link and self.verified(p, evidence)}
                 structure_copy.settle(snapshot.relays, snapshot.contributors,
-                                      result.value == actual, published)
+                                      not demand.needed, published)
             concepts = self.concepts
             if self.config.relay_width:
                 concepts = retained_graph(
@@ -786,6 +1195,17 @@ class PointerSearch:
         # structural objects are updated in place so callers holding them stay
         # consistent with the published state.
         self.pending = None
+        self._usage_step = usage_step
+        if discovery:
+            self.discovery_state = discovery
+        if self.config.evidence_capacity:
+            archive = self.evidence_archive
+            for path in chain(proposed, recalled):
+                if path in evidence:
+                    archive.pop(path, None)
+            archive.update(retired)
+            while len(archive) > self.config.evidence_capacity:
+                del archive[next(iter(archive))]
         self._publish_objects(self.evidence, evidence)
         if self.structure is not None and structure_copy is not None:
             self._publish_objects(self.structure.candidates, structure_copy.candidates)

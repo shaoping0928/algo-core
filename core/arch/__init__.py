@@ -225,6 +225,9 @@ from .macro_rules import (
     rule_interface,
 )
 from .pointer_search import PointerHop, PointerPath, PointerPrediction, PointerSearchConfig
+from .derived_pointer import PointerFormula
+from .rule_demand import DiscoveryDemand
+from .rule_discovery import DiscoveryConfig
 from .transition_kernel import (
     ArtifactChange,
     FunctionTransition,
@@ -457,6 +460,9 @@ __all__ = [
     "OperationOutcome",
     "PointerHop",
     "PointerPath",
+    "PointerFormula",
+    "DiscoveryDemand",
+    "DiscoveryConfig",
     "PointerPrediction",
     "PointerSearchConfig",
     "CandidateScore",

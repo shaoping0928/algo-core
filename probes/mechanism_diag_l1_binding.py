@@ -3,6 +3,7 @@
 Mechanisms under test (no new modules):
   A. ContextCopyHead (suffix-match + anchor-slot copy), content-agnostic
   B. FailureDrivenPointerRules (single-anchor relative pointers), records = facts of the current doc
+  C. PointerSearch (guarded multi-hop paths), same records and visible query as B
 
 Levels (entity E, attribute a, value V; facts are always "E a = V ;" unless stated):
   a  contiguous query:      "? E a ="            -> V
@@ -81,11 +82,14 @@ def build(level, ents, vals, n_docs, seed):
     rng = random.Random(seed)
     stream, pos, meta = [], [], []
     for _ in range(n_docs):
-        s, ap, qs, recs, q = make_doc(level, ents, vals, rng)
+        s, ap, qs, recs, _ = make_doc(level, ents, vals, rng)
         off = len(stream)
         stream += s
         pos.append(off + ap)
-        meta.append((recs, q, s[ap + 1]))
+        # qs points at "?", ap at the last visible "=". Both pointer learners
+        # get the same antecedent "intro E ;" on anaphoric queries.
+        start = qs - 3 if level == "c" else qs
+        meta.append((recs, tuple(s[start:ap + 1]), s[ap + 1]))
     return np.asarray(stream, dtype=np.int64), pos, meta
 
 
@@ -139,6 +143,9 @@ def eval_pointer_search(
     min_precision=0.0,
     reliability_arbitration=False,
     train_noise_rate=0.0,
+    *,
+    max_hops=2,
+    **search_options,
 ):
     """PointerSearch (multi-hop + guards) through ReferenceRuleController; focus = this doc's fact records."""
     from core.arch.pointer_search import PointerSearchConfig
@@ -146,10 +153,11 @@ def eval_pointer_search(
 
     ctrl = ReferenceRuleController(
         path_search=PointerSearchConfig(
-            max_hops=2,
+            max_hops=max_hops,
             min_confirmations=min_conf,
             min_precision=min_precision,
             reliability_arbitration=reliability_arbitration,
+            **search_options,
         ),
         max_rules=max_rules,
     )
@@ -197,37 +205,25 @@ def eval_pointer_search(
 
 def build_with_intro(level, ents, vals, n_docs, seed):
     """Per doc: (fact_records, full query context incl. intro sentence for level c, answer)."""
-    rng = random.Random(seed)
-    docs = []
-    for _ in range(n_docs):
-        s, ap, qs, recs, q = make_doc(level, ents, vals, rng)
-        intro = []
-        if level == "c":
-            intro = s[ap - len(q) - 3:ap - len(q)]  # intro E ;
-        docs.append((recs, tuple(intro) + tuple(q), s[ap + 1]))
-    return docs
+    return build(level, ents, vals, n_docs, seed)[2]
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "pointer_search":
-    print("=== L1 Clean (a-d): Legacy vs Precision+Reliability PointerSearch ===")
-    for level in "abcd":
-        r_old = eval_pointer_search(level, n_train=250, max_rules=32, min_conf=2, min_precision=0.0, reliability_arbitration=False)
-        r_new = eval_pointer_search(level, n_train=250, max_rules=32, min_conf=2, min_precision=0.75, reliability_arbitration=True)
-        print(
-            f"  L1-{level} | Legacy(v={r_old['verified_count']:2d}): seen={r_old['seen']['acc']:.3f} unseen={r_old['unseen']['acc']:.3f} (ab={r_old['unseen']['abstain']:.3f})"
-            f" | Prec+Arb(v={r_new['verified_count']:2d}): seen={r_new['seen']['acc']:.3f} unseen={r_new['unseen']['acc']:.3f} (ab={r_new['unseen']['abstain']:.3f})",
-            flush=True,
-        )
-    print("\n=== L3 Noisy Training Stream (15% & 25% corrupted labels -> Clean UNSEEN test) ===")
-    for noise in (0.15, 0.25):
-        for level in ("a", "c", "d"):
-            r_old = eval_pointer_search(level, n_train=350, max_rules=48, min_conf=4, min_precision=0.0, reliability_arbitration=False, train_noise_rate=noise)
-            r_new = eval_pointer_search(level, n_train=350, max_rules=48, min_conf=4, min_precision=0.65, reliability_arbitration=True, train_noise_rate=noise)
-            print(
-                f"  L3-{level} noise={int(noise*100):2d}% | Legacy(v={r_old['verified_count']:2d}): unseen={r_old['unseen']['acc']:.3f} (ab={r_old['unseen']['abstain']:.3f})"
-                f" | Prec+Arb(v={r_new['verified_count']:2d}): unseen={r_new['unseen']['acc']:.3f} (ab={r_new['unseen']['abstain']:.3f})",
-                flush=True,
-            )
+    report = {}
+    for noise in (0.0, 0.15, 0.25):
+        settings = dict(n_train=350 if noise else 250, max_rules=48 if noise else 32,
+                        min_conf=4 if noise else 2, train_noise_rate=noise)
+        prior = dict(min_precision=0.65 if noise else 0.75, reliability_arbitration=True)
+        growth = dict(prior, max_guards_per_hop=3, balanced_frontier=True,
+                      context_priority=True, evidence_capacity=512)
+        for level in "abcd":
+            arms = {"old": {}, "prior": prior, "new": growth}
+            row = {k: eval_pointer_search(level, **settings, **options) for k, options in arms.items()}
+            report[f"{level}_{noise}"] = row
+            print(level, f"noise={noise:.0%}", {k: v["unseen"] for k, v in row.items()}, flush=True)
+    out = ROOT / "results" / "structured_text" / "pointer_growth_synthetic.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     sys.exit(0)
 
 if __name__ == "__main__":

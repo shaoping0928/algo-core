@@ -13,6 +13,7 @@ import numpy as np
 
 from .concepts import ConceptGraph
 from .relay_control import InternalSearch, SearchSession
+from .rule_demand import same_symbol
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ class RelayPolicy:
                 continue
             for _, node in graph.snapshot([path.link.root])["nodes"]:
                 if node["children"]:
-                    results[node["op"]].add(value == actual)
+                    results[node["op"]].add(same_symbol(value, actual))
         for op, hits in results.items():
             total, count = self.credit.get(op, (0, 0))
             self.credit[op] = (total + sum(1 if hit else -1 for hit in hits), count + 1)

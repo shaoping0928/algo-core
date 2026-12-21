@@ -5,7 +5,7 @@ a search. Discovery scores allocate trials, never outcome credit. A frozen
 call reads the winning active rule without changing history or evidence.
 """
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import product
 from math import fsum, hypot, isfinite
@@ -19,6 +19,7 @@ from .macro_rules import (AtomicRule, MacroRule, MacroRuleProposer, RuleLibrary,
 from .operand_selection import select_operands
 from .rule_archive import RuleArchive
 from .rule_budget import MAX_RULE_STEPS, fits_rule_budget
+from .rule_demand import DiscoveryDemand
 from .rule_meeting import MAX_RATIO, arithmetic_meetings, ratio_meetings
 from .rule_selection import boolean_terms, modulated_residuals, propose_selection
 from .rule_specialization import RuleSpecialization
@@ -133,6 +134,7 @@ class _Fact:
     error: float
     checks: tuple = ()
     episode: int | None = None
+    demand: DiscoveryDemand | None = None
 
 
 class _OpportunityTrial:
@@ -427,6 +429,11 @@ class ResidualRuleSearch:
                          output_kinds=(output_kind,))
         return self.proposer.propose(rule)
 
+    def _demands(self):
+        for row in self.history:
+            # Older snapshots stored the loss but not the issued prediction.
+            yield row.demand or DiscoveryDemand(self.target, None, row.actual, row.error)
+
     def _search(self, shared=None):
         # Expire rejections by factual time, even when no other expressions
         # have appeared. A missing branch in one cohort can reappear later.
@@ -437,8 +444,10 @@ class ResidualRuleSearch:
         screen = self.quick_screen
         if screen is not None and len(screen.history) < self.window:
             screen = None  # no pooled evidence across background versions
-        target = [r.actual for r in rows]
-        baseline = [self.loss(r.baseline, r.actual) for r in rows]
+        # Keep correct observations in the inverse constraints too. A new
+        # explanation must account for the entire window that triggered it.
+        target = [d.actual for d in self._demands()]
+        baseline = [self.loss(r.baseline, y) for r, y in zip(rows, target)]
         inputs = {key: [r.inputs[key] for r in rows] for key in rows[0].inputs}
         available = inputs.copy()
         known = self._operands()
@@ -972,6 +981,7 @@ class ResidualRuleSearch:
 
         base_loss = checked_loss(baseline)
         residual = checked_loss(prediction)
+        demand = DiscoveryDemand(self.target, prediction, actual, residual)
         scores = []
         for rule, episode, value, branches in trials:
             loss = checked_loss(value) if value is not None else base_loss
@@ -988,7 +998,8 @@ class ResidualRuleSearch:
             checks = tuple(self.quick_screen.prepare(
                 baseline, base_loss, residual, checked_loss, episode=env_episode,
             ))
-        return _Fact(inputs, baseline, links, actual, residual, checks, env_episode), scores
+        return _Fact(inputs, baseline, links, demand.actual, demand.error,
+                     checks, env_episode, demand), scores
 
     def _commit_settlement(self, fact, scores):
         _, _, _, _, winner, _ = self.pending
@@ -998,8 +1009,7 @@ class ResidualRuleSearch:
         if self.quick_screen is not None:
             checks = fact.checks
             if checks:
-                fact = _Fact(fact.inputs, fact.baseline, fact.links, fact.actual, fact.error,
-                             episode=fact.episode)
+                fact = replace(fact, checks=())
             ticket = self.quick_screen.observe(self.clock, fact, checks)
         if self.specialization is not None:
             self.specialization.rows.append(fact)
@@ -1196,7 +1206,7 @@ class ResidualRuleSearch:
     def discovery_due(self):
         """Check eligibility without spending a proposal slot or advancing time."""
         return (len(self.history) == self.window and self.clock % self.interval == 0
-                and any(row.error > 1e-15 for row in self.history)
+                and any(d.needed and d.error > 1e-15 for d in self._demands())
                 and self.available_slots() > 0)
 
     def _discover(self, shared=None):
