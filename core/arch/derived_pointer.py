@@ -61,6 +61,13 @@ def formula_depth(formula):
     return depth
 
 
+def nested_operands(path):
+    """Walk the immutable operand definitions, nearest dependency first."""
+    while path.formula is not None and type(path.formula.operand) is not int:
+        path = path.formula.operand
+        yield path
+
+
 def formula_window(formula):
     """Include every nested anchor, guard and query operand."""
     width = 0

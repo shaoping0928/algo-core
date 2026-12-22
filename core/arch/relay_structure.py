@@ -7,6 +7,8 @@ from hashlib import blake2b
 
 import numpy as np
 
+from .internal_control import Source
+
 
 @dataclass
 class _Relation:
@@ -18,6 +20,7 @@ class _Relation:
     pair: tuple = ()
     promoted: bool = False
     reuse: deque = field(default_factory=deque)
+    origin: Source | None = None
 
     @property
     def balance(self):
@@ -89,7 +92,7 @@ class StructuralMemory:
             for root in self.candidates
         }
 
-    def settle(self, index, contributors=(), correct=False, published=()):
+    def settle(self, index, contributors=(), correct=False, published=(), *, origin=None):
         if not index.anchors and not self.reuse_window:
             return
         self.step += 1
@@ -102,12 +105,12 @@ class StructuralMemory:
                 if stat.promoted and root in contributors:
                     stat.reuse.append((self.step, 1 if correct else -1))
         if index.anchors:
-            self._observe(index)
+            self._observe(index, origin)
         rotate = (self.search in ("rotate", "recall", "explore") and index.session.columns
                   and not index.session.solved)
         self._select(published, index.private_seeds if rotate else ())
 
-    def _observe(self, index):
+    def _observe(self, index, origin):
         context = blake2b(b"".join(sorted(index.fingerprints)), digest_size=16).digest()
         for root, pair in index.structural_trials.items():
             stat = self.candidates[root]
@@ -136,7 +139,9 @@ class StructuralMemory:
             if pair:
                 cost = len(graph.snapshot([root])["nodes"])
                 recent = deque([pair], maxlen=self.minimum + 1)
-                self.candidates[root] = _Relation(cost, self.step, recent, pair=pair)
+                # A seed was already available when this search began.
+                source = None if root in graph.roots or root in index.private_seeds else origin
+                self.candidates[root] = _Relation(cost, self.step, recent, pair=pair, origin=source)
 
     def _select(self, published=(), tried=()):
         def priority(root):

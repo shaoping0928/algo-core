@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from .derived_pointer import validate_operators
 from .edges import EdgeBank
+from .internal_control import InternalControlConfig
 from .rule_budget import MAX_RULE_STEPS
 from .rule_demand import DiscoveryDemand, same_symbol
 
@@ -46,6 +47,7 @@ class DiscoveryConfig:
     operators: tuple[str, ...] = ()
     combinations: int = 64
     depth: int = 2
+    control: InternalControlConfig | None = None
 
     def __post_init__(self):
         for name in ("history", "reserve", "probes", "screen", "combinations", "depth"):
@@ -54,6 +56,8 @@ class DiscoveryConfig:
                 raise ValueError(f"invalid discovery budget: {name}")
         if self.depth > MAX_RULE_STEPS:
             raise ValueError("formula depth exceeds the shared rule budget")
+        if self.control is not None and not isinstance(self.control, InternalControlConfig):
+            raise TypeError("expected InternalControlConfig")
         validate_operators(self.operators)
 
 
@@ -73,16 +77,22 @@ class DiscoveryState:
         return DiscoveryState(self.history, self.waiting, self.stats.copy())
 
     def remember(self, snapshot, demand, cfg):
-        if not cfg.history or snapshot.overflow:
+        if not cfg.history or snapshot.overflow or getattr(snapshot, "skipped", False):
             return
         # Keep the original bounded index, not a tree handle, controller,
         # mutable concept graph or beam. A new episode has its own index.
         view = copy(snapshot)
         view.relays = view.forward = None
+        view.plan = None
+        view.validating = ()
+        view.alternatives = ()
         view.known = view.recalled = ()
+        view.operand_parents = {}
+        view.operand_trials = ()
         view.contributors = ()
         view.preferred = frozenset()
         view.associations = view.trial_conditions = view.terminal_counts = {}
+        view.assisted = set()
         example = _Example(view, demand)
         self.history = (*self.history, example)[-cfg.history:]
 

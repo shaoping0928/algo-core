@@ -228,6 +228,7 @@ from .pointer_search import PointerHop, PointerPath, PointerPrediction, PointerS
 from .derived_pointer import PointerFormula
 from .rule_demand import DiscoveryDemand
 from .rule_discovery import DiscoveryConfig
+from .internal_control import InternalControlConfig
 from .transition_kernel import (
     ArtifactChange,
     FunctionTransition,
@@ -463,6 +464,7 @@ __all__ = [
     "PointerFormula",
     "DiscoveryDemand",
     "DiscoveryConfig",
+    "InternalControlConfig",
     "PointerPrediction",
     "PointerSearchConfig",
     "CandidateScore",

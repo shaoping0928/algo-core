@@ -1,0 +1,226 @@
+"""Budgeted internal decisions. Only a committed factual step changes the policy."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, replace
+from math import isfinite, sqrt
+
+
+@dataclass(frozen=True)
+class InternalControlConfig:
+    budget: int = 8
+    cost: float = 0.
+    exploration: float = 0.05
+    delayed: bool = True
+    log_capacity: int = 256
+    separate_read_value: bool = False
+
+    def __post_init__(self):
+        if type(self.budget) is not int or self.budget < 0:
+            raise ValueError("budget must be a nonnegative integer")
+        if type(self.log_capacity) is not int or self.log_capacity < 1:
+            raise ValueError("log_capacity must be a positive integer")
+        if type(self.delayed) is not bool:
+            raise ValueError("delayed must be a boolean")
+        if type(self.separate_read_value) is not bool:
+            raise ValueError("separate_read_value must be a boolean")
+        for value in (self.cost, self.exploration):
+            if type(value) not in (float, int) or not isfinite(value) or value < 0:
+                raise ValueError("expected finite nonnegative cost and exploration")
+
+
+@dataclass(frozen=True)
+class Operation:
+    index: int
+    action: str
+    context: tuple[int, ...]
+    expected: float
+    scores: tuple[tuple[str, float], ...]
+    reason: str
+    work: int = 0
+    cost: float = 0.
+    gain: float = 0.
+    objects: tuple[str, ...] = ()
+    # Full factual difference, recorded only on the issuing read.
+    # Its share of the conserved learning credit is still in gain.
+    prediction_gain: float | None = None
+
+
+@dataclass(frozen=True)
+class Source:
+    step: int
+    index: int
+    action: str
+    context: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Credit:
+    step: int
+    index: int
+    action: str
+    gain: float
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    count: int = 0
+    gain: float = 0.
+    cost: float = 0.
+    last: int = 0
+    prediction_gain: float = 0.
+
+    def estimate(self, config, clock, learning, prior):
+        # Compare doing more work to stopping now. Exploration is available
+        # only with future feedback. A skipped operation can be tried again.
+        value = ((self.gain + prior) / (self.count + 1)
+                 if prior is not None else self.gain / max(1, self.count))
+        cost = self.cost / self.count if self.count else config.cost
+        uncertainty = (config.exploration * sqrt((1 + clock - self.last) / (1 + self.count))
+                       if learning else 0.)
+        return value, value - cost + uncertainty
+
+
+class Plan:
+    """Per-forecast scratch space. No reference to the mutable policy or tree."""
+    def __init__(self, config, clock, learning):
+        self.config = config
+        self.step = clock + 1
+        self.learning = learning
+        self.remaining = config.budget
+        self.events = []
+        self.producers = {}
+
+    def fork(self):
+        # Settlement may be retried. Do not modify the frozen forecast trace.
+        other = Plan(self.config, self.step - 1, self.learning)
+        other.events = list(self.events)
+        other.remaining = self.remaining
+        other.producers = dict(self.producers)
+        return other
+
+    def choose(self, control, actions, context, *, prior=None):
+        if self.events and self.events[-1].action == "stop":
+            return None
+        values = [(a, *control.estimate(a, context, self.learning, prior)) for a in actions]
+        if not values:
+            return None
+        action, expected, score = max(values, key=lambda row: row[2])
+        scores = tuple((a, s) for a, _, s in values) + (("stop", 0.),)
+        if self.remaining == 0 or score <= 0.:
+            reason = "budget" if not self.remaining else "yield"
+            self.events.append(Operation(len(self.events), "stop", context, 0., scores, reason))
+            return None
+        self.remaining -= 1
+        self.events.append(Operation(len(self.events), action, context, expected, scores,
+                                     "explore" if expected <= 0. else "estimate"))
+        return action
+
+    def finish(self, work, capacity, paths=()):
+        # One operation plus its measured fraction of the local work budget.
+        # Units are reads, generated paths or retained paths, not wall time.
+        op = self.events[-1]
+        cost = self.config.cost * (1. + work / max(1, capacity))
+        self.events[-1] = replace(op, work=work, cost=cost,
+                                  objects=tuple(repr(p) for p in paths[:6]))
+
+    def origin(self, action):
+        for event in self.events:
+            if event.action == action:
+                return Source(self.step, event.index, action, event.context)
+        return None
+
+
+class InternalControl:
+    """Learn the signed return and measured cost of each executed operation.
+
+    Context keys are bounded structural observations, never raw symbols, task
+    IDs, episode numbers or the current unobserved target. All accounting is
+    staged, including the transition log and pending provenance.
+    """
+    def __init__(self, config):
+        from .internal_ledger import InternalLedger
+        self.config = config
+        self.clock = 0
+        self.stats = Counter()
+        self.effects = {}
+        self.sources = {}
+        # A bounded chain of (operand, frozen sources) for each live formula.
+        # The child's current validation history may describe another use.
+        self.lineage = {}
+        self.last = self.credits = ()
+        self.ledger = InternalLedger(config.log_capacity)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("lineage", {})
+
+    def operand_lineage(self, operand, parent):
+        """Lock the specific supporting version, even after child eviction."""
+        if parent is None:
+            return ((operand, self.sources.get(operand, ())), *self.lineage.get(operand, ()))
+        inherited = self.lineage.get(parent, ())
+        for i, (key, _) in enumerate(inherited):
+            if key == operand:
+                return inherited[i:]
+        return ()
+
+    def path_sources(self, path):
+        refs = self.sources.get(path, ())
+        for _, earlier in self.lineage.get(path, ()):
+            refs += earlier
+        return refs
+
+    def plan(self, learning):
+        return Plan(self.config, self.clock, learning)
+
+    def estimate(self, action, context, learning, prior=None):
+        outcome = self.effects.get((action, context), _Outcome())
+        if action == "recall" and not learning and prior is None:
+            # The only possible gain here was producing later knowledge.
+            # Frozen inference has no validation or discovery opportunities.
+            return 0., -self.config.cost
+        if action == "recall" and self.config.separate_read_value:
+            outcome = replace(outcome, gain=outcome.prediction_gain)
+        return outcome.estimate(self.config, self.clock, learning, prior)
+
+    def settle(self, plan, gain, contributors, sources):
+        from copy import copy
+        if plan.step != self.clock + 1 or not plan.learning:
+            raise ValueError("expected the next factual operation plan")
+        updated = copy(self)
+        updated.clock = plan.step
+        updated.sources = sources
+        updated.stats = self.stats.copy()
+        updated.effects = self.effects.copy()
+        events = list(plan.events)
+        # A single signed top-1 difference, shared by this read and the
+        # actual earlier operations on which the decision depended.
+        earlier = tuple(dict.fromkeys(contributors)) if self.config.delayed and gain else ()
+        share = gain / (1 + len(earlier))
+        read = plan.origin("recall")
+        if read is not None:
+            events[read.index] = replace(events[read.index], gain=share, prediction_gain=gain)
+        elif gain:
+            raise ValueError("a prediction change requires an issued read")
+        for op in events:
+            updated.stats[op.action] += 1
+            if op.action == "stop":
+                updated.stats["stop_" + op.reason] += 1
+                continue
+            key = (op.action, op.context)
+            old = updated.effects.get(key, _Outcome())
+            updated.effects[key] = _Outcome(old.count + 1, old.gain + op.gain,
+                                            old.cost + op.cost, plan.step,
+                                            old.prediction_gain + (op.prediction_gain or 0.))
+        for ref in earlier:
+            key = (ref.action, ref.context)
+            old = updated.effects[key]
+            updated.effects[key] = replace(old, gain=old.gain + share)
+            updated.stats["delayed_" + ref.action] += 1
+        updated.stats["gain"] += gain
+        updated.stats["cost"] += sum(op.cost for op in events)
+        updated.last = tuple(events)
+        updated.credits = tuple(Credit(ref.step, ref.index, ref.action, share) for ref in earlier)
+        updated.ledger = self.ledger.append(plan.step, updated.last, updated.credits)
+        return updated

@@ -102,16 +102,27 @@ class RelayPolicy:
         self.trace = []
         self.evaluations = 0
 
-    def observe(self, graph, trials, actual):
+    def observe(self, graph, trials, actual, terminal_counts=None):
+        """Only reward hits that discriminate among the frozen terminal slots.
+
+        A shared answer says nothing about the operator that chose it. A
+        factual miss still contradicts the prediction. Three-argument callers
+        without slot evidence retain their original hit/miss accounting.
+        """
         # One factual update per operator. Multiple paths (including aliases)
         # using it on the same event do not count as independent evidence.
         results = defaultdict(set)
         for path, value in trials.items():
             if path.link is None:
                 continue
+            hit = same_symbol(value, actual)
+            if hit and terminal_counts is not None:
+                same, total = terminal_counts.get(path, (0, 0))
+                if not 0 < same < total:
+                    continue
             for _, node in graph.snapshot([path.link.root])["nodes"]:
                 if node["children"]:
-                    results[node["op"]].add(same_symbol(value, actual))
+                    results[node["op"]].add(hit)
         for op, hits in results.items():
             total, count = self.credit.get(op, (0, 0))
             self.credit[op] = (total + sum(1 if hit else -1 for hit in hits), count + 1)

@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from random import Random
 
-from core.arch import PointerSearchConfig, ReferenceRuleController
+from core.arch import InternalControlConfig, PointerSearchConfig, ReferenceRuleController
 from core.arch.rule_discovery import DiscoveryConfig
 from probes import feature_relay_probe as relay
 from probes.mechanism_diag_l1_binding import eval_pointer_search
@@ -26,12 +26,14 @@ COUNT = 128
 
 
 def settings(mode):
+    if mode == "control":
+        return dict(evaluation="incremental", discovery=DiscoveryConfig(control=InternalControlConfig()))
     if mode == "discovery":
         return dict(evaluation="incremental", discovery=DiscoveryConfig())
     return dict(evaluation=mode)
 
 
-def composition(seed):
+def composition(seed, *, control=None):
     """Controlled capability test: unseen results, new keys and a changed relation."""
     rng = Random(seed)
     examples = []
@@ -45,7 +47,8 @@ def composition(seed):
     arms = {}
     for depth in (0, 1, 2):
         discovery = DiscoveryConfig(
-            operators=("add", "sub", "mul", "div") if depth else (), depth=max(1, depth))
+            operators=("add", "sub", "mul", "div") if depth else (), depth=max(1, depth),
+            control=control)
         ctrl = ReferenceRuleController(path_search=PointerSearchConfig(
             max_hops=1, evaluation="incremental", discovery=discovery))
         trace = []
@@ -64,6 +67,8 @@ def composition(seed):
                 held["abstain" if result.path is None else
                      "correct" if result.value == actual else "wrong"] += 1
         arms[str(depth)] = dict(train=trace, held=held, discovery=ctrl.rules.discovery_stats)
+        if control:
+            arms[str(depth)]["operations"] = dict(ctrl.rules.internal_control.stats)
     return dict(seed=seed, arms=arms)
 
 
@@ -182,14 +187,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--stage", action="store_true", help="Also run three R5 control tasks in shadow mode")
-    parser.add_argument("--discovery", action="store_true",
+    compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--discovery", action="store_true",
                         help="Compare incremental evaluation with and without discovery")
+    compare.add_argument("--control", action="store_true",
+                         help="Compare discovery with and without learned operation control")
     parser.add_argument("--out", "--output", type=Path)
     args = parser.parse_args()
     modes = ("incremental", "discovery") if args.discovery else MODES
+    if args.control:
+        modes = ("discovery", "control")
     if args.out is None:
         name = "discovery" if args.discovery else "evaluation"
-        args.out = Path(f"results/structured_text/pointer_{name}_transfer.json")
+        args.out = Path(f"results/structured_text/pointer_{'control' if args.control else name}_transfer.json")
     with ProcessPoolExecutor(args.workers) as pool:
         jobs = [(level, noise) for noise in NOISE for level in "abcd"]
         bindings = list(pool.map(partial(binding, modes=modes), jobs))
@@ -197,10 +207,14 @@ def main():
         report = dict(summary=summarize(bindings, relays), binding=bindings,
                       binding_seeds=dict(train=1, noise=778, seen=3, unseen=4),
                       feature_relay=relays, relay_count_per_seed=COUNT)
-        if args.discovery:
+        if args.discovery or args.control:
             report["evaluation"] = "incremental"
             report["discovery_config"] = asdict(DiscoveryConfig())
             report["composition"] = [composition(seed) for seed in SEEDS]
+        if args.control:
+            config = InternalControlConfig()
+            report["control_config"] = asdict(config)
+            report["composition_control"] = [composition(seed, control=config) for seed in SEEDS]
         if args.stage:
             tasks = ("flappy", "pendulum", "cartpole_lag2")
             jobs = [(task, mode) for task in tasks for mode in modes]
