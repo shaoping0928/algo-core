@@ -15,6 +15,7 @@ the transition as the prediction-error feedback channel.
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import combinations
@@ -25,6 +26,7 @@ import numpy as np
 from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
+from .node_reasoning import NodeReasoning, NodeReasoningConfig
 from .reference import CircuitMemory, EpsilonGreedy, IdentityEncoder, PlannerPolicy, WindowMemory
 from .self_observation import RecentObservations
 from .decision_registers import DecisionRegisters
@@ -178,6 +180,7 @@ class SystemConfig:
     experience_frame_window: int = 0
     hierarchical_feedback: bool = True
     monitor_operations: bool = False
+    node_reasoning: NodeReasoningConfig | None = None
 
 
 class FailurePreservingReplay:
@@ -285,8 +288,19 @@ class System:
         self.transition_shadow = None
         window = self.config.experience_frame_window
         hierarchical = self.config.hierarchical_feedback and stage_bridge is not None
+        reasoning = self.config.node_reasoning
         self.experience_tree = (ExperienceTree(frame_window=window, trajectory=hierarchical)
-                                if self.config.experience_tree or window else None)
+                                if self.config.experience_tree or window or reasoning is not None else None)
+        self.node_reasoning = None
+        if reasoning is not None:
+            # Match _predicted_observed. A vector-valued node can own several
+            # consecutive coordinates. Latent and padding slots have no labels.
+            ids = (range(encoder.dim) if node_bank is None else
+                   node_bank.node_ids[node_bank.observed_mask])
+            if len(ids) != encoder.dim:
+                raise ValueError("node reasoning requires one observed slot per encoded coordinate")
+            self.node_reasoning = NodeReasoning(ids, reasoning)
+            self.experience_tree.enable_node_history(ids, capacity=reasoning.capacity)
         if hierarchical and self.experience_tree is not None:
             rules = getattr(getattr(value, "field", None), "_boundary_rules", None)
             if rules is not None:
@@ -502,6 +516,18 @@ class System:
             return self.world.predict(state, int(action), history)
         return None
 
+    def _recorded_forecast(self, state, action, history, predicted):
+        """Freeze a fitted baseline without changing the main feedback path."""
+        if getattr(self.world, "weights", True) is None:
+            return None
+        if predicted is None:
+            # Without a node bank the reference loop normally skips the
+            # post-action prediction. Only the opt-in study needs this read.
+            if getattr(self, "node_reasoning", None) is None:
+                return None
+            predicted = self.world.predict(state, action, history)
+        return self._predicted_observed(predicted).copy()
+
     def _step_node_circuit(self, obs: np.ndarray, *, predicted=None) -> None:
         if self.node_bank is None or getattr(self.node_bank, "circuit_field", None) is None:
             return
@@ -579,6 +605,8 @@ class System:
         if planner is not None and hasattr(planner, "exploring"):
             planner.exploring = True
         tree = self.experience_tree
+        reasoning = getattr(self, "node_reasoning", None)
+        layout = reasoning.passive_layout(self.node_bank, self.edge_bank) if reasoning else None
         search = self._search_planner()
         shadow = getattr(self, "transition_shadow", None)
         monitor = getattr(search, "search_monitor", None)
@@ -755,9 +783,12 @@ class System:
                         local = None
                         if last_plan is not None and last_plan.first_action == action:
                             local = last_plan.components.get("local_action")
-                        forecast = None
-                        if predicted is not None and getattr(self.world, "weights", True) is not None:
-                            forecast = self._predicted_observed(predicted).copy()
+                        forecast = self._recorded_forecast(state, action, history, predicted)
+                        if reasoning is not None and forecast is not None:
+                            # Shadow only. The deployed forecast remains the tree baseline.
+                            reasoning.issue(tree, episode, self._predicted_observed(state),
+                                            action, forecast, learn=True, layout=layout,
+                                            circuit=state.info.get("circuit"))
                     if query is not None:
                         query.begin(action, forecast)
                     if forecasts is not None:
@@ -893,6 +924,11 @@ class System:
                             settlement=self.stage_bridge.last_settlement if self.stage_bridge else None,
                             transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
+                        if reasoning is not None and forecast is not None:
+                            if committed:
+                                info["node_reasoning"] = reasoning.settle(tree)
+                            else:
+                                reasoning.cancel()
                         if committed and query is not None:
                             internal_frame = internal.frame(state) if internal is not None else None
                             query.settle(tree.frames[-1], internal_frame=internal_frame)
@@ -973,6 +1009,8 @@ class System:
                 beam.cancel()
             if rules is not None and rules.baseline is not None:
                 rules.cancel()
+            if reasoning is not None and reasoning.pending is not None:
+                reasoning.cancel()
             if shadow is not None:
                 shadow.cancel()
             if forecasts is not None:
@@ -1722,6 +1760,13 @@ class System:
         world_pains = []
         stage_events = []
         shadow = getattr(self, "transition_shadow", None) if details and not review else None
+        reasoning = (getattr(self, "node_reasoning", None)
+                     if details and not review and getattr(self.world, "weights", True) is not None
+                     else None)
+        node_count = node_changed = 0
+        node_loss = base_loss = 0.
+        layout = reasoning.passive_layout(self.node_bank, self.edge_bank) if reasoning else None
+        workload = Counter()
         if shadow is not None:
             shadow = shadow.frozen()
         with self.evaluation_mode():
@@ -1739,7 +1784,7 @@ class System:
                     bias.reset()
                 self._begin_stage_demand(observed)
                 recall = getattr(self._search_planner(), "stage_recall", None)
-                scratch = ExperienceTree() if recall else None
+                scratch = ExperienceTree() if recall or reasoning is not None else None
                 last_signal = None
                 steps = 0
                 controlled = interventions = 0
@@ -1807,6 +1852,14 @@ class System:
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
+                    if reasoning is not None:
+                        baseline = self._recorded_forecast(state, action, history, predicted)
+                        if baseline is not None:
+                            study = reasoning.issue(scratch, world, self._predicted_observed(state),
+                                                    action, baseline, learn=False, layout=layout,
+                                                    circuit=state.info.get("circuit"))
+                            if layout is not None or reasoning.config.internal_sensing != "off":
+                                workload.update(study.workload())
                     if shadow is not None:
                         forecast = self._predicted_observed(predicted) if predicted is not None else None
                         shadow.issue(self.experience_tree, world, steps, self._predicted_observed(state),
@@ -1817,18 +1870,19 @@ class System:
                     next_obs = np.asarray(next_obs, dtype=float)
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
+                    if reasoning is not None and baseline is not None:
+                        node_count += 1
+                        node_changed += int(not np.array_equal(study.prediction, baseline))
+                        node_loss += float(np.mean((observed_next - study.prediction) ** 2))
+                        base_loss += float(np.mean((observed_next - baseline) ** 2))
                     self._advance_stage_demand(observed_next)
+                    hits = ()
                     if self.stage_bridge is not None:
                         bridge = self.stage_bridge
                         demand = bridge.demand
                         if self.entry_advisor is not None:
                             self.entry_advisor.observe(observed, observed_next, signal, done)
                         hits = bridge.observe_step(observed, observed_next, signal, done)
-                        if scratch is not None:
-                            scratch.append(Transition(
-                                self._predicted_observed(state), action,
-                                observed_next, signal, world, steps),
-                                cut=hits[0] if hits else None)
                         plan = getattr(self.policy, "last_plan", None) if details else None
                         scores = plan.components if plan is not None else {}
                         has_progress = "stage_progress" in scores and plan.first_action == action
@@ -1854,6 +1908,12 @@ class System:
                                     if not done and bridge.demand else None
                                 ),
                             })
+                    if scratch is not None:
+                        scratch.append(Transition(
+                            self._predicted_observed(state), action,
+                            observed_next, signal, world, steps),
+                            cut=hits[0] if hits else None,
+                            prediction=baseline if reasoning is not None else None)
                     steps += 1
                     reward = float(signal.dopamine)
                     pain = float(signal.pain)
@@ -1915,6 +1975,11 @@ class System:
                 ),
             )
             if details:
+                if node_count:
+                    result["node_reasoning"] = dict(
+                        predictions=node_count, changed=node_changed,
+                        mse=node_loss / node_count, baseline_mse=base_loss / node_count, **workload,
+                    )
                 if shadow is not None:
                     result["transition_shadow"] = shadow.report()
                 result["world_steps"] = lengths

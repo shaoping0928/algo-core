@@ -1,6 +1,6 @@
 # 当前任务看板
 
-> 更新于 2026-12-23。
+> 更新于 2026-12-24。
 > 三层记忆压缩树、GPU 加速与神经-符号双向共进化阶段报告：[docs/memory-tree-neuro-symbolic-progress-2026-12-20.md](memory-tree-neuro-symbolic-progress-2026-12-20.md)。
 > 技术细节与默认配置：[docs/current-status-and-config.md](current-status-and-config.md)。
 > bug 审计：[docs/logic-bug-audit.md](logic-bug-audit.md)。
@@ -8,6 +8,15 @@
 > 实验进展流水：[TODO.md](../TODO.md)。
 
 ---
+
+## 2026-12-24　首次读取与规则持续学习
+
+| 进度 | 任务 | 实测与待验证问题 |
+|---|---|---|
+| 已完成影子对照 | [读取前的节点感知](node-passive.md) | 变长等待时，8 个复核种子都选用了慢电路响应。记忆摘要的独立贡献仍待验证。 |
+| 已完成影子对照 | [有界关联传播](node-passive.md) | 两种相反的关联规律都能学会。连续控制中尚无预测收益，保持[默认关闭](current-status-and-config.md#node-reasoning-config)。 |
+| 下一步 P0 | [规则晋升后继续检验条件](../TODO.md#下一轮验收) | 保留原规则，追踪哪些真实经历值得再次分组。验证条件分化能否减少无效执行，同时保护必要修正。 |
+| 后续 P1 | 输入来源与计算成本 | 独立遮蔽电路、摘要和传播，比较同预算下的误差、误停和总耗时。 |
 
 ## 2026-12-23　连续内部决策与自主停止
 

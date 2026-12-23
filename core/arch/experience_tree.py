@@ -5,6 +5,7 @@ from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 import json
+from numbers import Integral
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -18,6 +19,7 @@ from .stage_dynamics import forecast_duration
 from . import trajectory_feedback
 from .types import Transition
 from .frame_store import FrameStore, TreeReplay
+from .node_history import NodeHistory, NodeEvidence
 from .rule_history import RuleHistory
 
 
@@ -120,6 +122,8 @@ class ExperienceTree:
     passage. Only subsequent real rewards enter its continuation estimate.
     """
 
+    node_history: NodeHistory | None = None
+
     def __init__(self, horizon=16, *, duration_probe=False, frame_window=0, trajectory=False):
         if not isinstance(horizon, int) or horizon < 1:
             raise ValueError("horizon must be a positive integer")
@@ -160,6 +164,34 @@ class ExperienceTree:
         self.frames.append(frame)
         if frame.rule_uses:
             self._rule_index.add(len(self.frames) - 1, frame.rule_uses)
+        if self.node_history is not None:
+            self.node_history.add(len(self.frames) - 1, frame)
+
+    def enable_node_history(self, node_ids, *, capacity=256):
+        """Bind stable coordinate owners and index the latest committed predictions."""
+        history = NodeHistory(node_ids, capacity)
+        if self.node_history is not None and self.node_history.node_ids != history.node_ids:
+            raise ValueError("cannot reassign observation coordinates to different nodes")
+        recent = []
+        for index in range(len(self.frames) - 1, -1, -1):
+            frame = self.frames[index]
+            history.validate(frame)
+            if frame.prediction is not None:
+                recent.append((index, frame))
+                if len(recent) == history.capacity:
+                    break
+        for index, frame in reversed(recent):
+            history.add(index, frame)
+        self.node_history = history
+        return history
+
+    def node_evidence(self, index, coord) -> NodeEvidence | None:
+        """Read one original forecast even after its posting leaves the index."""
+        if self.node_history is None:
+            raise RuntimeError("enable node history before reading node evidence")
+        if not isinstance(index, Integral) or isinstance(index, bool) or not 0 <= index < len(self.frames):
+            raise IndexError(index)
+        return self.node_history.evidence(index, coord, self.frames[index])
 
     def rule_frames(self, coord, rule_id, version, *, as_source=False, before=None, limit=32):
         """Newest absolute addresses of a selected rule or its direct derivations.
@@ -320,7 +352,16 @@ class ExperienceTree:
         if pred is not None and pred.shape != after.shape:
             raise ValueError("prediction width changed")
         info = getattr(row, "info", {})
-        selected = info.get("rule_feedback", {}).get("selected", {})
+        feedback = info.get("rule_feedback", {})
+        selected = feedback.get("selected", {})
+        # Preserve the target coordinate across JSON and SQLite round trips.
+        uses = [dict(coord=i, **deepcopy(use)) for i, use in selected.items()]
+        if self.node_history is not None:
+            # A group has no individual winner. Keep only voter identities
+            # and never register the group as a single-rule use.
+            for i, group in feedback.get("ensembles", {}).items():
+                uses.append(dict(coord=i, applied=group.get("applied"), votes=[
+                    dict(rule_id=v["rule_id"], version=v["version"]) for v in group["votes"]]))
         frame = Frame(
             ep, step, int(row.action), before.tolist(), after.tolist(),
             float(row.signal.dopamine), float(row.signal.pain),
@@ -328,10 +369,11 @@ class ExperienceTree:
             float(np.linalg.norm(after - pred)) if pred is not None else None,
             local_action, demand, factor, cut, bool(row.signal.done),
             deepcopy(info.get("search_feedback")),
-            # Preserve the target coordinate across JSON and SQLite round trips.
-            [dict(coord=i, **deepcopy(use)) for i, use in selected.items()] or None,
+            uses or None,
             deepcopy(info.get("stage_outcomes")),
         )
+        if self.node_history is not None:
+            self.node_history.validate(frame)
         if new:
             start = len(self.passages)
             self.episodes.append(Summary(ep, start, start))
@@ -512,6 +554,9 @@ class ExperienceTree:
         path = Path(path)
         state = dict(vars(self), version=1)
         state.pop("_rule_index")  # Reconstructed from committed frames on load.
+        if self.node_history is not None:
+            state["node_history"] = dict(node_ids=self.node_history.node_ids,
+                                         capacity=self.node_history.capacity)
         f = NamedTemporaryFile("w", encoding="utf8", dir=path.parent, delete=False)
         tmp = Path(f.name)
         try:
@@ -539,8 +584,13 @@ class ExperienceTree:
             raise ValueError("unsupported experience checkpoint")
         tree = cls(state["horizon"], duration_probe=state.get("duration_probe", False),
                    frame_window=state.get("frame_window", 0))
+        if state.get("node_history") is not None:
+            tree.enable_node_history(**state["node_history"])
         for item in state.pop("frames"):
-            tree._record_frame(Frame(**item))
+            frame = Frame(**item)
+            if tree.node_history is not None:
+                tree.node_history.validate(frame)
+            tree._record_frame(frame)
         for name, record in (("passages", Passage), ("episodes", Summary)):
             setattr(tree, name, [record(**item) for item in state[name]])
         for name in ("progress", "transitions", "outcomes", "action_deltas", "_pending"):

@@ -90,6 +90,7 @@ from .stage_demand import (
     wire_factor_demand,
 )
 from .experience_tree import ExperienceTree
+from .node_reasoning import NodeForecast, NodeReasoning, NodeReasoningConfig
 from .concepts import ConceptGraph
 from .stage_memory import (
     SignalCut,
@@ -735,6 +736,9 @@ __all__ = [
     "StateTaxonomy",
     "TaxonomyWorldModel",
     "ExperienceTree",
+    "NodeForecast",
+    "NodeReasoning",
+    "NodeReasoningConfig",
     "MemoryTreeQKV",
     "MemoryTreeQKVConfig",
     "segment_token_stream",

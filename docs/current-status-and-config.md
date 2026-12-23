@@ -1,5 +1,32 @@
 # 当前状态、配置与机制说明
 
+<a id="node-reasoning-config"></a>
+
+## 2026-12-24　记忆读取和节点关联传播
+
+`SystemConfig.node_reasoning` 默认为 `None`。下面是[连续控制四组对照](node-passive.md)的全开配置。复现其余三组时只切换 `passive_inputs` 和 `association_spread`，保留自适应感知和路径探索。
+
+```python
+from core.arch import NodeReasoningConfig, SystemConfig
+
+config = SystemConfig(node_reasoning=NodeReasoningConfig(
+    internal_sensing="adaptive",
+    sequence_exploration=True,
+    passive_inputs=True,
+    association_spread=True,
+    spread_limit=32,
+))
+```
+
+| 配置项 | 默认值 | 作用 |
+|---|---|---|
+| `passive_inputs` | `False` | 提供目标和操作数的节点活动、同局与阶段运动摘要、已有电路快照。无同局历史时禁用历史读取。 |
+| `association_spread` | `False` | 在活跃观测节点之间按关联边同步传播一跳。没有可用边时不产生传播信号。 |
+| `spread_limit` | `32` | 每帧所有规则合计的访边上限，每个目标最多 4 条入边。 |
+| `budget` | `3` | 每条规则单次决策的读取和计算次数上限，停止不消耗预算。 |
+
+规则只更改影子预测。模型拟合后，调用 `system.evaluate(worlds=8, details=True)`，在返回结果的 `node_reasoning` 中查看影子 `mse` 与正式预测 `baseline_mse`。上述配置还会报告 `operations`、`empty_reads`、`passive_links` 等计数。操作计数不包含传播或候选验证，比较总开销时需另计耗时。
+
 <a id="sequential-config"></a>
 
 ## 2026-12-23　连续内部决策与精算预算
