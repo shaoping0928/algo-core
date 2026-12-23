@@ -413,11 +413,11 @@ class ReferenceRuleController:
     def predict(self, context):
         return self.select(context)[0]
 
-    def forecast(self, context, *, baseline=None, learn=False):
+    def forecast(self, context, *, baseline=None, learn=False, trace=None):
         """Freeze the visible subtree before receiving a factual outcome."""
         if not isinstance(self.rules, PointerSearch):
             raise RuntimeError("forecast requires path_search")
-        return self.rules.forecast(self.tree, context, baseline=baseline, learn=learn)
+        return self.rules.forecast(self.tree, context, baseline=baseline, learn=learn, trace=trace)
 
     def observe_failure(self, context, actual) -> RuleObservation:
         if isinstance(self.rules, PointerSearch):

@@ -90,6 +90,7 @@ def _run_gpu_arm(
 
     prim_props = engine.propose_primitives(
         fit_stream, val1_stream, base_train_logits=fit_logits, base_val_logits=val1_logits,
+        train_targets=fit_targets, val_targets=val1_targets,
     )
     selected_prims = [p for p in prim_props if p.selected and p.node is not None]
 
@@ -128,6 +129,7 @@ def _run_gpu_arm(
         comp_props = engine.propose_compositions(
             active_prims, fit_stream, val1_stream,
             round_index=1, base_train_logits=fit_logits, base_val_logits=val1_logits,
+            train_targets=fit_targets, val_targets=val1_targets,
         )
         for prop in [p for p in comp_props if p.selected and p.node is not None]:
             node = prop.node
@@ -255,10 +257,10 @@ def main() -> None:
             flush=True,
         )
 
-    wf_s1, wf_l, wf_sig1 = b_w_v1.pack_documents_stream(model, w_fit)
-    wv1_s1, wv1_l, wv1_sig1 = b_w_v1.pack_documents_stream(model, w_v1)
-    wv2_s1, wv2_l, wv2_sig1 = b_w_v1.pack_documents_stream(model, w_v2)
-    wte_s1, wte_l, wte_sig1 = b_w_v1.pack_documents_stream(model, w_te)
+    wf_s1, wf_l, wf_sig1, wf_t = b_w_v1.pack_documents_stream(model, w_fit, return_targets=True)
+    wv1_s1, wv1_l, wv1_sig1, wv1_t = b_w_v1.pack_documents_stream(model, w_v1, return_targets=True)
+    wv2_s1, wv2_l, wv2_sig1, wv2_t = b_w_v1.pack_documents_stream(model, w_v2, return_targets=True)
+    wte_s1, wte_l, wte_sig1, wte_t = b_w_v1.pack_documents_stream(model, w_te, return_targets=True)
     prov_w1 = b_w_v1.make_live_provider(model, precomputed=[(wf_s1, wf_sig1), (wv1_s1, wv1_sig1), (wv2_s1, wv2_sig1), (wte_s1, wte_sig1)])
 
     wf_s2, _, wf_sig2 = b_w_v2.pack_documents_stream(model, w_fit)
@@ -267,7 +269,7 @@ def main() -> None:
     wte_s2, _, wte_sig2 = b_w_v2.pack_documents_stream(model, w_te)
     prov_w2 = b_w_v2.make_live_provider(model, precomputed=[(wf_s2, wf_sig2), (wv1_s2, wv1_sig2), (wv2_s2, wv2_sig2), (wte_s2, wte_sig2)])
 
-    w_base = _eval_logits(wte_l, wte_s1[1:], V)
+    w_base = _eval_logits(wte_l, wte_t, V)
     print(f"  [Base Frozen DeepTree] NLL={w_base['nll']:.5f} PPL={w_base['ppl']:.2f} Top-1={w_base['top1']:.2%}", flush=True)
 
     wiki_arms = [
@@ -310,8 +312,9 @@ def main() -> None:
         res = _run_gpu_arm(
             name, vocab, boundary_ids, wf_s1, wf_l, wv1_s1, wv1_l, wv2_s1, wv2_l,
             prov, pcfg, support_shrinkage=4.0, use_entropy_gate=use_gate,
+            fit_targets=wf_t, val1_targets=wv1_t, val2_targets=wv2_t,
         )
-        m_te = _eval_logits(res["apply_fn"](wte_s1, wte_l), wte_s1[1:], V)
+        m_te = _eval_logits(res["apply_fn"](wte_s1, wte_l), wte_t, V)
         dg = w_base["nll"] - m_te["nll"]
         dh = m_te["hits"] - w_base["hits"]
         print(
@@ -352,9 +355,9 @@ def main() -> None:
         residual_guided_split=True, min_split_count=64, seed=29,
     )).fit(model, mt_fit, vocab=vocab, record_examples=False)
 
-    mf_s, mf_l, mf_sig1 = b_m_v1.pack_documents_stream(model, mt_fit)
-    mv1_s, mv1_l, mv1_sig1 = b_m_v1.pack_documents_stream(model, mt_v1)
-    mv2_s, mv2_l, mv2_sig1 = b_m_v1.pack_documents_stream(model, mt_v2)
+    mf_s, mf_l, mf_sig1, mf_t = b_m_v1.pack_documents_stream(model, mt_fit, return_targets=True)
+    mv1_s, mv1_l, mv1_sig1, mv1_t = b_m_v1.pack_documents_stream(model, mt_v1, return_targets=True)
+    mv2_s, mv2_l, mv2_sig1, mv2_t = b_m_v1.pack_documents_stream(model, mt_v2, return_targets=True)
     _, _, mf_sig2 = b_m_v2.pack_documents_stream(model, mt_fit)
     _, _, mv1_sig2 = b_m_v2.pack_documents_stream(model, mt_v1)
     _, _, mv2_sig2 = b_m_v2.pack_documents_stream(model, mt_v2)
@@ -364,9 +367,9 @@ def main() -> None:
     test_packed = {}
     for key, desc, texts in splits["test_topics"]:
         docs_t = [np.array([stoi.get(c, 0) for c in t], dtype=np.int64) for t in texts if len(t) >= 3]
-        ts, tl, tsig1 = b_m_v1.pack_documents_stream(model, docs_t)
+        ts, tl, tsig1, targets = b_m_v1.pack_documents_stream(model, docs_t, return_targets=True)
         _, _, tsig2 = b_m_v2.pack_documents_stream(model, docs_t)
-        test_packed[key] = (desc, ts, tl)
+        test_packed[key] = (desc, ts, tl, targets)
         pre1.append((ts, tsig1))
         pre2.append((ts, tsig2))
 
@@ -401,13 +404,14 @@ def main() -> None:
         res = _run_gpu_arm(
             name, vocab, boundary_ids, mf_s, mf_l, mv1_s, mv1_l, mv2_s, mv2_l,
             prov, pcfg, support_shrinkage=6.0, use_entropy_gate=use_gate,
+            fit_targets=mf_t, val1_targets=mv1_t, val2_targets=mv2_t,
         )
         print(f"\n  [{name}] ({time.perf_counter()-t_a:.1f}s) prom={res['n_promoted']} gate={res['gate_params']}", flush=True)
         per_t = {}
         tot_g, tot_n, tot_h = 0.0, 0, 0
-        for key, (desc, ts, tl) in test_packed.items():
-            m0 = _eval_logits(tl, ts[1:], V)
-            m1 = _eval_logits(res["apply_fn"](ts, tl), ts[1:], V)
+        for key, (desc, ts, tl, targets) in test_packed.items():
+            m0 = _eval_logits(tl, targets, V)
+            m1 = _eval_logits(res["apply_fn"](ts, tl), targets, V)
             dg = m0["nll"] - m1["nll"]
             dh = m1["hits"] - m0["hits"]
             per_t[key] = {"base_ppl": round(m0["ppl"], 2), "rule_ppl": round(m1["ppl"], 2), "nll_gain": round(dg, 5), "net_hits": dh}

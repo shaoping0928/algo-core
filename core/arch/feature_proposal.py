@@ -225,6 +225,13 @@ class FeatureProposal:
 
 
 class FeatureProposalEngine:
+    """Rank features on next-token targets, optionally masked by the caller.
+
+    Each target array has one entry per prediction (len(stream) - 1).
+    A zero target excludes that row without removing its input from the context.
+    This distinguishes document separators from unknown tokens within a document.
+    """
+
     def __init__(
         self, library: ContextFeatureLibrary, profiler: FeatureProfiler,
         *, vocab_size: int | None = None,
@@ -255,21 +262,30 @@ class FeatureProposalEngine:
         self._attempted_pairs: set[tuple[str, str]] = set()
         self._rejected_primitives: set[str] = set()
 
-    def _precompute_base(self, train, val, base_train_logits, base_val_logits):
+    @staticmethod
+    def _targets(stream, targets):
+        stream = np.asarray(stream, dtype=np.int64).reshape(-1)
+        if targets is None:
+            return stream[1:]
+        targets = np.asarray(targets, dtype=np.int64)
+        if targets.shape != stream[1:].shape:
+            raise ValueError("targets must contain one entry per next-token prediction")
+        return targets
+
+    def _valid_rows(self, targets):
+        return np.flatnonzero((targets > 0) & (targets < self.vocab_size))
+
+    def _precompute_base(
+        self, train, val, base_train_logits, base_val_logits, *,
+        train_targets=None, val_targets=None,
+    ):
         if base_train_logits is None or base_val_logits is None:
             return None
-        train = np.asarray(train, dtype=np.int64).reshape(-1)
-        val = np.asarray(val, dtype=np.int64).reshape(-1)
-        n_tr = max(len(train) - 1, 0)
-        n_va = max(len(val) - 1, 0)
-        targets_train = train[1:1 + n_tr]
-        targets_val = val[1:1 + n_va]
-        valid_train = (targets_train > 0) & (targets_train < self.vocab_size)
-        valid_val = (targets_val > 0) & (targets_val < self.vocab_size)
-        if not np.any(valid_train) or not np.any(valid_val):
+        train_idx = self._valid_rows(self._targets(train, train_targets))
+        val_targets = self._targets(val, val_targets)
+        val_idx = self._valid_rows(val_targets)
+        if not len(train_idx) or not len(val_idx):
             return None
-        train_idx = np.nonzero(valid_train)[0]
-        val_idx = np.nonzero(valid_val)[0]
         b_tr = np.asarray(base_train_logits, dtype=np.float32)[train_idx]
         b_va = np.asarray(base_val_logits, dtype=np.float32)[val_idx]
         sh_tr = b_tr - b_tr.max(axis=1, keepdims=True)
@@ -278,7 +294,7 @@ class FeatureProposalEngine:
         sh_va = b_va - b_va.max(axis=1, keepdims=True)
         exp_va = np.exp(np.clip(sh_va, -30.0, 0.0))
         p_va = exp_va / np.maximum(exp_va.sum(axis=1, keepdims=True), 1e-12)
-        val_targets = targets_val[val_idx]
+        val_targets = val_targets[val_idx]
         rows_va = np.arange(len(val_idx))
         base_nll = float(-np.mean(np.log(np.maximum(p_va[rows_va, val_targets], 1e-12))))
         return (train_idx, val_idx, p_tr, b_va, base_nll)
@@ -286,28 +302,29 @@ class FeatureProposalEngine:
     def _score(
         self, node: ContextFeatureNode, train, val, *,
         base_train_logits=None, base_val_logits=None,
+        train_targets=None, val_targets=None,
         _base_cache=None,
     ) -> float:
-        train = np.asarray(train, dtype=np.int64).reshape(-1)
-        val = np.asarray(val, dtype=np.int64).reshape(-1)
-        buckets_train = self.profiler.buckets(train, node)
-        buckets_val = self.profiler.buckets(val, node)
-        targets_train = train[1:1 + len(buckets_train)]
-        targets_val = val[1:1 + len(buckets_val)]
-        valid_train = (targets_train > 0) & (
-            targets_train < self.vocab_size
-        )
-        valid_val = (targets_val > 0) & (targets_val < self.vocab_size)
-        if not np.any(valid_train) or not np.any(valid_val):
+        train_targets = self._targets(train, train_targets)
+        val_targets = self._targets(val, val_targets)
+        if _base_cache is None:
+            _base_cache = self._precompute_base(
+                train, val, base_train_logits, base_val_logits,
+                train_targets=train_targets, val_targets=val_targets,
+            )
+        if _base_cache is not None:
+            train_idx, val_idx = _base_cache[:2]
+        else:
+            train_idx = self._valid_rows(train_targets)
+            val_idx = self._valid_rows(val_targets)
+        if not len(train_idx) or not len(val_idx):
             return 0.0
         bucket_count = self.profiler.bucket_count(node)
         vocab = self.vocab_size
-        train_idx = np.nonzero(valid_train)[0]
-        val_idx = np.nonzero(valid_val)[0]
-        train_targets = targets_train[train_idx]
-        val_targets = targets_val[val_idx]
-        train_buckets = buckets_train[train_idx]
-        val_buckets = buckets_val[val_idx]
+        train_targets = train_targets[train_idx]
+        val_targets = val_targets[val_idx]
+        train_buckets = self.profiler.buckets(train, node)[train_idx]
+        val_buckets = self.profiler.buckets(val, node)[val_idx]
         global_counts = np.bincount(
             train_targets, minlength=vocab,
         ).astype(np.float64)
@@ -330,13 +347,7 @@ class FeatureProposalEngine:
             # prior strength with the vocabulary so high-cardinality raw
             # operators can be compared fairly with low-cardinality ones.
             smoothing *= max(1.0, float(vocab) / 8.0)
-        if _base_cache is not None or (base_train_logits is not None and base_val_logits is not None):
-            if _base_cache is None:
-                _base_cache = self._precompute_base(
-                    train, val, base_train_logits, base_val_logits,
-                )
-            if _base_cache is None:
-                return 0.0
+        if _base_cache is not None:
             _, _, p_tr, b_va, base_nll = _base_cache
             # Exact vectorized group-sum via sort + reduceat (avoids slow scalar add.at).
             order = np.argsort(train_buckets, kind="mergesort")
@@ -387,10 +398,17 @@ class FeatureProposalEngine:
     def _rank(
         self, proposals, stream_train, stream_val, top_k: int, trigger, *,
         base_train_logits=None, base_val_logits=None,
+        train_targets=None, val_targets=None,
     ):
+        # Keep the historical unmasked partition checks for plain streams.
+        masked = train_targets is not None
+        train_targets = self._targets(stream_train, train_targets)
+        val_targets = self._targets(stream_val, val_targets)
         base_cache = self._precompute_base(
             stream_train, stream_val, base_train_logits, base_val_logits,
+            train_targets=train_targets, val_targets=val_targets,
         )
+        rows = self._valid_rows(train_targets) if masked else slice(None)
         gate = self.config.pre_content_gate
         dedup_nmi = self.config.dedup_nmi
         active_partitions: list[tuple[int, np.ndarray]] = []
@@ -398,7 +416,7 @@ class FeatureProposalEngine:
             for active_node in self.library.active_nodes():
                 active_partitions.append((
                     self.profiler.bucket_count(active_node),
-                    self.profiler.buckets(stream_train, active_node),
+                    self.profiler.buckets(stream_train, active_node)[rows],
                 ))
         eligible: list[FeatureProposal] = []
         rejected: list[FeatureProposal] = []
@@ -412,7 +430,7 @@ class FeatureProposalEngine:
             proposal.bucket_count = self.profiler.bucket_count(node)
             proposal.trigger = trigger
             if gate is not None:
-                audit = self.profiler.audit(stream_train, node)
+                audit = self.profiler.audit(stream_train, node, rows=rows)
                 reason = gate.check(audit, None)
                 if reason is not None:
                     proposal.status = "rejected"
@@ -422,7 +440,7 @@ class FeatureProposalEngine:
                     rejected.append(proposal)
                     continue
             if dedup_nmi is not None:
-                b_tr = self.profiler.buckets(stream_train, node)
+                b_tr = self.profiler.buckets(stream_train, node)[rows]
                 train_buckets_cache[id(proposal)] = b_tr
                 dup = False
                 for ref_bc, ref_b in active_partitions:
@@ -440,6 +458,7 @@ class FeatureProposalEngine:
                 node, stream_train, stream_val,
                 base_train_logits=base_train_logits,
                 base_val_logits=base_val_logits,
+                train_targets=train_targets, val_targets=val_targets,
                 _base_cache=base_cache,
             )
             complexity = feature_complexity(
@@ -543,6 +562,7 @@ class FeatureProposalEngine:
     def propose_primitives(
         self, train_stream, val_stream, *,
         base_train_logits=None, base_val_logits=None,
+        train_targets=None, val_targets=None,
         top_k: int | None = None,
     ):
         candidates = []
@@ -678,12 +698,14 @@ class FeatureProposalEngine:
             trigger="context_scan",
             base_train_logits=base_train_logits,
             base_val_logits=base_val_logits,
+            train_targets=train_targets, val_targets=val_targets,
         )
 
     def propose_compositions(
         self, active_nodes, train_stream, val_stream, *,
         round_index: int = 1,
         base_train_logits=None, base_val_logits=None,
+        train_targets=None, val_targets=None,
     ):
         if type(round_index) is not int or round_index < 1:
             raise ValueError("round_index must be a positive integer")
@@ -825,6 +847,7 @@ class FeatureProposalEngine:
             self.config.max_compositions, trigger="active_composition",
             base_train_logits=base_train_logits,
             base_val_logits=base_val_logits,
+            train_targets=train_targets, val_targets=val_targets,
         )
         for item in ranked:
             if not item.selected:
@@ -850,6 +873,7 @@ class FeatureProposalEngine:
     def run_composition_rounds(
         self, train_stream, val_stream, validate, *,
         max_rounds: int | None = None,
+        train_targets=None, val_targets=None,
     ):
         if not callable(validate):
             raise TypeError("validate must be callable")
@@ -866,6 +890,7 @@ class FeatureProposalEngine:
             proposals = self.propose_compositions(
                 active_before, train_stream, val_stream,
                 round_index=round_index,
+                train_targets=train_targets, val_targets=val_targets,
             )
             assessed = []
             for proposal in proposals:

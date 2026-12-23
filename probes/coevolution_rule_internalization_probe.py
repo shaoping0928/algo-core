@@ -197,10 +197,10 @@ def main() -> None:
         n_state_concepts=32, n_topic_concepts=16, n_memory_concepts=16,
         residual_guided_split=True, min_split_count=64, seed=13,
     )).fit(base_model, w_fit, vocab=vocab, record_examples=False)
-    wf_s1, wf_l1, wf_sig1 = bridge1.pack_documents_stream(base_model, w_fit)
-    wv1_s1, wv1_l1, wv1_sig1 = bridge1.pack_documents_stream(base_model, w_v1)
-    wv2_s1, wv2_l1, wv2_sig1 = bridge1.pack_documents_stream(base_model, w_v2)
-    wte_s1, wte_l1, wte_sig1 = bridge1.pack_documents_stream(base_model, w_te)
+    wf_s1, wf_l1, wf_sig1, wf_t1 = bridge1.pack_documents_stream(base_model, w_fit, return_targets=True)
+    wv1_s1, wv1_l1, wv1_sig1, wv1_t1 = bridge1.pack_documents_stream(base_model, w_v1, return_targets=True)
+    wv2_s1, wv2_l1, wv2_sig1, wv2_t1 = bridge1.pack_documents_stream(base_model, w_v2, return_targets=True)
+    wte_s1, wte_l1, wte_sig1, wte_t1 = bridge1.pack_documents_stream(base_model, w_te, return_targets=True)
     prov1 = bridge1.make_live_provider(
         base_model, precomputed=[(wf_s1, wf_sig1), (wv1_s1, wv1_sig1), (wv2_s1, wv2_sig1), (wte_s1, wte_sig1)],
     )
@@ -215,8 +215,9 @@ def main() -> None:
         "Cycle1_External_Rules", vocab, boundary_ids,
         wf_s1, wf_l1, wv1_s1, wv1_l1, wv2_s1, wv2_l1,
         prov1, pcfg1, support_shrinkage=4.0, use_entropy_gate=True,
+        fit_targets=wf_t1, val1_targets=wv1_t1, val2_targets=wv2_t1,
     )
-    m1_wiki = _eval_logits(res1["apply_fn"](wte_s1, wte_l1), wte_s1[1:], V)
+    m1_wiki = _eval_logits(res1["apply_fn"](wte_s1, wte_l1), wte_t1, V)
     print(
         f"[Arm 1: Cycle1 External v2 Rules] ({time.perf_counter()-t1:.1f}s) prom={res1['n_promoted']} | "
         f"wiki PPL={m1_wiki['ppl']:.2f} (Top-1={m1_wiki['top1']:.2%}, +{m1_wiki['hits']-m0_wiki['hits']} hits) | "
@@ -285,10 +286,10 @@ def main() -> None:
         n_state_concepts=32, n_topic_concepts=16, n_memory_concepts=16,
         residual_guided_split=True, min_split_count=64, seed=41,
     )).fit(m_coevo, w_fit, vocab=vocab, record_examples=False)
-    wf_s2, wf_l2, wf_sig2 = bridge2.pack_documents_stream(m_coevo, w_fit)
-    wv1_s2, wv1_l2, wv1_sig2 = bridge2.pack_documents_stream(m_coevo, w_v1)
-    wv2_s2, wv2_l2, wv2_sig2 = bridge2.pack_documents_stream(m_coevo, w_v2)
-    wte_s2, wte_l2, wte_sig2 = bridge2.pack_documents_stream(m_coevo, w_te)
+    wf_s2, wf_l2, wf_sig2, wf_t2 = bridge2.pack_documents_stream(m_coevo, w_fit, return_targets=True)
+    wv1_s2, wv1_l2, wv1_sig2, wv1_t2 = bridge2.pack_documents_stream(m_coevo, w_v1, return_targets=True)
+    wv2_s2, wv2_l2, wv2_sig2, wv2_t2 = bridge2.pack_documents_stream(m_coevo, w_v2, return_targets=True)
+    wte_s2, wte_l2, wte_sig2, wte_t2 = bridge2.pack_documents_stream(m_coevo, w_te, return_targets=True)
     prov2 = bridge2.make_live_provider(
         m_coevo, precomputed=[(wf_s2, wf_sig2), (wv1_s2, wv1_sig2), (wv2_s2, wv2_sig2), (wte_s2, wte_sig2)],
     )
@@ -303,8 +304,9 @@ def main() -> None:
         "Cycle2_Wave2_Rules", vocab, boundary_ids,
         wf_s2, wf_l2, wv1_s2, wv1_l2, wv2_s2, wv2_l2,
         prov2, pcfg2, support_shrinkage=4.0, use_entropy_gate=True,
+        fit_targets=wf_t2, val1_targets=wv1_t2, val2_targets=wv2_t2,
     )
-    m4_wiki = _eval_logits(res2["apply_fn"](wte_s2, wte_l2), wte_s2[1:], V)
+    m4_wiki = _eval_logits(res2["apply_fn"](wte_s2, wte_l2), wte_t2, V)
     print(
         f"[Arm 4: Cycle2 Internalized + Wave-2 Rules] ({time.perf_counter()-t4:.1f}s) prom={res2['n_promoted']} gate={res2['gate_params']} | "
         f"wiki PPL={m4_wiki['ppl']:.2f} (Top-1={m4_wiki['top1']:.2%}, +{m4_wiki['hits']-m0_wiki['hits']} hits)",

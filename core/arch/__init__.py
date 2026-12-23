@@ -375,10 +375,17 @@ from .types import Plan, Signal, State, StateTransition, Transition
 from .world import ConnectedWorld, connect_world, make_flappy_env
 
 from .residual_search import ResidualRuleSearch
+from .demand_prediction import DemandPredictor, OutcomeQuery
+from .discovery_budget import AdaptiveProposalConfig
+from .transition_operators import TransitionOperatorConfig
 from .conditional_rules import ConditionalRuleSearch
 
 __all__ = [
     "ResidualRuleSearch",
+    "DemandPredictor",
+    "OutcomeQuery",
+    "AdaptiveProposalConfig",
+    "TransitionOperatorConfig",
     "ConditionalRuleSearch",
     "ActionAccount",
     "ActionOutcome",

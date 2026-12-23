@@ -9,7 +9,7 @@ from collections import Counter
 from copy import copy
 from dataclasses import dataclass, field
 
-from .derived_pointer import validate_operators
+from .derived_pointer import formula_depth, validate_operators
 from .edges import EdgeBank
 from .internal_control import InternalControlConfig
 from .rule_budget import MAX_RULE_STEPS
@@ -48,17 +48,31 @@ class DiscoveryConfig:
     combinations: int = 64
     depth: int = 2
     control: InternalControlConfig | None = None
+    # Revisit recently verified definitions as secondary operands only.
+    # Measured in subsequent settled facts, across episode boundaries.
+    operand_horizon: int = 0
+    operand_capacity: int = 8
+    operand_policy: str = "inactive"  # "recent" also retains still-verified paths
+    recursive_subgoals: bool = False
 
     def __post_init__(self):
-        for name in ("history", "reserve", "probes", "screen", "combinations", "depth"):
+        for name in ("history", "reserve", "probes", "screen", "combinations", "depth",
+                     "operand_horizon", "operand_capacity"):
             value = getattr(self, name)
-            if type(value) is not int or value < (0 if name in ("history", "reserve") else 1):
+            minimum = 0 if name in ("history", "reserve", "operand_horizon") else 1
+            if type(value) is not int or value < minimum:
                 raise ValueError(f"invalid discovery budget: {name}")
         if self.depth > MAX_RULE_STEPS:
             raise ValueError("formula depth exceeds the shared rule budget")
         if self.control is not None and not isinstance(self.control, InternalControlConfig):
             raise TypeError("expected InternalControlConfig")
+        if type(self.recursive_subgoals) is not bool:
+            raise TypeError("recursive_subgoals must be a boolean")
         validate_operators(self.operators)
+        if self.operand_horizon and not self.operators:
+            raise ValueError("retaining formula operands requires operators")
+        if self.operand_policy not in ("inactive", "recent"):
+            raise ValueError("unknown operand retention policy")
 
 
 @dataclass(frozen=True)
@@ -72,16 +86,58 @@ class DiscoveryState:
     history: tuple = ()
     waiting: tuple = ()
     stats: Counter = field(default_factory=Counter)
+    # (immutable relative path, remaining facts). No values or evidence.
+    operands: tuple = ()
 
     def stage(self):
-        return DiscoveryState(self.history, self.waiting, self.stats.copy())
+        return DiscoveryState(self.history, self.waiting, self.stats.copy(), self.operands)
 
-    def remember(self, snapshot, demand, cfg):
+    def formula_operands(self, snapshot, cfg):
+        """Read retained paths only if derive runs and has spare operand slots."""
+        # freeze_operands already removed independent reads from operand_trials.
+        yield from snapshot.known
+        yield from snapshot.operand_trials
+        remaining = cfg.combinations - len(snapshot.known) - len(snapshot.operand_trials)
+        if not cfg.operand_horizon or not self.operands or remaining <= 0 or snapshot.overflow:
+            return
+        current = {t.path for t in snapshot.known}
+        for path, _ in self.operands:
+            if path in current or path in snapshot.operand_parents:
+                continue
+            remaining -= 1
+            self.stats["operand_checks"] += 1
+            trial = snapshot.resolve(path)
+            if trial is not None:
+                self.stats["operand_resolved"] += 1
+                yield trial
+            if not remaining:
+                break
+
+    def remember(self, snapshot, demand, cfg, *, live=()):
+        if cfg.operand_horizon:
+            # Only the verified, resolved pre-outcome set can refresh a lifetime.
+            # Neither re-reading a definition nor discovering its parent can.
+            # A still-verified definition will be available directly next time.
+            # In the "recent" control we deliberately allow that duplication.
+            exclude = live if cfg.operand_policy == "inactive" else ()
+            recent = {t.path: cfg.operand_horizon for t in snapshot.known
+                      if t.path not in exclude and t.path.link is None
+                      and formula_depth(t.path.formula) < cfg.depth}
+            for path, left in self.operands:
+                if path not in recent and path not in exclude:
+                    if left > 1:
+                        recent[path] = left - 1
+                    else:
+                        self.stats["operand_expired"] += 1
+            if len(recent) > cfg.operand_capacity:
+                self.stats["operand_over_capacity"] += len(recent) - cfg.operand_capacity
+            self.operands = tuple(recent.items())[:cfg.operand_capacity]
         if not cfg.history or snapshot.overflow or getattr(snapshot, "skipped", False):
             return
         # Keep the original bounded index, not a tree handle, controller,
         # mutable concept graph or beam. A new episode has its own index.
         view = copy(snapshot)
+        vars(view).pop("audit", None)
         view.relays = view.forward = None
         view.plan = None
         view.validating = ()

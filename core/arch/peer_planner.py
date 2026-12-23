@@ -23,14 +23,17 @@ Strictly task-agnostic: operates on arbitrary discrete/discretized state keys an
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
+from .discrete_operators import discrete_action, discrete_operators, discrete_state, settle_operator
+from .macro_rules import RuleBinding
 from .peer_knowledge import EpisodeMemory, PeerEvidenceArbiter, PeerPrediction
+from .transition_operators import TransitionOperatorConfig
 
 StateKey = Tuple[Any, ...]
 
@@ -55,6 +58,8 @@ class TransitionRule:
     hits: float = 0.0
     counterexamples: float = 0.0
     active: bool = True
+    operator_gains: tuple[int, ...] = ()
+    operator_epoch: int = 0
 
     @property
     def mode_next(self) -> Optional[StateKey]:
@@ -76,7 +81,7 @@ class TransitionRule:
         return float(max(self.next_counts.values()) / self.support)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "rule_id": self.rule_id,
             "state_key": list(self.state_key),
             "action": int(self.action),
@@ -86,10 +91,25 @@ class TransitionRule:
             "counterexamples": float(self.counterexamples),
             "active": bool(self.active),
         }
+        if self.operator_gains or self.operator_epoch:
+            data.update(operator_gains=list(self.operator_gains), operator_epoch=self.operator_epoch,
+                        operator_mode=list(self.mode_next))
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TransitionRule":
         nc = {_str_to_state(k): float(v) for k, v in data.get("next_counts", {}).items()}
+        gains = tuple(data.get("operator_gains", ()))
+        epoch = data.get("operator_epoch", 0)
+        if any(type(x) is not int or x not in (-1, 1) for x in gains) or type(epoch) is not int or epoch < 0:
+            raise ValueError("invalid discrete operator evidence")
+        if gains or epoch:
+            # JSON object sorting need not preserve the previous winner of a tie.
+            mode = discrete_state(data.get("operator_mode"))
+            if mode not in nc or nc[mode] != max(nc.values()):
+                raise ValueError("discrete operator evidence does not match the transition mode")
+            if next(iter(nc)) != mode and sum(v == nc[mode] for v in nc.values()) > 1:
+                nc = {mode: nc[mode], **nc}
         return cls(
             rule_id=str(data["rule_id"]),
             state_key=tuple(data["state_key"]),
@@ -99,6 +119,8 @@ class TransitionRule:
             hits=float(data.get("hits", 0.0)),
             counterexamples=float(data.get("counterexamples", 0.0)),
             active=bool(data.get("active", True)),
+            operator_gains=gains,
+            operator_epoch=epoch,
         )
 
 
@@ -114,7 +136,13 @@ class TransitionRuleKB:
       - Pure JSON serialization completely independent of any neural backend.
     """
 
-    def __init__(self, *, shift_decay: float = 0.65, min_reliability: float = 0.45) -> None:
+    operator_config: TransitionOperatorConfig | None = None  # Also covers old pickled banks.
+
+    def __init__(self, *, shift_decay: float = 0.65, min_reliability: float = 0.45,
+                 operator_config: TransitionOperatorConfig | None = None) -> None:
+        if operator_config is not None and not isinstance(operator_config, TransitionOperatorConfig):
+            raise TypeError("expected TransitionOperatorConfig or None")
+        self.operator_config = operator_config
         self.shift_decay = float(shift_decay)
         self.min_reliability = float(min_reliability)
         self.rules: Dict[Tuple[StateKey, int], TransitionRule] = {}
@@ -124,8 +152,25 @@ class TransitionRuleKB:
         self._id_to_state: List[StateKey] = []
         self._next_rule_num: int = 1
 
+    def _state(self, state):
+        return discrete_state(state) if self.operator_config is not None else tuple(state)
+
+    def _action(self, action):
+        return discrete_action(action) if self.operator_config is not None else int(action)
+
+    def transition_operators(self):
+        """Return current partial state -> next_state operators, one per qualified action.
+
+        With operator_config enabled, state components must be Python integers
+        or strings and actions must be Python integers. Export and execution
+        are read-only. Only observe_transition updates operator evidence.
+        """
+        if self.operator_config is None:
+            return ()
+        return discrete_operators(self.rules.values(), self.operator_config)
+
     def register_state(self, state: StateKey) -> int:
-        s = tuple(state)
+        s = self._state(state)
         idx = self._known_states.get(s)
         if idx is None:
             idx = len(self._id_to_state)
@@ -142,9 +187,9 @@ class TransitionRuleKB:
 
     def observe_transition(self, state: StateKey, action: int, next_state: StateKey) -> TransitionRule:
         """Update explicit transition knowledge strictly from one real observed transition."""
-        s = tuple(state)
-        ns = tuple(next_state)
-        a = int(action)
+        s = self._state(state)
+        ns = self._state(next_state)
+        a = self._action(action)
         self.register_state(s)
         self.register_state(ns)
         key = (s, a)
@@ -185,6 +230,8 @@ class TransitionRuleKB:
         rule.support = sum(rule.next_counts.values())
 
         new_mode = rule.mode_next
+        if self.operator_config is not None:
+            settle_operator(rule, prev_mode, ns, self.operator_config)
         if prev_mode != new_mode:
             if prev_mode is not None:
                 self._by_effect[prev_mode].discard(key)
@@ -193,14 +240,14 @@ class TransitionRuleKB:
         return rule
 
     def get_rule(self, state: StateKey, action: int) -> Optional[TransitionRule]:
-        r = self.rules.get((tuple(state), int(action)))
+        r = self.rules.get((self._state(state), self._action(action)))
         if r is not None and r.active:
             return r
         return None
 
     def rules_from(self, state: StateKey) -> List[TransitionRule]:
         out = []
-        for k in self._by_state.get(tuple(state), ()):
+        for k in self._by_state.get(self._state(state), ()):
             r = self.rules.get(k)
             if r is not None and r.active:
                 out.append(r)
@@ -209,7 +256,7 @@ class TransitionRuleKB:
     def rules_to(self, target_state: StateKey, *, min_reliability: Optional[float] = None) -> List[TransitionRule]:
         th = self.min_reliability if min_reliability is None else float(min_reliability)
         out = []
-        for k in self._by_effect.get(tuple(target_state), ()):
+        for k in self._by_effect.get(self._state(target_state), ()):
             r = self.rules.get(k)
             if r is not None and r.active and r.mode_next == tuple(target_state) and r.reliability >= th:
                 out.append(r)
@@ -245,25 +292,39 @@ class TransitionRuleKB:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "shift_decay": self.shift_decay,
             "min_reliability": self.min_reliability,
             "next_rule_num": self._next_rule_num,
             "states": [list(s) for s in self._id_to_state],
             "rules": [r.to_dict() for r in self.rules.values()],
         }
+        if self.operator_config is not None:
+            data["operator_config"] = asdict(self.operator_config)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TransitionRuleKB":
+        options = data.get("operator_config")
+        config = TransitionOperatorConfig(**options) if options is not None else None
         kb = cls(
             shift_decay=float(data.get("shift_decay", 0.65)),
             min_reliability=float(data.get("min_reliability", 0.45)),
+            operator_config=config,
         )
         kb._next_rule_num = int(data.get("next_rule_num", 1))
         for st in data.get("states", ()):
             kb.register_state(tuple(st))
         for rd in data.get("rules", ()):
+            if config is not None:
+                discrete_state(rd["state_key"])
+                discrete_action(rd["action"])
+                for state in rd.get("next_counts", {}):
+                    discrete_state(json.loads(state))
             r = TransitionRule.from_dict(rd)
+            if config is not None and (len(r.operator_gains) > config.window or
+                                       (config.qualifies(r.operator_gains) and not r.operator_epoch)):
+                raise ValueError("invalid discrete operator evidence")
             key = (r.state_key, r.action)
             kb.rules[key] = r
             kb._by_state[r.state_key].append(key)
@@ -374,8 +435,8 @@ class BidirectionalPeerPlanner:
         use_neural: bool = True,
     ) -> Tuple[Optional[StateKey], float, List[PeerPrediction], Dict[str, Any]]:
         """Peer-arbitrated next-state prediction for (state, action)."""
-        s = tuple(state)
-        a = int(action)
+        s = self.transition_kb._state(state)
+        a = self.transition_kb._action(action)
         n_s = self.transition_kb.num_states
         preds: List[PeerPrediction] = []
 
@@ -413,9 +474,9 @@ class BidirectionalPeerPlanner:
         use_neural: bool = True,
     ) -> None:
         """Observe one real transition (s, a -> s_next) and update Arbiter, RuleKB & Episode independently!"""
-        s = tuple(state)
-        ns = tuple(next_state)
-        a = int(action)
+        s = self.transition_kb._state(state)
+        ns = self.transition_kb._state(next_state)
+        a = self.transition_kb._action(action)
         # Register states first so arbiter indices match
         self.transition_kb.register_state(s)
         tgt_idx = self.transition_kb.register_state(ns)
@@ -445,11 +506,11 @@ class BidirectionalPeerPlanner:
     ) -> Tuple[Dict[StateKey, DemandNode], int]:
         """Goal-Backward Demand Propagation through verified explicit TransitionRuleKB."""
         th = self.min_demand_reliability if min_reliability is None else float(min_reliability)
-        allowed = None if available_actions is None else {int(a) for a in available_actions}
+        allowed = None if available_actions is None else {self.transition_kb._action(a) for a in available_actions}
         demands: Dict[StateKey, DemandNode] = {}
         queue: deque[StateKey] = deque()
         for g in goal_states:
-            gt = tuple(g)
+            gt = self.transition_kb._state(g)
             demands[gt] = DemandNode(
                 needed_state=gt,
                 action_to_take=None,
@@ -514,11 +575,11 @@ class BidirectionalPeerPlanner:
         in-flight actions using its own learned transition rules to obtain ``s_eff = s_{t+L}``
         — the exact future state where the newly chosen action will actually take effect!
         """
-        s0 = tuple(current_state)
+        s0 = self.transition_kb._state(current_state)
         pending_known = True
         for a_pend in pending_actions:
             ns_p, pr_p, _, _ = self.predict_transition(
-                s0, int(a_pend), neural_predictor=neural_predictor, use_neural=use_neural,
+                s0, a_pend, neural_predictor=neural_predictor, use_neural=use_neural,
             )
             if ns_p is None or pr_p <= 1e-4:
                 # The effective state is unknown. Do not claim a verified plan
@@ -526,8 +587,8 @@ class BidirectionalPeerPlanner:
                 pending_known = False
                 break
             s0 = ns_p
-        goals = {tuple(g) for g in goal_states}
-        actions = [int(a) for a in available_actions]
+        goals = {self.transition_kb._state(g) for g in goal_states}
+        actions = [self.transition_kb._action(a) for a in available_actions]
 
         # 1. Backward Demand Pass from Goals
         can_search = bool(actions) and pending_known
@@ -669,6 +730,29 @@ class BidirectionalPeerPlanner:
             backward_nodes_expanded=back_exp,
             chosen_source="fallback",
         )
+
+    def operators_for_plan(self, plan: PlanResult):
+        """Resolve a completed plan to reusable operators without awarding credit.
+
+        A plan can depend on episodic predictions or a previous transition
+        mode. Require every step to agree with today's qualified tables.
+        """
+        if (not plan.meeting_found or not plan.action_plan
+                or len(plan.state_plan) != len(plan.action_plan) + 1):
+            return ()
+        available = {op.metadata["action"]: op for op in self.transition_kb.transition_operators()}
+        if not available:
+            return ()
+        operators = []
+        for state, action, successor in zip(plan.state_plan, plan.action_plan, plan.state_plan[1:]):
+            op = available.get(discrete_action(action))
+            if op is None:
+                return ()
+            result = op.apply(RuleBinding({"state": state}), None)
+            if not result.success or result.bindings.get("next_state") != discrete_state(successor):
+                return ()
+            operators.append(op)
+        return tuple(operators)
 
     def export_knowledge_json(self) -> str:
         """Serialize ONLY neural-independent planning knowledge (TransitionRuleKB + Arbiter)."""

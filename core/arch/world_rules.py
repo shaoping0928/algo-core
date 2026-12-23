@@ -6,8 +6,10 @@ from math import isfinite
 import numpy as np
 
 from .residual_search import ResidualRuleSearch
+from .discovery_budget import AdaptiveProposalConfig, spare_trials
 from .rule_numeric import numeric_values as _numeric
 from .rule_sharing import SharedExpressions, encode_term
+from .transition_operators import TransitionOperatorConfig
 
 
 class WorldRuleBank:
@@ -18,7 +20,12 @@ class WorldRuleBank:
     """
 
     def __init__(self, dimensions, *, review=False, fit_baseline=False, specialize=False,
-                 share=False, properties=False, quick_screen=False, opportunity_windows=False):
+                 share=False, properties=False, quick_screen=False, opportunity_windows=False,
+                 operator_config: TransitionOperatorConfig | None = None,
+                 proposal_config: AdaptiveProposalConfig | None = None,
+                 weighted_predictions: bool = False):
+        if operator_config is not None and not isinstance(operator_config, TransitionOperatorConfig):
+            raise ValueError("operator_config must be a TransitionOperatorConfig")
         self.control = None
         self.share = share
         self.properties = None
@@ -27,7 +34,8 @@ class WorldRuleBank:
             self.properties = PropertyMemory(dimensions)
         # Changes to trial allocation can alter the rest of the rule population.
         # Review the resulting bank as a whole before granting it control.
-        if review or specialize or share or properties or quick_screen or opportunity_windows:
+        if (review or specialize or share or properties or quick_screen or opportunity_windows
+                or operator_config is not None or proposal_config is not None or weighted_predictions):
             from .world_rule_review import WorldRuleReview
             self.control = WorldRuleReview()
         self.learners = tuple(
@@ -36,10 +44,14 @@ class WorldRuleBank:
                                context_selection=True, fit_baseline=fit_baseline,
                                quick_screen=quick_screen,
                                opportunity_windows=opportunity_windows,
+                               operator_config=operator_config,
+                               proposal_config=proposal_config,
+                               weighted_predictions=weighted_predictions,
                                specialize=specialize, property_slots=3 if properties else 0)
             for i in range(dimensions))
         self.baseline = None
         self._issued = None
+        self._votes = None
 
     def bind_associations(self, bank, input_nodes):
         """Bind exactly the state columns used by apply, in predictor order.
@@ -73,9 +85,12 @@ class WorldRuleBank:
         self.properties.library.merge(library)
 
     def check_refit(self):
-        """A pending screen must be settled against its original background."""
-        if self.baseline is not None and any(getattr(m, "quick_screen", None) is not None
-                                             for m in self.learners):
+        """Pending trials and votes must settle on their issuing background."""
+        if self.baseline is not None and any(
+                getattr(m, "quick_screen", None) is not None
+                or getattr(m, "proposal_config", None) is not None
+                or getattr(m, "weighted_predictions", False)
+                or getattr(m, "operator_bank", None) is not None for m in self.learners):
             raise RuntimeError("settle or cancel the pending forecast before refitting")
 
     def refit(self):
@@ -86,6 +101,10 @@ class WorldRuleBank:
             # memory replay must leave the entire unreviewed bank frozen.
             if getattr(self, "control", None) is not None:
                 learner.archive.revision += 1
+            # Do not reuse the old model's gain estimates for fresh proposals.
+            operators = getattr(learner, "operator_bank", None)
+            if operators is not None:
+                operators.clear()
             if learner.specialization is not None:
                 learner.specialization.refit()
             screen = getattr(learner, "quick_screen", None)
@@ -134,6 +153,7 @@ class WorldRuleBank:
             x = (*map(float, inputs[0]), float(actions[0]))
             self.baseline = result[0, :width].copy()
             self._issued = []
+            self._votes = {}
             try:
                 for i, learner in enumerate(self.learners):
                     trace = {}
@@ -143,6 +163,9 @@ class WorldRuleBank:
                     if control is None:
                         result[0, i] = value
                     self._issued.append((value, trace["expression"], trace["winner"]))
+                    votes = trace.get("votes", ())
+                    if len(votes) > 1:
+                        self._votes[i] = votes
             except Exception:
                 self.cancel()
                 raise
@@ -157,7 +180,18 @@ class WorldRuleBank:
         with np.errstate(over="ignore", invalid="ignore"):
             for i, learner in enumerate(self.learners):
                 original = result[:, i]
-                for expr in learner.ranked_expressions():
+                if (getattr(learner, "weighted_predictions", False)
+                        and sum(r.status == "active" for r in learner.library.macro_rules()) > 1):
+                    # Which operands resolve, and hence the normalized weights,
+                    # can differ by row. Use the same arbiter as factual issues.
+                    values = np.asarray([
+                        learner.predict((*map(float, row), float(action)), float(base))
+                        for row, action, base in zip(inputs, actions, original, strict=True)
+                    ], dtype=float)
+                else:
+                    expr = next(learner.ranked_expressions(), None)
+                    if expr is None:
+                        continue
                     values = _numeric(expr, columns, original)
                     valid = np.isfinite(values)
                     if not valid.all():
@@ -166,10 +200,9 @@ class WorldRuleBank:
                         for j in np.flatnonzero(~np.broadcast_to(valid, original.shape)):
                             x = (*map(float, inputs[j]), float(actions[j]))
                             values[j] = learner.predict(x, float(original[j]))
-                    if measuring and np.any(original != values):
-                        control.intervened = True
-                    original[:] = values
-                    break
+                if measuring and np.any(original != values):
+                    control.intervened = True
+                original[:] = values
 
     def settle(self, observed, *, tree=None, episode=None):
         if self.baseline is None:
@@ -191,8 +224,19 @@ class WorldRuleBank:
             share = getattr(self, "share", False)
             properties = getattr(self, "properties", None)
             selected = {}
+            ensembles = {}
+            votes = getattr(self, "_votes", None) or {}
             for i, (value, expression, winner) in enumerate(self._issued):
-                if expression is not None:
+                if i in votes:
+                    # A combined prediction is not attributable to any single
+                    # rule. Score each recorded vote against its own forecast.
+                    gains = {(s.rule.rule_id, s.rule.version): s.gain for s in prepared[i][1]}
+                    ensembles[i] = dict(
+                        applied=getattr(self, "control", None) is None,
+                        baseline=float(self.baseline[i]), prediction=value,
+                        gain=float(errors[i]) - prepared[i][0].error,
+                        votes=tuple(dict(v, gain=gains[v["rule_id"], v["version"]]) for v in votes[i]))
+                elif expression is not None:
                     rule = self.learners[i].library.get_rule(winner)
                     selected[i] = dict(rule_id=winner, version=rule.version,
                                        applied=getattr(self, "control", None) is None,
@@ -226,8 +270,12 @@ class WorldRuleBank:
         shared = None
         if share and any(m.discovery_due() for m in self.learners):
             shared = SharedExpressions(self.learners, tree)
+        bonuses = spare_trials(self.learners)
         for learner in self.learners:
-            learner._discover(shared)
+            if learner in bonuses:
+                learner._discover(shared, bonus=1)
+            else:
+                learner._discover(shared)
         if properties is not None:
             # Publish after the entire discovery round. A rule verified at
             # this step cannot leak into an adjacent target on the same step.
@@ -235,7 +283,10 @@ class WorldRuleBank:
                 properties.discover(learner)
             for learner, items in zip(self.learners, promotions):
                 properties.publish(learner, items)
-        return dict(selected=selected, baseline_mse=base_mse, mse=mse)
+        feedback = dict(selected=selected, baseline_mse=base_mse, mse=mse)
+        if ensembles:
+            feedback["ensembles"] = ensembles
+        return feedback
 
     def cancel(self):
         """A cutoff without a usable observation supplies no credit."""
@@ -244,4 +295,4 @@ class WorldRuleBank:
             screen = getattr(learner, "quick_screen", None)
             if screen is not None:
                 screen.pending = ()
-        self.baseline = self._issued = None
+        self.baseline = self._issued = self._votes = None

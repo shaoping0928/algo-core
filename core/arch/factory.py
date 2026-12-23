@@ -38,6 +38,8 @@ from .stage_bridge import StageBridge
 from .stage_recall import StageRecall, StageRecallConfig
 from .stage_forecast import StageForecastConfig, StageForecasts
 from .termination import TerminationModel
+from .transition_operators import TransitionOperatorConfig
+from .discovery_budget import AdaptiveProposalConfig
 
 
 def build_slot_growth_system(
@@ -460,10 +462,15 @@ def build_search_system(
     stage_dyadic_view: bool = False,
     encoder: Encoder | None = None,
     outcome_rule_kb: bool = False,
+    world_rule_operators: TransitionOperatorConfig | None = None,
+    world_rule_proposals: AdaptiveProposalConfig | None = None,
+    world_rule_weighted_predictions: bool = False,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
-    Conditional retries, sharing, property memory and quick screening imply world_rule_review.
+    Conditional retries, sharing, property memory, quick screening, opportunity
+    windows, learned transition operators, adaptive proposals and weighted
+    predictions imply world_rule_review.
     """
     config = config or SystemConfig()
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
@@ -483,6 +490,12 @@ def build_search_system(
         raise ValueError("world_rule_quick_screen requires residual_rules=True")
     if world_rule_opportunity_windows and not residual_rules:
         raise ValueError("world_rule_opportunity_windows requires residual_rules=True")
+    if world_rule_operators is not None and not residual_rules:
+        raise ValueError("world_rule_operators requires residual_rules=True")
+    if world_rule_proposals is not None and not residual_rules:
+        raise ValueError("world_rule_proposals requires residual_rules=True")
+    if world_rule_weighted_predictions and not residual_rules:
+        raise ValueError("world_rule_weighted_predictions requires residual_rules=True")
     if active_inquiry_explore and not event_scene_shadow:
         raise ValueError("active_inquiry_explore requires event_scene_shadow=True")
     if event_rule_control_review and not (event_rule_shadow or event_scene_shadow):
@@ -592,6 +605,9 @@ def build_search_system(
                                         properties=world_rule_properties,
                                         quick_screen=world_rule_quick_screen,
                                         opportunity_windows=world_rule_opportunity_windows,
+                                        operator_config=world_rule_operators,
+                                        proposal_config=world_rule_proposals,
+                                        weighted_predictions=world_rule_weighted_predictions,
                                         fit_baseline=world_rule_affine, specialize=world_rule_specialization)
         world.rule_bank.bind_associations(edge_bank, world.concept_inputs(node_bank.layout_ids[None, :])[0])
         # Shifting the corrected window must not remove the history features

@@ -719,7 +719,7 @@ def _operands(snapshot, cfg):
                 yield trial
 
 
-def _discover(snapshot, demand, cfg, state, *, plan=None, control=None):
+def _discover(snapshot, demand, cfg, state, *, plan=None, control=None, fresh=None):
     options = cfg.discovery
     ordinary = _propose(snapshot, demand.actual, cfg)
     if options is None:
@@ -737,9 +737,10 @@ def _discover(snapshot, demand, cfg, state, *, plan=None, control=None):
     if snapshot.known and cfg.max_hops > 1:
         groups["extend"] = replay(_extend_known(snapshot, demand, cfg), "extended")
     if options.operators:
+        extra = dict(recursive_subgoals=True, stats=state.stats, fresh=fresh) if options.recursive_subgoals else {}
         formulas = derive(snapshot, demand, _operands(snapshot, cfg),
-                          (*snapshot.known, *snapshot.operand_trials),
-                          options.operators, options.combinations, options.depth)
+                          state.formula_operands(snapshot, options),
+                          options.operators, options.combinations, options.depth, **extra)
         groups["derive"] = replay(formulas, "derived")
     seen = set()
     if plan is not None:
@@ -756,8 +757,12 @@ def _discover(snapshot, demand, cfg, state, *, plan=None, control=None):
                 break
             # Split the remaining cap across the still feasible operators.
             quota = max(1, (cfg.beam - len(seen)) // len(groups))
+            before = state.stats["derive_work"]
             batch = list(islice(groups.pop(action), quota))
-            plan.finish(len(batch), cfg.beam, batch)
+            if action == "derive" and options.recursive_subgoals:
+                plan.finish(state.stats["derive_work"] - before, options.combinations, batch)
+            else:
+                plan.finish(len(batch), cfg.beam, batch)
             for path in batch:
                 if path not in seen:
                     seen.add(path)
@@ -1008,7 +1013,13 @@ class PointerSearch:
         return tuple((tuple(refs), self._without_source(snapshot, baseline, votes, excluded))
                      for excluded, refs in groups.items())
 
-    def forecast(self, tree, context, *, baseline=None, learn=False):
+    def forecast(self, tree, context, *, baseline=None, learn=False, trace=None):
+        """Optionally expose pre-feedback votes and enable settlement diagnostics.
+
+        The caller owns trace. It is never attached to a saved model or history.
+        After a successful settlement the original pending snapshot also exposes
+        proposals (including immediate losses) and history-displaced paths.
+        """
         if learn and self.pending is not None:
             raise RuntimeError("settle or cancel the previous forecast first")
         self._check_window()
@@ -1041,6 +1052,10 @@ class PointerSearch:
                 tree = None
         snapshot = _Snapshot(tree, context, self.config, self.concepts, self.relay_policy, learn)
         snapshot.plan = plan
+        if trace is not None:
+            trace["votes"] = ()
+            if learn:
+                snapshot.audit = True
         if plan:
             if snapshot.skipped:
                 result = PointerPrediction(baseline, reason=plan.events[-1].reason)
@@ -1105,6 +1120,8 @@ class PointerSearch:
                 if layered:
                     snapshot.trial_conditions[trial.path] = (
                         snapshot.context_matches(trial) if self.config.evaluation == "conditional" else None)
+        if trace is not None:
+            trace["votes"] = tuple(votes)
         result = (PointerPrediction(baseline, reason="budget") if snapshot.overflow
                   else self._resolve_votes(votes, baseline))
         if learn:
@@ -1275,7 +1292,7 @@ class PointerSearch:
         return {p: s for p, s in evidence.items() if p in keep}, retired
 
     def _stage_control(self, plan, snapshot, baseline, result, actual, trials, proposed,
-                       evidence, archive, waiting, kept):
+                       evidence, archive, discovery, kept, fresh):
         control = self.internal_control
         gain = int(same_symbol(result.value, actual)) - int(same_symbol(baseline, actual))
         contributors = ()
@@ -1288,19 +1305,36 @@ class PointerSearch:
         # training rows. A forgotten path that is rediscovered gets a new ID.
         sources = {}
         lineage = {}
+        retained = {}
         if control.config.delayed:
-            live = evidence.keys() | archive.keys() | set(waiting)
+            live = evidence.keys() | archive.keys() | set(discovery.waiting)
             sources = {p: refs for p, refs in control.sources.items() if p in live}
             lineage = {p: chain for p, chain in control.lineage.items() if p in live}
+            known = {t.path for t in snapshot.known}
+            # Refresh only on an independent pre-feedback read. The feedback
+            # that demoted this version is not evidence in its favour.
+            for path, _ in discovery.operands:
+                retained[path] = (control.operand_lineage(path, None) if path in known
+                                  else control.retained_lineage.get(path, ()))
             origins = {op.action: plan.origin(op.action) for op in plan.events}
             for p in proposed:
                 if p in live and p not in sources:
                     producer = origins[plan.producers[p]]
                     sources[p] = (origins["recall"], producer)
                     if p.formula and isinstance(p.formula.operand, PointerPath):
-                        operand = p.formula.operand
-                        owner = snapshot.operand_parents.get(operand)
-                        lineage[p] = control.operand_lineage(operand, owner)
+                        # Fresh parts share the parent's discovery operation.
+                        # They do not inherit a same-shaped retired version's
+                        # credit or earn validation from the proposing fact.
+                        parts = nested_operands(p)
+                        chain = tuple((part, sources[p]) for part in islice(parts, fresh.get(p, 0)))
+                        operand = next(parts, None)
+                        if operand is not None:
+                            owner = snapshot.operand_parents.get(operand)
+                            if owner is not None or operand in known:
+                                chain += control.operand_lineage(operand, owner)
+                            else:
+                                chain += control.retained_lineage.get(operand, ())
+                        lineage[p] = chain
                     if (producer.action == "search" and "associate" in origins
                             and (p.query_offset, p.offsets[0]) in snapshot.assisted):
                         sources[p] += (origins["associate"],)
@@ -1313,6 +1347,7 @@ class PointerSearch:
                     sources[p] = (*previous, origins[action])
         updated = control.settle(plan, gain, contributors, sources)
         updated.lineage = lineage
+        updated.retained_lineage = retained
         return updated
 
     def settle(
@@ -1372,10 +1407,13 @@ class PointerSearch:
                     same, total = snapshot.terminal_counts[path]
                     stat.bits += log2((total + same) / (2 * same)) if hit else -1.0
             proposed = []
+            fresh = {}
             if demand.needed and not snapshot.skipped and not (plan and snapshot.overflow):
                 if discovery:
                     discovery.stats["demands"] += 1
                 params = dict(plan=plan, control=self.internal_control) if plan else {}
+                if options and options.recursive_subgoals:
+                    params["fresh"] = fresh
                 for path in _discover(snapshot, demand, self.config, discovery, **params):
                     if path not in evidence:
                         borrowed = (snapshot.relays.borrowed(path.link.root)
@@ -1399,10 +1437,18 @@ class PointerSearch:
             retired = {}
             scores = {}
             before = evidence
+            displaced = ()
+            audit = getattr(snapshot, "audit", False)
             if len(evidence) > self.max_rules:
                 if discovery:
                     scores = discovery.potential(proposed, snapshot, options)
                 evidence, retired = self._prune(evidence, usage_step, scores, recalled)
+                if audit and any(gain for gain, _ in scores.values()):
+                    # Remove just historical scores, holding association priorities,
+                    # the exact candidate batch and pre-pruning evidence fixed.
+                    no_history = {p: (0, weight) for p, (_, weight) in scores.items()}
+                    alternative, _ = self._prune(before, usage_step, no_history, recalled)
+                    displaced = tuple(p for p in alternative if p not in evidence)
             kept = ()
             if discovery:
                 untried = [p for p, stat in before.items()
@@ -1418,7 +1464,9 @@ class PointerSearch:
                 if plan and untried and options.reserve:
                     kept = tuple(p for p in discovery.waiting if p not in old)
                     plan.finish(len(kept), min(options.probes, options.reserve), kept)
-                discovery.remember(snapshot, demand, options)
+                live = ({p for p in evidence if self.verified(p, evidence)}
+                        if options.operand_horizon and options.operand_policy == "inactive" else ())
+                discovery.remember(snapshot, demand, options, live=live)
             if structure_copy is not None and not snapshot.skipped:
                 published = {p.link.root for p in evidence
                              if p.link and self.verified(p, evidence)}
@@ -1444,7 +1492,7 @@ class PointerSearch:
             if plan:
                 next_control = self._stage_control(
                     plan, snapshot, baseline, result, actual, trials, proposed,
-                    evidence, archive, discovery.waiting, kept)
+                    evidence, archive, discovery, kept, fresh)
         except Exception:
             self._restore_policy(policy_checkpoint)
             self._restore_relays(snapshot.relays, relay_checkpoint)
@@ -1466,4 +1514,8 @@ class PointerSearch:
             self.structure.step = structure_copy.step
         if self.config.relay_width:
             self.concepts = concepts
+        if audit:
+            snapshot.proposals = tuple(proposed)
+            snapshot.screen_displaced = displaced
+            snapshot.fresh_operands = {p: fresh[p] for p in proposed if p in fresh}
         return tuple(p for p in proposed if p in self.evidence)

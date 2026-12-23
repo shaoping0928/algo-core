@@ -104,9 +104,15 @@ def _run_rule_arm(
     support_shrinkage: float = 4.0,
     factor_epochs: int = 3,
     factor_lr: float = 0.04,
+    fit_targets: np.ndarray | None = None,
+    val1_targets: np.ndarray | None = None,
+    val2_targets: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """Run full non-gradient rule discovery -> 2-fold validation promotion -> joint fit."""
     V = len(vocab)
+    ft = fit_stream[1:] if fit_targets is None else fit_targets
+    v1t = val1_stream[1:] if val1_targets is None else val1_targets
+    v2t = val2_stream[1:] if val2_targets is None else val2_targets
     lib = ContextFeatureLibrary(
         vocab_size=V,
         min_validations=2,
@@ -120,11 +126,12 @@ def _run_rule_arm(
     prim_props = engine.propose_primitives(
         fit_stream, val1_stream,
         base_train_logits=fit_logits, base_val_logits=val1_logits,
+        train_targets=fit_targets, val_targets=val1_targets,
     )
     selected_prims = [p for p in prim_props if p.selected and p.node is not None]
 
-    base_v1 = _eval_logits(val1_logits, val1_stream[1:], V)
-    base_v2 = _eval_logits(val2_logits, val2_stream[1:], V)
+    base_v1 = _eval_logits(val1_logits, v1t, V)
+    base_v2 = _eval_logits(val2_logits, v2t, V)
 
     factor_cfg = FeatureFactorConfig(
         lr=factor_lr, weight_decay=1e-4, epochs=2,
@@ -141,9 +148,9 @@ def _run_rule_arm(
         b_v1 = profiler.buckets(val1_stream, node)
         b_v2 = profiler.buckets(val2_stream, node)
         head = SparseFeatureFactorHead(V, bc, factor_cfg)
-        head.fit(fit_logits, b_fit, fit_stream[1:])
-        m1 = _eval_logits(head.apply_logits(val1_logits, b_v1), val1_stream[1:], V)
-        m2 = _eval_logits(head.apply_logits(val2_logits, b_v2), val2_stream[1:], V)
+        head.fit(fit_logits, b_fit, ft)
+        m1 = _eval_logits(head.apply_logits(val1_logits, b_v1), v1t, V)
+        m2 = _eval_logits(head.apply_logits(val2_logits, b_v2), v2t, V)
         g1 = lib.record_validation(node.feature_id, base_v1["nll"], m1["nll"], m1["tokens"], version=node.version)
         g2 = lib.record_validation(node.feature_id, base_v2["nll"], m2["nll"], m2["tokens"], version=node.version)
         prop.validation_gains = [g1, g2]
@@ -165,6 +172,7 @@ def _run_rule_arm(
         comp_props = engine.propose_compositions(
             active_prims, fit_stream, val1_stream,
             round_index=1, base_train_logits=fit_logits, base_val_logits=val1_logits,
+            train_targets=fit_targets, val_targets=val1_targets,
         )
         selected_comps = [p for p in comp_props if p.selected and p.node is not None]
         for prop in selected_comps:
@@ -175,9 +183,9 @@ def _run_rule_arm(
             b_v1 = profiler.buckets(val1_stream, node)
             b_v2 = profiler.buckets(val2_stream, node)
             head = SparseFeatureFactorHead(V, bc, factor_cfg)
-            head.fit(fit_logits, b_fit, fit_stream[1:])
-            m1 = _eval_logits(head.apply_logits(val1_logits, b_v1), val1_stream[1:], V)
-            m2 = _eval_logits(head.apply_logits(val2_logits, b_v2), val2_stream[1:], V)
+            head.fit(fit_logits, b_fit, ft)
+            m1 = _eval_logits(head.apply_logits(val1_logits, b_v1), v1t, V)
+            m2 = _eval_logits(head.apply_logits(val2_logits, b_v2), v2t, V)
             g1 = lib.record_validation(node.feature_id, base_v1["nll"], m1["nll"], m1["tokens"], version=node.version)
             g2 = lib.record_validation(node.feature_id, base_v2["nll"], m2["nll"], m2["tokens"], version=node.version)
             prop.validation_gains = [g1, g2]
@@ -205,12 +213,12 @@ def _run_rule_arm(
             for nd in active_sorted
         ]
         b_fits = [profiler.buckets(fit_stream, nd) for nd in active_sorted]
-        joint_fit_factors(fit_logits, heads_cand, b_fits, fit_stream[1:], config=factor_cfg)
+        joint_fit_factors(fit_logits, heads_cand, b_fits, ft, config=factor_cfg)
         # Verify joint stack strictly improves val2 over base
         v2_joint = val2_logits.copy()
         for hd, nd in zip(heads_cand, active_sorted):
             v2_joint = hd.apply_logits(v2_joint, profiler.buckets(val2_stream, nd))
-        m_v2_j = _eval_logits(v2_joint, val2_stream[1:], V)
+        m_v2_j = _eval_logits(v2_joint, v2t, V)
         if m_v2_j["nll"] < base_v2["nll"]:
             heads = heads_cand
             active_kept = active_sorted
@@ -218,7 +226,7 @@ def _run_rule_arm(
             # Fallback: keep single best validated rule if joint overfit
             best_nd = active_sorted[0]
             hd0 = SparseFeatureFactorHead(V, profiler.bucket_count(best_nd), factor_cfg)
-            hd0.fit(fit_logits, profiler.buckets(fit_stream, best_nd), fit_stream[1:])
+            hd0.fit(fit_logits, profiler.buckets(fit_stream, best_nd), ft)
             heads = [hd0]
             active_kept = [best_nd]
 
@@ -252,9 +260,10 @@ def _collect_concrete_examples(
     *,
     max_wins: int = 5,
     max_losses: int = 3,
+    targets: np.ndarray | None = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     V = len(vocab)
-    targets = stream[1:]
+    targets = stream[1:] if targets is None else targets
     valid = (targets > 0) & (targets < V)
     idx = np.nonzero(valid)[0]
     if len(idx) == 0:
@@ -354,10 +363,10 @@ def main() -> None:
         n_scalar_regimes=4, seed=13,
     ))
     bridge_wiki.fit(model, w_fit_docs, vocab=vocab, record_examples=True)
-    wf_s, wf_l, wf_sig = bridge_wiki.pack_documents_stream(model, w_fit_docs)
-    wv1_s, wv1_l, wv1_sig = bridge_wiki.pack_documents_stream(model, w_v1_docs)
-    wv2_s, wv2_l, wv2_sig = bridge_wiki.pack_documents_stream(model, w_v2_docs)
-    wte_s, wte_l, wte_sig = bridge_wiki.pack_documents_stream(model, w_te_docs)
+    wf_s, wf_l, wf_sig, wf_t = bridge_wiki.pack_documents_stream(model, w_fit_docs, return_targets=True)
+    wv1_s, wv1_l, wv1_sig, wv1_t = bridge_wiki.pack_documents_stream(model, w_v1_docs, return_targets=True)
+    wv2_s, wv2_l, wv2_sig, wv2_t = bridge_wiki.pack_documents_stream(model, w_v2_docs, return_targets=True)
+    wte_s, wte_l, wte_sig, wte_t = bridge_wiki.pack_documents_stream(model, w_te_docs, return_targets=True)
     print(f"Extracted & quantized causal neural signals in {time.perf_counter() - t0:.1f}s", flush=True)
 
     # Inspect unsupervised concepts learned by DeepTree on unseen wiki_zhihu!
@@ -412,7 +421,7 @@ def main() -> None:
         ),
     ]
 
-    w_base_te = _eval_logits(wte_l, wte_s[1:], V)
+    w_base_te = _eval_logits(wte_l, wte_t, V)
     print(
         f"\n  [wiki_zhihu Blind Test Base (Frozen 1.29M DeepTree)] "
         f"NLL={w_base_te['nll']:.5f} PPL={w_base_te['ppl']:.2f} Top-1={w_base_te['top1']:.2%} ({w_base_te['hits']}/{w_base_te['tokens']})",
@@ -425,9 +434,10 @@ def main() -> None:
             arm_name, vocab, boundary_ids,
             wf_s, wf_l, wv1_s, wv1_l, wv2_s, wv2_l,
             wiki_provider, pcfg, support_shrinkage=4.0,
+            fit_targets=wf_t, val1_targets=wv1_t, val2_targets=wv2_t,
         )
         te_after_logits = res["apply_fn"](wte_s, wte_l)
-        m_te = _eval_logits(te_after_logits, wte_s[1:], V)
+        m_te = _eval_logits(te_after_logits, wte_t, V)
         nll_gain = w_base_te["nll"] - m_te["nll"]
         net_hits = m_te["hits"] - w_base_te["hits"]
         print(
@@ -449,6 +459,7 @@ def main() -> None:
             combined_examples_wiki[arm_name] = _collect_concrete_examples(
                 vocab, wte_s, wte_l, te_after_logits,
                 res["profiler"], res["active_nodes"], bridge_wiki,
+                targets=wte_t,
             )
 
     # =========================================================================
@@ -470,16 +481,16 @@ def main() -> None:
         n_scalar_regimes=4, seed=29,
     ))
     bridge_mt.fit(model, mt_fit_docs, vocab=vocab, record_examples=True)
-    mf_s, mf_l, mf_sig = bridge_mt.pack_documents_stream(model, mt_fit_docs)
-    mv1_s, mv1_l, mv1_sig = bridge_mt.pack_documents_stream(model, mt_v1_docs)
-    mv2_s, mv2_l, mv2_sig = bridge_mt.pack_documents_stream(model, mt_v2_docs)
+    mf_s, mf_l, mf_sig, mf_t = bridge_mt.pack_documents_stream(model, mt_fit_docs, return_targets=True)
+    mv1_s, mv1_l, mv1_sig, mv1_t = bridge_mt.pack_documents_stream(model, mt_v1_docs, return_targets=True)
+    mv2_s, mv2_l, mv2_sig, mv2_t = bridge_mt.pack_documents_stream(model, mt_v2_docs, return_targets=True)
 
     precomp_mt = [(mf_s, mf_sig), (mv1_s, mv1_sig), (mv2_s, mv2_sig)]
     test_packed = {}
     for key, desc, texts in splits["test_topics"]:
         docs_t = [np.array([stoi.get(c, 0) for c in t], dtype=np.int64) for t in texts if len(t) >= 3]
-        ts, tl, tsig = bridge_mt.pack_documents_stream(model, docs_t)
-        test_packed[key] = (desc, ts, tl, tsig)
+        ts, tl, tsig, targets = bridge_mt.pack_documents_stream(model, docs_t, return_targets=True)
+        test_packed[key] = (desc, ts, tl, targets)
         precomp_mt.append((ts, tsig))
     mt_provider = bridge_mt.make_live_provider(model, precomputed=precomp_mt)
 
@@ -530,6 +541,7 @@ def main() -> None:
             arm_name, vocab, boundary_ids,
             mf_s, mf_l, mv1_s, mv1_l, mv2_s, mv2_l,
             mt_provider, pcfg, support_shrinkage=6.0,
+            fit_targets=mf_t, val1_targets=mv1_t, val2_targets=mv2_t,
         )
         print(f"\n  [{arm_name}] promoted={res['n_promoted']}", flush=True)
         for r in res["promoted_rules"]:
@@ -538,9 +550,9 @@ def main() -> None:
         tot_gain_weighted = 0.0
         tot_toks = 0
         tot_hits = 0
-        for key, (desc, ts, tl, _) in test_packed.items():
-            m0 = _eval_logits(tl, ts[1:], V)
-            m1 = _eval_logits(res["apply_fn"](ts, tl), ts[1:], V)
+        for key, (desc, ts, tl, targets) in test_packed.items():
+            m0 = _eval_logits(tl, targets, V)
+            m1 = _eval_logits(res["apply_fn"](ts, tl), targets, V)
             dg = m0["nll"] - m1["nll"]
             dh = m1["hits"] - m0["hits"]
             per_topic[key] = {

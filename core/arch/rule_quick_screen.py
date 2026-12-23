@@ -63,6 +63,7 @@ class Ticket:
     gain: float
     past: str
     outcomes: list = field(default_factory=list)
+    operator_bindings: tuple = ()
 
     def rank(self):
         return priority(band(self.outcomes)), priority(self.past), self.gain
@@ -105,7 +106,7 @@ class RuleQuickScreen:
             self.stats["refit_carried"] += 1
             self.events.append((int(clock), "refit_carry", term))
 
-    def ticket(self, learner, term, gain):
+    def ticket(self, learner, term, gain, *, operator_bindings=()):
         # Never use the proposal-building window as an independent check.
         prior = []
         if len(self.history) == 2 * self.window:
@@ -127,7 +128,7 @@ class RuleQuickScreen:
                     prior.append(None)
         label = band(prior)
         self.stats["past_"+label] += 1
-        return Ticket(term, learner.clock, gain, label)
+        return Ticket(term, learner.clock, gain, label, operator_bindings=operator_bindings)
 
     def park(self, ticket, clock):
         if (not guarded(ticket.term) or ticket.term in self.waiting
@@ -145,16 +146,20 @@ class RuleQuickScreen:
         self.events.append((clock, "park", ticket.term))
         return True
 
-    def track(self, rule, term, clock, gain):
+    def track(self, rule, term, clock, gain, *, operator_bindings=()):
         if guarded(term):
             rule.metadata["screen_guard"] = (self.revision, clock, gain)
+            if operator_bindings:
+                rule.metadata["screen_bindings"] = operator_bindings
 
     def return_unseen(self, rule, term, clock):
         """An unused guard gets its remaining lifetime, never another full TTL."""
         origin = rule.metadata.get("screen_guard")
         if not origin or origin[0] != self.revision or rule.metadata.get("screen_observed"):
             return
-        if self.park(Ticket(term, origin[1], origin[2], "unavailable"), clock):
+        ticket = Ticket(term, origin[1], origin[2], "unavailable",
+                        operator_bindings=rule.metadata.get("screen_bindings", ()))
+        if self.park(ticket, clock):
             rule.metadata["screen_returned"] = True
             self.stats["returned"] += 1
 

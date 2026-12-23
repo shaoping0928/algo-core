@@ -148,12 +148,16 @@ class InternalControl:
         # A bounded chain of (operand, frozen sources) for each live formula.
         # The child's current validation history may describe another use.
         self.lineage = {}
+        # An expired or rediscovered path may no longer have the same sources.
+        # Keep only the versions held by the bounded operand memory.
+        self.retained_lineage = {}
         self.last = self.credits = ()
         self.ledger = InternalLedger(config.log_capacity)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.__dict__.setdefault("lineage", {})
+        self.__dict__.setdefault("retained_lineage", {})
 
     def operand_lineage(self, operand, parent):
         """Lock the specific supporting version, even after child eviction."""

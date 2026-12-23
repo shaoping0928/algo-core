@@ -158,20 +158,44 @@ def _operands(snapshot, verified, logic, depth, budget):
             yield pos, value
 
 
-def derive(snapshot, demand, paths, verified, operators, budget, depth):
+def derive(snapshot, demand, paths, verified, operators, budget, depth, *,
+           recursive_subgoals=False, stats=None, fresh=None):
     """Meet inverse demands with a bounded index of already-visible operands.
 
-    Charge one unit per inverse lookup and per additional match in a bucket.
-    A repeated value or an unconstrained inverse cannot bypass the cap.
+    Charge one unit per inverse lookup, additional bucket match and parent
+    join. All depths share that cap. Only complete formulas leave the search.
+    fresh maps each new root to the number of newly built nested definitions
+    preceding any already supported operand in its chain.
     """
     logic = type(demand.actual) is bool
     target = _scalar(demand.actual, logic)
     ops = [op for op in validate_operators(operators) if (op in _LOGIC) == logic]
     if target is None or not ops or budget <= 0 or depth <= 0:
         return
-    choices = list(_operands(snapshot, verified, logic, min(depth, MAX_RULE_STEPS), budget))
-    if not choices:
+    depth = min(depth, MAX_RULE_STEPS)
+    choices = list(_operands(snapshot, verified, logic, depth, budget))
+    if not choices and not recursive_subgoals:
         return
+
+    def valid_reads():
+        for trial in islice(paths, budget):
+            p = trial.path
+            if p is not None and p.formula is None:
+                value = _scalar(trial.value, logic)
+                if value is not None:
+                    yield p, value
+
+    reads = valid_reads()
+    raw = set()
+    if recursive_subgoals:
+        # A new literal read can itself close a demand, even when the query
+        # contains only keys. Keep previously supported operands first.
+        reads = tuple(reads)
+        supported = {p for p, _ in choices}
+        for path, value in reads:
+            if path.link is None and path not in supported and path not in raw:
+                choices.append((path, value))
+                raw.add(path)
     index = defaultdict(list)
     for operand, other in choices:
         index[other].append((operand, other))
@@ -195,35 +219,107 @@ def derive(snapshot, demand, paths, verified, operators, budget, depth):
             return (item for k in ordered[max(pos - 1, 0):pos + 1] for item in index[k])
         return ()
 
-    seen = set()
     remaining = budget
-    for trial in islice(paths, budget):
-        primary = trial.path
-        if primary is None or primary.formula is not None:
-            continue
-        value = _scalar(trial.value, logic)
-        if value is None:
-            continue
-        for op in ops:
-            for reverse in ((False, True) if op in ("sub", "div") else (False,)):
-                if not remaining:
+
+    def spend(kind):
+        nonlocal remaining
+        if not remaining:
+            return False
+        remaining -= 1
+        if stats is not None:
+            stats["derive_work"] += 1
+            stats[kind] += 1
+        return True
+
+    directions = [(op, reverse) for op in ops
+                  for reverse in ((False, True) if op in ("sub", "div") else (False,))]
+    # Consecutive hard facts must not keep starving the same late operators.
+    # The cursor is part of staged discovery state, so cancellation and
+    # failed settlement cannot rotate it.
+    if recursive_subgoals and stats is not None:
+        offset = stats.get("derive_exhausted", 0) % len(directions)
+        directions = directions[offset:] + directions[:offset]
+
+    def branches(root):
+        if root:
+            for path, value in reads:
+                for op, reverse in directions:
+                    yield path, value, op, reverse
+        else:
+            # Rotate across anchors before moving to the next operator.
+            for op, reverse in directions:
+                for path, value in reads:
+                    if path.link is None:
+                        yield path, value, op, reverse
+
+    def solve(goals, levels):
+        # Group equal subgoals. Try one operation across all requests before
+        # the next, so an early failed branch cannot consume every lookup.
+        pending = defaultdict(list)
+        seen, solved = set(), set()
+        root = levels == depth
+        for primary, value, op, reverse in branches(root):
+            for goal in goals:
+                if not spend("root_lookups" if root else "subgoal_lookups"):
                     return
-                remaining -= 1
-                needed = _needs(op, target, value, reverse)
+                needed = _needs(op, goal, value, reverse)
                 for i, (operand, other) in enumerate(matches(needed)):
-                    if i:
-                        if not remaining:
-                            return
-                        remaining -= 1
-                    if operand == primary:
+                    if i and not spend("extra_matches"):
+                        return
+                    if operand == primary or (type(operand) is not int and
+                                              formula_depth(operand.formula) >= levels):
                         continue
                     args = (other, value) if reverse else (value, other)
-                    if _compute(op, *args) != target:
+                    actual = _compute(op, *args)
+                    if actual != goal:
                         continue
+                    solved.add(goal)
                     pair = (operand, primary) if reverse else (primary, operand)
                     key = op, pair if op in ("sub", "div") else frozenset(pair)
                     if key not in seen:
                         seen.add(key)
-                        yield replace(primary, formula=PointerFormula(op, operand, reverse))
-        if not remaining:
+                        path = replace(primary, formula=PointerFormula(op, operand, reverse))
+                        yield goal, path, actual, int(operand in raw)
+                if recursive_subgoals and levels > 1 and needed and len(needed) == 1:
+                    wanted = _scalar(next(iter(needed)), logic)
+                    if wanted is not None and wanted != goal:
+                        pending[wanted].append((goal, primary, value, op, reverse))
+                if not remaining:
+                    return
+
+        # Keep all shallow alternatives. Only spend another level on unmet
+        # goals, and stop when every requested result has an explanation.
+        if not pending or len(solved) == len(goals):
             return
+        if solved:
+            pending = {k: [edge for edge in edges if edge[0] not in solved]
+                       for k, edges in pending.items()}
+            pending = {k: edges for k, edges in pending.items() if edges}
+        for wanted, child, other, count in solve(pending, levels - 1):
+            for goal, primary, value, op, reverse in pending[wanted]:
+                if not spend("subgoal_joins"):
+                    return
+                args = (other, value) if reverse else (value, other)
+                actual = _compute(op, *args)
+                if actual == goal:
+                    solved.add(goal)
+                    path = replace(primary, formula=PointerFormula(op, child, reverse))
+                    yield goal, path, actual, count + 1
+                if not remaining:
+                    return
+            if len(solved) == len(goals):
+                return
+
+    emitted = set()
+    for _, path, _, count in solve((target,), depth):
+        if path in emitted:
+            continue
+        emitted.add(path)
+        if count:
+            if fresh is not None:
+                fresh[path] = count
+            if stats is not None:
+                stats["subgoal_formulas"] += 1
+        yield path
+    if recursive_subgoals and not emitted and not remaining and stats is not None:
+        stats["derive_exhausted"] += 1

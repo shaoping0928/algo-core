@@ -88,6 +88,116 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         self.assertEqual(int(np.count_nonzero(targets > 0)), expected_valid)
         self.assertEqual(len(targets), len(base_lo))
 
+        lib = ContextFeatureLibrary(vocab_size=12)
+        engine = FeatureProposalEngine(lib, FeatureProfiler(lib, list(range(12))))
+        raw, _, *_ = engine._precompute_base(stream, stream, base_lo, base_lo)
+        train, val, *_ = engine._precompute_base(
+            stream, stream, base_lo, base_lo, train_targets=targets, val_targets=targets,
+        )
+        np.testing.assert_array_equal(train, np.flatnonzero(targets))
+        np.testing.assert_array_equal(val, train)
+        np.testing.assert_array_equal(np.setdiff1d(raw, train), [7, 15])
+        self.assertIn(10, train)  # The 0 inside the second document still predicts 2.
+
+    def test_masked_scores_match_explicit_row_removal_for_signals_and_pairs(self):
+        def signals(stream):
+            return {"a": stream[:-1] % 2, "b": stream[:-1] // 2}
+
+        tr = np.array([1, 2, 3, 0, 1, 2, 3, 0, 3, 2, 1, 2])
+        va = np.array([3, 0, 2, 3, 0, 1, 2, 1])
+        ft, vt = tr[1:].copy(), va[1:].copy()
+        ft[[3, 7]] = 0
+        vt[1] = 0
+        # Compact reference streams carry only valid targets and the matching
+        # precomputed signals. Their first tokens identify the split.
+        compact_tr, compact_va = np.r_[1, ft[ft > 0]], np.r_[2, vt[vt > 0]]
+
+        def compact_signals(stream):
+            original, y = (tr, ft) if stream[0] == 1 else (va, vt)
+            return {name: values[y > 0] for name, values in signals(original).items()}
+
+        for conditional in (False, True):
+            with self.subTest(conditional=conditional):
+                lib = ContextFeatureLibrary(vocab_size=4)
+                profiler = FeatureProfiler(lib, list(range(4)), signal_provider=signals)
+                engine = FeatureProposalEngine(lib, profiler, config=FeatureProposalConfig(
+                    include_surface_primitives=False, external_signals=(("a", 2), ("b", 2)),
+                ))
+                ref = FeatureProposalEngine(lib, FeatureProfiler(
+                    lib, list(range(4)), signal_provider=compact_signals,
+                ))
+                params, ref_params = {}, {}
+                if conditional:
+                    for name, y in (("base_train_logits", ft), ("base_val_logits", vt)):
+                        logits = np.zeros((len(y), 4), dtype=np.float32)
+                        logits[y == 0] = np.nan
+                        params[name] = logits
+                        ref_params[name] = logits[y > 0]
+                params.update(train_targets=ft, val_targets=vt)
+                prims = engine.propose_primitives(tr, va, **params)
+                for p in prims:
+                    p.node.status = "active"
+                pairs = engine.propose_compositions(lib.active_nodes(), tr, va, **params)
+                self.assertEqual(len(pairs), 1)
+                for p in prims + pairs:
+                    expected = ref._score(p.node, compact_tr, compact_va, **ref_params)
+                    self.assertAlmostEqual(p.raw_discovery_score, expected)
+                    self.assertAlmostEqual(engine._score(p.node, tr, va, **params), expected)
+
+    def test_masked_rows_do_not_create_artificial_partitions(self):
+        stream = np.asarray([1, 2, 1, 2, 1, 2, 1, 2, 1])
+        targets = stream[1:].copy()
+        targets[4:] = 0
+        lib = ContextFeatureLibrary(vocab_size=3)
+        profiler = FeatureProfiler(lib, list(range(3)), signal_provider=lambda _: {
+            "a": [0, 1, 0, 1, 0, 1, 0, 1],
+            "b": [0, 1, 0, 1, 1, 0, 1, 0],
+            "c": [0, 0, 0, 0, 1, 1, 1, 1],
+        })
+        engine = FeatureProposalEngine(lib, profiler, config=FeatureProposalConfig(
+            include_surface_primitives=False, external_signals=(("a", 2), ("b", 2), ("c", 2)),
+            pre_content_gate=FeatureContentGate(), dedup_nmi=0.95,
+        ))
+        with self.assertRaisesRegex(ValueError, "targets"):
+            engine.propose_primitives(stream, stream, val_targets=targets[:-1])
+        self.assertFalse(engine.history)
+        props = engine.propose_primitives(stream, stream, train_targets=targets)
+        self.assertEqual({p.feature_id: p.rejection_reason for p in props}, {
+            "sig_a": None, "sig_b": "redundant_partition", "sig_c": "low_bucket_entropy",
+        })
+
+    def test_probe_arms_forward_mask_to_discovery_and_composition(self):
+        from unittest.mock import patch
+        from probes.neuro_symbolic_rule_bridge_probe import _run_rule_arm
+        from probes.neuro_symbolic_v2_closed_loop_probe import _run_gpu_arm
+
+        stream = np.repeat(np.tile([1, 2, 3], 8), 4)
+        stream[::12] = 0
+        targets = stream[1:].copy()
+        targets[::12] = 0
+        logits = np.zeros((len(targets), 5), dtype=np.float32)
+        logits[targets == 0] = np.nan
+        cfg = FeatureProposalConfig(
+            include_surface_primitives=False, external_signals=(("a", 2), ("b", 2)),
+        )
+
+        def signals(x):
+            return {"a": x[:-1] == 1, "b": x[:-1] == 2}
+
+        original = FeatureProposalEngine._score
+
+        def record(engine, node, *args, **kwargs):
+            scores[node.kind] = original(engine, node, *args, **kwargs)
+            return scores[node.kind]
+
+        for arm in (_run_rule_arm, _run_gpu_arm):
+            scores = {}
+            with self.subTest(arm=arm.__name__), patch.object(FeatureProposalEngine, "_score", record):
+                arm("tiny", list("01234"), (), stream, logits, stream, logits, stream, logits,
+                    signals, cfg, fit_targets=targets, val1_targets=targets, val2_targets=targets)
+                self.assertEqual(set(scores), {"external_signal", "pair_compose"})
+                self.assertTrue(all(np.isfinite(score) for score in scores.values()))
+
     def test_neuro_symbolic_rule_proposal_composition_and_factor_fit(self):
         # Train tiny model briefly on two-regime synthetic docs so its hidden states separate regimes
         m = self._build_small_model()
@@ -110,8 +220,8 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         ))
         bridge.fit(m, docs[:20], vocab=vocab)
 
-        tr_stream, tr_logits, tr_sigs = bridge.pack_documents_stream(m, docs[:20])
-        va_stream, va_logits, va_sigs = bridge.pack_documents_stream(m, docs[20:30])
+        tr_stream, tr_logits, tr_sigs, tr_targets = bridge.pack_documents_stream(m, docs[:20], return_targets=True)
+        va_stream, va_logits, va_sigs, va_targets = bridge.pack_documents_stream(m, docs[20:30], return_targets=True)
         te_stream, te_logits, te_sigs = bridge.pack_documents_stream(m, docs[30:])
 
         provider = bridge.make_live_provider(
@@ -133,6 +243,7 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         )
         proposals = engine.propose_primitives(
             tr_stream, va_stream, base_train_logits=tr_logits, base_val_logits=va_logits,
+            train_targets=tr_targets, val_targets=va_targets,
         )
         selected = [p for p in proposals if p.selected and p.node is not None]
         self.assertGreater(len(selected), 0)
@@ -150,7 +261,7 @@ class TestSemanticFeatureBridge(unittest.TestCase):
             head = SparseFeatureFactorHead(
                 len(vocab), bc, FeatureFactorConfig(epochs=2, support_shrinkage=2.0, seed=3),
             )
-            head.fit(tr_logits, b_tr, tr_stream[1:])
+            head.fit(tr_logits, b_tr, tr_targets)
             va_after = head.apply_logits(va_logits, b_va)
             self.assertEqual(va_after.shape, va_logits.shape)
             self.assertTrue(np.all(np.isfinite(va_after)))
@@ -160,6 +271,7 @@ class TestSemanticFeatureBridge(unittest.TestCase):
         comps = engine.propose_compositions(
             lib.active_nodes(), tr_stream, va_stream,
             base_train_logits=tr_logits, base_val_logits=va_logits,
+            train_targets=tr_targets, val_targets=va_targets,
         )
         self.assertTrue(any(c.node is not None for c in comps))
 

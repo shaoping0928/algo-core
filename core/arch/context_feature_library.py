@@ -919,8 +919,8 @@ class FeatureProfiler:
         )
         return {node.key: self.buckets(stream, node) for node in selected}
 
-    def audit(self, stream, node: ContextFeatureNode) -> FeatureContentAudit:
-        buckets = self.buckets(stream, node)
+    def audit(self, stream, node: ContextFeatureNode, *, rows=slice(None)) -> FeatureContentAudit:
+        buckets = self.buckets(stream, node)[rows]
         total = int(len(buckets))
         if total == 0:
             return FeatureContentAudit(

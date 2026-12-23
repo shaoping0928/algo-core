@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from probes import pointer_search_crosswoz_bridge as bridge  # noqa: E402
+from probes.pointer_lifecycle import PointerLifecycle  # noqa: E402
 from probes.pointer_evaluation_comparison import (  # noqa: E402
     MAX_RULES, NGRAM_COUNT, ONLINE_COUNT, _read, paired_delta,
 )
@@ -42,17 +43,23 @@ def arm_configs(*, ablate=False):
     return configs
 
 
-def fit_with_births(cfg, docs, base_pred):
-    ctrl = bridge.ReferenceRuleController(path_search=cfg, max_rules=MAX_RULES)
+def fit_with_births(cfg, docs, base_pred, *, audit=False, max_rules=None):
+    ctrl = bridge.ReferenceRuleController(
+        path_search=cfg, max_rules=MAX_RULES if max_rules is None else max_rules)
     rules = ctrl.rules
+    lifecycle = PointerLifecycle() if audit else None
     first_entry, first_trial, first_verified = {}, {}, {}
     resident, resident_trials, reserve_trials = set(), set(), set()
     counts = Counter(positions=0, conflicts=0, errors=0, visible_errors=0, proposed_steps=0,
                      proposals=0, entered_steps=0, entries=0, trial_steps=0, trials=0,
                      reserve_trials=0)
     for step, (_, ctx, baseline, actual) in enumerate(bridge._examples(ctrl, docs, base_pred), 1):
-        result = ctrl.forecast(ctx, baseline=baseline, learn=True)
-        snapshot, _, _, trials = rules.pending
+        if lifecycle is not None:
+            result, snapshot, trials = lifecycle.learn(ctrl, ctx, baseline, actual)
+        else:
+            result = ctrl.forecast(ctx, baseline=baseline, learn=True)
+            snapshot, _, _, trials = rules.pending
+            ctrl.observe_result(ctx, actual, prediction=result.value, rule=result.path)
         frozen = set(trials)
         recalled = frozen.intersection(getattr(snapshot, "recalled", ()))
         counts["positions"] += 1
@@ -60,7 +67,6 @@ def fit_with_births(cfg, docs, base_pred):
         if actual != result.value:
             counts["errors"] += 1
             counts["visible_errors"] += actual in snapshot.index
-        ctrl.observe_result(ctx, actual, prediction=result.value, rule=result.path)
         counts["proposed_steps"] += snapshot.proposal_count > 0
         counts["proposals"] += snapshot.proposal_count
         # Re-entry from reserve need not be a new proposal. Track the actual
@@ -93,6 +99,8 @@ def fit_with_births(cfg, docs, base_pred):
                   unique_reserve_trialled=len(reserve_trials),
                   unique_reserve_only_trialled=len(reserve_trials - resident_trials))
     training = dict(counts)
+    if lifecycle is not None:
+        training["lifecycle"] = lifecycle.report()
     training["discovery_stats"] = dict(getattr(rules, "discovery_stats", {}))
     training["admitted_paths"] = [
         dict(path=asdict(path), entered=first_entry[path], trialled=first_trial[path],
@@ -102,9 +110,9 @@ def fit_with_births(cfg, docs, base_pred):
     return ctrl, training
 
 
-def run_arm(name, cfg, train_docs, dev_docs, base_pred, rank):
+def run_arm(name, cfg, train_docs, dev_docs, base_pred, rank, *, audit=False):
     start = time.perf_counter()
-    ctrl, train = fit_with_births(cfg, train_docs, base_pred)
+    ctrl, train = fit_with_births(cfg, train_docs, base_pred, audit=audit)
     arm = bridge.evaluate_arm(name, ctrl, train["conflicts"], dev_docs, base_pred, rank)
     arm["train"] = train
     arm["config"] = asdict(cfg)
@@ -118,6 +126,8 @@ def main(argv=None):
     parser.add_argument("--dev-start", type=int, default=0)
     parser.add_argument("--dev-count", type=int, default=500)
     parser.add_argument("--output", type=Path, default=OUT_JSON)
+    parser.add_argument("--audit", action="store_true",
+                        help="Follow rejected proposals and replay frozen ballots without each rule")
     parser.add_argument("--ablate", action="store_true",
                         help="Separate the effects of historical screening and reserve trials")
     args = parser.parse_args(argv)
@@ -136,7 +146,7 @@ def main(argv=None):
 
     arms = {}
     for name, cfg in arm_configs(ablate=args.ablate).items():
-        arm = run_arm(name, cfg, train_docs, dev_docs, base_pred, rank)
+        arm = run_arm(name, cfg, train_docs, dev_docs, base_pred, rank, audit=args.audit)
         arms[name] = arm
         train, dev = arm["train"], arm["all"]
         print(f"[{name}] errors={train['errors']} visible={train['visible_errors']} "

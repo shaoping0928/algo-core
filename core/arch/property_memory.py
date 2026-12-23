@@ -188,7 +188,9 @@ class PropertyMemory:
 
     def observe(self, learner, actual):
         """Called only after all coordinates have passed factual preflight."""
-        _, _, _, _, winner, trials = learner.pending
+        _, _, _, _, issuer, trials = learner.pending
+        decision = (dict(winner=None, contributors=issuer) if isinstance(issuer, tuple)
+                    else dict(winner=issuer))
         groups = {}
         for rule, _, value, _ in trials:
             origin = rule.metadata.get("property")
@@ -201,7 +203,7 @@ class PropertyMemory:
             if len(set(values.values())) > 1:
                 self.events.append(dict(step=learner.clock+1, target=learner.target,
                                         action="diverge", born=born, predictions=values,
-                                        actual=actual, winner=winner))
+                                        actual=actual, **decision))
 
     def _shortlist(self, learner, rows, width):
         turn = learner.clock // learner.interval - 1
@@ -281,7 +283,7 @@ class PropertyMemory:
 
     def discover(self, learner):
         if (learner.clock % learner.interval or len(learner.history) < learner.window
-                or not any(f.error > 1e-15 for f in learner.history)):
+                or not any(f.error > 1e-15 for f in learner.history) or learner.defer_proposals()):
             return
         slots = learner.available_slots(properties=True)
         alternate = learner.replaceable_property() if slots == 0 else None
