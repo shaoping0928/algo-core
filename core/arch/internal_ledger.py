@@ -48,11 +48,14 @@ class InternalLedger:
     the source operation has left the log.
     """
 
+    # Historical checkpoints only have the per-operation log.
+    facts: tuple = ()
+
     def __init__(self, capacity: int):
         self.kernel = TransitionKernel(max_episodes=capacity, max_feedback=capacity)
         self._step = -1
 
-    def append(self, step: int, events, credits) -> InternalLedger:
+    def append(self, step: int, events, credits, *, fact=None) -> InternalLedger:
         if type(step) is not int or step <= self._step:
             raise ValueError("ledger steps must be nonnegative and strictly increasing")
         kernel = _stage(self.kernel)
@@ -78,6 +81,10 @@ class InternalLedger:
                        TransitionState(inputs, context=event.context),
                        metadata=dict(step=step, index=index))
             metadata = dict(kind="immediate", step=step, index=index)
+            if fact is not None:
+                metadata["phase"] = "forecast" if index < fact.forecast_events else "review"
+                if index + 1 == fact.forecast_events:
+                    metadata.update(loss=fact.loss, baseline_loss=fact.baseline_loss)
             if getattr(event, "prediction_gain", None) is not None:
                 if event.action != "recall" or not isfinite(event.prediction_gain):
                     raise ValueError("invalid factual read gain")
@@ -105,5 +112,7 @@ class InternalLedger:
 
         updated = copy(self)
         updated.kernel = kernel
+        if fact is not None:
+            updated.facts = (*self.facts, fact)[-kernel.max_episodes:]
         updated._step = step
         return updated

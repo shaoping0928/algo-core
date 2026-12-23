@@ -2,7 +2,7 @@
 from collections import Counter
 from dataclasses import asdict
 
-from core.arch.derived_pointer import nested_operands as dependencies
+from core.arch.derived_pointer import child_paths, nested_operands as dependencies
 from core.arch.rule_demand import same_symbol
 from probes.pointer_rejection_audit import PointerRejectionAudit
 
@@ -107,14 +107,18 @@ class PointerLifecycle:
             record("proposed", path)
             if path not in resident:
                 record("pruned_on_arrival", path)
-            if path.formula is not None and type(path.formula.operand) is not int:
-                self.parents.add(path)
-                child = path.formula.operand
+            children = tuple(child_paths(path.formula))
+            if not children:
+                continue
+            self.parents.add(path)
+            record("composed", path)
+            sources = set()
+            for child in children:
                 self.children.add(child)
-                record("composed", path)
                 # Follow the search order even when a recently retained
                 # definition was also read inside a verified parent.
-                if path in view.fresh_operands:
+                if child in view.fresh_branches.get(path, ()) or (
+                        path in view.fresh_operands and path not in view.fresh_branches):
                     source = "subgoal"
                     record("from_subgoal", path)
                 elif child in known:
@@ -126,7 +130,8 @@ class PointerLifecycle:
                 else:
                     source = "retained"
                     record("from_retained_definition", path)
-                self.operand_sources.setdefault(path, source)
+                sources.add(source)
+            self.operand_sources.setdefault(path, next(iter(sources)) if len(sources) == 1 else "mixed")
         # Keep the original birth across reserve trials and archive recalls.
         # A fully forgotten formula can acquire a new source on rediscovery.
         if self.operand_sources:

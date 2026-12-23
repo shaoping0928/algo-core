@@ -12,10 +12,13 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import chain, islice
 from math import isfinite, log2
+from numbers import Real
 
 from .concepts import ConceptGraph
-from .derived_pointer import PointerFormula, apply_formula, derive, formula_window, nested_operands
-from .internal_control import InternalControl, Source
+from .derived_pointer import (
+    PointerFormula, apply_formula, derive, formula_window, nested_operands,
+)
+from .internal_control import ForecastFact, InternalControl, Source
 from .pointer_retention import PairedRead, PointerRetention, isolated_branch
 from .feature_relay import ConceptLink, RelayIndex, RelayPolicy, retained_graph
 from .relay_control import RelayControlConfig
@@ -56,9 +59,15 @@ class PointerSearchConfig:
     evaluation: str = "individual"
     evaluation_window: int = 4096  # factual steps with at least one resolved trial
     discovery: DiscoveryConfig | None = None
+    query_binding: str = "offset"
+    merge_convergent: bool = False
 
     def __post_init__(self):
         for name, value in vars(self).items():
+            if name == "query_binding":
+                if type(value) is not str or value not in ("offset", "record_order"):
+                    raise ValueError("unknown query binding")
+                continue
             if name == "discovery":
                 if value is not None and not isinstance(value, DiscoveryConfig):
                     raise ValueError("invalid discovery configuration")
@@ -72,7 +81,7 @@ class PointerSearchConfig:
                     raise ValueError("window must be a positive integer or None")
                 continue
             if name in ("evidence_retention", "reliability_arbitration", "balanced_frontier",
-                        "context_priority"):
+                        "context_priority", "merge_convergent"):
                 if type(value) is not bool:
                     raise ValueError(f"{name} must be a boolean")
                 continue
@@ -120,10 +129,22 @@ class PointerPath:
     guards: tuple[tuple[int, int, int], ...] = ()
     link: ConceptLink | None = None
     formula: PointerFormula | None = None
+    # Empty retains the original suffix semantics. Otherwise keep only
+    # structural roles, never a training value or a memory identity.
+    query_roles: str = ""
+
+    @property
+    def query_width(self):
+        return len(self.query_roles)
 
     def __post_init__(self):
         if self.formula is not None and not isinstance(self.formula, PointerFormula):
             raise ValueError("invalid pointer formula")
+        if self.formula is not None and self.formula.primary is not None:
+            primary = self.formula.primary
+            if (self.query_offset, self.offsets, self.guards, self.link, self.query_roles) != (
+                    primary.query_offset, primary.offsets, primary.guards, primary.link, primary.query_roles):
+                raise ValueError("derived primary must use the enclosing read")
         if type(self.query_offset) is not int or self.query_offset >= 0:
             raise ValueError("expected a negative query offset")
         if not isinstance(self.offsets, tuple) or not self.offsets or any(
@@ -135,6 +156,11 @@ class PointerPath:
                 or not 0 <= g[0] < len(self.offsets) or g[1] >= 0
                 or g[2] in (0, self.offsets[g[0]]) for g in self.guards):
             raise ValueError("invalid pointer guard")
+        if type(self.query_roles) is not str or (self.query_roles and (
+                any(r not in "kbn" for r in self.query_roles)
+                or -self.query_offset > self.query_width
+                or any(-q > self.query_width for _, q, _ in self.guards))):
+            raise ValueError("invalid query frame")
         if self.link is not None and (not isinstance(self.link, ConceptLink)
                                       or not 0 < self.link.hop < len(self.offsets)):
             raise ValueError("concept links must join two record reads")
@@ -156,6 +182,12 @@ class PointerPrediction:
     path: PointerPath | None = None
     trace: tuple[PointerHop, ...] = ()
     reason: str = "no_match"
+    additional_traces: tuple[tuple[PointerHop, ...], ...] = ()
+
+    @property
+    def routes(self):
+        """All complete routes for this read, sharing one factual outcome."""
+        return (self.trace, *self.additional_traces) if self.trace else ()
 
 
 @dataclass
@@ -174,10 +206,17 @@ class _Snapshot:
     """A complete, bounded index. Never claim uniqueness on a partial scan."""
 
     _collecting = None  # includes history unpickled from earlier checkpoints
+    issued_trials = ()
+    fact_step = None
+    condition_forecast = None
+    merge_convergent = False
+    query_roles = ""
+    projections = None
 
     def __init__(self, tree, context, config, concepts, policy, learn):
         self.context = context
         self.resolve_width = config.resolve_width
+        self.merge_convergent = config.merge_convergent
         self.max_guards_per_hop = config.max_guards_per_hop
         self.guard_budget = config.max_expansions
         self.records = {}
@@ -230,8 +269,42 @@ class _Snapshot:
         if self.overflow:
             self.records.clear()
             self.index.clear()
+        if config.query_binding == "record_order" and not self.overflow and not self.skipped:
+            # Use the complete frozen index, not the subset reached by
+            # search. Distinguish boolean and numeric keys as edges() does.
+            keys = {symbol_key(value) for record in self.records.values()
+                    for value in record if value is not None}
+            # A scalar may happen to equal a record value on one frame.
+            # This must never change a formula's identity or fragment credit.
+            self.query_roles = "".join("b" if type(x) is bool else
+                                       "n" if isinstance(x, Real) else "k" for x in context)
+            linked = tuple(symbol_key(x) in keys for x in context)
+            self.projections = {}
+            for scalars in ("", "b", "n", "bn"):
+                slots = tuple(i for i in range(-len(context), 0)
+                              if linked[i] or self.query_roles[i] in scalars)
+                signature = "".join(self.query_roles[i] if self.query_roles[i] in scalars else "k"
+                                    for i in slots)
+                self.projections[signature] = slots
         self.relays = (RelayIndex(self.index, concepts, config.relay_width, config, policy, learn)
                        if config.relay_width and not self.skipped else None)
+
+    def query_slots(self, roles):
+        # Filtering a partially visible frame can silently reassign roles.
+        # Bind only if the complete original width is accounted for.
+        if self.overflow or self.skipped:
+            return ()
+        if not roles or len(roles) == len(self.context):
+            return range(-len(self.context), 0)
+        return self.projections.get(roles, ()) if self.projections else ()
+
+    def query_slot(self, rule, offset=None):
+        """Map a stored role to the raw query, or abstain on a changed arity."""
+        q = rule.query_offset if offset is None else offset
+        if not rule.query_roles:
+            return q if -q <= len(self.context) else None
+        slots = self.query_slots(rule.query_roles)
+        return slots[q] if slots else None
 
     def edges(self, token, offset, used):
         for node, pos in self.index.get(token, ()):
@@ -265,20 +338,32 @@ class _Snapshot:
         if self.operand_parents:
             self._collecting = {}
 
-    def freeze_operands(self):
+    def freeze_operands(self, *, branches=False):
         # Only reuse values actually read before the outcome. An embedded
         # path can be executed inside its parent even after leaving the pool.
         if self._collecting is not None:
             independent = {v.path for v in self.known}
+            if branches:
+                # Prefer a parent actually resolved on this forecast, even
+                # if another definition of the same operand was listed first.
+                owners = {}
+                for trial in self.known:
+                    for part in nested_operands(trial.path):
+                        owners.setdefault(part, trial.path)
+                self.operand_parents.update(owners)
             self.operand_parents = {p: parent for p, parent in self.operand_parents.items()
                                     if p in self._collecting and p not in independent}
             self.operand_trials = tuple(self._collecting[p] for p in self.operand_parents)
             self._collecting = None
 
-    def resolve(self, rule):
-        if -rule.query_offset > len(self.context):
+    def resolve(self, rule, *, substitute=None):
+        anchor = self.query_slot(rule)
+        if anchor is None:
             return None
-        token = self.context[rule.query_offset]
+        token = self.context[anchor]
+        guards = tuple((h, self.query_slot(rule, q), d) for h, q, d in rule.guards)
+        if any(q is None for _, q, _ in guards):
+            return None
         frontier = [(token, {token}, set(), ())]
         for i, offset in enumerate(rule.offsets):
             # An ambiguous intermediate may have only one viable continuation.
@@ -286,7 +371,7 @@ class _Snapshot:
             following = []
             for current, seen, used, trace in frontier:
                 for edge in self.continuations(current, rule, i, used):
-                    if not all(self.matches(edge, q, d) for h, q, d in rule.guards if h == i):
+                    if not all(self.matches(edge, q, d) for h, q, d in guards if h == i):
                         continue
                     value = self.records[edge.record][edge.target]
                     if value is None or value in seen:
@@ -298,15 +383,38 @@ class _Snapshot:
             if not following:
                 return None
             frontier = following
-        if len(frontier) != 1:
-            return None
         value, _, _, trace = frontier[0]
+        additional = ()
+        if len(frontier) > 1:
+            # Only completed routes can converge. Earlier prefixes may differ
+            # in which records they can still visit, so retain the width cap
+            # and all cycle checks until after the last hop.
+            if not self.merge_convergent:
+                return None
+            slot = (trace[-1].record, trace[-1].target)
+            for _, _, _, route in frontier:
+                if (route[-1].record, route[-1].target) != slot:
+                    return None
+            additional = tuple(row[3] for row in frontier[1:])
+        collecting = self._collecting is not None and substitute is None
+        if substitute is not None:
+            # A physical slot can occur on both sides, even under different
+            # query anchors. Replace all its reads in a terminal comparison.
+            record, position, alternative = substitute
+            if (trace[-1].record, trace[-1].target) == (record, position):
+                value = alternative
         if rule.formula is not None:
-            value = apply_formula(rule.formula, value, self)
+            capture = None
+            if collecting and rule.formula.primary is not None:
+                def capture(child, result):
+                    if child in self.operand_parents:
+                        self._collecting[child] = PointerPrediction(result, child, trace, "resolved", additional)
+            value = apply_formula(rule.formula, value, self, capture=capture,
+                                  substitute=substitute, frame=rule)
             if value is None:
                 return None
-        prediction = PointerPrediction(value, rule, trace, "resolved")
-        if self._collecting is not None and rule in self.operand_parents:
+        prediction = PointerPrediction(value, rule, trace, "resolved", additional)
+        if collecting and rule in self.operand_parents:
             self._collecting[rule] = prediction
         return prediction
 
@@ -316,13 +424,20 @@ class _Snapshot:
         Fields can lie on either side of the retrieved slot. Missing query
         fields do not supply evidence. Both outcomes earn authority separately.
         """
-        edge = trial.trace[0]
+        # A positive alignment must hold regardless of record traversal order.
+        if not trial.additional_traces:
+            return self._aligned(trial.path, trial.trace[0])
+        return all(self._aligned(trial.path, route[0]) for route in trial.routes)
+
+    def _aligned(self, path, edge):
         record = self.records[edge.record]
         anchor = edge.source - int(edge.target < edge.source)
-        for q, value in enumerate(self.context, -len(self.context)):
+        width = path.query_width or len(self.context)
+        for q in range(-width, 0):
+            value = self.context[self.query_slot(path, q)]
             if value is None:
                 continue
-            pos = anchor + q - trial.path.query_offset
+            pos = anchor + q - path.query_offset
             pos += int(pos >= edge.target)
             if pos < 0 or pos >= len(record) or not same_symbol(record[pos], value):
                 return False
@@ -337,16 +452,21 @@ class _Snapshot:
         """
         rule = trial.path
         hop = len(trial.trace) - 1
-        used = {e.record for e in trial.trace[:-1]}
-        seen = {self.context[rule.query_offset]}
-        seen.update(self.records[e.record][e.target] for e in trial.trace[:-1])
+        # A substitute for a shared slot must be eligible for every prefix.
+        # Count that slot only once, regardless of the number of routes.
+        routes = trial.routes
+        used = {e.record for route in routes for e in route[:-1]}
+        seen = {self.context[self.query_slot(rule)]}
+        seen.update(self.records[e.record][e.target] for route in routes for e in route[:-1])
         delta = rule.offsets[-1]
         guards = [d for h, _, d in rule.guards if h == hop]
         numeric = rule.link is not None and rule.link.hop == hop
         if uncovered and numeric:
-            edge = trial.trace[-2]
-            point = self.records[edge.record][edge.target]
-            origin = self.relays.fingerprints[self.relays.rows[point]]
+            origins = set()
+            for route in routes:
+                edge = route[-2]
+                point = self.records[edge.record][edge.target]
+                origins.add(self.relays.fingerprints[self.relays.rows[point]])
             known = set(self.relays.structural_trials.values())
         matches = total = 0
         for node, record in self.records.items():
@@ -363,10 +483,12 @@ class _Snapshot:
                     continue
                 if uncovered and numeric:
                     other = self.relays.fingerprints[self.relays.rows[source]]
-                    if tuple(sorted((origin, other))) in known:
+                    if any(tuple(sorted((origin, other))) in known for origin in origins):
                         continue
                 if rule.formula is not None:
-                    value = apply_formula(rule.formula, value, self)
+                    slot = trial.trace[-1]
+                    value = apply_formula(rule.formula, value, self,
+                                          substitute=(slot.record, slot.target, value), frame=rule)
                     if value is None:
                         continue
                 total += 1
@@ -459,7 +581,7 @@ class _Snapshot:
             # The same conjunction can be discovered in a different order
             # on another record. It must still share one evidence history.
             guards.sort()
-        yield PointerPath(query_offset, tuple(offsets), tuple(guards), link)
+        yield PointerPath(query_offset, tuple(offsets), tuple(guards), link, query_roles=self.query_roles)
         for guard in optional:
             # In multi-guard mode extend the previous hypothesis. Each
             # specialization is still a separate path with its own evidence.
@@ -468,7 +590,8 @@ class _Snapshot:
                 variant = guards
             else:
                 variant = [*guards, guard]
-            yield PointerPath(query_offset, tuple(offsets), tuple(sorted(variant)), link)
+            yield PointerPath(query_offset, tuple(offsets), tuple(sorted(variant)), link,
+                              query_roles=self.query_roles)
 
 
 @dataclass(frozen=True)
@@ -693,6 +816,10 @@ def _extend_known(snapshot, demand, cfg):
                 or same_symbol(trial.value, demand.actual)):
             continue
         used = {edge.record for edge in trial.trace}
+        for route in trial.additional_traces:
+            # A continuation needs one usable prefix. Full resolution checks
+            # the proposed extension again before it can become a candidate.
+            used.intersection_update(edge.record for edge in route)
         for node, pos in snapshot.index.get(trial.value, ()):
             if node in used:
                 continue
@@ -739,7 +866,11 @@ def _discover(snapshot, demand, cfg, state, *, plan=None, control=None, fresh=No
     if snapshot.known and cfg.max_hops > 1:
         groups["extend"] = replay(_extend_known(snapshot, demand, cfg), "extended")
     if options.operators:
-        extra = dict(recursive_subgoals=True, stats=state.stats, fresh=fresh) if options.recursive_subgoals else {}
+        extra = {}
+        if options.recursive_subgoals or options.branch_composition:
+            extra.update(recursive_subgoals=options.recursive_subgoals, stats=state.stats, fresh=fresh)
+        if options.branch_composition:
+            extra["branch_composition"] = True
         formulas = derive(snapshot, demand, _operands(snapshot, cfg),
                           state.formula_operands(snapshot, options),
                           options.operators, options.combinations, options.depth, **extra)
@@ -761,7 +892,7 @@ def _discover(snapshot, demand, cfg, state, *, plan=None, control=None, fresh=No
             quota = max(1, (cfg.beam - len(seen)) // len(groups))
             before = state.stats["derive_work"]
             batch = list(islice(groups.pop(action), quota))
-            if action == "derive" and options.recursive_subgoals:
+            if action == "derive" and (options.recursive_subgoals or options.branch_composition):
                 plan.finish(state.stats["derive_work"] - before, options.combinations, batch)
             else:
                 plan.finish(len(batch), cfg.beam, batch)
@@ -865,9 +996,19 @@ class PointerSearch:
     def discovery_stats(self):
         return dict(self.discovery_state.stats)
 
+    def audit_condition(self, tree, context):
+        """Independent diagnostic read. Never adds a vote or updates any policy."""
+        study = self.discovery_state.study
+        if study is None or study.status != "supported":
+            return None
+        view = _Snapshot(tree, self._slice_context(context), self.config,
+                         self.concepts, self.relay_policy, False)
+        result = study.predict(view, independent=True)
+        return result[0] if result is not None else None
+
     @staticmethod
     def _path_window(path):
-        needed = -path.query_offset
+        needed = max(-path.query_offset, path.query_width)
         for _, query_offset, _ in path.guards:
             needed = max(needed, -query_offset)
         return max(needed, formula_window(path.formula))
@@ -996,7 +1137,8 @@ class PointerSearch:
         plan = snapshot.plan
         feasible = [p for p in self.evidence
                     if self._path_window(p) <= len(snapshot.context)
-                    and snapshot.context[p.query_offset] in snapshot.index]
+                    and (slot := snapshot.query_slot(p)) is not None
+                    and snapshot.context[slot] in snapshot.index]
         serving = [p for p in feasible if p in authorized]
         work = snapshot.read_tokens + len(serving)
         plan.finish(work, self.config.max_tokens + self.max_rules, serving)
@@ -1021,7 +1163,7 @@ class PointerSearch:
         if self.config.reliability_arbitration:
             winner = self._arbitrate_votes(votes)
             if winner is not None:
-                return PointerPrediction(winner.value, winner.path, winner.trace, "arbitrated")
+                return replace(winner, reason="arbitrated")
         return PointerPrediction(baseline, reason="conflict")
 
     def _without_source(self, snapshot, baseline, votes, excluded):
@@ -1122,9 +1264,16 @@ class PointerSearch:
         snapshot.plan = plan
         if trace is not None:
             trace["votes"] = ()
+            if self.config.query_binding == "record_order":
+                trace["query_bindings"] = {
+                    roles: tuple(snapshot.query_slots(roles)) or None
+                    for roles in {p.query_roles for p in paths if p.query_roles}
+                }
             if learn:
                 snapshot.audit = True
         if plan:
+            if learn and plan.config.records_facts:
+                snapshot.fact_step = plan.step
             if snapshot.skipped:
                 result = PointerPrediction(baseline, reason=plan.events[-1].reason)
                 if learn:
@@ -1140,7 +1289,8 @@ class PointerSearch:
                 if plan:
                     plan.finish(len(snapshot.associations), len(context))
             verified = [p for p in self.evidence if self.verified(p)]
-            snapshot.preferred = frozenset((p.query_offset, p.offsets[0]) for p in verified)
+            snapshot.preferred = frozenset((slot, p.offsets[0]) for p in verified
+                                           if (slot := snapshot.query_slot(p)) is not None)
             if discovery.operators:
                 snapshot.prepare_operands(verified)
         if learn and self.structure and not (plan and plan.events[-1].action == "stop"):
@@ -1150,12 +1300,15 @@ class PointerSearch:
                 for w in layer if w.values[-1] in index.rows))
             self.structure.inspect(index, anchors)
         votes, trials = [], {}
+        issued = [] if snapshot.fact_step is not None else None
         for path in paths:
             active = self.verified(path)
             if not active and not learn:
                 continue
             trial = snapshot.resolve(path)
             if trial is not None:
+                if issued is not None:
+                    issued.append(trial)
                 if discovery and active:
                     known.append(trial)
                 trials[path] = trial.value
@@ -1175,7 +1328,7 @@ class PointerSearch:
                     votes.append(trial)
         if discovery:
             snapshot.known = tuple(known)
-            snapshot.freeze_operands()
+            snapshot.freeze_operands(branches=discovery.branch_composition)
             free = self.max_rules - len(trials)
             probe = (not plan or (free and self.discovery_state.waiting and not snapshot.overflow
                                   and plan.choose(control, ("probe",), (int(bool(trials)),))))
@@ -1183,11 +1336,20 @@ class PointerSearch:
             if plan and probe:
                 plan.finish(snapshot.scanned, discovery.probes, snapshot.recalled)
             for trial in previews:
+                if issued is not None:
+                    issued.append(trial)
                 if self.config.min_evidence_bits:
                     snapshot.terminal_counts[trial.path] = snapshot.terminal_pool(trial)
                 if layered:
                     snapshot.trial_conditions[trial.path] = (
                         snapshot.context_matches(trial) if self.config.evaluation == "conditional" else None)
+        if issued is not None:
+            # The record IDs address *this* frozen index. Keep weak reads
+            # and reserve trials without consulting the mutable tree again.
+            snapshot.issued_trials = tuple(issued)
+            study = self.discovery_state.study
+            if study is not None and study.status != "rejected":
+                snapshot.condition_forecast = study.predict(snapshot)
         if trace is not None:
             trace["votes"] = tuple(votes)
         result = (PointerPrediction(baseline, reason="budget") if snapshot.overflow
@@ -1392,29 +1554,28 @@ class PointerSearch:
             # Refresh only on an independent pre-feedback read. The feedback
             # that demoted this version is not evidence in its favour.
             for path, _ in discovery.operands:
-                retained[path] = (control.operand_lineage(path, None) if path in known
-                                  else control.retained_lineage.get(path, ()))
+                owner = snapshot.operand_parents.get(path)
+                if path in known:
+                    retained[path] = control.operand_lineage(path, None)
+                elif self.config.discovery.branch_composition and owner in known:
+                    retained[path] = control.operand_lineage(path, owner)
+                else:
+                    retained[path] = control.retained_lineage.get(path, ())
             origins = {op.action: plan.origin(op.action) for op in plan.events}
             for p in proposed:
                 if p in live and p not in sources:
                     producer = origins[plan.producers[p]]
                     sources[p] = (origins["recall"], producer)
-                    if p.formula and isinstance(p.formula.operand, PointerPath):
-                        # Fresh parts share the parent's discovery operation.
-                        # They do not inherit a same-shaped retired version's
-                        # credit or earn validation from the proposing fact.
-                        parts = nested_operands(p)
-                        chain = tuple((part, sources[p]) for part in islice(parts, fresh.get(p, 0)))
-                        operand = next(parts, None)
-                        if operand is not None:
-                            owner = snapshot.operand_parents.get(operand)
-                            if owner is not None or operand in known:
-                                chain += control.operand_lineage(operand, owner)
-                            else:
-                                chain += control.retained_lineage.get(operand, ())
-                        lineage[p] = chain
+                    if p.formula and (p.formula.primary or isinstance(p.formula.operand, PointerPath)):
+                        # A chain stores a fresh prefix. In a tree either
+                        # child may instead be a new, independently built term.
+                        built = fresh.get(p, 0)
+                        if isinstance(built, int):
+                            built = frozenset(islice(nested_operands(p), built))
+                        lineage[p] = control.bind_operands(p, sources[p], built, known,
+                                                           snapshot.operand_parents)
                     if (producer.action == "search" and "associate" in origins
-                            and (p.query_offset, p.offsets[0]) in snapshot.assisted):
+                            and (snapshot.query_slot(p), p.offsets[0]) in snapshot.assisted):
                         sources[p] += (origins["associate"],)
             for action, paths in (("keep", kept), ("probe", snapshot.recalled),
                                   ("validate", snapshot.validating)):
@@ -1423,7 +1584,14 @@ class PointerSearch:
                         continue
                     previous = tuple(r for r in sources[p] if r.action != action)
                     sources[p] = (*previous, origins[action])
-        updated = control.settle(plan, gain, contributors, sources)
+        fact = None
+        if control.config.records_facts:
+            issued = snapshot.plan.events
+            fact = ForecastFact(plan.step, int(not same_symbol(result.value, actual)),
+                                int(not same_symbol(baseline, actual)), snapshot.skipped,
+                                snapshot.overflow, len(issued), len(trials),
+                                issued[-1].reason if snapshot.plan.stopped else None)
+        updated = control.settle(plan, gain, contributors, sources, fact=fact)
         updated.lineage = lineage
         updated.retained_lineage = retained
         return updated
@@ -1463,6 +1631,8 @@ class PointerSearch:
         usage_step = self._usage_step + int(bool(conditions))
         options = self.config.discovery
         plan = snapshot.plan.fork() if self.internal_control else None
+        if plan:
+            plan.begin_review()
         discovery = self.discovery_state.stage() if options else None
         recalled = snapshot.recalled if options else ()
         demand = DiscoveryDemand("next", result.value, actual, int(not same_symbol(actual, result.value)))
@@ -1504,7 +1674,7 @@ class PointerSearch:
                 if discovery:
                     discovery.stats["demands"] += 1
                 params = dict(plan=plan, control=self.internal_control) if plan else {}
-                if options and options.recursive_subgoals:
+                if options and (options.recursive_subgoals or options.branch_composition):
                     params["fresh"] = fresh
                 for path in _discover(snapshot, demand, self.config, discovery, **params):
                     if path not in evidence:
@@ -1550,7 +1720,7 @@ class PointerSearch:
             if retention is not None and (active is None or active.waiting):
                 allowed = (len(evidence) == self.max_rules and not snapshot.skipped
                            and not snapshot.overflow and (not plan or (
-                               plan.remaining and plan.events[-1].action != "stop")))
+                               plan.remaining and not plan.stopped)))
                 if active is not None:
                     retention = retention.reconsider(self, evidence, snapshot, result, actual, allowed,
                                                      frame=internal_frame, discovery=discovery)
@@ -1585,6 +1755,10 @@ class PointerSearch:
                     live = ({p for p in evidence if self.verified(p, evidence)}
                             if options.operand_horizon and options.operand_policy == "inactive" else ())
                     discovery.remember(snapshot, demand, options, live=live)
+                    if options.condition_window:
+                        from .pointer_conditions import review
+                        review(discovery, plan, self.internal_control, snapshot,
+                               result.value, actual, options)
                 if structure_copy is not None and not snapshot.skipped:
                     published = {p.link.root for p in evidence
                                  if p.link and self.verified(p, evidence)}
@@ -1688,4 +1862,8 @@ class PointerSearch:
         if audit:
             snapshot.proposals = tuple(proposed)
             snapshot.screen_displaced = displaced
-            snapshot.fresh_operands = {p: fresh[p] for p in proposed if p in fresh}
+            snapshot.fresh_operands = {
+                p: count if isinstance(count, int) else len(count)
+                for p in proposed if (count := fresh.get(p))}
+            snapshot.fresh_branches = {
+                p: fresh[p] for p in snapshot.fresh_operands if isinstance(fresh[p], frozenset)}

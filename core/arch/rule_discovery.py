@@ -7,7 +7,8 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from .derived_pointer import formula_depth, validate_operators
 from .edges import EdgeBank
@@ -15,6 +16,9 @@ from .internal_control import InternalControlConfig
 from .pointer_retention import RetentionConfig
 from .rule_budget import MAX_RULE_STEPS
 from .rule_demand import DiscoveryDemand, same_symbol
+
+if TYPE_CHECKING:
+    from .pointer_conditions import ConditionStudy
 
 
 class DiscoveryAssociations:
@@ -56,6 +60,8 @@ class DiscoveryConfig:
     operand_policy: str = "inactive"  # "recent" also retains still-verified paths
     recursive_subgoals: bool = False
     retention: RetentionConfig | None = None
+    branch_composition: bool = False
+    condition_window: int = 0  # Two historical and two subsequent blocks of whole facts.
 
     def __post_init__(self):
         for name in ("history", "reserve", "probes", "screen", "combinations", "depth",
@@ -68,8 +74,16 @@ class DiscoveryConfig:
             raise ValueError("formula depth exceeds the shared rule budget")
         if self.control is not None and not isinstance(self.control, InternalControlConfig):
             raise TypeError("expected InternalControlConfig")
+        if type(self.condition_window) is not int or self.condition_window < 0:
+            raise ValueError("expected a nonnegative condition window")
+        if self.condition_window and (not self.control or not self.control.reflection
+                                      or self.condition_window < 2 or self.screen < 2
+                                      or self.history < 2*self.condition_window):
+            raise ValueError("condition study needs reflection, two reads and two history blocks")
         if type(self.recursive_subgoals) is not bool:
             raise TypeError("recursive_subgoals must be a boolean")
+        if type(self.branch_composition) is not bool:
+            raise TypeError("branch_composition must be a boolean")
         if self.retention is not None and not isinstance(self.retention, RetentionConfig):
             raise TypeError("expected RetentionConfig")
         validate_operators(self.operators)
@@ -92,9 +106,11 @@ class DiscoveryState:
     stats: Counter = field(default_factory=Counter)
     # (immutable relative path, remaining facts). No values or evidence.
     operands: tuple = ()
+    study: ConditionStudy | None = None
+    last_study: int = 0
 
     def stage(self):
-        return DiscoveryState(self.history, self.waiting, self.stats.copy(), self.operands)
+        return replace(self, stats=self.stats.copy())
 
     def formula_operands(self, snapshot, cfg):
         """Read retained paths only if derive runs and has spare operand slots."""
@@ -119,14 +135,23 @@ class DiscoveryState:
 
     def remember(self, snapshot, demand, cfg, *, live=()):
         if cfg.operand_horizon:
-            # Only the verified, resolved pre-outcome set can refresh a lifetime.
-            # Neither re-reading a definition nor discovering its parent can.
+            # Only a verified, resolved pre-outcome root can refresh a lifetime.
+            # Neither consulting the cache nor proposing a parent qualifies.
             # A still-verified definition will be available directly next time.
             # In the "recent" control we deliberately allow that duplication.
             exclude = live if cfg.operand_policy == "inactive" else ()
             recent = {t.path: cfg.operand_horizon for t in snapshot.known
                       if t.path not in exclude and t.path.link is None
                       and formula_depth(t.path.formula) < cfg.depth}
+            if cfg.branch_composition:
+                # Store definitions, never readings or voting evidence. The
+                # parent need not be executable on the next query.
+                roots = {t.path for t in snapshot.known}
+                for part, owner in snapshot.operand_parents.items():
+                    if (owner in roots and part.formula is not None and part not in exclude
+                            and formula_depth(part.formula) < cfg.depth):
+                        recent[part] = cfg.operand_horizon
+                        self.stats["embedded_refreshes"] += 1
             for path, left in self.operands:
                 if path not in recent and path not in exclude:
                     if left > 1:
@@ -174,7 +199,7 @@ class DiscoveryState:
                 if trial is not None:
                     self.stats["screen_matches"] += 1
                     gain += int(same_symbol(trial.value, old.demand.actual)) - int(not old.demand.needed)
-            scores[path] = gain, snapshot.associations.get(path.query_offset, 0.)
+            scores[path] = gain, snapshot.associations.get(snapshot.query_slot(path), 0.)
         return scores
 
     def preview(self, snapshot, trials, cfg, free):

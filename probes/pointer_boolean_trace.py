@@ -30,6 +30,8 @@ def _name(path):
     f = path.formula
     if f is None:
         return left
+    if f.primary is not None:
+        left = f"({_name(f.primary)})"
     op = {"and": "∧", "or": "∨", "xor": "⊕"}[f.op]
     right = _name(f.operand)
     return left + op + (f"({right})" if len(right) > 1 else right)

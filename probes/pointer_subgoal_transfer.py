@@ -35,11 +35,13 @@ def _examples(seed, outer, inner):
             yield ((a, x), (b, y)), (a, b, q), x ^ y ^ q
 
 
-def run(seed, enabled, operators, outer=None, inner=None, *, capacity=8):
+def run(seed, enabled, operators, outer=None, inner=None, *, capacity=8, branch_composition=False,
+        query_binding="offset"):
     options = DiscoveryConfig(operators=operators, recursive_subgoals=enabled,
+                              branch_composition=branch_composition,
                               control=InternalControlConfig())
     model = ReferenceRuleController(max_rules=capacity, path_search=PointerSearchConfig(
-        max_hops=1, evaluation="incremental", discovery=options))
+        max_hops=1, evaluation="incremental", discovery=options, query_binding=query_binding))
     scores = Counter(correct=0, wrong=0, abstain=0)
     proposals = 0
     first = None
@@ -62,6 +64,11 @@ def run(seed, enabled, operators, outer=None, inner=None, *, capacity=8):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-branches", action="store_true",
+                        help="hold recursive discovery on and vary only branch composition")
+    comparison.add_argument("--compare-bindings", action="store_true",
+                            help="hold recursive discovery and branch composition on and vary query binding")
     parser.add_argument("--output", type=Path,
                         default=Path("results/recursive_subgoals/transfer.json"))
     args = parser.parse_args()
@@ -73,8 +80,12 @@ def main():
     report = {}
     for name, config in cases.items():
         report[name] = {}
-        for mode in ("off", "on"):
-            runs = [run(seed, mode == "on", **config) for seed in (7, 17, 27)]
+        for mode in (("offset", "record_order") if args.compare_bindings else ("off", "on")):
+            recursive = args.compare_bindings or args.compare_branches or mode == "on"
+            branches = args.compare_bindings or (args.compare_branches and mode == "on")
+            binding = mode if args.compare_bindings else "offset"
+            runs = [run(seed, recursive, branch_composition=branches, query_binding=binding, **config)
+                    for seed in (7, 17, 27)]
             held = {k: sum(r["held"][k] for r in runs) for k in runs[0]["held"]}
             report[name][mode] = dict(held=held, runs=runs)
         print(name, *(row["held"] for row in report[name].values()), flush=True)
