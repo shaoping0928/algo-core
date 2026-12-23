@@ -251,6 +251,7 @@ class System:
         stage_bridge=None,
         novelty=None,
         virtual_bridge=None,
+        internal_transitions=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -277,6 +278,7 @@ class System:
         self.event_rule_online_review = False
         self.event_rule_online_review_pairs = 12
         self.node_bank = node_bank
+        self.internal_transitions = internal_transitions
         self.edge_bank = edge_bank
         self.termination = termination
         self.stage_bridge = stage_bridge
@@ -446,6 +448,9 @@ class System:
             annotate = getattr(self.value, "annotate_state", None)
             if callable(annotate):
                 state = annotate(state, signal=signal)
+            internal = getattr(self, "internal_transitions", None)
+            if internal is not None and not getattr(self.value, "read_only", False):
+                state = internal.annotate(state)
         return state
 
     def _compose(self, observed: np.ndarray) -> State:
@@ -578,6 +583,7 @@ class System:
         shadow = getattr(self, "transition_shadow", None)
         monitor = getattr(search, "search_monitor", None)
         operations = getattr(self, "operation_monitor", None)
+        internal = getattr(self, "internal_transitions", None)
         beam = getattr(self, "beam_monitor", None)
         reflection = self._reflection()
         if reflection is not None:
@@ -875,6 +881,7 @@ class System:
                         prediction_error=prediction_error,
                         info=info,
                     )
+                    internal_frame = None
                     if tree is not None:
                         transfer = getattr(self.stage_bridge, "transfer", None)
                         committed = tree.append(
@@ -887,7 +894,8 @@ class System:
                             transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
                         if committed and query is not None:
-                            query.settle(tree.frames[-1])
+                            internal_frame = internal.frame(state) if internal is not None else None
+                            query.settle(tree.frames[-1], internal_frame=internal_frame)
                             info["stage_recall"] = dict(query.trace)
                             info["stage_recall_audit"] = query.audit
                         if committed and online is not None:
@@ -918,6 +926,14 @@ class System:
                                 shadow.close()
                             tree.truncate()
                     if tree is None or committed:
+                        if internal is not None:
+                            decision_record = internal.advance(internal_frame)
+                            if decision_record is not None:
+                                info["internal_decision"] = decision_record
+                            if internal.latest:
+                                # Terminal rows and truncated batches may not have
+                                # a later frame to supply next_input_values.
+                                info["internal_next_inputs"] = dict(internal.latest)
                         if fast is not None:
                             arrival = self._compose(observed_next)
                             if next_circuit is not None:
@@ -1075,6 +1091,8 @@ class System:
                     next_state = self._annotate_inputs(
                         next_state, signal=row.signal,
                     )
+                if "internal_next_inputs" in row.info:
+                    next_state = self._apply_input_values(next_state, row.info["internal_next_inputs"])
                 if track_candidates:
                     self._track_candidates(
                         next_state, int(row.episode), int(row.step),
@@ -1949,6 +1967,8 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
         """Reset per-run learner state so ``run()`` can be called again."""
+        if getattr(self, "internal_transitions", None) is not None:
+            self.internal_transitions.reset()
         control = self._world_rule_control()
         if control is not None:
             control.approved_version = None

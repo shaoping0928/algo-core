@@ -97,6 +97,9 @@ class InputNode:
     name: str
     source: str = "internal"
     kind: str = "input"
+    # Self-observations have their own action clock. They must never be
+    # attributed to the environment action or widen its fitted features.
+    internal_only: bool = False
 
     def __post_init__(self) -> None:
         if self.source not in INPUT_NODE_SOURCES:
@@ -224,6 +227,16 @@ class _InputNodeSupport:
         if name not in self.input_ids:
             raise KeyError(name)
         return next(node for node in self.input_nodes if node.name == name)
+
+    def register_internal_inputs(self, names):
+        """Reserve host input IDs before creating detached reader layouts."""
+        names = tuple(names)
+        if len(set(names)) != len(names) or self.input_ids.keys() & set(names):
+            raise ValueError("duplicate internal input name")
+        first = min(self.input_ids.values(), default=0) - 1
+        nodes = [InputNode(first - i, name, internal_only=True) for i, name in enumerate(names)]
+        self.input_nodes.extend(nodes)
+        self.input_ids.update((node.name, node.id) for node in nodes)
 
     def internal_input_layout(self, names):
         """Extend the input namespace for a detached reader, never a fitted column."""

@@ -328,6 +328,8 @@ class EdgeBank:
         changed_inputs = []
         input_pressure = 0.0
         for input_node in input_nodes:
+            if getattr(input_node, "internal_only", False):
+                continue
             before = float(input_values.get(input_node.id, 0.0))
             after = float(next_input_values.get(input_node.id, before))
             if input_node.name in ("pain", "risk"):

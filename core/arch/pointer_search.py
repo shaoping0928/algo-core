@@ -6,6 +6,7 @@ proposes a path, never a transition probability or an external reward.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -15,6 +16,7 @@ from math import isfinite, log2
 from .concepts import ConceptGraph
 from .derived_pointer import PointerFormula, apply_formula, derive, formula_window, nested_operands
 from .internal_control import InternalControl, Source
+from .pointer_retention import PairedRead, PointerRetention, isolated_branch
 from .feature_relay import ConceptLink, RelayIndex, RelayPolicy, retained_graph
 from .relay_control import RelayControlConfig
 from .relay_structure import StructuralMemory
@@ -832,6 +834,8 @@ class PointerSearch:
         options = config.discovery
         self.internal_control = (InternalControl(options.control)
                                  if options and options.control else None)
+        self.retention = (PointerRetention.create(options.retention)
+                          if options and options.retention else None)
         self._usage_step = 0
         # Evicted paths retain statistics only, never a vote or a live graph root.
         self.evidence_archive: dict[PointerPath, _Evidence] = {}
@@ -855,6 +859,7 @@ class PointerSearch:
         self.__dict__.setdefault("discovery_state", DiscoveryState())
         self.__dict__.setdefault("discovery_binding", None)
         self.__dict__.setdefault("internal_control", None)
+        self.__dict__.setdefault("retention", None)
 
     @property
     def discovery_stats(self):
@@ -886,6 +891,47 @@ class PointerSearch:
         if self.config.discovery is None:
             raise ValueError("enable discovery to bind associations")
         self.discovery_binding = DiscoveryAssociations(bank, node_ids)
+
+    def reuse_retention_policy(self, source):
+        """Transfer completed comparisons only, keeping pools and open trials local."""
+        if self.retention is None or not isinstance(source, PointerRetention):
+            raise ValueError("both learners require retention")
+        if (self.pending is not None or self.retention.active is not None
+                or self.retention.following is not None):
+            raise RuntimeError("cannot replace a policy during a pending decision")
+        cfg = self.retention.config
+        if (cfg.horizon != source.config.horizon or cfg.capacity != source.config.capacity
+                or cfg.seed != source.config.seed or cfg.defer != source.config.defer
+                or self.retention.policy.names != source.policy.names
+                or self.retention.policy.kinds != source.policy.kinds):
+            raise ValueError("incompatible retention feedback or model configuration")
+        # Corrections belong to the transferred direct policy. If the source
+        # never learned any, discard stale corrections from the destination.
+        values = self.retention
+        if cfg.lookahead != "off":
+            values = source if source.successor is not None else PointerRetention.create(cfg)
+        improver = evaluator = None
+        if cfg.improvement != "off":
+            fresh = PointerRetention.create(cfg)
+            improver, evaluator = fresh.improver, fresh.evaluator
+            old, new = source.config.evaluation, cfg.evaluation
+            compatible = (source.improver is not None and source.improver.window == cfg.min_pairs
+                          and (cfg.lookahead == "live") == (source.config.lookahead == "live"))
+            if compatible:
+                same_schedule = old and new and (old.ages, old.followup) == (new.ages, new.followup)
+                if same_schedule:
+                    evaluator = copy(source.evaluator)
+                    evaluator.config = new
+                # A fixed-window head and an adaptively credited head train
+                # on different targets, even when the comparison lock matches.
+                old_fixed = old is None or old.mode == "shadow"
+                new_fixed = new is None or new.mode == "shadow"
+                if (old_fixed and new_fixed) or (not old_fixed and not new_fixed and same_schedule):
+                    improver = source.improver
+        self.retention = replace(self.retention, policy=source.policy, review_policy=source.review_policy,
+                                 successor=values.successor, review_successor=values.review_successor,
+                                 improver=improver, evaluator=evaluator, last_evaluation=None,
+                                 last=None, last_review=None, last_reason=None)
 
     def verified(self, path, evidence=None):
         stat = (self.evidence if evidence is None else evidence)[path]
@@ -1024,6 +1070,24 @@ class PointerSearch:
             raise RuntimeError("settle or cancel the previous forecast first")
         self._check_window()
         context = self._slice_context(context)
+        preview = None
+        followup = ()
+        trial_pair = self.retention.active if learn and self.retention is not None else None
+        following = self.retention.following if learn and self.retention is not None else None
+        if following is not None:
+            # Both continuations are private. In particular, later decisions
+            # on the live pool must not become evidence for the older swap.
+            followup = (isolated_branch(following.factual or self, bindings=self),
+                        isolated_branch(following.shadow, bindings=self))
+            for branch in followup:
+                if tree is not None:
+                    tree = PairedRead(tree)
+                branch.forecast(tree, context, baseline=baseline, learn=True)
+        if trial_pair is not None and trial_pair.shadow is not None:
+            preview = isolated_branch(trial_pair.shadow, bindings=self)
+            if tree is not None:
+                tree = PairedRead(tree)
+            preview.forecast(tree, context, baseline=baseline, learn=True)
         layered = self.config.evaluation != "individual"
         review = None
         control = self.internal_control
@@ -1051,6 +1115,10 @@ class PointerSearch:
             if not plan.choose(control, ("recall",), ctx, prior=prior):
                 tree = None
         snapshot = _Snapshot(tree, context, self.config, self.concepts, self.relay_policy, learn)
+        if preview is not None:
+            snapshot.retention_preview = preview
+        if followup:
+            snapshot.retention_followup = followup
         snapshot.plan = plan
         if trace is not None:
             trace["votes"] = ()
@@ -1125,6 +1193,10 @@ class PointerSearch:
         result = (PointerPrediction(baseline, reason="budget") if snapshot.overflow
                   else self._resolve_votes(votes, baseline))
         if learn:
+            if (trial_pair is not None and trial_pair.waiting and not snapshot.skipped
+                    and not snapshot.overflow and (not plan or (
+                        plan.remaining and plan.events[-1].action != "stop"))):
+                snapshot.retention_probe = self.retention.probe(snapshot, trials)
             if self.config.reuse_window and result.path and not same_symbol(result.value, baseline):
                 snapshot.contributors = self._vote_contributors(snapshot, votes, result)
             if (plan and snapshot.complete_ballot and control.config.delayed and result.path in control.sources
@@ -1280,19 +1352,23 @@ class PointerSearch:
                 keep.remove(inactive)
                 keep.add(next((p for p in order[self.max_rules:] if p in admitted),
                               order[self.max_rules]))
+        kept = {p: s for p, s in evidence.items() if p in keep}
+        return kept, self._retired(evidence, kept, recalled)
+
+    def _retired(self, evidence, keep, recalled):
         # Only store paths that actually received subsequent factual evidence.
         # Stage these changes until the rest of settlement has succeeded.
         retired = {}
-        if cfg.evidence_capacity:
+        if self.config.evidence_capacity:
             retired = {
                 p: replace(s, borrowed=(), borrowed_origins=(), needs_recheck=True)
                 for p, s in evidence.items()
                 if p not in keep and (p in self.evidence or p in recalled) and (s.hits or s.misses)
             }
-        return {p: s for p, s in evidence.items() if p in keep}, retired
+        return retired
 
     def _stage_control(self, plan, snapshot, baseline, result, actual, trials, proposed,
-                       evidence, archive, discovery, kept, fresh):
+                       evidence, archive, discovery, kept, fresh, reserved=None):
         control = self.internal_control
         gain = int(same_symbol(result.value, actual)) - int(same_symbol(baseline, actual))
         contributors = ()
@@ -1308,6 +1384,8 @@ class PointerSearch:
         retained = {}
         if control.config.delayed:
             live = evidence.keys() | archive.keys() | set(discovery.waiting)
+            if reserved is not None:
+                live.add(reserved)
             sources = {p: refs for p, refs in control.sources.items() if p in live}
             lineage = {p: chain for p, chain in control.lineage.items() if p in live}
             known = {t.path for t in snapshot.known}
@@ -1351,9 +1429,23 @@ class PointerSearch:
         return updated
 
     def settle(
-        self, context, actual, *, prediction=None, rule=None,
+        self, context, actual, *, prediction=None, rule=None, internal_frame=None,
     ) -> tuple[PointerPath, ...]:
         """Settle one factual forecast, publishing all updates atomically."""
+        # Stage all branches before publishing any. A failed last branch must
+        # leave the factual forecast and every other prediction retryable.
+        with ExitStack() as stack:
+            admitted = stack.enter_context(self._settlement(
+                context, actual, prediction=prediction, rule=rule, internal_frame=internal_frame))
+            snapshot = self.pending[0]
+            preview = getattr(snapshot, "retention_preview", None)
+            for branch in (*getattr(snapshot, "retention_followup", ()), preview):
+                if branch is not None:
+                    stack.enter_context(branch._settlement(branch.pending[0].context, actual))
+            return admitted
+
+    @contextmanager
+    def _settlement(self, context, actual, *, prediction=None, rule=None, internal_frame=None):
         if self.pending is None:
             raise RuntimeError("a factual forecast is required before settlement")
         snapshot, baseline, result, trials = self.pending
@@ -1449,51 +1541,129 @@ class PointerSearch:
                     no_history = {p: (0, weight) for p, (_, weight) in scores.items()}
                     alternative, _ = self._prune(before, usage_step, no_history, recalled)
                     displaced = tuple(p for p in alternative if p not in evidence)
-            kept = ()
-            if discovery:
-                untried = [p for p, stat in before.items()
-                           if p not in evidence and not stat.hits and not stat.misses]
-                if plan and untried and options.reserve:
-                    old = set(discovery.waiting)
-                    untried = [p for p in untried if p.link is None and p not in old]
-                    if untried and not plan.choose(
-                            self.internal_control, ("keep",),
-                            (int(len(old) >= options.reserve), int(bool(snapshot.recalled)))):
-                        untried = []
-                discovery.rotate(snapshot, options, untried, evidence, actual, trials, scores)
-                if plan and untried and options.reserve:
-                    kept = tuple(p for p in discovery.waiting if p not in old)
-                    plan.finish(len(kept), min(options.probes, options.reserve), kept)
-                live = ({p for p in evidence if self.verified(p, evidence)}
-                        if options.operand_horizon and options.operand_policy == "inactive" else ())
-                discovery.remember(snapshot, demand, options, live=live)
-            if structure_copy is not None and not snapshot.skipped:
-                published = {p.link.root for p in evidence
-                             if p.link and self.verified(p, evidence)}
-                origin = (plan.origin("search") if plan and plan.config.delayed
-                          and self.config.reuse_window else None)
-                structure_copy.settle(snapshot.relays, snapshot.contributors,
-                                      not demand.needed, published, origin=origin)
-            concepts = self.concepts
-            if self.config.relay_width and not snapshot.skipped:
-                concepts = retained_graph(
-                    snapshot.relays.graph, evidence,
-                    lambda path: self.verified(path, evidence),
-                    structure_copy.candidates if structure_copy else ())
-            archive = self.evidence_archive
-            if self.config.evidence_capacity and (proposed or recalled or retired):
-                archive = archive.copy()
-                for path in chain(proposed, recalled):
-                    if path in evidence:
+
+            # Pool selection has a separate bounded comparison budget. The
+            # original pruning result is also the baseline in paired trials.
+            retention = self.retention
+            active = retention.active if retention is not None else None
+            choice = None
+            if retention is not None and (active is None or active.waiting):
+                allowed = (len(evidence) == self.max_rules and not snapshot.skipped
+                           and not snapshot.overflow and (not plan or (
+                               plan.remaining and plan.events[-1].action != "stop")))
+                if active is not None:
+                    retention = retention.reconsider(self, evidence, snapshot, result, actual, allowed,
+                                                     frame=internal_frame, discovery=discovery)
+                    choice = retention.active.review
+                elif allowed and demand.needed:
+                    selected = retention.choose(self, before, evidence, scores, discovery, options)
+                    if selected is not None:
+                        retention = retention.start(selected, frame=internal_frame, host=self,
+                                                    kept=evidence, discovery=discovery)
+                        if not retention.active.waiting:
+                            choice = retention.active.choice
+                if internal_frame is not None and retention.active is not None:
+                    retention.observe_before(internal_frame, self, evidence, discovery,
+                                             reviewing=active is not None)
+
+            def finish_pool(evidence, retired, discovery, plan, structure_copy):
+                kept = ()
+                if discovery:
+                    untried = [p for p, stat in before.items()
+                               if p not in evidence and not stat.hits and not stat.misses]
+                    if plan and untried and options.reserve:
+                        old = set(discovery.waiting)
+                        untried = [p for p in untried if p.link is None and p not in old]
+                        if untried and not plan.choose(
+                                self.internal_control, ("keep",),
+                                (int(len(old) >= options.reserve), int(bool(snapshot.recalled)))):
+                            untried = []
+                    discovery.rotate(snapshot, options, untried, evidence, actual, trials, scores)
+                    if plan and untried and options.reserve:
+                        kept = tuple(p for p in discovery.waiting if p not in old)
+                        plan.finish(len(kept), min(options.probes, options.reserve), kept)
+                    live = ({p for p in evidence if self.verified(p, evidence)}
+                            if options.operand_horizon and options.operand_policy == "inactive" else ())
+                    discovery.remember(snapshot, demand, options, live=live)
+                if structure_copy is not None and not snapshot.skipped:
+                    published = {p.link.root for p in evidence
+                                 if p.link and self.verified(p, evidence)}
+                    origin = (plan.origin("search") if plan and plan.config.delayed
+                              and self.config.reuse_window else None)
+                    structure_copy.settle(snapshot.relays, snapshot.contributors,
+                                          not demand.needed, published, origin=origin)
+                concepts = self.concepts
+                if self.config.relay_width and not snapshot.skipped:
+                    concepts = retained_graph(
+                        snapshot.relays.graph, evidence,
+                        lambda path: self.verified(path, evidence),
+                        structure_copy.candidates if structure_copy else ())
+                archive = self.evidence_archive
+                if self.config.evidence_capacity and (proposed or recalled or retired or choice):
+                    archive = archive.copy()
+                    for path in evidence:
                         archive.pop(path, None)
-                archive.update(retired)
-                while len(archive) > self.config.evidence_capacity:
-                    del archive[next(iter(archive))]
-            if plan:
-                next_control = self._stage_control(
-                    plan, snapshot, baseline, result, actual, trials, proposed,
-                    evidence, archive, discovery, kept, fresh)
-        except Exception:
+                    archive.update(retired)
+                    while len(archive) > self.config.evidence_capacity:
+                        del archive[next(iter(archive))]
+                next_control = None
+                if plan:
+                    pending = retention.active if retention is not None else None
+                    reserved = pending.choice.action.objects[1] if pending and pending.waiting else None
+                    next_control = self._stage_control(
+                        plan, snapshot, baseline, result, actual, trials, proposed,
+                        evidence, archive, discovery, kept, fresh, reserved)
+                    if active and active.waiting and active.sources and choice:
+                        candidate = choice.action.objects[1]
+                        if candidate in evidence:
+                            next_control.sources[candidate] = active.sources
+                            if active.lineage:
+                                next_control.lineage[candidate] = active.lineage
+                return archive, concepts, next_control
+
+            if choice is not None:
+                other = isolated_branch(self)
+                retention = replace(retention, active=replace(retention.active, shadow=other))
+                outgoing, incoming = choice.action.objects
+                swapped = evidence.copy()
+                del swapped[outgoing]
+                # A waiting definition need not have been proposed again.
+                # Rechecks retain all archived failures and no new evidence.
+                entry = before.get(incoming, self.evidence_archive.get(incoming))
+                swapped[incoming] = copy(entry) if entry is not None else _Evidence()
+                rejected = self._retired(before, swapped, recalled)
+                if retention.active.applied:
+                    evidence, swapped = swapped, evidence
+                    retired, rejected = rejected, retired
+                other._usage_step = usage_step
+                other.evidence = {p: copy(s) for p, s in swapped.items()}
+                other.discovery_state = discovery.stage()
+                other.structure = deepcopy(structure_copy)
+                other.evidence_archive, other.concepts, other.internal_control = finish_pool(
+                    other.evidence, rejected, other.discovery_state,
+                    plan.fork() if plan else None, other.structure)
+                other.concepts = deepcopy(other.concepts)
+            archive, concepts, next_control = finish_pool(
+                evidence, retired, discovery, plan, structure_copy)
+            if next_control and retention and retention.active and retention.active.waiting:
+                # Detach the extra definition from the factual control ledger.
+                # The normal reserve and archive keep their own sources.
+                candidate = retention.active.choice.action.objects[1]
+                if candidate not in discovery.waiting and candidate not in archive:
+                    pinned = replace(retention.active, sources=next_control.sources.pop(candidate, ()),
+                                     lineage=next_control.lineage.pop(candidate, ()))
+                    retention = replace(retention, active=pinned)
+            if active is not None and not active.waiting:
+                retention = self.retention.advance(getattr(snapshot, "retention_preview", None),
+                                                   result, actual, host=self)
+            if internal_frame is not None and internal_frame.record is not None:
+                retention.observe_after(internal_frame, self, evidence, discovery)
+            if hasattr(snapshot, "retention_followup"):
+                retention = retention.follow(*snapshot.retention_followup, actual)
+            if internal_frame is not None and retention is not None and retention.evaluator:
+                retention.observe_feedback(internal_frame, self.retention)
+            yield tuple(p for p in proposed if p in evidence)
+        except BaseException:
             self._restore_policy(policy_checkpoint)
             self._restore_relays(snapshot.relays, relay_checkpoint)
             raise
@@ -1502,6 +1672,7 @@ class PointerSearch:
         # consistent with the published state.
         self.pending = None
         self._usage_step = usage_step
+        self.retention = retention
         if discovery:
             self.discovery_state = discovery
         if plan:
@@ -1518,4 +1689,3 @@ class PointerSearch:
             snapshot.proposals = tuple(proposed)
             snapshot.screen_displaced = displaced
             snapshot.fresh_operands = {p: fresh[p] for p in proposed if p in fresh}
-        return tuple(p for p in proposed if p in self.evidence)

@@ -1,5 +1,42 @@
 # 当前状态、配置与机制说明
 
+## 2026-12-23　规则保留、决策改良与评价时机
+
+`PointerSearchConfig.discovery`、`DiscoveryConfig.retention` 和 `RetentionConfig.evaluation` 都默认为 `None`。下面的配置开启即时换规和延迟复核，允许已验证的条件改写即时选择，并让系统学习该用多长的观察窗口给改进器反馈。
+
+```python
+from core.arch import (
+    DiscoveryConfig, EvaluationConfig, InternalControlConfig,
+    PointerSearchConfig, RetentionConfig,
+)
+
+retention = RetentionConfig(
+    mode="live", horizon=8, defer=True, exploration=0.0,
+    improvement="live",
+    evaluation=EvaluationConfig(
+        mode="live", ages=(2, 4, 8, 16), followup=8, background=True,
+    ),
+)
+search = PointerSearchConfig(
+    max_hops=1, evaluation="incremental",
+    discovery=DiscoveryConfig(control=InternalControlConfig(), retention=retention),
+)
+```
+
+将 `search` 传给 `ReferenceRuleController(path_search=search)`，或在阶段回忆宿主中使用 `StageRecallConfig(search=search)`。示例只配置决策流程。完整探针另设规则池容量、原始算子、训练流和预热检查点，见[复现命令](feedback-timing-2026-12-23.md#复现)。
+
+| 配置 | 作用 |
+| --- | --- |
+| `RetentionConfig.mode` | 默认 `"shadow"` 只比较。`"live"` 在预热完成后允许实际干预。 |
+| `horizon` | 默认 16。实验显式设为 8，决定原策略结算窗口。启用选时时必须包含在 `ages` 中。 |
+| `defer` | 默认关闭。开启后可以先看一个新事实，再对同一对路径复核。 |
+| `lookahead` | 默认 `"off"`。可单独开启[后继状态推演](internal-lookahead-2026-12-23.md)，本例保持关闭。 |
+| `improvement` | 默认 `"off"`。`"shadow"` 让候选条件参与比较，`"live"` 允许[验证后的版本](decision-improvement-2026-12-23.md)改变即时决策。 |
+| `EvaluationConfig.mode` | 默认 `"shadow"` 仍用原窗口反馈。`"live"` 采用所选前缀的归一化收益。仅适用于允许执行、已预热、非探索的即时决策，且需要开启 `improvement`。 |
+| `background` | 默认开启。原窗口结束后主池可继续决策，两条隔离分支跟踪至 `max(ages) + followup`。关闭后主池等待整个比较结束。 |
+
+在示例中，主池在后续第 8 题释放，第 16 题是最后可选时点，第 17 至 24 题检验先前的判断。最多同时跟踪一次长评价。后台忙时其他决定仍可执行和训练原策略，不能再获得独立的改进器反馈。这个开销与采样限制是目前保持默认关闭的原因。
+
 ## 2026-12-16 补充　直接 FittedQ 的两槽试验
 
 两个独立开关均默认关闭。将下列配置传给 `build_reference_q_system(..., registers=registers)` 可以复现组合探索单开组。

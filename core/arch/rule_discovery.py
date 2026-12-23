@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from .derived_pointer import formula_depth, validate_operators
 from .edges import EdgeBank
 from .internal_control import InternalControlConfig
+from .pointer_retention import RetentionConfig
 from .rule_budget import MAX_RULE_STEPS
 from .rule_demand import DiscoveryDemand, same_symbol
 
@@ -54,6 +55,7 @@ class DiscoveryConfig:
     operand_capacity: int = 8
     operand_policy: str = "inactive"  # "recent" also retains still-verified paths
     recursive_subgoals: bool = False
+    retention: RetentionConfig | None = None
 
     def __post_init__(self):
         for name in ("history", "reserve", "probes", "screen", "combinations", "depth",
@@ -68,6 +70,8 @@ class DiscoveryConfig:
             raise TypeError("expected InternalControlConfig")
         if type(self.recursive_subgoals) is not bool:
             raise TypeError("recursive_subgoals must be a boolean")
+        if self.retention is not None and not isinstance(self.retention, RetentionConfig):
+            raise TypeError("expected RetentionConfig")
         validate_operators(self.operators)
         if self.operand_horizon and not self.operators:
             raise ValueError("retaining formula operands requires operators")
@@ -138,6 +142,9 @@ class DiscoveryState:
         # mutable concept graph or beam. A new episode has its own index.
         view = copy(snapshot)
         vars(view).pop("audit", None)
+        vars(view).pop("retention_preview", None)
+        vars(view).pop("retention_followup", None)
+        vars(view).pop("retention_probe", None)
         view.relays = view.forward = None
         view.plan = None
         view.validating = ()

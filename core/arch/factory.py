@@ -805,10 +805,18 @@ def build_search_system(
         if diverse_cold_start
         else None
     )
-    if search_monitor is not None:
-        planner.search_monitor = SearchMonitor(search_monitor, node_bank)
+    # Reserve host node IDs before constructing the monitor's detached layout.
+    internal_transitions = None
     if stage_recall is not None:
         planner.stage_recall = StageRecall(stage_recall, encoder.dim, planner.stage_bridge)
+        if planner.stage_recall.rules.retention is not None:
+            from .pointer_retention import pool_transitions
+            retention = planner.stage_recall.rules.retention.config
+            internal_transitions = pool_transitions(
+                node_bank, config, lookahead=retention.lookahead != "off",
+                improvement=retention.improvement != "off", evaluation=retention.evaluation is not None)
+    if search_monitor is not None:
+        planner.search_monitor = SearchMonitor(search_monitor, node_bank)
     if stage_forecasts is not None:
         planner.stage_forecasts = StageForecasts(stage_forecasts)
     system = System(
@@ -826,6 +834,7 @@ def build_search_system(
         stage_bridge=bridge,
         novelty=planner.novelty_model,
         virtual_bridge=vbridge,
+        internal_transitions=internal_transitions,
     )
     if event_rule_shadow or dyadic_shadow:
         from .transition_shadow import TransitionShadow

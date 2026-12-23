@@ -72,7 +72,8 @@ class NodeFeatureMap:
 
     @property
     def input_nodes(self):
-        return list(getattr(self.node_bank, "input_nodes", ()))
+        return [node for node in getattr(self.node_bank, "input_nodes", ())
+                if not getattr(node, "internal_only", False)]
 
     @property
     def circuit_features(self) -> int:

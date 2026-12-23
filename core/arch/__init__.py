@@ -229,6 +229,11 @@ from .derived_pointer import PointerFormula
 from .rule_demand import DiscoveryDemand
 from .rule_discovery import DiscoveryConfig
 from .internal_control import InternalControlConfig
+from .decision_improvement import DecisionImprover
+from .feedback_timing import EvaluationConfig, FeedbackTiming
+from .internal_decision import InternalAction, InternalChoice, NodeDecisionPolicy, PairedOutcome
+from .internal_transitions import InternalTransitions
+from .pointer_retention import RetentionConfig
 from .transition_kernel import (
     ArtifactChange,
     FunctionTransition,
@@ -472,6 +477,13 @@ __all__ = [
     "DiscoveryDemand",
     "DiscoveryConfig",
     "InternalControlConfig",
+    "InternalAction",
+    "DecisionImprover",
+    "InternalChoice",
+    "InternalTransitions",
+    "NodeDecisionPolicy",
+    "PairedOutcome",
+    "RetentionConfig",
     "PointerPrediction",
     "PointerSearchConfig",
     "CandidateScore",

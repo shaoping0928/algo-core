@@ -331,7 +331,7 @@ class _Query:
             self.pending_source = hit.source
             self.pending_hit = hit
 
-    def settle(self, frame):
+    def settle(self, frame, *, internal_frame=None):
         if self.pending is None:
             return
         reason = None
@@ -374,7 +374,8 @@ class _Query:
                 source_counts=[len(snapshot.index.get(key, ())) for key in self.context],
                 action=int(frame.action), episode=int(frame.episode), step=int(frame.step),
                 factor=int(self.demand.factor_id))
-        self.audit["proposed"] = len(self.owner.rules.settle(self.context, actual))
+        self.audit["proposed"] = len(self.owner.rules.settle(
+            self.context, actual, internal_frame=internal_frame))
         controller = self.fuzzy_controllers.get(self.pending)
         if self.owner.fuzzy_config is not None:
             self.audit["source"] = self.pending_source or "baseline"

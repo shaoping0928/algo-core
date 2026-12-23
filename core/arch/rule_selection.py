@@ -98,7 +98,7 @@ def boolean_terms(columns, frontier):
 
 
 def propose_selection(columns, alternatives, *, width, minimum, incumbent,
-                      frontier=None, measure=None, rare=None):
+                      frontier=None, measure=None, rare=None, prefer_baseline=False):
     """Pick a guard and two branches on matched positions, including abstention.
 
     Per-position gains are relative to the supplied forecast. A specialist
@@ -134,6 +134,11 @@ def propose_selection(columns, alternatives, *, width, minimum, incumbent,
     gains = np.asarray([alternatives[k] for k in terms])
     gains = np.vstack((gains, np.zeros(gains.shape[1])))
     terms.append("baseline")
+    if prefer_baseline:
+        # Keep an existing decision when a constant alternative has no
+        # measured advantage on this branch, even if the other branch wins.
+        terms.insert(0, terms.pop())
+        gains = np.roll(gains, 1, axis=0)
     totals = gains.sum(axis=1)
     best = max(incumbent, totals.max())
     unrestricted = best
