@@ -2,11 +2,13 @@
 
 ## 当前进展（2026-12-23）
 
+[连续内部决策](docs/sequential-internal-decisions-2026-12-23.md)已接入按需预测的精算阶段。系统每执行一步就根据新观测重新选择，也可以主动停止。三槽记忆实验中，五个种子各自答对全部 9 个留出组合，遮蔽首读内容后各答对 4 个。普通运动、强作用力和符号方向三组与原流程逐题答案一致，精算总次数持平。该功能默认关闭。
+
 `core/arch` 已能从[最终反馈递归寻找中间规则](docs/recursive-subgoals-2026-12-23.md)。规则池也能把提案、实际动作和前后状态写入[主系统节点](docs/internal-state-transitions-2026-12-23.md)，再用后续事实检验[换规条件](docs/decision-improvement-2026-12-23.md)和[评价时机](docs/feedback-timing-2026-12-23.md)。这些实验功能默认关闭。
 
 **最值得复查的是一条迟到的反馈。** 在三输入异或任务 `parity 12019` 中，只恢复第 2 题的一次换规，冻结成绩从 80/128 提高到 128/128。两条路径直到第 29 题才首次出现答对差异，已超出 24 题观察期。连续 96 条流中，自选评价时机尚未优于相同调度下的固定窗口。
 
-[配置与开关](docs/current-status-and-config.md) · [实验结果与复现命令](docs/feedback-timing-2026-12-23.md#复现) · [下一轮验收](TODO.md#下一轮验收)
+[配置与开关](docs/current-status-and-config.md) · [记忆与决策链路审计](docs/memory-decision-audit-2026-12-23.md) · [连续决策复现](docs/sequential-internal-decisions-2026-12-23.md#复现) · [延迟反馈复现](docs/feedback-timing-2026-12-23.md#复现) · [下一轮验收](TODO.md#下一轮验收)
 
 ## 控制与搜索反省（2026-12-18）
 

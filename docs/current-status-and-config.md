@@ -1,5 +1,29 @@
 # 当前状态、配置与机制说明
 
+<a id="sequential-config"></a>
+
+## 2026-12-23　连续内部决策与精算预算
+
+[`DemandPredictor`](../core/arch/demand_prediction.py) 的 `sequential_cost=None` 保留原有按需精算流程。设为非负数即可启用连续选择，包括零成本。以下示例可直接运行。
+
+```python
+from core.arch import DemandPredictor, OutcomeQuery
+
+query = OutcomeQuery("positive", ("x",), lambda x: x > 0)
+model = DemandPredictor([query], sequential_cost=.05, seed=41)
+coarse = {"x": {"lo": -1, "hi": 1}}
+fine = {"x": lambda: {"sensor": 1}}
+report = model.predict(coarse, refine=fine, budget=1, learn=True)
+feedback = model.settle({"x": 1})
+print(report.answers, [s.action.kind for s in report.trace.steps])
+print([row.signal for row in feedback.transitions])
+```
+
+- `budget` 限制本次精算的调用次数。每次精算消耗一单位预算，停止免费。粗读和已验证的直接回答沿用原有入口。
+- `learn=True` 时先试未见动作，之后默认探索概率为 0.15。每次学习请求用 `settle(observed)` 结算，或用 `cancel()` 放弃反馈。默认效用取各问得分均值，答对 +1、答错 −1、弃答 0。传入 `utility` 可指定扣除操作成本前的实测效用。
+- 冻结时省略 `learn`，完全未见的状态会停止。检查 `report.trace.steps[-1].reason` 可区分按估值停止、从未见过、预算用完或无操作可选。
+- 其他宿主可直接使用 [`SequentialDecisionPolicy`](../core/arch/sequential_decision.py) 的 `run(observe, execute, budget=...)`。它依赖宿主给出的离散读数和合法操作，尚未替换主循环的规则池管理。详见[实验边界与逐步轨迹](sequential-internal-decisions-2026-12-23.md)。
+
 ## 2026-12-23　规则保留、决策改良与评价时机
 
 `PointerSearchConfig.discovery`、`DiscoveryConfig.retention` 和 `RetentionConfig.evaluation` 都默认为 `None`。下面的配置开启即时换规和延迟复核，允许已验证的条件改写即时选择，并让系统学习该用多长的观察窗口给改进器反馈。

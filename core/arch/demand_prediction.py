@@ -14,6 +14,7 @@ from typing import Callable
 from .coarse_decision import CoarseDecision, _scalar
 from .residual_search import _loss
 from .rule_demand import symbol_key
+from .sequential_decision import DecisionTrace, SequentialDecisionPolicy
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class DemandReport:
     initial: dict
     influences: dict
     blocked: dict
+    trace: DecisionTrace | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class DemandFeedback:
     correct: dict
     errors: dict
     changed: dict
+    transitions: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -86,13 +89,16 @@ class DemandPredictor:
     """One decision panel for a stable set of questions, with optional feedback.
 
     A validated direct answer bypasses field providers entirely. Otherwise
-    compare the coarse alternatives, then request a more precise source for
-    a field only if the answer depends on it. Exhausted budgets, unavailable
-    information and unresolved disagreements never force an arbitrary choice.
+    compare the coarse alternatives. By default only refine fields that
+    affect an answer. Setting sequential_cost lets a policy decide whether
+    to refine any opened field, even one that currently looks unanimous.
+    Unresolved disagreements never force an arbitrary choice.
     """
 
+    policy = None  # Checkpoints predating sequential refinement.
+
     def __init__(self, queries, *, window=64, min_support=8, max_combinations=256,
-                 validation_blocks=2):
+                 validation_blocks=2, sequential_cost=None, exploration=.15, seed=0):
         self.queries = tuple(queries)
         if not self.queries or len({q.name for q in self.queries}) != len(self.queries):
             raise ValueError("expected nonempty queries with distinct names")
@@ -105,6 +111,15 @@ class DemandPredictor:
                           for q in self.queries}
         self.history = deque(maxlen=window)
         self.pending = None
+        if sequential_cost is not None:
+            names = [f"field.{i}.choices" for i in range(len(self.fields))]
+            names.extend(f"field.{i}.refined" for i in range(len(self.fields)))
+            for i, q in enumerate(self.queries):
+                names.extend((f"query.{i}.direct", f"query.{i}.answers", f"query.{i}.limit"))
+                names.extend(f"query.{i}.sensitive.{j}" for j in range(len(q.fields)))
+            kinds = [f"refine.{i}" for i in range(len(self.fields))]
+            self.policy = SequentialDecisionPolicy(names, kinds, cost=sequential_cost,
+                                                   exploration=exploration, seed=seed, window=window)
 
     def _priority(self, field, affected):
         # Resolve the most open questions first. Break ties using only past
@@ -144,6 +159,7 @@ class DemandPredictor:
                 choices[symbol_key(value)] = value
             if choices or field not in values:
                 values[field] = tuple(choices.values())
+            return tuple(choices.values())
 
         for q in self.queries:
             result = self.decisions[q.name].predict(context) if context is not None else None
@@ -172,23 +188,46 @@ class DemandPredictor:
 
         initial = {key: a.possible for key, a in analyses.items()}
         influences = {key: a.sensitive for key, a in analyses.items()}
-        while len(refined) < budget:
-            demand = {}
-            for key, analysis in analyses.items():
-                for field in analysis.sensitive:
-                    if field in refine and field not in refined:
-                        demand.setdefault(field, set()).add(key)
-            if not demand:
-                break
-            field = (next(iter(demand)) if len(demand) == 1 else
-                     max(demand, key=lambda f: self._priority(f, demand[f])))
-            read(field, refine, "fine")
+
+        def refine_one(field):
+            result = read(field, refine, "fine")
             refined.append(field)
             # A finer estimate can fall outside the original alternatives.
             # Re-evaluate even previously unanimous queries sharing this field.
             for q in self.queries:
                 if q.name not in direct and field in q.fields:
                     analyses[q.name] = _analyze(q, values, self.max_combinations)
+            return result
+
+        def observe():
+            readings = [len(values.get(f, ())) for f in self.fields]
+            readings.extend(f in refined for f in self.fields)
+            for q in self.queries:
+                a = analyses[q.name]
+                readings.extend((q.name in direct, len(a.possible), a.blocked == "limit"))
+                readings.extend(f in a.sensitive for f in q.fields)
+            # Keep availability independent of current agreement. The policy
+            # can learn to check a consensus or leave a disagreement open.
+            bindings = {k: (f,) for k, f in zip(self.policy.kinds, self.fields)
+                        if f in values and f in refine and f not in refined}
+            return readings, bindings
+
+        trace = None
+        if self.policy is not None:
+            trace = self.policy.run(observe, lambda action: refine_one(*action.objects),
+                                    budget=budget, learn=learn)
+        else:
+            while len(refined) < budget:
+                demand = {}
+                for key, analysis in analyses.items():
+                    for field in analysis.sensitive:
+                        if field in refine and field not in refined:
+                            demand.setdefault(field, set()).add(key)
+                if not demand:
+                    break
+                field = (next(iter(demand)) if len(demand) == 1 else
+                         max(demand, key=lambda f: self._priority(f, demand[f])))
+                refine_one(field)
 
         possible = {key: a.possible for key, a in analyses.items()}
         answers = {key: opts[0] if len(opts) == 1 else None for key, opts in possible.items()}
@@ -196,19 +235,23 @@ class DemandPredictor:
                    if answers[key] is None}
         if learn:
             self.pending = context, answers.copy(), issued
+            if trace is not None:
+                self.pending += (trace,)
         return DemandReport(answers, possible, tuple(direct), tuple(opened), tuple(refined),
-                            initial, influences, blocked)
+                            initial, influences, blocked, trace)
 
-    def settle(self, observed):
+    def settle(self, observed, *, utility=None):
         """Score the decisions and the raw forecasts on independent scales.
 
         For each source also measure whether substituting its prediction for
         just that observed field would change the real downstream answer.
         This attribution is retrospective and never used on the issuing step.
+        Sequential refinement defaults to the mean of +1 correct, -1 wrong,
+        0 unanswered. The caller may supply measured utility before read costs.
         """
         if self.pending is None:
             raise RuntimeError("no factual prediction to settle")
-        context, answers, issued = self.pending
+        context, answers, issued = self.pending[:3]
         if any(f not in observed for f in self.fields):
             raise ValueError("incomplete observed state")
         state = {f: _scalar(observed[f]) for f in self.fields}
@@ -233,12 +276,22 @@ class DemandPredictor:
                 if symbol_key(result) != symbol_key(actual[q.name]):
                     different.append(q.name)
             changed[key] = tuple(different)
+        transitions = ()
+        if self.policy is not None:
+            if utility is None:
+                utility = sum(1 if hit else -1 for hit in correct.values()
+                              if hit is not None) / len(correct)
+            transitions = self.policy.settle(self.pending[3], utility)
+        elif utility is not None:
+            raise ValueError("utility requires sequential refinement")
         if context is not None:
             for name, result in actual.items():
                 self.decisions[name].observe(context, result)
         self.history.append(DemandFeedback(actual.copy(), correct.copy(), errors.copy(), changed.copy()))
         self.pending = None
-        return DemandFeedback(actual, correct, errors, changed)
+        return DemandFeedback(actual, correct, errors, changed, transitions)
 
     def cancel(self):
+        if self.policy is not None and self.pending is not None:
+            self.policy.cancel(self.pending[3])
         self.pending = None

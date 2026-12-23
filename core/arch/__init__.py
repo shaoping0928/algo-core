@@ -232,6 +232,7 @@ from .internal_control import InternalControlConfig
 from .decision_improvement import DecisionImprover
 from .feedback_timing import EvaluationConfig, FeedbackTiming
 from .internal_decision import InternalAction, InternalChoice, NodeDecisionPolicy, PairedOutcome
+from .sequential_decision import DecisionTrace, SequentialDecisionPolicy
 from .internal_transitions import InternalTransitions
 from .pointer_retention import RetentionConfig
 from .transition_kernel import (
@@ -478,6 +479,8 @@ __all__ = [
     "DiscoveryConfig",
     "InternalControlConfig",
     "InternalAction",
+    "DecisionTrace",
+    "SequentialDecisionPolicy",
     "DecisionImprover",
     "InternalChoice",
     "InternalTransitions",
