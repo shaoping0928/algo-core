@@ -118,35 +118,44 @@ class CooccurrenceGraph:
             self._node_norm += z_abs
             self._pair_norm += outer
 
+    def is_confident(self) -> bool:
+        return self.n_extreme >= 10 and self.n_normal >= 10
+
+    def _shrinkage(self) -> float:
+        m = min(self.n_extreme, self.n_normal)
+        return float(m / (m + 15.0)) if m >= 10 else 0.0
+
     def node_salience_score(self, idx: int) -> float:
-        """Contrastive salience: excess high-intensity activation on extreme vs normal frames."""
-        if self.n_extreme < 3 or self.n_normal < 3:
+        """Empirical-Bayes shrunk contrastive salience on extreme vs normal frames."""
+        sh = self._shrinkage()
+        if sh <= 0.0:
             return 0.0
         ext_rate = float(self._node_ext[idx]) / self.n_extreme
         norm_rate = float(self._node_norm[idx]) / self.n_normal
-        return float(max(0.0, ext_rate - norm_rate))
+        return float(max(0.0, ext_rate - norm_rate) * sh)
 
     def pair_score(self, idx_a: int, idx_b: int) -> float:
-        """Contrastive pairwise co-activation excess above individual node marginals (true interaction!)."""
-        if self.n_extreme < 3 or self.n_normal < 3 or idx_a == idx_b:
+        """Empirical-Bayes shrunk contrastive pairwise co-activation."""
+        sh = self._shrinkage()
+        if sh <= 0.0 or idx_a == idx_b:
             return 0.0
         ext_pair = float(self._pair_ext[idx_a, idx_b]) / self.n_extreme
         norm_pair = float(self._pair_norm[idx_a, idx_b]) / self.n_normal
-        return float(max(0.0, ext_pair - norm_pair))
+        return float(max(0.0, ext_pair - norm_pair) * sh)
 
     def top_salient_names(self, k: int = 8) -> List[str]:
-        if self.n_extreme < 3 or self.n_normal < 3:
+        if not self.is_confident():
             return []
         scored = [(self.node_salience_score(i), self.obs_names[i]) for i in range(self.dim)]
         scored.sort(key=lambda x: -x[0])
         return [nm for sc, nm in scored[:k] if sc > 0.05]
 
     def top_cooccurring_pairs(self, k: int = 12) -> List[Tuple[str, str, float]]:
-        if self.n_extreme < 3 or self.n_normal < 3:
+        sh = self._shrinkage()
+        if sh <= 0.0:
             return []
-        diff = (self._pair_ext / self.n_extreme) - (self._pair_norm / self.n_normal)
+        diff = ((self._pair_ext / self.n_extreme) - (self._pair_norm / self.n_normal)) * sh
         np.fill_diagonal(diff, -1.0)
-        # Upper triangle only
         iu, ju = np.triu_indices(self.dim, k=1)
         vals = diff[iu, ju]
         top_idx = np.argsort(-vals)[:k]

@@ -372,6 +372,27 @@ class RuntimeRoutine:
 # =============================================================================
 # 4. Bidirectional Backprojection (v3.3: Invertible Primitives for Backward Frontier)
 # =============================================================================
+def simplify_expr(expr: ExprNode) -> ExprNode:
+    """Lossless algebraic cleanup for spliced/refined ASTs (eliminates double negation, etc.)."""
+    if expr.kind != "call":
+        return expr
+    sargs = tuple(simplify_expr(a) for a in expr.args)
+    op = str(expr.value)
+    if op == "neg" and len(sargs) == 1 and sargs[0].kind == "call" and sargs[0].value == "neg":
+        return sargs[0].args[0]
+    if op == "add" and len(sargs) == 2:
+        a, b = sargs
+        if b.kind == "call" and b.value == "neg" and len(b.args) == 1:
+            return ExprNode("call", "sub", (a, b.args[0]))
+        if a.kind == "call" and a.value == "neg" and len(a.args) == 1:
+            return ExprNode("call", "sub", (b, a.args[0]))
+    if op == "sub" and len(sargs) == 2:
+        a, b = sargs
+        if b.kind == "call" and b.value == "neg" and len(b.args) == 1:
+            return ExprNode("call", "add", (a, b.args[0]))
+    return ExprNode("call", op, sargs)
+
+
 @dataclass(frozen=True)
 class BackwardSubgoal:
     """One needed intermediate signal produced by backprojecting a target through a primitive op."""
@@ -384,10 +405,10 @@ class BackwardSubgoal:
     def splice(self, match_expr: ExprNode) -> ExprNode:
         """Splice a matching forward expression into this backward step to form a hypothesis."""
         if self.known_expr is None:
-            return ExprNode("call", self.op_name, (match_expr,))
+            return simplify_expr(ExprNode("call", self.op_name, (match_expr,)))
         if self.known_pos == 0:
-            return ExprNode("call", self.op_name, (self.known_expr, match_expr))
-        return ExprNode("call", self.op_name, (match_expr, self.known_expr))
+            return simplify_expr(ExprNode("call", self.op_name, (self.known_expr, match_expr)))
+        return simplify_expr(ExprNode("call", self.op_name, (match_expr, self.known_expr)))
 
 
 def backproject_unary(target: np.ndarray) -> List[BackwardSubgoal]:

@@ -34,6 +34,7 @@ from core.self_growing.operators import (
     LiftedOperator,
     backproject_binary,
     backproject_unary,
+    simplify_expr,
 )
 
 if TYPE_CHECKING:
@@ -180,11 +181,11 @@ class BidirectionalFrontierBridge:
             # Mild associative boost from historically compatible operators
             if expr.kind == "call":
                 rel += 0.03 * min(self.assoc.op_prior(expr.referenced_vars(), str(expr.value)), 3.0)
-                # Co-occurrence graph guidance boost for pairwise interactions
-                if cooccurrence is not None and len(expr.args) == 2:
+                # Co-occurrence graph guidance boost for pairwise interactions (only when statistically confident)
+                if cooccurrence is not None and cooccurrence.is_confident() and len(expr.args) == 2:
                     vs = expr.referenced_vars()
                     if len(vs) == 2 and vs[0] in name_to_idx and vs[1] in name_to_idx:
-                        rel += 0.25 * cooccurrence.pair_score(name_to_idx[vs[0]], name_to_idx[vs[1]])
+                        rel += 0.15 * cooccurrence.pair_score(name_to_idx[vs[0]], name_to_idx[vs[1]])
             frontier.append(FrontierNode(expr=expr, vec_tr=vec, depth=depth, relevance=float(rel)))
 
         # Depth-0: base nominated variables + previously materialized intermediate nodes
@@ -461,7 +462,7 @@ class BidirectionalFrontierBridge:
             for hyp in spliced:
                 if trials_used >= budget_trials:
                     break
-                full_hyp = hyp if cur_expr is None else ExprNode("call", "add", (cur_expr, hyp))
+                full_hyp = simplify_expr(hyp if cur_expr is None else ExprNode("call", "add", (cur_expr, hyp)))
                 mae = _eval_holdout(full_hyp)
                 if mae is not None and mae + 1e-6 < best_val_mae:
                     best_val_mae = mae
@@ -512,7 +513,9 @@ class BidirectionalFrontierBridge:
                     new_res_va_mae = float(np.mean(np.abs(res_va - cand_va)))
                     va_rel_gain = (res_va_mae - new_res_va_mae) / max(res_va_mae, 1e-8)
                     if va_rel_gain >= self.local_accept_rel_gain:
-                        cur_expr = best_part_expr if cur_expr is None else ExprNode("call", "add", (cur_expr, best_part_expr))
+                        cur_expr = simplify_expr(
+                            best_part_expr if cur_expr is None else ExprNode("call", "add", (cur_expr, best_part_expr))
+                        )
                         cur_tr_pred = cur_tr_pred + best_part_tr
                         cur_va_pred = cur_va_pred + cand_va
                         cur_val_mae = new_res_va_mae

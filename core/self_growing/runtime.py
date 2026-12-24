@@ -257,7 +257,11 @@ class SelfGrowingRuntime:
                 ac = np.abs(col)
                 ac_std = float(np.std(ac)) + 1e-8
                 corr_mod = abs(float(np.mean((ac - ac.mean()) * (abs_res - abs_res.mean()))) / (ac_std * abs_res_std))
-                sal_boost = 0.20 * self.store.cooccurrence.node_salience_score(self.store.name_to_idx[nm])
+                sal_boost = (
+                    0.15 * self.store.cooccurrence.node_salience_score(self.store.name_to_idx[nm])
+                    if self.store.cooccurrence.is_confident()
+                    else 0.0
+                )
                 corr_scores.append((max(corr, corr_sq, corr_mod) + sal_boost, nm))
         corr_scores.sort(key=lambda x: -x[0])
 
@@ -550,8 +554,10 @@ class SelfGrowingRuntime:
             return {"ran": True, "trials": trials_used, "budget_hit": trials_used >= budget, "diagnosis": "eval_invalid", "installed": None, "lifted": None}, -study_cost, study_rec.ref
 
         va_mae = float(np.mean(np.abs(y_va - (best_scale * va_arr + best_bias))))
+        const_va_mae = float(np.mean(np.abs(y_va - y_tr_mean)))
+        ref_va_mae = min(base_va_mae, const_va_mae)
         tr_rel_gain = (float(np.mean(np.abs(y_tr - b_all[:split]))) - best_tr_mae) / max(float(np.mean(np.abs(y_tr - b_all[:split]))), 1e-8)
-        rel_gain = (base_va_mae - va_mae) / max(base_va_mae, 1e-8)
+        rel_gain = (ref_va_mae - va_mae) / max(ref_va_mae, 1e-8)
         if rel_gain < self.gcfg.min_holdout_rel_gain:
             self._stagnation_steps += 1
             if tr_rel_gain >= self.gcfg.min_holdout_rel_gain:
@@ -678,11 +684,16 @@ class SelfGrowingRuntime:
         # Experience-Driven Processor Dispatch over {NOOP_STOP, WAKE_ARCHIVE, STUDY}
         high_surprise = report["formal_err"] >= self.gcfg.study_surprise_threshold
         has_archive = bool(self.store.archived_exprs())
+        regime_len = self.store.current_regime_len()
+        evidence_mature = regime_len >= 36
+        # When evidence matures for the first time in a regime, clear early-sample stagnation once
+        if regime_len == 36 and high_surprise:
+            self._stagnation_steps = 0
         stagnant = self._stagnation_steps >= self.gcfg.stagnation_threshold
-        can_wake = has_archive and self.gcfg.enable_archive_wake and self._steps_since_wake >= self.gcfg.wake_cooldown and self.store.current_regime_len() >= 3
-        can_study = self.store.current_regime_len() >= self.gcfg.min_facts_to_study and self._steps_since_study >= self.gcfg.study_cooldown
+        can_wake = has_archive and self.gcfg.enable_archive_wake and self._steps_since_wake >= self.gcfg.wake_cooldown and regime_len >= 3
+        can_study = regime_len >= self.gcfg.min_facts_to_study and self._steps_since_study >= self.gcfg.study_cooldown
 
-        ctx_key = (high_surprise, has_archive, stagnant)
+        ctx_key = (high_surprise, has_archive, stagnant, evidence_mature)
         legal: List[str] = [INSTR_NOOP]
         if high_surprise and can_wake:
             legal.append(INSTR_WAKE)
