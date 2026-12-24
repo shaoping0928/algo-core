@@ -1,0 +1,575 @@
+"""Experience-Driven Processor (``ExperienceProcessor``) & ``SelfGrowingRuntime``.
+
+Clean Cognitive Von Neumann separation:
+  - ``UnifiedNodeStore`` = Memory & Storage Hierarchy (Working / Short-Term / Long-Term / Archive)
+  - ``ImmutableKernel``  = Bus, Clock, MMU, Provenance Ledger & Shadow Gate (F1-F5)
+  - ``ExperienceProcessor`` = Thin experience-driven instruction dispatcher that chooses among
+      ``{NOOP_STOP, WAKE_ARCHIVE, STUDY}`` using context-conditioned empirical value updated by
+      real execution costs + cross-round Royalty Credit!
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from core.arch.provenance import OperationRef
+
+from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
+from .nodes import UnifiedNodeStore
+from .operators import (
+    AtomicOp,
+    ExprNode,
+    default_atomic_seed,
+    lift_expression,
+)
+
+
+INSTR_NOOP = "NOOP_STOP"
+INSTR_WAKE = "WAKE_ARCHIVE"
+INSTR_STUDY = "STUDY"
+
+
+@dataclass(frozen=True)
+class GrowthConfig:
+    """Growth-space parameters (strictly bounded by ImmutableKernel)."""
+
+    enable_lifting: bool = True
+    enable_coverage_nomination: bool = True
+    enable_archive_wake: bool = True
+    enable_experience_dispatch: bool = True
+    min_facts_to_study: int = 16
+    study_cooldown: int = 6
+    wake_cooldown: int = 5
+    study_surprise_threshold: float = 0.15
+    top_k_operands: int = 8
+    max_depth: int = 2
+    min_holdout_rel_gain: float = 0.30
+    newborn_trials: int = 8
+    history_window: int = 48
+    stagnation_threshold: int = 4
+    min_ctx_trials: int = 4
+
+
+class ExperienceProcessor:
+    """Experience-driven instruction selector: maps working-tier context -> instruction.
+
+    Tracks per-(context, instruction) empirical net value (immediate cost + cross-round
+    Royalty Credit back-propagated from ``ProvenanceLedger``!) with context-aware exploration.
+    """
+
+    def __init__(self, *, min_ctx_trials: int = 2, ema_decay: float = 0.75) -> None:
+        self.min_ctx_trials = max(int(min_ctx_trials), 1)
+        self.ema_decay = float(ema_decay)
+        self.ctx_counts: Dict[Tuple[Any, ...], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.ctx_value: Dict[Tuple[Any, ...], Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        # Map growth origin OperationRef -> (ctx_key, instr) so future royalties update the exact context!
+        self._origin_to_ctx_instr: Dict[OperationRef, Tuple[Tuple[Any, ...], str]] = {}
+        self.dispatch_counts: Dict[str, int] = defaultdict(int)
+
+    def choose(self, ctx_key: Tuple[Any, ...], legal_instructions: Sequence[str]) -> str:
+        """Select the highest-value instruction in ``ctx_key``, ensuring context-aware exploration."""
+        # 1. Context-aware coverage: ensure each legal non-NOOP instruction is tried in this context
+        for instr in legal_instructions:
+            if instr != INSTR_NOOP and self.ctx_counts[ctx_key][instr] < self.min_ctx_trials:
+                self.dispatch_counts[instr] += 1
+                return instr
+        # 2. Exploit best empirical net value (NOOP_STOP has exact 0.0 net value baseline!)
+        best_instr = INSTR_NOOP
+        best_val = 0.0
+        for instr in legal_instructions:
+            v = 0.0 if instr == INSTR_NOOP else self.ctx_value[ctx_key].get(instr, 0.0)
+            if v > best_val + 1e-9:
+                best_val = v
+                best_instr = instr
+        self.dispatch_counts[best_instr] += 1
+        return best_instr
+
+    def record_execution(
+        self,
+        ctx_key: Tuple[Any, ...],
+        instr: str,
+        immediate_net: float,
+        *,
+        origin_ref: Optional[OperationRef] = None,
+    ) -> None:
+        c = self.ctx_counts[ctx_key][instr]
+        old = self.ctx_value[ctx_key].get(instr, 0.0)
+        self.ctx_value[ctx_key][instr] = immediate_net if c == 0 else (self.ema_decay * old + (1.0 - self.ema_decay) * immediate_net)
+        self.ctx_counts[ctx_key][instr] = c + 1
+        if origin_ref is not None:
+            self._origin_to_ctx_instr[origin_ref] = (ctx_key, instr)
+
+    def apply_royalties(self, royalties: Sequence[Tuple[OperationRef, float]]) -> None:
+        """Route cross-round Royalty Credit back to the exact (context, instruction) that earned it!"""
+        for origin_ref, share in royalties:
+            ci = self._origin_to_ctx_instr.get(origin_ref)
+            if ci is None or share <= 0.0:
+                continue
+            ctx_key, instr = ci
+            # Add future royalty credit directly to the instruction's empirical value in that context!
+            self.ctx_value[ctx_key][instr] = self.ctx_value[ctx_key].get(instr, 0.0) + float(share)
+
+
+class SelfGrowingRuntime:
+    """Unified Cognitive Von Neumann Self-Growing System:
+    ``UnifiedNodeStore`` (memory/storage) + ``ImmutableKernel`` (bus/MMU) + ``ExperienceProcessor`` (CPU).
+    """
+
+    def __init__(
+        self,
+        obs_names: Sequence[str],
+        *,
+        kernel_config: KernelConfig | None = None,
+        growth_config: GrowthConfig | None = None,
+        stream: str = "self_growing",
+    ) -> None:
+        kcfg = kernel_config if kernel_config is not None else KernelConfig()
+        self.gcfg = growth_config if growth_config is not None else GrowthConfig()
+        self.store = UnifiedNodeStore(
+            obs_names,
+            max_short_term=max(self.gcfg.history_window * 2, 128),
+            max_active_ops=kcfg.max_active_ops,
+            max_archived_ops=kcfg.max_archived_ops,
+            max_active_exprs=kcfg.max_active_exprs,
+        )
+        # Backward-compatible alias
+        self.nodes = self.store
+        self.kernel = ImmutableKernel(self.store, config=kcfg, stream=stream)
+        self.processor = ExperienceProcessor(min_ctx_trials=self.gcfg.min_ctx_trials)
+        self.atomics: Dict[str, AtomicOp] = default_atomic_seed()
+
+        self._next_expr_id: int = 1
+        self._next_op_id: int = 1
+        self._pair_trial_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+        self._stagnation_steps: int = 0
+        self._last_surprise: float = 0.0
+        self._steps_since_study: int = 999
+        self._steps_since_wake: int = 999
+        self.total_search_trials: int = 0
+        self.total_studies: int = 0
+        self.total_wakes: int = 0
+
+    @property
+    def bound_exprs(self) -> Dict[str, BoundExpression]:
+        return self.store.bound_exprs
+
+    def _uncovered_pair_ratio(self) -> float:
+        d = self.store.obs_dim
+        tot_pairs = max(d * (d - 1) // 2, 1)
+        tried = sum(1 for c in self._pair_trial_counts.values() if c > 0)
+        return float(max(0.0, 1.0 - tried / tot_pairs))
+
+    def predict(self, obs: Mapping[str, float] | Sequence[float]) -> FrozenForecast:
+        """Load working tier & freeze formal + shadow predictions BEFORE seeing ``actual_y`` (Kernel F1)."""
+        sm_in = {
+            "sm.surprise": self._last_surprise,
+            "sm.budget_left": 1.0,
+            "sm.stagnation": float(self._stagnation_steps),
+            "sm.uncovered_ratio": self._uncovered_pair_ratio(),
+            "sm.active_ops": float(len(self.store.op_pool.active_operators())),
+            "sm.archived_ops": float(len(self.store.op_pool.archived_operators())),
+            "sm.study_roi": self.kernel.ledger.growth_kind_net_roi("study"),
+        }
+        state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in)
+        obs_vec = state.as_array()
+        base_pred = self.kernel.predict_v2_baseline(obs_vec)
+
+        lifted_all = self.store.op_pool.operators
+        shadow_preds: Dict[str, float] = {}
+        best_active_id: Optional[str] = None
+        best_active_pred: Optional[float] = None
+        best_active_score: float = -1e18
+        eval_cost = 0.0
+
+        for eid, be in self.store.bound_exprs.items():
+            if be.status not in ("shadow", "active"):
+                continue
+            val = be.expr.eval_dict(node_map, atomic_ops=self.atomics, lifted_ops=lifted_all)
+            eval_cost += self.kernel.config.eval_cost
+            if val is None or not isfinite(val):
+                continue
+            shadow_preds[eid] = float(val)
+            if be.status == "active":
+                score = -be.recent_err_ema + 0.05 * be.mean_shadow_gain
+                if score > best_active_score:
+                    best_active_score = score
+                    best_active_id = eid
+                    best_active_pred = float(val)
+
+        if best_active_id is not None and best_active_pred is not None:
+            formal_pred = best_active_pred
+            chosen_src = best_active_id
+            chosen_eid: Optional[str] = best_active_id
+        else:
+            formal_pred = base_pred
+            chosen_src = "v2_ridge"
+            chosen_eid = None
+
+        return self.kernel.freeze_forecast(
+            obs_vec=obs_vec,
+            node_map=node_map,
+            formal_pred=formal_pred,
+            chosen_source=chosen_src,
+            chosen_expr_id=chosen_eid,
+            shadow_preds=shadow_preds,
+            eval_cost_spent=eval_cost,
+        )
+
+    def _nominate_operands(self, mat: Dict[str, np.ndarray], y_arr: np.ndarray, base_arr: np.ndarray) -> List[str]:
+        """Coverage-aware operand nomination (linear + quadratic + magnitude-modulation + least-tried)."""
+        names = list(self.store.obs_names)
+        k = min(self.gcfg.top_k_operands, len(names))
+        if not self.gcfg.enable_coverage_nomination:
+            return names[:k]
+
+        res = y_arr - base_arr
+        res_std = float(np.std(res)) + 1e-8
+        abs_res = np.abs(res)
+        abs_res_std = float(np.std(abs_res)) + 1e-8
+
+        corr_scores: List[Tuple[float, str]] = []
+        for nm in names:
+            col = mat[nm]
+            c_std = float(np.std(col))
+            if c_std < 1e-8:
+                corr_scores.append((0.0, nm))
+            else:
+                corr = abs(float(np.mean((col - col.mean()) * (res - res.mean()))) / (c_std * res_std))
+                sq = col * col
+                sq_std = float(np.std(sq)) + 1e-8
+                corr_sq = abs(float(np.mean((sq - sq.mean()) * (res - res.mean()))) / (sq_std * res_std))
+                ac = np.abs(col)
+                ac_std = float(np.std(ac)) + 1e-8
+                corr_mod = abs(float(np.mean((ac - ac.mean()) * (abs_res - abs_res.mean()))) / (ac_std * abs_res_std))
+                corr_scores.append((max(corr, corr_sq, corr_mod), nm))
+        corr_scores.sort(key=lambda x: -x[0])
+
+        chosen: List[str] = []
+        n_att = max((k * 3) // 4, min(4, k))
+        for _, nm in corr_scores[:n_att]:
+            if nm not in chosen:
+                chosen.append(nm)
+
+        col_trials = {nm: sum(c for (a, b), c in self._pair_trial_counts.items() if a == nm or b == nm) for nm in names}
+        score_map = {n: s for s, n in corr_scores}
+        least_tried = sorted(names, key=lambda nm: (col_trials[nm], -score_map[nm]))
+        for nm in least_tried:
+            if nm not in chosen and len(chosen) < k:
+                chosen.append(nm)
+        return chosen[:k]
+
+    def _exec_wake_archive(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
+        """Processor instruction WAKE_ARCHIVE: low-cost scan of archived zero-CE structures."""
+        self._steps_since_wake = 0
+        cost = self.kernel.config.wake_cost
+        self.kernel.total_cost_spent += cost
+        woken = self.store.wake_matching_archived_exprs(self.atomics, window=8, min_rel_gain=0.40)
+        rec = self.kernel.ledger.record(
+            fact_index,
+            "wake",
+            "wake_archive",
+            cost=cost,
+            reason=f"woken={len(woken)}",
+            is_growth_origin=True,
+        )
+        if woken:
+            self.total_wakes += 1
+            self._stagnation_steps = 0
+            # Immediate utility signal: waking an archived exact rule avoids a full STUDY!
+            return {"ran": True, "woken": woken}, 0.25 - cost, rec.ref
+        return {"ran": True, "woken": []}, -cost, rec.ref
+
+    def _exec_study(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
+        """Processor instruction STUDY: recursive search over atomic ops + active LiftedOperators."""
+        n_hist = len(self.store.short_term)
+        if n_hist < self.gcfg.min_facts_to_study:
+            return {"ran": False, "reason": "insufficient_facts"}, 0.0, None
+
+        self.total_studies += 1
+        self._steps_since_study = 0
+        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window)
+        win = len(y_all)
+        split = max(int(0.75 * win), 6)
+        if win - split < 3:
+            return {"ran": False, "reason": "holdout_too_small"}, 0.0, None
+
+        mat_tr = {nm: arr[:split] for nm, arr in mat_all.items()}
+        mat_va = {nm: arr[split:] for nm, arr in mat_all.items()}
+        y_tr, y_va = y_all[:split], y_all[split:]
+        b_va = b_all[split:]
+        base_va_mae = float(np.mean(np.abs(y_va - b_va)))
+        if base_va_mae < 1e-4:
+            return {"ran": False, "reason": "baseline_already_exact"}, 0.0, None
+
+        operands = self._nominate_operands(mat_tr, y_tr, b_all[:split])
+        lifted_active = self.store.op_pool.active_operators()
+        lifted_all = self.store.op_pool.operators
+        budget = self.kernel.config.max_search_trials
+        trials_used = 0
+
+        d1_pool: List[Tuple[float, ExprNode, np.ndarray]] = []
+        best_expr: Optional[ExprNode] = None
+        best_tr_mae: float = float(np.mean(np.abs(y_tr - b_all[:split])))
+        best_lifted_used: Tuple[str, ...] = ()
+
+        def _try_expr(expr: ExprNode, lifted_ids: Tuple[str, ...]) -> Optional[np.ndarray]:
+            nonlocal trials_used, best_expr, best_tr_mae, best_lifted_used
+            if trials_used >= budget:
+                return None
+            trials_used += 1
+            arr = expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+            if arr is None:
+                return None
+            mae = float(np.mean(np.abs(y_tr - arr)))
+            if mae < best_tr_mae - 1e-6:
+                best_tr_mae = mae
+                best_expr = expr
+                best_lifted_used = lifted_ids
+            return arr
+
+        ordered_lifted = sorted(
+            lifted_active.values(),
+            key=lambda o: (o.newborn_trials_remaining > 0, o.live_net_gain, o.mdl_gain),
+            reverse=True,
+        )
+        pairs = [(operands[i], operands[j]) for i in range(len(operands)) for j in range(i + 1, len(operands))]
+        if self.gcfg.enable_coverage_nomination:
+            pairs.sort(key=lambda ab: self._pair_trial_counts[(min(ab), max(ab))])
+
+        # Phase A: Active grown LiftedOperators (newborn priority -> recursive leverage)
+        for lop in ordered_lifted:
+            if trials_used >= budget:
+                break
+            if lop.arity == 1:
+                for a in operands:
+                    if trials_used >= budget:
+                        break
+                    ex = ExprNode("call", lop.op_id, (ExprNode("var", a),))
+                    arr = _try_expr(ex, (lop.op_id,))
+                    if arr is not None:
+                        d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
+            elif lop.arity == 2:
+                for a, b in pairs:
+                    if trials_used >= budget:
+                        break
+                    ex = ExprNode("call", lop.op_id, (ExprNode("var", a), ExprNode("var", b)))
+                    arr = _try_expr(ex, (lop.op_id,))
+                    if arr is not None:
+                        d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
+                    if best_tr_mae < 1e-3:
+                        break
+            elif lop.arity == 3:
+                for i in range(len(operands)):
+                    for j in range(i + 1, len(operands)):
+                        for k in range(len(operands)):
+                            if k == i or k == j or trials_used >= budget:
+                                continue
+                            ex = ExprNode("call", lop.op_id, (ExprNode("var", operands[i]), ExprNode("var", operands[j]), ExprNode("var", operands[k])))
+                            arr = _try_expr(ex, (lop.op_id,))
+                            if arr is not None:
+                                a_std = float(np.std(arr)) + 1e-8
+                                y_std = float(np.std(y_tr)) + 1e-8
+                                c_lin = abs(float(np.mean((arr - arr.mean()) * (y_tr - y_tr.mean()))) / (a_std * y_std))
+                                aa, ay = np.abs(arr), np.abs(y_tr)
+                                c_mod = abs(float(np.mean((aa - aa.mean()) * (ay - ay.mean()))) / ((float(np.std(aa)) + 1e-8) * (float(np.std(ay)) + 1e-8)))
+                                d1_pool.append((-max(c_lin, c_mod), ex, arr))
+                            if best_tr_mae < 1e-3:
+                                break
+
+        # Phase B: Initial Atomic Operators (Depth 1)
+        if best_tr_mae >= 1e-3:
+            for a in operands:
+                if trials_used >= budget:
+                    break
+                for uop in ("sq", "abs", "neg"):
+                    ex = ExprNode("call", uop, (ExprNode("var", a),))
+                    arr = _try_expr(ex, ())
+                    if arr is not None:
+                        d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
+            for a, b in pairs:
+                if trials_used >= budget:
+                    break
+                self._pair_trial_counts[(min(a, b), max(a, b))] += 1
+                for bop in ("add", "mul", "sub"):
+                    if trials_used >= budget:
+                        break
+                    ex = ExprNode("call", bop, (ExprNode("var", a), ExprNode("var", b)))
+                    arr = _try_expr(ex, ())
+                    if arr is not None:
+                        d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
+                    if best_tr_mae < 1e-3:
+                        break
+
+        # Phase C: Depth-2 Disjoint Composition (combines top D1 intermediates with fresh operands)
+        if self.gcfg.max_depth >= 2 and best_tr_mae >= 1e-3 and trials_used < budget and d1_pool:
+            d1_pool.sort(key=lambda item: (0 if item[1].value in lifted_active else 1, item[0]))
+            top_d1 = d1_pool[: min(28, len(d1_pool))]
+            for _, sub_ex, _ in top_d1:
+                if trials_used >= budget or best_tr_mae < 1e-3:
+                    break
+                sub_lifted = (str(sub_ex.value),) if sub_ex.value in lifted_active else ()
+                sub_vars = set(sub_ex.referenced_vars())
+                for c in [v for v in operands if v not in sub_vars]:
+                    if trials_used >= budget or best_tr_mae < 1e-3:
+                        break
+                    for bop in ("mul", "add", "sub"):
+                        if trials_used >= budget:
+                            break
+                        ex2 = ExprNode("call", bop, (sub_ex, ExprNode("var", c)))
+                        _try_expr(ex2, sub_lifted)
+                        if best_tr_mae < 1e-3:
+                            break
+
+        self.total_search_trials += trials_used
+        study_cost = trials_used * self.kernel.config.trial_cost
+        self.kernel.total_cost_spent += study_cost
+        study_rec = self.kernel.ledger.record(
+            fact_index,
+            "study",
+            "study",
+            cost=study_cost,
+            reason=f"trials={trials_used}",
+            is_growth_origin=True,
+        )
+
+        if best_expr is None:
+            self._stagnation_steps += 1
+            return {"ran": True, "trials": trials_used, "installed": None, "lifted": None}, -study_cost, study_rec.ref
+
+        va_arr = best_expr.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+        if va_arr is None:
+            self._stagnation_steps += 1
+            return {"ran": True, "trials": trials_used, "installed": None, "lifted": None}, -study_cost, study_rec.ref
+
+        va_mae = float(np.mean(np.abs(y_va - va_arr)))
+        rel_gain = (base_va_mae - va_mae) / max(base_va_mae, 1e-8)
+        if rel_gain < self.gcfg.min_holdout_rel_gain:
+            self._stagnation_steps += 1
+            return {"ran": True, "trials": trials_used, "installed": None, "lifted": None, "va_rel_gain": round(rel_gain, 4)}, -study_cost, study_rec.ref
+
+        # Passed internal holdout -> register into UnifiedNodeStore as SHADOW (must still pass Kernel F4!)
+        eid = f"E{self._next_expr_id:04d}"
+        be_new = BoundExpression(
+            expr_id=eid,
+            expr=best_expr,
+            origin_ref=study_rec.ref,
+            lifted_parents=best_lifted_used,
+            status="shadow",
+        )
+        reg_be, is_new_be = self.store.register_bound_expr(be_new)
+        if is_new_be:
+            self._next_expr_id += 1
+        self._stagnation_steps = 0
+
+        # Autonomous Lifting into UnifiedNodeStore op_pool
+        lifted_id: Optional[str] = None
+        if self.gcfg.enable_lifting and best_expr.size() >= 3:
+            op_id = f"OP{self._next_op_id:03d}"
+            mdl_gain = float((base_va_mae - va_mae) * len(y_va))
+            lift_rec = self.kernel.ledger.record(
+                fact_index,
+                "lift",
+                "lift_operator",
+                parents=(study_rec.ref,),
+                target=op_id,
+                cost=self.kernel.config.lift_cost,
+                is_growth_origin=True,
+            )
+            self.kernel.total_cost_spent += self.kernel.config.lift_cost
+            lop = lift_expression(
+                best_expr,
+                op_id,
+                lift_rec.ref,
+                mdl_gain=mdl_gain,
+                newborn_trials=self.gcfg.newborn_trials,
+                status="shadow",
+            )
+            if lop is not None:
+                reg_op, is_new_op = self.store.op_pool.register_shadow(lop)
+                if is_new_op:
+                    self._next_op_id += 1
+                if rel_gain >= 0.75:
+                    self.store.op_pool.promote(reg_op.op_id)
+                lifted_id = reg_op.op_id
+
+        return (
+            {
+                "ran": True,
+                "trials": trials_used,
+                "installed": reg_be.expr_id,
+                "expr": best_expr.format(),
+                "lifted": lifted_id,
+                "va_rel_gain": round(rel_gain, 4),
+            },
+            -study_cost,
+            study_rec.ref,
+        )
+
+    def settle(self, receipt: FrozenForecast, actual_y: float) -> Dict[str, Any]:
+        """Settle frozen forecast, route royalties to processor, and dispatch next internal instruction."""
+        report = self.kernel.commit_fact(receipt, actual_y)
+        self._last_surprise = float(report["formal_err"])
+        self._steps_since_study += 1
+        self._steps_since_wake += 1
+
+        # Regime shift detected (previously active expression demoted): mark short-term boundary & refresh trials!
+        if report["demoted"]:
+            # Mark boundary slightly before demotion (first bad frame was ~3 steps ago) so post-shift frames stay pure
+            self.store.mark_regime_boundary(max(0, receipt.fact_index - 2))
+            self._stagnation_steps = 0
+            for ck in list(self.processor.ctx_counts.keys()):
+                if ck[0] and not ck[2]:  # non-stagnant high-surprise contexts
+                    self.processor.ctx_counts[ck][INSTR_WAKE] = 0
+                    self.processor.ctx_counts[ck][INSTR_STUDY] = 0
+
+        # Route cross-round Royalty Credit straight into ExperienceProcessor!
+        royalties = report["royalties"]
+        if royalties:
+            self.processor.apply_royalties(royalties)
+            self._stagnation_steps = 0
+
+        # Promote lifted parents of newly promoted bound expressions
+        for eid in report["promoted"]:
+            be = self.store.bound_exprs.get(eid)
+            if be is not None:
+                for lop_id in be.lifted_parents:
+                    self.store.op_pool.promote(lop_id)
+
+        # Experience-Driven Processor Dispatch over {NOOP_STOP, WAKE_ARCHIVE, STUDY}
+        high_surprise = report["formal_err"] >= self.gcfg.study_surprise_threshold
+        has_archive = bool(self.store.archived_exprs())
+        stagnant = self._stagnation_steps >= self.gcfg.stagnation_threshold
+        can_wake = has_archive and self.gcfg.enable_archive_wake and self._steps_since_wake >= self.gcfg.wake_cooldown and self.store.current_regime_len() >= 3
+        can_study = self.store.current_regime_len() >= self.gcfg.min_facts_to_study and self._steps_since_study >= self.gcfg.study_cooldown
+
+        ctx_key = (high_surprise, has_archive, stagnant)
+        legal: List[str] = [INSTR_NOOP]
+        if high_surprise and can_wake:
+            legal.append(INSTR_WAKE)
+        if high_surprise and can_study:
+            legal.append(INSTR_STUDY)
+
+        if self.gcfg.enable_experience_dispatch:
+            chosen_instr = self.processor.choose(ctx_key, legal)
+        else:
+            # Legacy fixed fallback for paired G3 ablation
+            chosen_instr = INSTR_STUDY if INSTR_STUDY in legal else INSTR_NOOP
+
+        instr_out: Dict[str, Any] = {"instruction": chosen_instr, "ctx": ctx_key}
+        if chosen_instr == INSTR_WAKE:
+            detail, imm_net, oref = self._exec_wake_archive(receipt.fact_index)
+            self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
+            instr_out.update(detail)
+        elif chosen_instr == INSTR_STUDY:
+            detail, imm_net, oref = self._exec_study(receipt.fact_index)
+            if detail.get("ran"):
+                self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
+            instr_out.update(detail)
+
+        report["royalties"] = [(str(r), round(v, 4)) for r, v in royalties]
+        report["processor"] = instr_out
+        return report
