@@ -102,6 +102,7 @@ class SelfGrowingControlAgent:
             enable_coverage_nomination=True,
             enable_archive_wake=True,
             enable_experience_dispatch=True,
+            enable_bidirectional_bridge=True,
             calibrate_linear=True,
             min_facts_to_study=24,
             study_cooldown=8,
@@ -119,9 +120,14 @@ class SelfGrowingControlAgent:
             stream=stream,
         )
 
-        # Ensure rollout horizon sees at least 4 post-lag action steps!
-        eff_horizon = max(int(self.cfg.horizon), int(self.cfg.lag) + 4)
-        all_seqs = list(product(self.action_space, repeat=eff_horizon))
+        # Ensure rollout horizon sees deep enough past action lag using compact tail-hold macro-sequences
+        eff_horizon = max(int(self.cfg.horizon), int(self.cfg.lag) + 6)
+        decision_depth = min(eff_horizon, 5)
+        tail_hold = eff_horizon - decision_depth
+        all_seqs = [
+            seq + (seq[-1],) * tail_hold
+            for seq in product(self.action_space, repeat=decision_depth)
+        ]
         if len(all_seqs) > self.cfg.max_rollout_seqs:
             idx = np.linspace(0, len(all_seqs) - 1, self.cfg.max_rollout_seqs, dtype=int)
             all_seqs = [all_seqs[i] for i in idx]
@@ -167,10 +173,12 @@ class SelfGrowingControlAgent:
             h = hist0.copy()
             cost = 0.0
             disc = 1.0
-            for a in seq:
+            for step_i, a in enumerate(seq):
                 st = self.world_model.predict(st, int(a), h)
-                cost += disc * self._eval_hazard(st.vector)
-                disc *= self.cfg.gamma
+                # Only score post-lag states that the chosen action sequence can actually influence!
+                if step_i >= self.cfg.lag:
+                    cost += disc * self._eval_hazard(st.vector)
+                    disc *= self.cfg.gamma
                 if self.cfg.lag > 0:
                     if self.cfg.lag > 1:
                         h[:-1] = h[1:]

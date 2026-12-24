@@ -143,7 +143,7 @@ class BidirectionalFrontierBridge:
         max_forward_frontier: int = 72,
         max_backward_anchors: int = 24,
         max_refinement_rounds: int = 3,
-        collision_corr_threshold: float = 0.90,
+        collision_corr_threshold: float = 0.82,
         local_accept_rel_gain: float = 0.12,
         associative_index: Optional[AssociativeIndex] = None,
     ) -> None:
