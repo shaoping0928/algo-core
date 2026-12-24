@@ -15,6 +15,16 @@ from .control import ControlConfig, SelfGrowingControlAgent
 from .homeostasis import HomeostasisPool
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .ledger import GrowthCreditStats, ProvenanceLedger
+from .meta_strategy import (
+    ALL_META_THINKING,
+    META_BIDIR_SPLICE,
+    META_LOCAL_REFINE,
+    META_SALIENT_SLICE,
+    META_SHALLOW,
+    MetaKnowledgeBank,
+    MetaStrategyConfig,
+    MetaStrategyRuntime,
+)
 from .nodes import (
     SELF_MONITOR_NODES,
     CooccurrenceGraph,
@@ -53,6 +63,7 @@ from .unified import (
 )
 
 __all__ = [
+    "ALL_META_THINKING",
     "AssociativeIndex",
     "AtomicOp",
     "BidirectionalFrontierBridge",
@@ -77,7 +88,14 @@ __all__ = [
     "IntermediateFeature",
     "KernelConfig",
     "LiftedOperator",
+    "META_BIDIR_SPLICE",
+    "META_LOCAL_REFINE",
+    "META_SALIENT_SLICE",
+    "META_SHALLOW",
     "ManagedSymbolicRule",
+    "MetaKnowledgeBank",
+    "MetaStrategyConfig",
+    "MetaStrategyRuntime",
     "ProvenanceLedger",
     "RuntimeRoutine",
     "SELF_MONITOR_NODES",

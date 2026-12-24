@@ -259,3 +259,26 @@ flowchart TD
 | **U2-a** | 深度跨模态分支：`kind=='P' ? x1*x2+x6*x7 : sq(x4+x5)` | — | **`3/3`（MAE `0.0000`）** | 离散分支与深度 4 双向汇合 + 非单射零点切片无缝组合 |
 | **U2-b** | 10 维数值 + 4 维离散干扰纯噪声安全对照 | — | **误晋升 `0/3`**，`NOOP_STOP` **`130.0/140`** | 离散符号干扰不会引发分段过拟合 |
 | **U3** | 真实中文 `CrossWOZ`（同 5 条活跃规则，纯 A/B 仲裁对照） | 无仲裁 `ALL -545`（`+529/-1074`），`RARE +97` | **置信度仲裁 `ALL -217`（`+403/-620`，误伤降 42%，净改善 `+328`）**，`RARE +71`（`+103/-32`） | 诚实边界：仲裁显著压缩了全量误伤，但训练段 12 样本估出的保守精度（`~0.69`）仍高估了 `dev` 真实精度（`0.54`），全量转正需更大样本置信下界或与语言概率直接校准 |
+
+---
+
+## 十一、v3.6 元思考指令自调度与 `RuntimeRoutine` 折叠（学会“怎么思考”）
+
+完成方向 1 改造：新增 [meta_strategy.py](../../core/self_growing/meta_strategy.py)（`MetaStrategyRuntime`、`MetaKnowledgeBank`），将原本固定写死的 `STUDY` 拆解为 4 个严格正交、独立记账的**元思考指令**：
+
+- `META_SHALLOW`（浅层深度 1–2 搜索）、`META_BIDIR_SPLICE`（双端前沿裂纹汇合）、`META_LOCAL_REFINE`（渐进残差细化）、`META_SALIENT_SLICE`（特殊强度零点切片），外加 `WAKE_ARCHIVE` 与 `NOOP_STOP`。
+- **零硬编码路由**：系统仅观察任务无关的问题形态自监控特征 `shape = (is_nonneg, has_strong_d1)`，完全依靠**真实试算成本 + 跨轮版税（Royalty Credit）**自主学会不同形态该用哪条思考路径，并在多次验证获胜后自动将优胜路径**折叠/升级为 `RuntimeRoutine`**，跨任务零样本复用。
+
+全部 6 套单测（含 [test_self_growing_meta_strategy.py](../../tests/test_self_growing_meta_strategy.py)）共 **21 / 21 全通过（0.926s）**。配对基准 [v3_6_meta_strategy_and_routines.py](../../probes/self_growing/v3_6_meta_strategy_and_routines.py)（9 个训练任务形成元知识 → 9 个**全新未见变量与种子**任务留出对比，结果落盘 `results/self_growing/v3_6_meta_strategy_and_routines.json`，1.4s）如下：
+
+- **自主折叠出的 `RuntimeRoutine`（零人工路由）**：
+  - `shape(nonneg=True, strong_d1=False)` → **`RT0006: META_SALIENT_SLICE`**（累计版税 `+176.0`）
+  - `shape(nonneg=False, strong_d1=True)` → **`RT0018: META_BIDIR_SPLICE`**（累计版税 `+127.5`）
+
+| 留出未见任务组（每组 3 个新任务） | 固定整块流水线 (`SelfGrowingRuntime`) | **v3.6 元思考自调度 (`MetaStrategyRuntime`)** | 结论与诚实边界 |
+| --- | :---: | :---: | --- |
+| `Unseen_NonInjective_Sq` | `3/3`（试算 `320.7`，成本 `0.803`） | **`3/3`（试算 `2.3` 降 `137.4×`，成本 `0.083` 省 `9.7×`）** | 折叠例程 `RT0006` 零样本一击命中 |
+| `Unseen_Strong_D1` | `3/3`（试算 `192.7`，成本 `0.551`） | **`3/3`（试算 `50.3` 降 `3.83×`，成本 `0.183` 省 `3.0×`）** | 折叠例程显著压缩试算 |
+| `Unseen_Deep_Composite` | `3/3`（试算 `194.3`，成本 `0.555`） | `1/3`（试算 `264.7`，成本 `0.565`） | 诚实边界：训练期 `(False, False)` 形态尚未攒满 2 次胜场折叠出例程，回退探索时被过早停机截断 |
+| **9 项未见任务总计** | `9/9`（均试算 `235.9`，均成本 `0.636`） | `7/9`（均试算 **`105.8` 降 `2.23×`**，均成本 **`0.277` 省 `2.30×`**） | 学会“怎么思考”已带来 2.3× 总算力节省与最高 137× 单类加速 |
+| **M2 纯噪声安全对照**（携折叠例程） | — | **误晋升 `0/3`**，`NOOP_STOP` 正常接管 | 折叠例程不破坏噪声安全门控 |
