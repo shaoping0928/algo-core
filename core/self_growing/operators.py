@@ -367,3 +367,67 @@ class RuntimeRoutine:
     status: str = "shadow"
     uses: int = 0
     net_gain: float = 0.0
+
+
+# =============================================================================
+# 4. Bidirectional Backprojection (v3.3: Invertible Primitives for Backward Frontier)
+# =============================================================================
+@dataclass(frozen=True)
+class BackwardSubgoal:
+    """One needed intermediate signal produced by backprojecting a target through a primitive op."""
+
+    op_name: str
+    needed_vec: np.ndarray
+    known_expr: Optional[ExprNode]
+    known_pos: int  # 0 or 1 for binary ops, -1 for unary ops
+
+    def splice(self, match_expr: ExprNode) -> ExprNode:
+        """Splice a matching forward expression into this backward step to form a hypothesis."""
+        if self.known_expr is None:
+            return ExprNode("call", self.op_name, (match_expr,))
+        if self.known_pos == 0:
+            return ExprNode("call", self.op_name, (self.known_expr, match_expr))
+        return ExprNode("call", self.op_name, (match_expr, self.known_expr))
+
+
+def backproject_unary(target: np.ndarray) -> List[BackwardSubgoal]:
+    """Backproject a target signal through invertible unary primitives (sq, neg)."""
+    out: List[BackwardSubgoal] = []
+    if len(target) == 0 or not np.all(np.isfinite(target)):
+        return out
+    # If target is non-negative, sq(m) == target => m == sqrt(target)
+    if float(np.min(target)) >= -1e-6 and float(np.max(target)) > 1e-6:
+        root = np.sqrt(np.maximum(target, 0.0))
+        if np.all(np.isfinite(root)):
+            out.append(BackwardSubgoal(op_name="sq", needed_vec=root, known_expr=None, known_pos=-1))
+    out.append(BackwardSubgoal(op_name="neg", needed_vec=-target, known_expr=None, known_pos=-1))
+    return out
+
+
+def backproject_binary(
+    target: np.ndarray,
+    known_vec: np.ndarray,
+    known_expr: ExprNode,
+) -> List[BackwardSubgoal]:
+    """Backproject a target signal against one known forward feature through add/sub/mul/div."""
+    out: List[BackwardSubgoal] = []
+    if len(target) == 0 or len(target) != len(known_vec):
+        return out
+    # 1. add(known, m) == target  =>  m == target - known
+    diff = target - known_vec
+    if np.all(np.isfinite(diff)) and float(np.std(diff)) > 1e-8:
+        out.append(BackwardSubgoal("add", diff, known_expr, known_pos=0))
+    # 2. sub(m, known) == target  =>  m == target + known
+    summ = target + known_vec
+    if np.all(np.isfinite(summ)) and float(np.std(summ)) > 1e-8:
+        out.append(BackwardSubgoal("sub", summ, known_expr, known_pos=1))
+    # 3. sub(known, m) == target  =>  m == known - target
+    rev_diff = known_vec - target
+    if np.all(np.isfinite(rev_diff)) and float(np.std(rev_diff)) > 1e-8:
+        out.append(BackwardSubgoal("sub", rev_diff, known_expr, known_pos=0))
+    # 4. mul(known, m) == target  =>  m == target / known (only when known is safely bounded away from 0)
+    if float(np.min(np.abs(known_vec))) > 5e-2:
+        quot = target / known_vec
+        if np.all(np.isfinite(quot)) and float(np.max(np.abs(quot))) < 1e6 and float(np.std(quot)) > 1e-8:
+            out.append(BackwardSubgoal("mul", quot, known_expr, known_pos=0))
+    return out

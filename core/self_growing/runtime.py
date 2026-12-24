@@ -18,6 +18,7 @@ import numpy as np
 
 from core.arch.provenance import OperationRef
 
+from .bridge import AssociativeIndex, BidirectionalFrontierBridge
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .nodes import UnifiedNodeStore
 from .operators import (
@@ -41,6 +42,7 @@ class GrowthConfig:
     enable_coverage_nomination: bool = True
     enable_archive_wake: bool = True
     enable_experience_dispatch: bool = True
+    enable_bidirectional_bridge: bool = False
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
     study_cooldown: int = 6
@@ -142,6 +144,8 @@ class SelfGrowingRuntime:
         self.kernel = ImmutableKernel(self.store, config=kcfg, stream=stream)
         self.processor = ExperienceProcessor(min_ctx_trials=self.gcfg.min_ctx_trials)
         self.atomics: Dict[str, AtomicOp] = default_atomic_seed()
+        self.assoc_index = AssociativeIndex()
+        self.bridge = BidirectionalFrontierBridge(associative_index=self.assoc_index)
 
         self._next_expr_id: int = 1
         self._next_op_id: int = 1
@@ -317,6 +321,8 @@ class SelfGrowingRuntime:
         lifted_active = self.store.op_pool.active_operators()
         lifted_all = self.store.op_pool.operators
         budget = self.kernel.config.max_search_trials
+        bridge_reserve = min(96, budget // 3) if self.gcfg.enable_bidirectional_bridge else 0
+        shallow_budget = max(budget - bridge_reserve, 16)
         trials_used = 0
 
         d1_pool: List[Tuple[float, ExprNode, np.ndarray]] = []
@@ -463,24 +469,55 @@ class SelfGrowingRuntime:
                             break
 
         # C2: Disjoint composition combining top D1 intermediates (including LiftedOperators!) with fresh operands
-        if self.gcfg.max_depth >= 2 and best_tr_mae >= 1e-3 and trials_used < budget and d1_pool:
+        if self.gcfg.max_depth >= 2 and best_tr_mae >= 1e-3 and trials_used < shallow_budget and d1_pool:
             d1_pool.sort(key=lambda item: (0 if item[1].value in lifted_active else 1, item[0]))
             top_d1 = d1_pool[: min(28, len(d1_pool))]
             for _, sub_ex, _ in top_d1:
-                if trials_used >= budget or best_tr_mae < 1e-3:
+                if trials_used >= shallow_budget or best_tr_mae < 1e-3:
                     break
                 sub_lifted = (str(sub_ex.value),) if sub_ex.value in lifted_active else ()
                 sub_vars = set(sub_ex.referenced_vars())
                 for c in [v for v in operands if v not in sub_vars]:
-                    if trials_used >= budget or best_tr_mae < 1e-3:
+                    if trials_used >= shallow_budget or best_tr_mae < 1e-3:
                         break
                     for bop in ("mul", "add", "sub"):
-                        if trials_used >= budget:
+                        if trials_used >= shallow_budget:
                             break
                         ex2 = ExprNode("call", bop, (sub_ex, ExprNode("var", c)))
                         _try_expr(ex2, sub_lifted)
                         if best_tr_mae < 1e-3:
                             break
+
+        # Phase D (v3.3): Bidirectional Crack-Meeting & Progressive Residual Refinement (strictly within F2 budget!)
+        if self.gcfg.enable_bidirectional_bridge and best_tr_mae >= 1e-2 and trials_used < budget:
+            rem_budget = budget - trials_used
+            bres = self.bridge.solve(
+                mat_tr,
+                y_tr,
+                mat_va,
+                y_va,
+                b_all[split:],
+                operands,
+                lifted_ops=lifted_all,
+                budget_trials=rem_budget,
+                calibrate_linear=self.gcfg.calibrate_linear,
+            )
+            trials_used += bres.trials_used
+            if bres.best_expr is not None:
+                cur_best_va = base_va_mae
+                if best_expr is not None:
+                    va_cur = best_expr.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                    if va_cur is not None:
+                        cur_best_va = float(np.mean(np.abs(y_va - (best_scale * va_cur + best_bias))))
+                if bres.best_val_mae + 1e-6 < cur_best_va:
+                    p_tr_b = bres.best_expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                    if p_tr_b is not None:
+                        sc_b, bi_b = _fit_affine(p_tr_b)
+                        best_expr = bres.best_expr
+                        best_scale = sc_b
+                        best_bias = bi_b
+                        best_tr_mae = float(np.mean(np.abs(y_tr - (sc_b * p_tr_b + bi_b))))
+                        best_lifted_used = ()
 
         self.total_search_trials += trials_used
         study_cost = trials_used * self.kernel.config.trial_cost

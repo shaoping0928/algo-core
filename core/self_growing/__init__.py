@@ -3,6 +3,14 @@
 Reuses v2 ``core.arch.nodes.NodeBank``, ``core.arch.reference.RidgeWorldModel``, and
 ``core.arch.provenance`` while keeping all self-growing logic cleanly isolated.
 """
+from .bridge import (
+    AssociativeIndex,
+    BidirectionalFrontierBridge,
+    BridgeResult,
+    IntermediateFeature,
+    SymbolicBidirectionalBridge,
+    TransitionPathResult,
+)
 from .control import ControlConfig, SelfGrowingControlAgent
 from .homeostasis import HomeostasisPool
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
@@ -39,8 +47,11 @@ from .symbolic import (
 )
 
 __all__ = [
+    "AssociativeIndex",
     "AtomicOp",
+    "BidirectionalFrontierBridge",
     "BoundExpression",
+    "BridgeResult",
     "ControlConfig",
     "DerivedNodeSpec",
     "ExperienceProcessor",
@@ -54,6 +65,7 @@ __all__ = [
     "INSTR_STUDY",
     "INSTR_WAKE",
     "ImmutableKernel",
+    "IntermediateFeature",
     "KernelConfig",
     "LiftedOperator",
     "ManagedSymbolicRule",
@@ -64,9 +76,11 @@ __all__ = [
     "SelfGrowingNodeSpace",
     "SelfGrowingRuntime",
     "ShortTermFrame",
+    "SymbolicBidirectionalBridge",
     "SymbolicConfig",
     "SymbolicPointerRule",
     "SymbolicSelfGrowingRuntime",
+    "TransitionPathResult",
     "UnifiedNodeStore",
     "default_atomic_seed",
     "lift_expression",
