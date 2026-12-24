@@ -337,7 +337,10 @@ def lift_expression(
 
     lifted_body = _replace(expr)
     arity = len(var_order)
-    if arity == 0 or arity > 4 or lifted_body.depth() < 1:
+    # Require genuine multi-op composition (depth >= 2): never lift trivial 1-op atomic or identity wrappers!
+    if arity == 0 or arity > 4 or lifted_body.depth() < 2:
+        return None
+    if lifted_body.kind == "call" and all(a.kind == "param" for a in lifted_body.args):
         return None
     # Cost of calling a lifted operator is slightly higher than 1 atomic op but strictly cheaper than re-searching!
     call_cost = round(1.0 + 0.15 * max(lifted_body.size() - 1, 1), 3)

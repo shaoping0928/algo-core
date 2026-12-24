@@ -3,6 +3,7 @@
 Reuses v2 ``core.arch.nodes.NodeBank``, ``core.arch.reference.RidgeWorldModel``, and
 ``core.arch.provenance`` while keeping all self-growing logic cleanly isolated.
 """
+from .control import ControlConfig, SelfGrowingControlAgent
 from .homeostasis import HomeostasisPool
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .ledger import GrowthCreditStats, ProvenanceLedger
@@ -33,6 +34,7 @@ from .runtime import (
 __all__ = [
     "AtomicOp",
     "BoundExpression",
+    "ControlConfig",
     "DerivedNodeSpec",
     "ExperienceProcessor",
     "ExprNode",
@@ -49,6 +51,7 @@ __all__ = [
     "ProvenanceLedger",
     "RuntimeRoutine",
     "SELF_MONITOR_NODES",
+    "SelfGrowingControlAgent",
     "SelfGrowingNodeSpace",
     "SelfGrowingRuntime",
     "ShortTermFrame",

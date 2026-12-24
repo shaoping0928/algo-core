@@ -56,6 +56,8 @@ class BoundExpression:
     expr: ExprNode
     origin_ref: OperationRef
     lifted_parents: Tuple[str, ...] = ()
+    scale: float = 1.0
+    bias: float = 0.0
     status: str = "shadow"  # "shadow" | "active" | "archived"
     shadow_trials: int = 0
     shadow_mae_gain_sum: float = 0.0
@@ -68,6 +70,12 @@ class BoundExpression:
     @property
     def mean_shadow_gain(self) -> float:
         return self.shadow_mae_gain_sum / max(self.shadow_trials, 1)
+
+    def format_calibrated(self) -> str:
+        s = self.expr.format()
+        if abs(self.scale - 1.0) < 1e-3 and abs(self.bias) < 1e-3:
+            return s
+        return f"{self.scale:.3f}*{s}{self.bias:+.3f}"
 
 
 @dataclass(frozen=True)

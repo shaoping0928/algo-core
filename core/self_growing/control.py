@@ -1,0 +1,290 @@
+"""v3.1 Closed-Loop Control Agent over ``core/self_growing`` + v2 ``RidgeWorldModel``.
+
+Connects our Cognitive Von Neumann self-growing core (``UnifiedNodeStore`` +
+``ImmutableKernel`` + ``ExperienceProcessor``) directly to ANY ``ConnectedWorld``
+(``CartPole``, ``DelayedCartPole``, ``DelayedPendulum``, ``Flappy``, etc.) with
+ZERO hardcoded physics or coordinate names:
+
+  1. **Observe**: Anonymous coordinates ``x0..x_{D-1}`` enter ``UnifiedNodeStore`` (v2 ``NodeBank``).
+  2. **Predict**: v2 ``RidgeWorldModel`` predicts multi-step state rollouts ``s_{t+1..t+H}``.
+  3. **Analyze & Propose (Self-Growth)**: ``SelfGrowingRuntime`` observes real episode-level
+     discounted terminal-pain targets and autonomously discovers nonlinear hazard/stability
+     expressions (e.g. ``abs(x2)``, ``sq(x2)``, ``add(abs(x2), abs(x0))``), validates them
+     through Kernel F4 shadow gate, and lifts them into reusable ``LiftedOperator``s.
+  4. **Execute**: Multi-step receding-horizon rollout minimizes predicted hazard + pain.
+  5. **Feedback**: Real episode outcomes settle transitions, update v2 ``RidgeWorldModel``,
+     settle shadow/active hazard expressions, and route Royalty Credit to ``ExperienceProcessor``.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from itertools import product
+from math import isfinite
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from core.arch.reference import RidgeWorldModel
+from core.arch.types import Signal, State, StateTransition
+
+from .kernel import KernelConfig
+from .operators import LiftedOperator
+from .runtime import GrowthConfig, SelfGrowingRuntime
+
+
+@dataclass(frozen=True)
+class ControlConfig:
+    """Configuration for v3.1 SelfGrowingControlAgent (strictly task-agnostic)."""
+
+    horizon: int = 5
+    lag: int = 0
+    gamma: float = 0.92
+    risk_discount: float = 0.88
+    enable_growth: bool = True
+    cold_start_steps: int = 120
+    replay_window: int = 1200
+    refit_every_episodes: int = 3
+    epsilon_explore: float = 0.08
+    max_rollout_seqs: int = 64
+    seed: int = 0
+
+
+class SelfGrowingControlAgent:
+    """Task-agnostic v3.1 control agent combining v2 ``RidgeWorldModel`` + v3 ``SelfGrowingRuntime``."""
+
+    def __init__(
+        self,
+        obs_dim: int,
+        action_space: Sequence[int],
+        *,
+        config: ControlConfig | None = None,
+        kernel_config: KernelConfig | None = None,
+        growth_config: GrowthConfig | None = None,
+        stream: str = "v3_control",
+    ) -> None:
+        self.obs_dim = int(obs_dim)
+        self.action_space = tuple(int(a) for a in action_space)
+        self.cfg = config if config is not None else ControlConfig()
+        self.rng = np.random.default_rng(self.cfg.seed)
+
+        # Borrow v2 RidgeWorldModel directly for multi-step dynamics rollout!
+        self.world_model = RidgeWorldModel(
+            state_dim=self.obs_dim,
+            action_space=self.action_space,
+            ridge=1e-4,
+            outcomes=False,
+            history_dim=self.cfg.lag,
+            select_history=(self.cfg.lag > 0),
+        )
+        self._transitions: List[StateTransition] = []
+        self._world_fitted: bool = False
+
+        # Running coordinate scale (strictly causal, zero physics knowledge) so coordinates are commensurable
+        self._obs_count: int = 0
+        self._obs_mean = np.zeros(self.obs_dim, dtype=np.float64)
+        self._obs_m2 = np.ones(self.obs_dim, dtype=np.float64)
+
+        # v3 Self-Growing Hazard/Stability Engine over anonymous x0..x_{D-1}
+        obs_names = [f"x{i}" for i in range(self.obs_dim)]
+        kcfg = kernel_config if kernel_config is not None else KernelConfig(
+            max_search_trials=160,
+            max_active_ops=6,
+            max_active_exprs=3,
+            min_shadow_trials=8,
+            min_shadow_mae_gain=0.02,
+            trial_cost=0.001,
+            lift_cost=0.04,
+            eval_cost=0.0005,
+        )
+        gcfg = growth_config if growth_config is not None else GrowthConfig(
+            enable_lifting=True,
+            enable_coverage_nomination=True,
+            enable_archive_wake=True,
+            enable_experience_dispatch=True,
+            calibrate_linear=True,
+            min_facts_to_study=24,
+            study_cooldown=8,
+            study_surprise_threshold=0.05,
+            top_k_operands=min(self.obs_dim, 6),
+            max_depth=2,
+            min_holdout_rel_gain=0.12,
+            history_window=96,
+            min_ctx_trials=4,
+        )
+        self.risk_engine = SelfGrowingRuntime(
+            obs_names,
+            kernel_config=kcfg,
+            growth_config=gcfg,
+            stream=stream,
+        )
+
+        # Ensure rollout horizon sees at least 4 post-lag action steps!
+        eff_horizon = max(int(self.cfg.horizon), int(self.cfg.lag) + 4)
+        all_seqs = list(product(self.action_space, repeat=eff_horizon))
+        if len(all_seqs) > self.cfg.max_rollout_seqs:
+            idx = np.linspace(0, len(all_seqs) - 1, self.cfg.max_rollout_seqs, dtype=int)
+            all_seqs = [all_seqs[i] for i in idx]
+        self._action_seqs: Tuple[Tuple[int, ...], ...] = tuple(all_seqs)
+        self.episodes_seen: int = 0
+        self.total_steps: int = 0
+
+    def _update_scale(self, obs: np.ndarray) -> None:
+        self._obs_count += 1
+        delta = obs - self._obs_mean
+        self._obs_mean += delta / self._obs_count
+        self._obs_m2 += delta * (obs - self._obs_mean)
+
+    def _norm_obs(self, obs: np.ndarray) -> np.ndarray:
+        std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-4))
+        return np.clip((obs - self._obs_mean) / std, -8.0, 8.0)
+
+    def _eval_hazard(self, obs: np.ndarray) -> float:
+        """Evaluate predicted failure hazard for an imagined state (grown expr if active, else v2 linear)."""
+        zn = self._norm_obs(obs)
+        if self.cfg.enable_growth:
+            active = self.risk_engine.store.active_exprs()
+            if active:
+                nmap = {f"x{i}": float(zn[i]) for i in range(self.obs_dim)}
+                lifted_all = self.risk_engine.store.op_pool.operators
+                # Use the best active grown hazard expression (lowest recent_err_ema)
+                best_be = min(active.values(), key=lambda b: b.recent_err_ema)
+                val = best_be.expr.eval_dict(nmap, atomic_ops=self.risk_engine.atomics, lifted_ops=lifted_all)
+                if val is not None and isfinite(val):
+                    return float(best_be.scale * float(val) + best_be.bias)
+        return float(self.risk_engine.kernel.predict_v2_baseline(zn))
+
+    def select_action(self, obs: np.ndarray, action_history: Sequence[int], *, explore: bool = False) -> int:
+        if not self._world_fitted or (explore and (self.total_steps < self.cfg.cold_start_steps or self.rng.random() < self.cfg.epsilon_explore)):
+            return int(self.action_space[int(self.rng.integers(0, len(self.action_space)))])
+
+        hist0 = np.asarray(action_history, dtype=np.float64) if self.cfg.lag > 0 else np.zeros(0, dtype=np.float64)
+        best_a = self.action_space[0]
+        best_cost = 1e18
+
+        for seq in self._action_seqs:
+            st = State(obs.copy())
+            h = hist0.copy()
+            cost = 0.0
+            disc = 1.0
+            for a in seq:
+                st = self.world_model.predict(st, int(a), h)
+                cost += disc * self._eval_hazard(st.vector)
+                disc *= self.cfg.gamma
+                if self.cfg.lag > 0:
+                    if self.cfg.lag > 1:
+                        h[:-1] = h[1:]
+                    h[-1] = float(a)
+            if cost < best_cost:
+                best_cost = cost
+                best_a = int(seq[0])
+        return best_a
+
+    def run_episode(self, env, *, max_steps: int = 500, train: bool = True) -> Dict[str, Any]:
+        """Run one episode in ``env``; if ``train=True``, settle transitions & grow hazard rules."""
+        obs = np.asarray(env.reset(), dtype=np.float64).reshape(-1)
+        hist = deque([self.action_space[0]] * self.cfg.lag, maxlen=max(self.cfg.lag, 1))
+        ep_obs: List[np.ndarray] = []
+        ep_pains: List[float] = []
+        ep_trans: List[StateTransition] = []
+        total_dopamine = 0.0
+        total_pain = 0.0
+        steps = 0
+
+        for step in range(max_steps):
+            if train:
+                self._update_scale(obs)
+            h_arr = np.asarray(list(hist), dtype=np.float64) if self.cfg.lag > 0 else np.zeros(0, dtype=np.float64)
+            action = self.select_action(obs, list(hist) if self.cfg.lag > 0 else (), explore=train)
+            nxt, signal, done = env.step(action)
+            nxt = np.asarray(nxt, dtype=np.float64).reshape(-1)
+
+            ep_obs.append(obs)
+            ep_pains.append(float(signal.pain))
+            if train:
+                ep_trans.append(
+                    StateTransition(
+                        state=State(obs),
+                        action=int(action),
+                        next_state=State(nxt),
+                        signal=signal,
+                        episode=self.episodes_seen,
+                        step=step,
+                        history=h_arr,
+                    )
+                )
+            total_dopamine += float(signal.dopamine)
+            total_pain += float(signal.pain)
+            if self.cfg.lag > 0:
+                hist.append(int(action))
+            obs = nxt
+            steps += 1
+            if train:
+                self.total_steps += 1
+            if done:
+                break
+
+        if train:
+            self.episodes_seen += 1
+            self._transitions.extend(ep_trans)
+            if len(self._transitions) > self.cfg.replay_window:
+                self._transitions = self._transitions[-self.cfg.replay_window :]
+            if len(self._transitions) >= max(self.obs_dim * 4, 24) and (
+                not self._world_fitted or self.episodes_seen % self.cfg.refit_every_episodes == 0
+            ):
+                self.world_model.fit(self._transitions)
+                self._world_fitted = True
+
+            # Compute real discounted terminal-pain hazard targets for this episode (strictly post-episode!)
+            n = len(ep_obs)
+            hazards = np.zeros(n, dtype=np.float64)
+            running = 0.0
+            for t in range(n - 1, -1, -1):
+                running = max(ep_pains[t], self.cfg.risk_discount * running)
+                hazards[t] = running
+            # Subsample up to 16 informative frames (tail + uniform spread) into v3 SelfGrowingRuntime
+            if n <= 16:
+                idxs = list(range(n))
+            else:
+                tail = list(range(max(0, n - 8), n))
+                head = np.linspace(0, max(0, n - 9), 8, dtype=int).tolist()
+                idxs = sorted(set(head + tail))
+            for t in idxs:
+                zn = self._norm_obs(ep_obs[t])
+                rec = self.risk_engine.predict(zn)
+                self.risk_engine.settle(rec, float(hazards[t]))
+
+        return {
+            "steps": steps,
+            "dopamine": round(total_dopamine, 3),
+            "pain": round(total_pain, 3),
+            "active_hazard_exprs": [be.expr.format() for be in self.risk_engine.store.active_exprs().values()],
+        }
+
+    def export_lifted_operators(self) -> List[LiftedOperator]:
+        """Export parameter-slot LiftedOperators ONLY (zero concrete bound exprs or weights!)."""
+        out: List[LiftedOperator] = []
+        for op in self.risk_engine.store.op_pool.operators.values():
+            if op.status in ("active", "archived") and op.counterexamples == 0:
+                out.append(op)
+        return out
+
+    def import_lifted_operators(self, ops: Sequence[LiftedOperator]) -> int:
+        """Import transferred parameter-slot LiftedOperators into a brand-new world's store."""
+        added = 0
+        for op in ops:
+            clone = LiftedOperator(
+                op_id=f"TX_{op.op_id}",
+                arity=op.arity,
+                body=op.body,
+                origin_ref=op.origin_ref,
+                cost=op.cost,
+                mdl_gain=op.mdl_gain,
+                status="active",
+                newborn_trials_remaining=8,
+            )
+            reg, is_new = self.risk_engine.store.op_pool.register_shadow(clone)
+            if is_new:
+                self.risk_engine.store.op_pool.promote(reg.op_id)
+                added += 1
+        return added

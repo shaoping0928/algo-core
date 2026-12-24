@@ -149,3 +149,15 @@ flowchart TD
 | **G2 高维防饿死**（48 / 96 列，3 种子） | 48 列 `0/3`（MAE `1.875`）；96 列 `0/3`（MAE `1.089`） | 48 列 **`3/3`（MAE `0.0000`）**；96 列 **`3/3`（MAE `0.0000`）** | 全通过 |
 | **G3-A 纯噪声止损**（`g3_royalty_homeostasis.py`，160 步，3 种子） | 固定研究 `28.7` 次，试算 `4,587`，成本 `9.235` | 经验处理器研究 **`5.7` 次（−80%）**，试算 **`907`**，成本 **`1.860`（省 4.96×）**，自主切至 `NOOP_STOP` | 通过 |
 | **G3-B 容量稳态 + 归档唤醒**（`max_ops=2, max_expr=1`，回到旧任务） | 无唤醒：P3 均 MAE `0.5818`，试算 `352`，成本 `0.985`，`cap_ok=True` | `WAKE_ARCHIVE`：P3 均 MAE **`0.1736`（降 3.35×，末段 `0.0000`）**，试算 **`68`（降 5.2×）**，成本 **`0.276`（省 3.57×）**，`cap_ok=True` | 通过 |
+
+---
+
+## 六、v3.1 真实控制世界闭环桥接结果（零物理硬编码、零神经网络）
+
+新增 [control.py](../../core/self_growing/control.py)（`SelfGrowingControlAgent`：直接借用第二版 `RidgeWorldModel` 做多步前瞻，并由 v3 `SelfGrowingRuntime` 在 `BoundExpression` 上增加严格仅在发现段拟合的闭式仿射标定 `scale * expr + bias`，从真实终局痛苦信号自主发现非线性风险函数）。配对基准 [v3_1_control_bridge.py](../../probes/self_growing/v3_1_control_bridge.py)（3 种子 × 10 局留出评测，结果落盘 `results/self_growing/v3_1_control_bridge.json`，206.5s）：
+
+| 真实控制世界 | 仅第二版线性预测 + 前瞻 (`enable_growth=False`) | **v3.1 自生长控制 (`enable_growth=True`)** | 自主发现的非线性风险表达式（匿名坐标 `x0..x_{D-1}`） |
+| --- | :---: | :---: | --- |
+| `DelayedPendulum (lag=0, cap=400)` | `27.6 / 400` | **`400.0 / 400 (+372.4，30/30 满帧！)`** | `0.074*sq(x1)-0.008`、`0.085*OP001(x1,x2)+0.119`（自主长出二次稳定 Lyapunov 函数并递归封装 `OP001 = add(sq($0), $1)`） |
+| `DelayedCartPole (lag=0, cap=500)` | `9.2 / 500` | **`127.2 / 500 (+118.0，13.8×)`** | `0.130*abs(x3)+0.277`、`OP001 = add(abs($0), $1)` |
+| `DelayedCartPole (lag=2, cap=500)` | `12.5 / 500` | `14.1 / 500 (+1.6)` | 诚实暴露局限：`lag=2` 下 `horizon=5` 仅剩 3 步有效控制且初期随机局太短（~10 步），同时发现 `lift_expression` 会把单层包装 `OP001($0,$1)` 重复封装进算子池，后续加“禁止平庸单层包装封装”与加长有效前瞻即可解决 |

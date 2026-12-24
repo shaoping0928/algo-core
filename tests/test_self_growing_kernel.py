@@ -53,9 +53,12 @@ class TestSelfGrowingKernel(unittest.TestCase):
         ledger = ProvenanceLedger(stream="test")
         pool = HomeostasisPool(max_active_ops=2, max_archived_ops=8)
         ops = []
-        for i, op_name in enumerate(("add", "mul", "sub")):
+        for i, (op1, op2) in enumerate((("add", "mul"), ("sub", "mul"), ("add", "sq"))):
             origin = ledger.record(i, "lift", "lift_operator", cost=0.05, is_growth_origin=True)
-            expr = ExprNode("call", op_name, (ExprNode("var", "x0"), ExprNode("var", "x1")))
+            if op2 == "sq":
+                expr = ExprNode("call", "add", (ExprNode("call", "sq", (ExprNode("var", "x0"),)), ExprNode("var", "x1")))
+            else:
+                expr = ExprNode("call", op1, (ExprNode("call", op2, (ExprNode("var", "x0"), ExprNode("var", "x1"))), ExprNode("var", "x2")))
             lop = lift_expression(expr, f"OP{i+1:03d}", origin.ref, mdl_gain=float(i + 1), newborn_trials=0)
             self.assertIsNotNone(lop)
             lop.live_net_gain = float(i + 1)
