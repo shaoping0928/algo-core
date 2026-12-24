@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from itertools import chain, islice
 from math import isfinite, log2
@@ -19,6 +19,8 @@ from .derived_pointer import (
     PointerFormula, apply_formula, derive, formula_window, nested_operands,
 )
 from .internal_control import ForecastFact, InternalControl, Source
+from .internal_ledger import credit_records, operation_record
+from .provenance import OperationRecord
 from .pointer_retention import PairedRead, PointerRetention, isolated_branch
 from .feature_relay import ConceptLink, RelayIndex, RelayPolicy, retained_graph
 from .relay_control import RelayControlConfig
@@ -188,6 +190,102 @@ class PointerPrediction:
     def routes(self):
         """All complete routes for this read, sharing one factual outcome."""
         return (self.trace, *self.additional_traces) if self.trace else ()
+
+
+def _symbol(value):
+    """Keep simple labels, never references to arbitrary mutable user objects."""
+    if value is None or type(value) in (str, bool, int) or type(value) is float and isfinite(value):
+        return value
+    if type(value) is tuple:
+        return [_symbol(item) for item in value]
+    return {"type": type(value).__name__}
+
+
+def _pointer_operations(batch, resolve, rules, control, discovery, actual, study_inputs):
+    """Project the factual branch only, using its frozen ballot and staged ledger."""
+    fact, addresses = batch.fact, batch.addresses
+    symbol = batch.symbol or _symbol
+    snapshot, baseline, answer, trials = rules.pending
+    step = control.clock if control else None
+    events = control.last if control else ()
+    cut = len(snapshot.plan.events) if control else 0
+    origins = {}
+    parents = ()
+    for event in events[:cut]:
+        op = operation_record(fact, step, event, "forecast", parents)
+        yield op
+        origins[event.action] = op.ref
+        parents = (op.ref,)
+
+    voters = getattr(snapshot, "vote_paths", None)
+    ballot = []
+    selected = None
+    for i, trial in enumerate(snapshot.issued_trials):
+        path = trial.path
+        action = ("probe" if path in snapshot.recalled else
+                  "validate" if path in snapshot.validating else "recall")
+        sources = [origins[action]] if action in origins else []
+        roots = rules.internal_control.sources.get(path) if control else None
+        missing = []
+        if control:
+            for source in rules.internal_control.path_sources(path):
+                address = resolve(source.step)
+                if address is None:
+                    missing.append((source.step, source.index))
+                else:
+                    sources.append(address.op("pointer", source.index))
+        ref = fact.op("pointer.read", i)
+        if path == answer.path:
+            selected = i
+        voted = path in voters if voters is not None else None
+        if voted or path == answer.path:
+            ballot.append(ref)
+        read = tuple(dict.fromkeys(addresses[h.record] for route in trial.routes for h in route
+                                   if h.record in addresses))
+        # _settlement works on copies. The live pool still contains exactly
+        # the evidence available before this answer, excluding today's hit.
+        stat = rules.evidence.get(path)
+        prior = None if stat is None else dict(
+            hits=stat.hits, misses=stat.misses, improvement=stat.improvement,
+            needs_recheck=stat.needs_recheck, bits=stat.bits)
+        yield OperationRecord(
+            ref, "read", phase="forecast", parents=tuple(dict.fromkeys(sources)),
+            reads=tuple((j, j + 1) for j in read), reason=trial.reason,
+            layout=path.query_roles or None, version=roots[0].step if roots else None,
+            details=dict(step=step, path=asdict(path), voted=voted,
+                         operation=action if action in origins else None,
+                         prior=prior, min_confirmations=rules.config.min_confirmations,
+                         routes=[[dict(asdict(h), frame=addresses.get(h.record)) for h in route]
+                                 for route in trial.routes],
+                         unavailable_sources=missing, prediction=symbol(trial.value),
+                         hit=bool(same_symbol(trial.value, actual))))
+
+    result = OperationRecord(
+        fact.op("pointer.answer", 0), "answer", phase="forecast", reason=answer.reason,
+        status="skipped" if snapshot.skipped else "executed", parents=(*parents, *ballot),
+        details=dict(step=step, skipped=snapshot.skipped, overflow=snapshot.overflow,
+                     trials=len(trials), selected=selected, prediction=symbol(answer.value),
+                     actual=symbol(actual), baseline=symbol(baseline),
+                     hit=bool(same_symbol(answer.value, actual)),
+                     baseline_hit=bool(same_symbol(baseline, actual))))
+    yield result
+    if not control:
+        return
+
+    parents = (result.ref,)
+    for event in events[cut:]:
+        op = operation_record(fact, step, event, "review", parents)
+        if event.action == "study":
+            from .pointer_conditions import study_record
+            op = study_record(op, discovery.study, resolve, rules.config.discovery.condition_window,
+                              study_inputs)
+        yield op
+        parents = (op.ref,)
+    study = rules.discovery_state.study
+    if study is not None and study.status != "rejected" and discovery.study is not study:
+        from .pointer_conditions import condition_record
+        yield condition_record(fact, resolve, study, discovery.study, snapshot, result, actual, symbol)
+    yield from credit_records(fact, resolve, control, result.ref)
 
 
 @dataclass
@@ -1201,7 +1299,7 @@ class PointerSearch:
         return tuple((tuple(refs), self._without_source(snapshot, baseline, votes, excluded))
                      for excluded, refs in groups.items())
 
-    def forecast(self, tree, context, *, baseline=None, learn=False, trace=None):
+    def forecast(self, tree, context, *, baseline=None, learn=False, trace=None, record_reads=False):
         """Optionally expose pre-feedback votes and enable settlement diagnostics.
 
         The caller owns trace. It is never attached to a saved model or history.
@@ -1234,6 +1332,7 @@ class PointerSearch:
         review = None
         control = self.internal_control
         plan = control.plan(learn) if control else None
+        record_reads = learn and (record_reads or (control is not None and control.provenance is not None))
         paths = self.evidence
         if plan:
             if layered:
@@ -1300,7 +1399,7 @@ class PointerSearch:
                 for w in layer if w.values[-1] in index.rows))
             self.structure.inspect(index, anchors)
         votes, trials = [], {}
-        issued = [] if snapshot.fact_step is not None else None
+        issued = [] if record_reads or snapshot.fact_step is not None else None
         for path in paths:
             active = self.verified(path)
             if not active and not learn:
@@ -1347,9 +1446,14 @@ class PointerSearch:
             # The record IDs address *this* frozen index. Keep weak reads
             # and reserve trials without consulting the mutable tree again.
             snapshot.issued_trials = tuple(issued)
+            if record_reads:
+                snapshot.vote_paths = frozenset(v.path for v in votes)
             study = self.discovery_state.study
             if study is not None and study.status != "rejected":
-                snapshot.condition_forecast = study.predict(snapshot)
+                condition_trace = {} if record_reads else None
+                snapshot.condition_forecast = study.predict(snapshot, trace=condition_trace)
+                if record_reads:
+                    snapshot.condition_trace = condition_trace
         if trace is not None:
             trace["votes"] = tuple(votes)
         result = (PointerPrediction(baseline, reason="budget") if snapshot.overflow
@@ -1597,23 +1701,42 @@ class PointerSearch:
         return updated
 
     def settle(
-        self, context, actual, *, prediction=None, rule=None, internal_frame=None,
+        self, context, actual, *, prediction=None, rule=None, internal_frame=None, provenance=None,
     ) -> tuple[PointerPath, ...]:
         """Settle one factual forecast, publishing all updates atomically."""
         # Stage all branches before publishing any. A failed last branch must
         # leave the factual forecast and every other prediction retryable.
+        log = self.internal_control.provenance if self.internal_control else None
+        study_inputs = [] if provenance is not None or log is not None else None
         with ExitStack() as stack:
-            admitted = stack.enter_context(self._settlement(
-                context, actual, prediction=prediction, rule=rule, internal_frame=internal_frame))
+            admitted, control, discovery = stack.enter_context(self._settlement(
+                context, actual, prediction=prediction, rule=rule, internal_frame=internal_frame,
+                study_inputs=study_inputs,
+                pool_ref=provenance.fact.op("pool", 0) if provenance is not None else None))
             snapshot = self.pending[0]
             preview = getattr(snapshot, "retention_preview", None)
             for branch in (*getattr(snapshot, "retention_followup", ()), preview):
                 if branch is not None:
                     stack.enter_context(branch._settlement(branch.pending[0].context, actual))
+            # Project only once, after every private continuation has staged
+            # successfully. A host fact replaces the standalone query stream.
+            if provenance is not None or log is not None:
+                batch = provenance if provenance is not None else log.collect(control.clock)
+                resolve = batch.resolve if provenance is not None else log.fact
+                operations = tuple(_pointer_operations(
+                    batch, resolve, self, control, discovery, actual, study_inputs))
+                if provenance is None:
+                    control.provenance = log.appended(control.clock, operations)
+                else:
+                    if control:
+                        batch.bind(control.clock)
+                    for op in operations:
+                        batch.add(op)
             return admitted
 
     @contextmanager
-    def _settlement(self, context, actual, *, prediction=None, rule=None, internal_frame=None):
+    def _settlement(self, context, actual, *, prediction=None, rule=None, internal_frame=None,
+                    study_inputs=None, pool_ref=None):
         if self.pending is None:
             raise RuntimeError("a factual forecast is required before settlement")
         snapshot, baseline, result, trials = self.pending
@@ -1736,7 +1859,7 @@ class PointerSearch:
                     retention.observe_before(internal_frame, self, evidence, discovery,
                                              reviewing=active is not None)
 
-            def finish_pool(evidence, retired, discovery, plan, structure_copy):
+            def finish_pool(evidence, retired, discovery, plan, structure_copy, *, inputs=None):
                 kept = ()
                 if discovery:
                     untried = [p for p, stat in before.items()
@@ -1758,7 +1881,7 @@ class PointerSearch:
                     if options.condition_window:
                         from .pointer_conditions import review
                         review(discovery, plan, self.internal_control, snapshot,
-                               result.value, actual, options)
+                               result.value, actual, options, inputs=inputs)
                 if structure_copy is not None and not snapshot.skipped:
                     published = {p.link.root for p in evidence
                                  if p.link and self.verified(p, evidence)}
@@ -1818,7 +1941,7 @@ class PointerSearch:
                     plan.fork() if plan else None, other.structure)
                 other.concepts = deepcopy(other.concepts)
             archive, concepts, next_control = finish_pool(
-                evidence, retired, discovery, plan, structure_copy)
+                evidence, retired, discovery, plan, structure_copy, inputs=study_inputs)
             if next_control and retention and retention.active and retention.active.waiting:
                 # Detach the extra definition from the factual control ledger.
                 # The normal reserve and archive keep their own sources.
@@ -1832,11 +1955,15 @@ class PointerSearch:
                                                    result, actual, host=self)
             if internal_frame is not None and internal_frame.record is not None:
                 retention.observe_after(internal_frame, self, evidence, discovery)
+                if pool_ref is not None:
+                    trial = retention.active
+                    retention = replace(retention, active=replace(
+                        trial, origins=(*trial.origins, pool_ref)))
             if hasattr(snapshot, "retention_followup"):
                 retention = retention.follow(*snapshot.retention_followup, actual)
             if internal_frame is not None and retention is not None and retention.evaluator:
                 retention.observe_feedback(internal_frame, self.retention)
-            yield tuple(p for p in proposed if p in evidence)
+            yield tuple(p for p in proposed if p in evidence), next_control, discovery
         except BaseException:
             self._restore_policy(policy_checkpoint)
             self._restore_relays(snapshot.relays, relay_checkpoint)

@@ -20,6 +20,7 @@ from . import trajectory_feedback
 from .types import Transition
 from .frame_store import FrameStore, TreeReplay
 from .node_history import NodeHistory, NodeEvidence
+from .provenance import ProvenanceLog
 from .rule_history import RuleHistory
 
 
@@ -123,6 +124,7 @@ class ExperienceTree:
     """
 
     node_history: NodeHistory | None = None
+    provenance: ProvenanceLog | None = None
 
     def __init__(self, horizon=16, *, duration_probe=False, frame_window=0, trajectory=False):
         if not isinstance(horizon, int) or horizon < 1:
@@ -166,6 +168,14 @@ class ExperienceTree:
             self._rule_index.add(len(self.frames) - 1, frame.rule_uses)
         if self.node_history is not None:
             self.node_history.add(len(self.frames) - 1, frame)
+
+    def enable_provenance(self, stream, *, capacity=256):
+        log = ProvenanceLog(stream, capacity)
+        if self.provenance is None:
+            self.provenance = log
+        elif (self.provenance.stream, self.provenance.capacity) != (stream, capacity):
+            raise ValueError("cannot replace the active provenance stream")
+        return self.provenance
 
     def enable_node_history(self, node_ids, *, capacity=256):
         """Bind stable coordinate owners and index the latest committed predictions."""
@@ -554,6 +564,8 @@ class ExperienceTree:
         path = Path(path)
         state = dict(vars(self), version=1)
         state.pop("_rule_index")  # Reconstructed from committed frames on load.
+        if self.provenance is not None:
+            state["provenance"] = self.provenance.dump()
         if self.node_history is not None:
             state["node_history"] = dict(node_ids=self.node_history.node_ids,
                                          capacity=self.node_history.capacity)
@@ -591,6 +603,8 @@ class ExperienceTree:
             if tree.node_history is not None:
                 tree.node_history.validate(frame)
             tree._record_frame(frame)
+        if state.get("provenance") is not None:
+            tree.provenance = ProvenanceLog.restore(state["provenance"], stop=len(tree.frames))
         for name, record in (("passages", Passage), ("episodes", Summary)):
             setattr(tree, name, [record(**item) for item in state[name]])
         for name in ("progress", "transitions", "outcomes", "action_deltas", "_pending"):

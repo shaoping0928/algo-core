@@ -5,7 +5,30 @@ from copy import copy
 from dataclasses import dataclass
 from math import isfinite
 
+from .provenance import OperationRecord
 from .transition_kernel import TransitionKernel, TransitionResult, TransitionSpec, TransitionState
+
+
+def operation_record(fact, step, event, phase, parents=()):
+    """Project one real decision without running a transition or paying credit again."""
+    return OperationRecord(
+        fact.op("pointer", event.index), event.action, phase=phase, parents=parents,
+        reason=event.reason, work=event.work, cost=event.cost,
+        details=dict(step=step, context=event.context, expected=event.expected,
+                     scores=event.scores, objects=event.objects, gain=event.gain,
+                     prediction_gain=event.prediction_gain))
+
+
+def credit_records(fact, resolve, control, answer):
+    """A delayed payment consumes this answer and cites the original operation."""
+    for index, credit in enumerate(control.credits):
+        source = resolve(credit.step)
+        parents = (answer,) if source is None else (answer, source.op("pointer", credit.index))
+        yield OperationRecord(
+            fact.op("pointer.credit", index), "credit", phase="feedback", parents=parents,
+            details=dict(step=control.clock, source_step=credit.step, source_index=credit.index,
+                         source_action=credit.action, source_unavailable=source is None,
+                         gain=credit.gain))
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain, tee
 
 from .decision_improvement import Decision, DecisionImprover
@@ -11,6 +11,7 @@ from .derived_pointer import formula_depth
 from .feedback_timing import Assessment, EvaluationConfig, FeedbackTiming
 from .internal_decision import InternalAction, InternalChoice, NodeDecisionPolicy, PairedOutcome
 from .internal_lookahead import ForecastPair, SuccessorValue
+from .provenance import OperationRef
 from .rule_demand import same_symbol
 
 
@@ -247,6 +248,8 @@ class RetentionTrial:
     progress: tuple = (_Progress(), _Progress())
     short_outcome: PairedOutcome | None = None
     factual: object = None
+    # At most the issued choice and its later review. Not part of the policy.
+    origins: tuple[OperationRef, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def waiting(self):

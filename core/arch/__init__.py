@@ -90,6 +90,7 @@ from .stage_demand import (
     wire_factor_demand,
 )
 from .experience_tree import ExperienceTree
+from .provenance import FactRef, OperationRef, OperationRecord, ProvenanceLog
 from .node_reasoning import NodeForecast, NodeReasoning, NodeReasoningConfig
 from .concepts import ConceptGraph
 from .stage_memory import (
@@ -234,6 +235,10 @@ from .decision_improvement import DecisionImprover
 from .feedback_timing import EvaluationConfig, FeedbackTiming
 from .internal_decision import InternalAction, InternalChoice, NodeDecisionPolicy, PairedOutcome
 from .sequential_decision import DecisionTrace, SequentialDecisionPolicy
+from .decision_runtime import DecisionRuntime, RuntimeFeedback, RuntimeRun
+from .adaptive_runtime import AdaptiveRuntime, RuntimeBinding
+from .runtime_routines import RoutineLibrary
+from .self_monitoring import SelfMonitor
 from .internal_transitions import InternalTransitions
 from .pointer_retention import RetentionConfig
 from .transition_kernel import (
@@ -481,7 +486,14 @@ __all__ = [
     "InternalControlConfig",
     "InternalAction",
     "DecisionTrace",
+    "DecisionRuntime",
+    "AdaptiveRuntime",
+    "RuntimeBinding",
+    "RuntimeFeedback",
+    "RuntimeRun",
+    "RoutineLibrary",
     "SequentialDecisionPolicy",
+    "SelfMonitor",
     "DecisionImprover",
     "InternalChoice",
     "InternalTransitions",
@@ -736,6 +748,10 @@ __all__ = [
     "StateTaxonomy",
     "TaxonomyWorldModel",
     "ExperienceTree",
+    "FactRef",
+    "OperationRef",
+    "OperationRecord",
+    "ProvenanceLog",
     "NodeForecast",
     "NodeReasoning",
     "NodeReasoningConfig",

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from .conditional_rules import ConditionalRuleSearch, _key
+from .provenance import OperationRecord
 from .rule_demand import same_symbol, symbol_key
 
 
@@ -98,6 +99,7 @@ class ConditionStudy:
     monitoring: _Block
     status: str = "validating"
     last_step: int = 0
+    origin_index: int | None = None  # Missing on older checkpoints.
 
     @property
     def checked(self):
@@ -119,7 +121,7 @@ class ConditionStudy:
     def wins(self):
         return tuple(b.hits for b in self.validation)
 
-    def predict(self, view, *, independent=False):
+    def predict(self, view, *, independent=False, trace=None):
         """Use issued reads in training. Audit may execute the locked definitions."""
         reads = (tuple(view.resolve(p) for p in self.paths) if independent
                  else _reads(view, self.paths))
@@ -131,10 +133,14 @@ class ConditionStudy:
             q = len(view.context)
             fields = {i: symbol_key(view.context[i] if i < q else row[i-q])
                       for i in self.indices}
+            if trace is not None:
+                trace.setdefault("inputs", []).append(tuple(fields[i][1] for i in self.indices))
             scores.append(self.table.get(_key(fields, self.indices), self.prior))
         best = max(scores)
-        winner = (reads[scores.index(best)].value
-                  if best > self.prior and scores.count(best) == 1 else None)
+        index = scores.index(best) if best > self.prior and scores.count(best) == 1 else None
+        winner = reads[index].value if index is not None else None
+        if trace is not None:
+            trace.update(scores=tuple(scores), selected=index)
         return winner, tuple(t.value for t in reads)
 
     def observe(self, step, forecast, official, actual):
@@ -161,7 +167,7 @@ class ConditionStudy:
         return replace(self, status=status, last_step=step, validation=tuple(blocks))
 
 
-def _propose(history, window, step, paths, layout):
+def _propose(history, window, step, paths, layout, inputs=None):
     """Discover columns from two earlier blocks. Neither counts for verification."""
     rows = []
     for example in history:
@@ -169,6 +175,9 @@ def _propose(history, window, step, paths, layout):
         reads = _reads(view, paths)
         if not _compatible(view, reads, layout):
             return None
+        if inputs is not None:
+            slots = {t.path: i for i, t in enumerate(view.issued_trials)}
+            inputs.append((view.fact_step, tuple(slots[p] for p in paths)))
         rows.extend((_features(view, t), int(same_symbol(t.value, example.demand.actual)))
                     for t in reads)
     cut = window * len(paths)
@@ -192,7 +201,7 @@ def _propose(history, window, step, paths, layout):
                           (empty, empty), empty, last_step=step)
 
 
-def review(state, plan, control, snapshot, official, actual, config):
+def review(state, plan, control, snapshot, official, actual, config, *, inputs=None):
     """Use remaining review budget only. No new reads and no production votes."""
     study = state.study
     if study is not None and study.status != "rejected":
@@ -221,5 +230,64 @@ def review(state, plan, control, snapshot, official, actual, config):
     if not plan.choose(control, ("study",), context):
         return
     state.last_study = plan.step
-    state.study = _propose(batch, w, plan.step, paths, layout)
+    state.study = _propose(batch, w, plan.step, paths, layout, inputs)
+    if state.study is not None:
+        state.study = replace(state.study, origin_index=plan.events[-1].index)
     plan.finish(len(batch)*len(paths), 2*w*config.screen, paths)
+
+
+def study_record(event, study, resolve, window, inputs):
+    """Bind a proposal to its two input blocks, never to later validation facts."""
+    parents = list(event.parents)
+    missing = []
+    for step, slots in inputs:
+        address = event.ref.fact if step == event.details["step"] else resolve(step)
+        if address is None:
+            missing.append(step)
+            continue
+        parents.extend(address.op("pointer.read", i) for i in slots)
+    details = dict(event.details, window=window, shadow=True, unavailable_steps=missing,
+                   input_steps=[step for step, _ in inputs],
+                   result="no_candidate" if study is None else study.status)
+    if study is not None:
+        details.update(expression=study.expression, indices=study.indices,
+                       layout=study.layout, prior=study.prior)
+    return replace(event, version=study.born if study else None, details=details, parents=tuple(parents))
+
+
+def condition_record(fact, resolve, previous, current, snapshot, answer, actual, symbol):
+    """Settle the frozen shadow forecast, including abstentions and missing inputs."""
+    source = resolve(previous.born)
+    parents = []
+    if source is not None and previous.origin_index is not None:
+        parents.append(source.op("pointer", previous.origin_index))
+    sources = {t.path: i for i, t in enumerate(snapshot.issued_trials)}
+    slots = tuple(sources.get(p) for p in previous.paths)
+    available = bool(parents)
+    parents.extend(fact.op("pointer.read", i) for i in slots if i is not None)
+    parents.append(answer.ref)
+    forecast = snapshot.condition_forecast
+    if forecast is None:
+        status = "unobserved"
+        reason = ("skipped" if snapshot.skipped else "overflow" if snapshot.overflow else
+                  "missing_parent" if None in slots else "incompatible")
+        prediction, values = None, ()
+    else:
+        prediction, values = forecast
+        status = "observed" if prediction is not None else "abstained"
+        reason = "selected" if prediction is not None else "tie_or_prior"
+    trace = getattr(snapshot, "condition_trace", {})
+    phase = "monitoring" if previous.status == "supported" else "validation"
+    return OperationRecord(
+        fact.op("pointer.condition", 0), "condition", phase=phase, status=status,
+        reason=reason, parents=tuple(parents), version=previous.born,
+        details=dict(step=current.last_step, shadow=True, expression=previous.expression,
+                     source_step=previous.born, source_index=previous.origin_index,
+                     source_unavailable=not available, status_before=previous.status,
+                     status_after=current.status, parent_slots=slots,
+                     parent_values=[symbol(v) for v in values], prediction=symbol(prediction),
+                     hit=None if prediction is None else bool(same_symbol(prediction, actual)),
+                     checked=current.checked, compared=current.compared,
+                     inputs=[symbol(row) for row in trace.get("inputs", ())],
+                     scores=trace.get("scores"), prior=previous.prior,
+                     selected=trace.get("selected")))

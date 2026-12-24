@@ -46,6 +46,15 @@ class _Successor:
     value: bool | tuple[float, ...]
 
 
+def _stage_symbol(value):
+    from .pointer_search import _symbol
+    if isinstance(value, _Successor):
+        value = value.value
+    if isinstance(value, tuple):
+        return [_stage_symbol(v) for v in value]
+    return _symbol(value.item() if isinstance(value, np.generic) else value)
+
+
 def _successor_loss(prediction, actual):
     if isinstance(prediction, _Successor) and isinstance(actual, _Successor):
         if isinstance(actual.value, tuple) and isinstance(prediction.value, tuple):
@@ -160,6 +169,8 @@ class _Query:
                 context["condition"] = condition
             self.fuzzy_profile = ContextProfile(context=context)
         self.focus = None
+        self.addresses = {} if getattr(tree, "provenance", None) is not None else None
+        self.plans = {}
         self.fuzzy_controllers = {}
         self.pending = None
         self.pending_source = None
@@ -224,6 +235,8 @@ class _Query:
                 "leaf", value=value, metadata=metadata,
             ).record
             children.setdefault(f.action, []).append(idx)
+            if self.addresses is not None:
+                self.addresses.setdefault(f.action, {})[idx] = addr
         for action, ids in children.items():
             tree = self.focus[action]
             metadata = None
@@ -248,6 +261,7 @@ class _Query:
         base = self._target(baseline) if baseline is not None else None
         exact = self.owner.rules.forecast(
             tree, self.context, baseline=base, learn=learn,
+            record_reads=learn and self.addresses is not None,
         )
         fuzzy = None
         controller = self.fuzzy_controllers.get(action)
@@ -311,6 +325,13 @@ class _Query:
                     if 0 <= int(node_id) < len(graph)
                     and "address" in graph.get(int(node_id)).value
                 )
+            if self.addresses is not None and hit.source in ("exact", "fuzzy"):
+                # Freeze the actual planner input. begin() later issues a
+                # separate factual forecast, potentially with another path.
+                path = hit.exact_forecast.path if hit.source == "exact" else None
+                control = rules.internal_control
+                roots = control.sources.get(path) if path and control else None
+                self.plans[action] = (hit.source, hit.value, path, roots)
         return out
 
     def begin(self, action, baseline):
@@ -331,7 +352,7 @@ class _Query:
             self.pending_source = hit.source
             self.pending_hit = hit
 
-    def settle(self, frame, *, internal_frame=None):
+    def settle(self, frame, *, internal_frame=None, provenance=None):
         if self.pending is None:
             return
         reason = None
@@ -374,8 +395,12 @@ class _Query:
                 source_counts=[len(snapshot.index.get(key, ())) for key in self.context],
                 action=int(frame.action), episode=int(frame.episode), step=int(frame.step),
                 factor=int(self.demand.factor_id))
+        if provenance is not None:
+            provenance.addresses.update(self.addresses[self.pending])
+            provenance.symbol = _stage_symbol
+            previous = self.owner.rules.retention
         self.audit["proposed"] = len(self.owner.rules.settle(
-            self.context, actual, internal_frame=internal_frame))
+            self.context, actual, internal_frame=internal_frame, provenance=provenance))
         controller = self.fuzzy_controllers.get(self.pending)
         if self.owner.fuzzy_config is not None:
             self.audit["source"] = self.pending_source or "baseline"
@@ -386,6 +411,10 @@ class _Query:
                     updated=fuzzy_observation.updated,
                     reason=fuzzy_observation.reason,
                 )
+        if provenance is not None:
+            from .host_provenance import record_pool, record_stage
+            record_stage(provenance, self, frame, baseline, hit, actual)
+            record_pool(provenance, previous, self.owner.rules.retention, internal_frame)
         self.pending = None
         self.pending_source = None
         self.pending_hit = None

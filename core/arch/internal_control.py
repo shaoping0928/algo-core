@@ -16,6 +16,8 @@ class InternalControlConfig:
     separate_read_value: bool = False
     observe_facts: bool = False
     reflection: bool = False
+    # Optional standalone audit stream. Never enables observations for learning.
+    provenance: str | None = None
 
     def __post_init__(self):
         if type(self.budget) is not int or self.budget < 0:
@@ -28,6 +30,9 @@ class InternalControlConfig:
             raise ValueError("separate_read_value must be a boolean")
         if type(self.observe_facts) is not bool or type(self.reflection) is not bool:
             raise ValueError("internal observation flags must be boolean")
+        if self.provenance is not None and (
+                not isinstance(self.provenance, str) or not self.provenance.strip()):
+            raise ValueError("expected a named provenance stream")
         for value in (self.cost, self.exploration):
             if type(value) not in (float, int) or not isfinite(value) or value < 0:
                 raise ValueError("expected finite nonnegative cost and exploration")
@@ -184,6 +189,7 @@ class InternalControl:
     """
     def __init__(self, config):
         from .internal_ledger import InternalLedger
+        from .provenance import ProvenanceLog
         self.config = config
         self.clock = 0
         self.stats = Counter()
@@ -197,11 +203,14 @@ class InternalControl:
         self.retained_lineage = {}
         self.last = self.credits = ()
         self.ledger = InternalLedger(config.log_capacity)
+        self.provenance = (ProvenanceLog(config.provenance, capacity=config.log_capacity)
+                           if config.provenance is not None else None)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.__dict__.setdefault("lineage", {})
         self.__dict__.setdefault("retained_lineage", {})
+        self.__dict__.setdefault("provenance", None)
 
     def operand_lineage(self, operand, parent):
         """Lock the specific supporting version, even after child eviction."""

@@ -6,7 +6,8 @@
 - 环境适配负责输入、动作与真实反馈。任务语义标签只用于独立评测和事后解释，不得回流给学习器。模拟分支不产生真实经验或信用。
 - 新机制优先用匿名变量、列换位和不同任务验证。单任务收益只作为该任务的证据。
 
-> **当前主线（2026-12-24）**　[自我学习设计](docs/self-learning-design.md) · [节点偏差与记忆回查](docs/node-reasoning.md) · [读后感知](docs/node-sensing.md) · [首读决策与关联传播](docs/node-passive.md) · [下一轮验收](#下一轮验收) · [当前任务看板](docs/current-tasks.md)
+> **当前主线（2026-12-24）**　[统一学习理论](docs/unified-learning-theory.md) · [架构审计](docs/unified-architecture-audit-2026-12-24.md) · [操作来源](docs/operation-provenance-2026-12-24.md) · [自主行动](docs/adaptive-runtime-2026-12-24.md) · [自主训练](docs/adaptive-training-2026-12-24.md) · [当前任务看板](docs/current-tasks.md)
+> **记忆读取**　[自我学习设计](docs/self-learning-design.md) · [节点偏差与记忆回查](docs/node-reasoning.md) · [读后感知](docs/node-sensing.md) · [首读决策与关联传播](docs/node-passive.md) · [下一轮验收](#下一轮验收)
 > **规则与反馈**　[自主评价与延迟收益](docs/feedback-timing-2026-12-23.md) · [内部决策、概念复用与信用回溯](docs/internal-operation-control-2026-12-22.md) · [从预测残差到新规则](docs/mechanism-diagnosis-l1-l2-2026-12-21.md#rule-birth)
 > **控制与搜索反省**　[自主规则发现与搜索反省](docs/residual-rule-search-2026-12-17.md#reflection-results) · [前轮交接](docs/learning-system-handoff-2026-12-17.md) · [架构接线图](docs/architecture-2026-12-16.md)
 > **记忆树与规则发现**　[设计与多跳指针实验](docs/memory-tree-pointer-design.md) · [可复现实验](probes/pointer_search_probe.py)
@@ -27,7 +28,15 @@
 
 ---
 
-## 当前重点（2026-12-24）　让晋升后的规则继续学习何时值得读取
+## 当前重点（2026-12-24）　系统如何评价自己的训练决定
+
+[行动和训练](docs/adaptive-training-2026-12-24.md)已能互相观察。系统可以选择需要更新的模型、组合不同批次的经验，也可以跳过拟合。初始流程仍可调用。两个决策入口均默认关闭，详见[启用方法](docs/current-status-and-config.md)。
+
+**主要发现**　隐藏反转任务中，自主训练的一步误差为 0.08107，固定全回放为 0.08484，只学新数据为 0.03390。MountainCar 取消操作费后，跳过拟合从 102/180 轮降至 9/180 轮。行动和训练同时开启的 Flappy 短测中，冻结平均净分从 32 降到 23。
+
+**下一轮要验证**　同一次训练在下一批、后续多批和旧任务上的收益是否一致。沿真实帧地址追踪使用过哪些经验、更新了哪些模型、花了多少时间。由系统尝试归纳评价条件，在独立数据上比较这些条件对后续选择和整体收益的影响。保留固定策略、零费用和去掉自学条件的对照。
+
+## 记忆读取（2026-12-24）　让晋升后的规则继续学习何时值得读取
 
 **两个 P0 已完成影子验证。** 首次读取前可见电路、同局记忆摘要和当前节点活动，另可按预算传播一跳关联信号。筛选出的情境在本次内部决策中持续保留，避免后续估值混合不同情境。[四组对照](docs/node-passive.md)使用相同的每条规则操作预算。新种子变长等待任务从 14,380 次操作降到 2,048 次，误差持平。合成关联任务在原方向和反向重训后，查询 MSE 均从 0.2406 降到 0.0732。
 

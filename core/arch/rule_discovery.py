@@ -167,6 +167,12 @@ class DiscoveryState:
         # mutable concept graph or beam. A new episode has its own index.
         view = copy(snapshot)
         vars(view).pop("audit", None)
+        # Provenance is projected from the pending snapshot at settlement.
+        # Do not carry its private ballots into the learner's replay history.
+        if vars(view).pop("vote_paths", None) is not None:
+            vars(view).pop("condition_trace", None)
+            if view.fact_step is None:
+                vars(view).pop("issued_trials", None)
         vars(view).pop("retention_preview", None)
         vars(view).pop("retention_followup", None)
         vars(view).pop("retention_probe", None)

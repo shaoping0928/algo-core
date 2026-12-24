@@ -14,8 +14,10 @@ from numbers import Integral
 import numpy as np
 
 from .internal_sensing import InternalSensing, select_sensing
+from .node_provenance import NodeProvenance
 from .node_recall import Prefix, Proposal, propose
 from .passive_inputs import EntryCue, PassiveFrame, PassiveLayout, select_entry_cue
+from .provenance import OperationRef
 from .residual_search import _supported_gain
 from .sequential_decision import DecisionTrace, SequentialDecisionPolicy
 
@@ -91,6 +93,8 @@ class _Study:
     selected: tuple = ()
     entry_samples: list = field(default_factory=list)
     cue: EntryCue | None = None
+    # Optional address of the proposal or activation, never a policy input.
+    origin: OperationRef | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,10 @@ class _Trial:
     trace: DecisionTrace | None
     sensed: tuple = ()
     entry: dict | None = None
+    # Validation has no DecisionTrace. Keep its existing read cache only until
+    # settlement so auditing never needs to retrieve an operand again.
+    validation_reads: dict | None = None
+    validation_result: float | None = None
 
 
 @dataclass(frozen=True)
@@ -183,7 +191,8 @@ def _run(prefix, study, coord, baseline, config, learn, frame=None):
     local = study.proposal.local if learn else None
     reference = local.evaluate(prefix, {}, baseline) if local else None
     return _Trial(coord, baseline if result is None else result,
-                  baseline if reference is None else reference, tuple(sources), trace, sensed, entry)
+                  baseline if reference is None else reference, tuple(sources), trace, sensed, entry,
+                  cache if trace is None else None, result)
 
 
 def _square(value):
@@ -275,12 +284,14 @@ class NodeReasoning:
                 study.policy.cancel(study.policy.pending)
         self.pending = None
 
-    def _record(self, action, coord, study, **details):
+    def _record(self, action, coord, study, *, audit=None, evidence=(), **details):
         self.events.append(dict(step=self.clock, action=action, coord=coord,
                                 node_id=self.node_ids[coord], born=study.born,
                                 expression=str(study.proposal.expression), **details))
+        if audit is not None:
+            audit.event(coord, study, action, details, evidence)
 
-    def _discover(self, tree):
+    def _discover(self, tree, *, audit=None):
         cfg = self.config
         if len(self.studies) >= cfg.max_rules or cfg.budget < 2:
             return
@@ -307,15 +318,16 @@ class NodeReasoning:
             return
         _, i, n = max(options)
         self._last_review[i] = self.clock
-        candidate = propose(tree, addresses[:n][::-1], frames[:n][::-1], i, cfg, self._attempts[i])
+        evidence = addresses[:n][::-1]
+        candidate = propose(tree, evidence, frames[:n][::-1], i, cfg, self._attempts[i])
         self._attempts[i] += 1
         if candidate is not None:
             study = self.studies[i] = _Study(candidate, self.clock)
-            self._record("propose", i, study, examples=candidate.examples,
-                         discovery_gain=candidate.gain,
+            self._record("propose", i, study, audit=audit, evidence=evidence,
+                         examples=candidate.examples, discovery_gain=candidate.gain,
                          local=str(candidate.local) if candidate.local else None)
 
-    def _update(self, coord, study, gain, extra, changed):
+    def _update(self, coord, study, gain, extra, changed, *, audit=None):
         cfg = self.config
         # A window closes on issued differences, independently of correctness.
         # While validating, charge all intermediate facts, even abstentions
@@ -329,7 +341,7 @@ class NodeReasoning:
             study.split = len(study.gains)
         if study.changes < 2 * cfg.window:
             if len(study.gains) >= 2 * cfg.capacity:
-                self._record("expired", coord, study, changes=study.changes)
+                self._record("expired", coord, study, audit=audit, changes=study.changes)
                 del self.studies[coord]
             return
         gains, increments = zip(*study.gains)
@@ -377,11 +389,11 @@ class NodeReasoning:
             details["selected"] = study.selected
         if study.cue is not None:
             details.update(entry_cue=study.cue.name, threshold=study.cue.threshold)
-        self._record(action, coord, study, **details)
+        self._record(action, coord, study, audit=audit, **details)
         if action != "active":
             del self.studies[coord]
 
-    def settle(self, tree):
+    def settle(self, tree, *, provenance=None):
         issue = self.pending
         if issue is None:
             raise RuntimeError("no pending node forecast")
@@ -393,6 +405,8 @@ class NodeReasoning:
                     or tuple(frame.before) != issue.current or frame.prediction is None
                     or tuple(frame.prediction) != issue.baseline):
                 raise ValueError("experience does not match the issued node forecast")
+            audit = (NodeProvenance(provenance, issue.index, self.node_ids, self.clock + 1)
+                     if provenance is not None else None)
             prepared = []
             for trial in issue.trials:
                 i = trial.coord
@@ -427,9 +441,11 @@ class NodeReasoning:
                     names = {v: k for k, v in study.policy.bank.input_ids.items()}
                     records[-1]["internal"] = tuple(
                         {names[k]: v for k, v in s.inputs} for s in trace.steps)
-                self._update(i, study, gain, extra, trial.estimate != issue.baseline[i])
+                if audit is not None:
+                    audit.trial(study, trial, issue.baseline[i], frame.after[i], gain, extra, utility)
+                self._update(i, study, gain, extra, trial.estimate != issue.baseline[i], audit=audit)
             if self.clock % self.config.window == 0:
-                self._discover(tree)
+                self._discover(tree, audit=audit)
             report = dict(prediction=issue.forecast.prediction, operations=issue.forecast.operations,
                           trials=tuple(records))
             if self.config.passive_inputs or self.config.association_spread:

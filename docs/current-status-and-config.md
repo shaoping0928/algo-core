@@ -1,5 +1,62 @@
 # 当前状态、配置与机制说明
 
+## 2026-12-24　自主选择训练对象和经验
+
+```python
+from core.arch import AdaptiveRuntime
+
+system.enable_training_decisions(AdaptiveRuntime(budget=3, cost=.05, seed=0))
+history = system.run()
+decisions = [row["training_decision"] for row in history]
+system.enable_training_decisions(None)
+```
+
+默认关闭。只影响 `run()` 的训练安排，直接调用 `fit()` 保持原义。可以同时开启下方的行动决策，两个入口使用各自的运行器实例。训练决策读取已发生的行动统计，后续行动可读到 `training.selected.*` 和 `training.cost`。旧运行器检查点仍可用于原入口，动态绑定需要包含 `call` 的新运行器。
+
+默认效用为下一批新经验的每步平均净信号。可通过 `enable_training_decisions(runtime, score=fn)` 传入返回有限实数的评分函数，参数是下一批新采集记录的独立副本。运行器另计操作费。评估结果不参与结算。没有后续证据时 `utility` 和 `feedback_round` 留空。
+
+按轮查看 `training_decision` 的 `targets`、`sources`、`spans` 和 `steps`。启用来源记录后，已结算的训练选择还可用 `system.training_provenance.events(decision["receipt"][1])` 查看当时的节点、各选项的估计和真实帧地址。该日志按次运行创建。参见[实验、复现及限制](adaptive-training-2026-12-24.md)。
+
+## 2026-12-24　按需使用旧规划和自主学习
+
+新模式默认关闭。在已有系统上只需挂载一个自适应运行器。
+
+```python
+from core.arch import AdaptiveRuntime
+
+runtime = AdaptiveRuntime(budget=3, cost=.05, exploration=.15, capacity=256, window=32)
+system.enable_action_decisions(runtime)
+```
+
+与下方第一版共用挂载接口。传入 `AdaptiveRuntime` 时，先由运行器决定是否调用原策略，不要求配置观察列或提供专用学习算子。输入动态登记为节点，实际选择接受一次真实反馈。训练行的 `action_decision.plan_called` 记录原策略是否执行，未调用时 `initial` 为空。评估详情中的 `direct` 和 `plan_calls` 统计两种路径。没有既往决策经验时，默认使用可调用的原策略。传入 `None` 恢复原入口。
+
+操作过程和选择依据可通过下方 P0 记录查看。详见[架构变化、复现与已知限制](adaptive-runtime-2026-12-24.md)。该模式仍在实验，控制任务可能明显退化。
+
+<a id="decision-runtime"></a>
+
+## 2026-12-24　可选的连续操作与动作修订
+
+构建系统后调用 `system.enable_action_decisions(runtime)`，传入 `None` 可卸载。默认关闭。每个决策流使用自己的 `DecisionRuntime`。现有策略先给出动作，运行器可保留或修改。主动探询优先，内部控制复核保持独立，普通评估冻结运行器。训练只对已提交的真实动作结算一次当前步的 `dopamine - pain`。操作计价单列，环境得分保持原定义。
+
+训练轨迹见 `row.info["action_decision"]`。开启下方来源记录后，可从实际动作沿 `runtime` 记录回查初答、操作版本、候选估值、成本和结果。显式启用 `feedback=True` 后，上次已结算的样本跨回合保留，冻结评估期间不推进。需要独立的新流时挂载新实例。[接口、边界和实验](decision-runtime-2026-12-24.md)。
+
+<a id="operation-provenance"></a>
+
+## 2026-12-24　经验与操作的来源引用
+
+日志默认关闭。给每条独立事实流选择唯一名称。主机使用已有经历树，独立查询使用自己的控制器。两种配置按所在入口选择。
+
+```python
+from core.arch import InternalControlConfig, SystemConfig
+
+host_config = SystemConfig(experience_tree=True, provenance="host-run-1", provenance_capacity=256)
+query_control = InternalControlConfig(provenance="queries-run-1", log_capacity=256)
+```
+
+将 `query_control` 传入 `DiscoveryConfig(control=query_control)` 即可为独立指针控制器开启记录。单独开启记录不会自动启用条件研究或反省。主机通过 `system.experience_tree.provenance` 查询，独立查询通过最新的 `model.rules.internal_control.provenance` 查询。两者同时配置时，阶段查询优先归入主机帧，避免重复发布。
+
+主机日志容量按帧计，独立查询日志容量按已结算题数计。两者都支持 `events(index)`、`get(ref)`、`status(ref)` 和 `users(ref)`。经历树保存时一并保存窗口内的来源记录。详见[实例与复现](operation-provenance-2026-12-24.md#6-使用与复现)。
+
 <a id="node-reasoning-config"></a>
 
 ## 2026-12-24　记忆读取和节点关联传播

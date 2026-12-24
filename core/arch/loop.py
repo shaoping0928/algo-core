@@ -23,6 +23,9 @@ from typing import Callable, Dict, List, Sequence
 
 import numpy as np
 
+from .action_decision import ActionDecision
+from .adaptive_runtime import AdaptiveRuntime
+from .decision_runtime import DecisionRuntime
 from .experience_tree import ExperienceTree
 from .interfaces import BehaviorPolicy, Environment
 from .local_error import LocalTransitionLearner
@@ -33,6 +36,7 @@ from .decision_registers import DecisionRegisters
 from .register_feedback import operation_predictions, prediction_support
 from .slot_growth import SlotUtilityGate
 from .targets import chronological, contiguous_spans
+from .training_decision import TrainingStream
 from .types import (
     Plan, State, StateTransition, Transition, advance_action_history,
 )
@@ -181,6 +185,8 @@ class SystemConfig:
     hierarchical_feedback: bool = True
     monitor_operations: bool = False
     node_reasoning: NodeReasoningConfig | None = None
+    provenance: str | None = None
+    provenance_capacity: int = 256
 
 
 class FailurePreservingReplay:
@@ -237,6 +243,12 @@ class FailurePreservingReplay:
 class System:
     """Wire a task adapter, a state abstraction, a model, a value field and a planner."""
 
+    action_decisions: DecisionRuntime | None = None
+    training_decisions: AdaptiveRuntime | None = None
+    training_provenance = None
+    _training_score = None
+    _training_inputs = None
+
     def __init__(
         self,
         env_factory: Callable[[int], Environment],
@@ -291,6 +303,11 @@ class System:
         reasoning = self.config.node_reasoning
         self.experience_tree = (ExperienceTree(frame_window=window, trajectory=hierarchical)
                                 if self.config.experience_tree or window or reasoning is not None else None)
+        if self.config.provenance is not None:
+            if self.experience_tree is None:
+                raise ValueError("operation provenance requires an experience tree")
+            self.experience_tree.enable_provenance(
+                self.config.provenance, capacity=self.config.provenance_capacity)
         self.node_reasoning = None
         if reasoning is not None:
             # Match _predicted_observed. A vector-valued node can own several
@@ -359,6 +376,59 @@ class System:
                 self.config.epsilon, seed=self.config.seed,
             )
         self._episode_counter = 0
+
+    def enable_action_decisions(self, runtime: DecisionRuntime | None) -> None:
+        """Attach an action runtime, or pass None to restore the ordinary policy.
+
+        Operators see the composed state as x0, x1, ..., named input nodes
+        as input.<name> and an actions artifact listing legal choices.
+        DecisionRuntime gets a proposed action as initial and the output.
+        An autonomous runtime chooses first and can request the policy once
+        via plan. Active inquiry and paired reviews keep their own control.
+        With feedback enabled, runtime.feedback is the latest settled
+        training outcome, even across episodes. Evaluation never advances it.
+        """
+        if self.action_decisions is not None and self.action_decisions.pending is not None:
+            raise RuntimeError("settle or cancel the current action decision first")
+        if runtime is not None:
+            if runtime is self.training_decisions:
+                raise ValueError("action and training decisions need separate streams")
+            if runtime.pending is not None:
+                raise RuntimeError("cannot attach a runtime with a pending decision")
+            for name in (runtime.output, *runtime.retain):
+                if (name in ("initial", "actions", "runtime.feedback") or name.startswith("input.")
+                        or (self.training_decisions is not None and name.startswith("training."))
+                        or (name.startswith("x") and name[1:].isdigit())):
+                    raise ValueError("output and retained artifacts must be distinct from host inputs")
+            if runtime.output in runtime.retain:
+                raise ValueError("cannot retain an artifact with the action output name")
+        self.action_decisions = runtime
+
+    def enable_training_decisions(self, runtime: AdaptiveRuntime | None, *,
+                                  score: Callable[[Sequence[Transition]], float] | None = None) -> None:
+        """Let run() choose model updates. Direct fit() stays explicit.
+
+        Use a separate runtime because a training request spans a full round
+        of action decisions. A read-only scorer receives only the next fresh
+        collection. The default is its mean net signal per step.
+        """
+        if self.training_decisions is not None and self.training_decisions.pending is not None:
+            raise RuntimeError("settle or cancel the current training decision first")
+        if runtime is not None:
+            if not isinstance(runtime, AdaptiveRuntime):
+                raise TypeError("training decisions require an adaptive runtime")
+            if runtime is self.action_decisions:
+                raise ValueError("action and training decisions need separate streams")
+            if self.action_decisions is not None and any(
+                    key.startswith("training.") for key in
+                    (self.action_decisions.output, *self.action_decisions.retain)):
+                raise ValueError("action outputs cannot shadow training observations")
+            if runtime.pending is not None:
+                raise RuntimeError("cannot attach a runtime with a pending decision")
+        if score is not None and (runtime is None or not callable(score)):
+            raise TypeError("a training score needs a runtime and a callable")
+        self.training_decisions, self._training_score = runtime, score
+        self._training_inputs = None
 
     # ---- state composition -------------------------------------------------
     def _observed(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
@@ -636,6 +706,8 @@ class System:
         rules = getattr(self.world, "rule_bank", None)
         if rules is not None and self.world.weights is None:
             rules = None
+        action_decision = None
+        autonomous = getattr(self.action_decisions, "autonomous", False)
         try:
             while len(transitions) < budget:
                 if tree is not None:
@@ -699,10 +771,15 @@ class System:
                     self._preview_stages(state, observed)
                     query = (recall.prepare(tree, episode, state, self.stage_bridge.demand)
                              if recall else None)
-                    action = int(self.behavior.act(state, history=history))
-                    if (getattr(self, "active_inquiry_explore", False)
-                            and shadow is not None and shadow.scenes is not None
-                            and shadow.scenes.anchor is not None):
+                    inquiry_active = (getattr(self, "active_inquiry_explore", False)
+                                      and shadow is not None and shadow.scenes is not None
+                                      and shadow.scenes.anchor is not None)
+                    # Inquiry needs the host's exploration state and safety
+                    # plan. Otherwise autonomous calls start with no proposal.
+                    action = (None if autonomous and not inquiry_active else
+                              int(self.behavior.act(state, history=history)))
+                    inquiry_action = False
+                    if inquiry_active:
                         explored_step = bool(getattr(
                             self.behavior, "last_explored",
                             getattr(self.policy, "last_plan", None) is None,
@@ -724,6 +801,7 @@ class System:
                                 if suggested != action:
                                     self._active_inquiry_stats["used"] += 1
                                 action = suggested
+                                inquiry_action = True
                         elif inquiry_budget > 0:
                             # Bounded safe proactive test on unresolved direct rivals
                             # reusing the plan already computed by behavior.act().
@@ -740,6 +818,14 @@ class System:
                                     self._active_inquiry_stats["used"] += 1
                                     self._active_inquiry_stats["proactive_used"] += 1
                                     action = suggested
+                                    inquiry_action = True
+                    if (self.action_decisions is not None and not inquiry_action
+                            and not (autonomous and inquiry_active)):
+                        action_decision = ActionDecision.issue(
+                            self, state, action, history=history, learn=True)
+                        action = action_decision.action
+                        if query is not None and not action_decision.used_plan:
+                            query.action_changed = True
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predictions = None
@@ -864,9 +950,13 @@ class System:
                         )
                     info = {
                         "predicted_doomed": predicted_doomed,
+                        "prediction_available": predicted is not None and getattr(
+                            self.world, "weights", True) is not None,
                         "input_values": dict(state.node_values),
                     }
                     info.update(snapshot)
+                    if autonomous and inquiry_active:
+                        info["action_decision_skip"] = "active_inquiry"
                     if rule_feedback is not None:
                         info["rule_feedback"] = rule_feedback
                     if "stage_preview" in state.info:
@@ -913,6 +1003,7 @@ class System:
                         info=info,
                     )
                     internal_frame = None
+                    batch = None
                     if tree is not None:
                         transfer = getattr(self.stage_bridge, "transfer", None)
                         committed = tree.append(
@@ -924,14 +1015,20 @@ class System:
                             settlement=self.stage_bridge.last_settlement if self.stage_bridge else None,
                             transfer_forecast=transfer.pending if transfer and hits and not done else None,
                         )
+                        if committed and tree.provenance is not None:
+                            batch = tree.provenance.collect(len(tree.frames) - 1)
                         if reasoning is not None and forecast is not None:
                             if committed:
-                                info["node_reasoning"] = reasoning.settle(tree)
+                                info["node_reasoning"] = reasoning.settle(tree, provenance=batch)
                             else:
                                 reasoning.cancel()
                         if committed and query is not None:
                             internal_frame = internal.frame(state) if internal is not None else None
-                            query.settle(tree.frames[-1], internal_frame=internal_frame)
+                            query.settle(tree.frames[-1], internal_frame=internal_frame, provenance=batch)
+                            if action_decision is not None and not action_decision.used_plan and query.audit:
+                                # A factual forecast can still learn. The
+                                # planner did not choose the revised action.
+                                query.audit["applied"] = False
                             info["stage_recall"] = dict(query.trace)
                             info["stage_recall_audit"] = query.audit
                         if committed and online is not None:
@@ -983,10 +1080,22 @@ class System:
                             if beam is not None:
                                 beam.commit(episode, step, action, observation.trace if planned else None,
                                             info["search_feedback"]["beam"], signal, close=close)
+                        if action_decision is not None:
+                            info["action_decision"] = action_decision.settle(transition, batch)
+                            action_decision = None
                         if operations is not None:
                             operations.observe(episode, step, dict(info, action=action))
-                    elif reflection is not None:
-                        reflection.cancel()
+                        if batch is not None:
+                            from .host_provenance import record_host
+                            record_host(batch, tree, info)
+                            tree.provenance.commit(batch)
+                            info["fact_ref"] = batch.fact
+                    else:
+                        if action_decision is not None:
+                            action_decision.cancel()
+                            action_decision = None
+                        if reflection is not None:
+                            reflection.cancel()
                     transitions.append(transition)
                     if (done and registers is not None and
                             (registers.config.explore_pairs or registers.config.accumulate)):
@@ -1000,6 +1109,8 @@ class System:
                     if done or len(transitions) >= budget:
                         break
         finally:
+            if action_decision is not None:
+                action_decision.cancel()
             if monitor is not None:
                 monitor.collecting = False
             if reflection is not None:
@@ -1142,6 +1253,8 @@ class System:
                     else np.zeros(0, dtype=float)
                 )
                 transition_key = (int(row.episode), int(row.step))
+                if "fact_ref" in row.info:
+                    state.info["fact_ref"] = row.info["fact_ref"]
                 feedback = row.info.get("rule_feedback")
                 if feedback and feedback.get("selected"):
                     # Carry only the pre-action forecasts needed by replay.
@@ -1759,6 +1872,12 @@ class System:
         world_net_returns = []
         world_pains = []
         stage_events = []
+        # Paired control reviews isolate the component under test.
+        decide_action = self.action_decisions is not None and not review
+        autonomous = decide_action and getattr(self.action_decisions, "autonomous", False)
+        action_count = action_changes = plan_calls = 0
+        action_cost = 0.
+        action_operations = Counter()
         shadow = getattr(self, "transition_shadow", None) if details and not review else None
         reasoning = (getattr(self, "node_reasoning", None)
                      if details and not review and getattr(self.world, "weights", True) is not None
@@ -1829,7 +1948,7 @@ class System:
                     if compare:
                         cursor = {k: getattr(search, k) for k in
                                   ("_stage_last_demand_key", "_stage_cooldown_left") if hasattr(search, k)}
-                    action = int(self.policy.act(state, history=history))
+                    action = None if autonomous else int(self.policy.act(state, history=history))
                     if review:
                         plan = getattr(self.policy, "last_plan", None)
                         if plan is not None and plan.first_action == action:
@@ -1849,6 +1968,15 @@ class System:
                                                              event_rule=event_review,
                                                              signal=last_signal)
                                 controlled += int(reference != action)
+                    if decide_action:
+                        selection = ActionDecision.issue(self, state, action, history=history, learn=False)
+                        action = selection.action
+                        if details:
+                            action_count += 1
+                            action_changes += int(selection.changed)
+                            plan_calls += int(selection.initial is not None)
+                            action_cost += selection.run.trace.cost
+                            action_operations.update(selection.operations)
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
@@ -1975,6 +2103,13 @@ class System:
                 ),
             )
             if details:
+                if decide_action:
+                    result["action_decision"] = dict(
+                        decisions=action_count, changed=action_changes,
+                        cost=action_cost, operations=dict(action_operations))
+                    if autonomous:
+                        result["action_decision"].update(
+                            plan_calls=plan_calls, direct=action_count - plan_calls)
                 if node_count:
                     result["node_reasoning"] = dict(
                         predictions=node_count, changed=node_changed,
@@ -2032,6 +2167,7 @@ class System:
     # ---- the loop ----------------------------------------------------------
     def reset_run_state(self) -> None:
         """Reset per-run learner state so ``run()`` can be called again."""
+        self._training_inputs = None
         if getattr(self, "internal_transitions", None) is not None:
             self.internal_transitions.reset()
         control = self._world_rule_control()
@@ -2108,9 +2244,31 @@ class System:
             if read_only is not None:
                 self.value.read_only = read_only
 
-    def run(self) -> List[Dict[str, float]]:
+    def _fit_round(self, training, value_rows, grow):
+        # Slot activation changes the feature layout. Its refit is indivisible.
+        if grow:
+            self.grow_slots(training)
+        if value_rows is None:
+            self.fit(training)
+        else:
+            self.fit(training, value_rows=value_rows)
+        if getattr(self, "event_rule_online_review", False):
+            self.maybe_review_event_control()
+
+    def run(self) -> List[dict]:
+        if self.training_decisions is None:
+            return self._run_rounds(None)
+        stream = TrainingStream(self)
+        try:
+            return self._run_rounds(stream)
+        finally:
+            # The last real update stands. It has no later training sample
+            # to give it credit, even if a held-out evaluation was run.
+            stream.cancel()
+
+    def _run_rounds(self, stream: TrainingStream | None) -> List[dict]:
         self.reset_run_state()
-        history: List[Dict[str, float]] = []
+        history = []
         replay: List[Transition] = []
         tree_replay = (self.experience_tree.replay_window(self.config.replay_size)
                        if self.config.experience_frame_window and self.config.replay_size > 0 else None)
@@ -2156,6 +2314,8 @@ class System:
                     * (self.config.epsilon_decay ** round_index),
                 )
             transitions = self.collect_round()
+            if stream is not None:
+                stream.observe(round_index, transitions)
             value_rows = fail_replay.update(transitions) if fail_replay is not None else None
             if tree_replay is not None:
                 tree_replay.extend(transitions)
@@ -2174,14 +2334,10 @@ class System:
                 training = replay
             else:
                 training = transitions
-            if round_index >= self.config.slot_growth_start_round:
-                self.grow_slots(training)
-            if value_rows is None:
-                self.fit(training)
+            if stream is None:
+                self._fit_round(training, value_rows, round_index >= self.config.slot_growth_start_round)
             else:
-                self.fit(training, value_rows=value_rows)
-            if getattr(self, "event_rule_online_review", False):
-                self.maybe_review_event_control()
+                decision = stream.train(self, round_index, transitions, training, value_rows)
             if convergence_worlds > 0:
                 metrics = self.evaluate(
                     worlds=convergence_worlds,
@@ -2191,12 +2347,19 @@ class System:
                 metrics = self.evaluate()
             metrics["round"] = round_index
             metrics["transitions"] = len(transitions)
-            metrics["training_rows"] = len(training)
+            if stream is None:
+                metrics["training_rows"] = len(training)
+            else:
+                metrics["training_decision"] = decision
+                metrics["training_rows"] = sum(decision["targets"].values())
+                metrics["replay_rows"] = len(training)
             if self.node_bank is not None:
                 metrics["active_nodes"] = len(self.node_bank.nodes)
             round_index += 1
             stop = False
             if self.config.adaptive_rounds and round_index >= min_rounds:
+                # Keep convergence on the common replay population. Selecting
+                # no work (or a very easy subset) cannot imply zero residual.
                 residual = self._value_residual(training)
                 metrics["value_residual"] = residual
                 if convergence_worlds > 0:

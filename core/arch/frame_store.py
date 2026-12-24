@@ -81,6 +81,9 @@ class TreeReplay(Sequence):
         pending = []
         for index, row in enumerate(rows, offset):
             frame = frames[index]
+            log = self.tree.provenance
+            if log is not None and "fact_ref" in row.info and row.info["fact_ref"] != log.fact(index):
+                raise ValueError("training row belongs to a different fact")
             if ((frame.episode, frame.step, frame.action) != (row.episode, row.step, row.action)
                     or (frame.reward, frame.pain, frame.done) !=
                     (row.signal.dopamine, row.signal.pain, row.signal.done)):
