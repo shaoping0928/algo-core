@@ -46,6 +46,11 @@ from .symbolic import (
     SymbolicPointerRule,
     SymbolicSelfGrowingRuntime,
 )
+from .unified import (
+    ConditionalBoundExpression,
+    FrozenHybridForecast,
+    UnifiedHybridRuntime,
+)
 
 __all__ = [
     "AssociativeIndex",
@@ -53,12 +58,14 @@ __all__ = [
     "BidirectionalFrontierBridge",
     "BoundExpression",
     "BridgeResult",
+    "ConditionalBoundExpression",
     "ControlConfig",
     "CooccurrenceGraph",
     "DerivedNodeSpec",
     "ExperienceProcessor",
     "ExprNode",
     "FrozenForecast",
+    "FrozenHybridForecast",
     "FrozenSymbolicForecast",
     "GrowthConfig",
     "GrowthCreditStats",
@@ -83,6 +90,7 @@ __all__ = [
     "SymbolicPointerRule",
     "SymbolicSelfGrowingRuntime",
     "TransitionPathResult",
+    "UnifiedHybridRuntime",
     "UnifiedNodeStore",
     "default_atomic_seed",
     "lift_expression",

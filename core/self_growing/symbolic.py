@@ -110,6 +110,13 @@ class ManagedSymbolicRule:
         t = self.shadow_trials + self.live_uses
         return (h + 0.5) / (t + 1.0)
 
+    @property
+    def conservative_precision(self) -> float:
+        """Laplace-conservative lower-bias reliability for confidence-calibrated arbitration."""
+        h = self.shadow_hits + self.live_hits
+        t = self.shadow_trials + self.live_uses
+        return (h + 1.0) / (t + 4.0)
+
 
 @dataclass(frozen=True)
 class SymbolicConfig:
@@ -122,7 +129,9 @@ class SymbolicConfig:
     max_shadow_rules: int = 96
     max_archived_rules: int = 64
     min_shadow_trials: int = 4
+    low_guard_trial_mult: int = 1
     min_precision: float = 0.72
+    confidence_margin: float = 0.05
     study_cost: float = 0.04
     wake_cost: float = 0.005
     eval_cost: float = 0.0005
@@ -232,9 +241,15 @@ class SymbolicSelfGrowingRuntime:
         records: Sequence[Sequence[Hashable]],
         *,
         baseline: Optional[Hashable] = None,
+        baseline_confidence: Optional[float] = None,
         freeze: bool = True,
     ) -> FrozenSymbolicForecast:
-        """Freeze formal + shadow symbolic predictions BEFORE observing ``actual`` (Kernel F1)."""
+        """Freeze formal + shadow symbolic predictions BEFORE observing ``actual`` (Kernel F1).
+
+        When ``baseline_confidence`` is supplied, performs evidence-based confidence-calibrated
+        arbitration: an active symbolic rule overrides the baseline only when its conservative
+        empirical reliability exceeds ``baseline_confidence + confidence_margin``.
+        """
         if freeze and self._pending_fact_index is not None:
             raise RuntimeError("F1 violation: previous symbolic forecast must be settled first")
         ctx_t = tuple(context[-self.cfg.window :])
@@ -254,6 +269,14 @@ class SymbolicSelfGrowingRuntime:
                     active_votes.append((rid, val))
 
         chosen_val, chosen_rid = self._arbitrate_active(active_votes)
+        if (
+            chosen_rid is not None
+            and baseline is not None
+            and baseline_confidence is not None
+        ):
+            mr_chosen = self.rules[chosen_rid]
+            if mr_chosen.conservative_precision < float(baseline_confidence) + self.cfg.confidence_margin:
+                chosen_val, chosen_rid = None, None
         formal_pred = chosen_val if chosen_val is not None else baseline
         idx = self.fact_clock
         if freeze:
@@ -459,7 +482,10 @@ class SymbolicSelfGrowingRuntime:
                 mr.shadow_trials += 1
                 mr.shadow_hits += hit
                 mr.shadow_improvements += imp
-                if mr.shadow_trials >= self.cfg.min_shadow_trials:
+                req_trials = self.cfg.min_shadow_trials * (
+                    self.cfg.low_guard_trial_mult if len(mr.rule.guards) <= 1 else 1
+                )
+                if mr.shadow_trials >= req_trials:
                     if mr.shadow_precision >= self.cfg.min_precision and mr.shadow_improvements > 0:
                         mr.status = "active"
                         promoted.append(rid)

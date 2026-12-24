@@ -241,3 +241,21 @@ flowchart TD
 | **G4-1 / B2c** | 12 维非单射平方 `sq(x2*x4 + x5)`（v3.3 原为 `0/3`） | `0/3`（MAE `2.7366`） | **`3/3`（MAE `0.0000`）** | `sq(add(x5, mul(x4, x2)))`，3/3 全打穿非单射边界 |
 | **G4-2** | **64 维**高维稀疏深度复合 `(x11*x29) + (x42*x57)`（零热身） | `0/3`（MAE `1.2273`） | **`3/3`（MAE `0.0000`）** | `add(mul(x42, x57), mul(x11, x29))`，无多余 `neg(neg)` |
 | **B4 / G4-3** | 12 维 / **64 维**纯不可学噪声安全对照 | — | **误晋升 `0/3` / `0/3`**，`NOOP_STOP` `120.0` / **`128.0/140`** | 留出验证取 `min(Ridge, 均值基线)`，彻底杜绝高维小样本伪晋升 |
+
+---
+
+## 十、v3.5 连续 + 离散统一混合底座与置信度仲裁
+
+完成方向 2 改造，将连续数值与离散符号统一至同一套 `UnifiedNodeStore` + `ImmutableKernel (F1–F5)` + `ExperienceProcessor`：
+
+1. **统一混合运行时（`UnifiedHybridRuntime`）**：新增 [unified.py](../../core/self_growing/unified.py)，同时接收连续特征 `obs_num` 与离散符号 `obs_sym`。当全局连续规律无法解释环境时，自动按“方差削减 + 跨模态相关性分歧”筛选最高区分度的离散符号条件 `(sym_key == sym_val)`，并在各符号分支内调用 `BidirectionalFrontierBridge`（含双向裂纹汇合与零点切片），生成跨模态分段规则 `ConditionalBoundExpression`，严格经由留出集与在线影子门控晋升。
+2. **置信度校准仲裁（`SymbolicSelfGrowingRuntime.predict(..., baseline_confidence=...)`）**：在 [symbolic.py](../../core/self_growing/symbolic.py) 中新增 `conservative_precision`（拉普拉斯保守精度）与 `confidence_margin`，当符号规则与底座模型冲突时，按各自历史证据可靠性择优仲裁。
+
+全部 5 套单测（含 [test_self_growing_unified.py](../../tests/test_self_growing_unified.py)）共 **19 / 19 全通过（0.639s）**。配对基准 [v3_5_unified_hybrid_and_crosswoz.py](../../probes/self_growing/v3_5_unified_hybrid_and_crosswoz.py)（结果落盘 `results/self_growing/v3_5_unified_hybrid_and_crosswoz.json`，14.3s）如下：
+
+| 实验 | 场景 | 对照组 | **v3.5 统一混合底座** | 结论 |
+| --- | --- | :---: | :---: | --- |
+| **U1** | 10 维数值 + 4 维离散符号（3 干扰）分段规律 `mode=='ALPHA' ? x1*x2+x3 : sq(x4)-x5` | 纯连续 `0/3`（MAE `1.2984`） | **`3/3`（MAE `0.0000`）** | `if(mode=='ALPHA' ? add(x3, mul(x2, x1)) : sub(sq(x4), x5))` |
+| **U2-a** | 深度跨模态分支：`kind=='P' ? x1*x2+x6*x7 : sq(x4+x5)` | — | **`3/3`（MAE `0.0000`）** | 离散分支与深度 4 双向汇合 + 非单射零点切片无缝组合 |
+| **U2-b** | 10 维数值 + 4 维离散干扰纯噪声安全对照 | — | **误晋升 `0/3`**，`NOOP_STOP` **`130.0/140`** | 离散符号干扰不会引发分段过拟合 |
+| **U3** | 真实中文 `CrossWOZ`（同 5 条活跃规则，纯 A/B 仲裁对照） | 无仲裁 `ALL -545`（`+529/-1074`），`RARE +97` | **置信度仲裁 `ALL -217`（`+403/-620`，误伤降 42%，净改善 `+328`）**，`RARE +71`（`+103/-32`） | 诚实边界：仲裁显著压缩了全量误伤，但训练段 12 样本估出的保守精度（`~0.69`）仍高估了 `dev` 真实精度（`0.54`），全量转正需更大样本置信下界或与语言概率直接校准 |
