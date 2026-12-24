@@ -80,10 +80,11 @@ class SelfGrowingControlAgent:
         self._transitions: List[StateTransition] = []
         self._world_fitted: bool = False
 
-        # Running coordinate scale (strictly causal, zero physics knowledge) so coordinates are commensurable
+        # Running coordinate scale + World-Model causal controllability mask (zero physics knowledge!)
         self._obs_count: int = 0
         self._obs_mean = np.zeros(self.obs_dim, dtype=np.float64)
         self._obs_m2 = np.ones(self.obs_dim, dtype=np.float64)
+        self._ctrl_mask = np.ones(self.obs_dim, dtype=np.float64)
 
         # v3 Self-Growing Hazard/Stability Engine over anonymous x0..x_{D-1}
         obs_names = [f"x{i}" for i in range(self.obs_dim)]
@@ -141,9 +142,46 @@ class SelfGrowingControlAgent:
         self._obs_mean += delta / self._obs_count
         self._obs_m2 += delta * (obs - self._obs_mean)
 
+    def _update_controllability_mask(self) -> None:
+        """Measure multi-step action controllability per coordinate directly from fitted world_model.
+
+        Filters out uncontrollable external clocks (e.g., elapsed time or constant-speed horizontal
+        countdowns) that spuriously correlate with discounted terminal pain while offering zero
+        control leverage. Strictly task-agnostic (zero physics hardcoding!).
+        """
+        if not self._world_fitted or len(self._transitions) < 8 or len(self.action_space) < 2:
+            return
+        std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-4))
+        sample_idx = np.linspace(0, len(self._transitions) - 1, min(16, len(self._transitions)), dtype=int)
+        div = np.zeros(self.obs_dim, dtype=np.float64)
+        rollout_steps = max(3, self.cfg.lag + 2)
+        a_first, a_last = self.action_space[0], self.action_space[-1]
+        for idx in sample_idx:
+            tr = self._transitions[int(idx)]
+            s_a = State(tr.state.vector.copy())
+            s_b = State(tr.state.vector.copy())
+            h_a = tr.history.copy() if len(tr.history) else np.zeros(0, dtype=np.float64)
+            h_b = tr.history.copy() if len(tr.history) else np.zeros(0, dtype=np.float64)
+            for _ in range(rollout_steps):
+                s_a = self.world_model.predict(s_a, int(a_first), h_a)
+                s_b = self.world_model.predict(s_b, int(a_last), h_b)
+                if self.cfg.lag > 0:
+                    if self.cfg.lag > 1:
+                        h_a[:-1] = h_a[1:]
+                        h_b[:-1] = h_b[1:]
+                    h_a[-1] = float(a_first)
+                    h_b[-1] = float(a_last)
+            div += np.abs(s_a.vector - s_b.vector) / std
+        div /= max(len(sample_idx), 1)
+        max_div = float(np.max(div))
+        if max_div > 1e-4:
+            mask = (div >= 0.03 * max_div).astype(np.float64)
+            if float(np.sum(mask)) >= 1.0:
+                self._ctrl_mask = mask
+
     def _norm_obs(self, obs: np.ndarray) -> np.ndarray:
         std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-4))
-        return np.clip((obs - self._obs_mean) / std, -8.0, 8.0)
+        return np.clip((obs - self._obs_mean) / std, -8.0, 8.0) * self._ctrl_mask
 
     def _eval_hazard(self, obs: np.ndarray) -> float:
         """Evaluate predicted failure hazard for an imagined state (grown expr if active, else v2 linear)."""
@@ -242,6 +280,15 @@ class SelfGrowingControlAgent:
             ):
                 self.world_model.fit(self._transitions)
                 self._world_fitted = True
+                self._update_controllability_mask()
+
+            if not self._world_fitted:
+                return {
+                    "steps": steps,
+                    "dopamine": round(total_dopamine, 3),
+                    "pain": round(total_pain, 3),
+                    "active_hazard_exprs": [],
+                }
 
             # Compute real discounted terminal-pain hazard targets for this episode (strictly post-episode!)
             n = len(ep_obs)
