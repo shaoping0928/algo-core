@@ -63,6 +63,101 @@ class DerivedNodeSpec:
     net_gain: float = 0.0
 
 
+class CooccurrenceGraph:
+    """Online Salient-Node & Pairwise Co-occurrence Graph (v3.4 Guidance Pillar 1 & 2).
+
+    Contrasts node activation intensity and pairwise co-activation on *surprising/extreme*
+    frames against *normal* frames so causal nodes and co-acting pairs stand out even in
+    high-dimensional (64-96 col) sparse spaces with zero task-specific hardcoding.
+    """
+
+    def __init__(self, obs_names: Sequence[str]) -> None:
+        self.obs_names: Tuple[str, ...] = tuple(obs_names)
+        self.dim: int = len(self.obs_names)
+        self.reset()
+
+    def reset(self) -> None:
+        self.n_frames: int = 0
+        self.n_extreme: int = 0
+        self.n_normal: int = 0
+        self._mean = np.zeros(self.dim, dtype=np.float64)
+        self._m2 = np.zeros(self.dim, dtype=np.float64)
+        self._res_ema: float = 0.0
+        self._node_ext = np.zeros(self.dim, dtype=np.float64)
+        self._node_norm = np.zeros(self.dim, dtype=np.float64)
+        self._pair_ext = np.zeros((self.dim, self.dim), dtype=np.float64)
+        self._pair_norm = np.zeros((self.dim, self.dim), dtype=np.float64)
+
+    def update(self, obs_vec: np.ndarray, abs_residual: float) -> None:
+        """Update online Welford stats, salient node intensity, and vectorized pairwise co-activation."""
+        self.n_frames += 1
+        delta = obs_vec - self._mean
+        self._mean += delta / self.n_frames
+        delta2 = obs_vec - self._mean
+        self._m2 += delta * delta2
+
+        if self.n_frames == 1:
+            self._res_ema = abs_residual
+            return
+        prev_res_ema = self._res_ema
+        self._res_ema = 0.90 * self._res_ema + 0.10 * abs_residual
+        if self.n_frames < 8:
+            return
+
+        std = np.sqrt(np.maximum(self._m2 / max(self.n_frames - 1, 1), 1e-8))
+        z_abs = np.minimum(np.abs(obs_vec - self._mean) / std, 4.0)
+        outer = np.outer(z_abs, z_abs)
+
+        is_extreme = abs_residual > max(1.25 * prev_res_ema, 1e-6)
+        if is_extreme:
+            self.n_extreme += 1
+            self._node_ext += z_abs
+            self._pair_ext += outer
+        else:
+            self.n_normal += 1
+            self._node_norm += z_abs
+            self._pair_norm += outer
+
+    def node_salience_score(self, idx: int) -> float:
+        """Contrastive salience: excess high-intensity activation on extreme vs normal frames."""
+        if self.n_extreme < 3 or self.n_normal < 3:
+            return 0.0
+        ext_rate = float(self._node_ext[idx]) / self.n_extreme
+        norm_rate = float(self._node_norm[idx]) / self.n_normal
+        return float(max(0.0, ext_rate - norm_rate))
+
+    def pair_score(self, idx_a: int, idx_b: int) -> float:
+        """Contrastive pairwise co-activation excess above individual node marginals (true interaction!)."""
+        if self.n_extreme < 3 or self.n_normal < 3 or idx_a == idx_b:
+            return 0.0
+        ext_pair = float(self._pair_ext[idx_a, idx_b]) / self.n_extreme
+        norm_pair = float(self._pair_norm[idx_a, idx_b]) / self.n_normal
+        return float(max(0.0, ext_pair - norm_pair))
+
+    def top_salient_names(self, k: int = 8) -> List[str]:
+        if self.n_extreme < 3 or self.n_normal < 3:
+            return []
+        scored = [(self.node_salience_score(i), self.obs_names[i]) for i in range(self.dim)]
+        scored.sort(key=lambda x: -x[0])
+        return [nm for sc, nm in scored[:k] if sc > 0.05]
+
+    def top_cooccurring_pairs(self, k: int = 12) -> List[Tuple[str, str, float]]:
+        if self.n_extreme < 3 or self.n_normal < 3:
+            return []
+        diff = (self._pair_ext / self.n_extreme) - (self._pair_norm / self.n_normal)
+        np.fill_diagonal(diff, -1.0)
+        # Upper triangle only
+        iu, ju = np.triu_indices(self.dim, k=1)
+        vals = diff[iu, ju]
+        top_idx = np.argsort(-vals)[:k]
+        out: List[Tuple[str, str, float]] = []
+        for pos in top_idx:
+            sc = float(vals[int(pos)])
+            if sc > 0.05:
+                out.append((self.obs_names[int(iu[int(pos)])], self.obs_names[int(ju[int(pos)])], round(sc, 4)))
+        return out
+
+
 class UnifiedNodeStore:
     """Single tiered memory & storage hierarchy (Working / Short-Term / Long-Term / Archive)."""
 
@@ -95,10 +190,11 @@ class UnifiedNodeStore:
         self._ema_abs_delta = np.zeros(len(self.obs_names), dtype=np.float64)
         self._last_change_scores = np.zeros(len(self.obs_names), dtype=np.float64)
 
-        # Short-Term Tier: rolling committed frames + causal regime-boundary marker
+        # Short-Term Tier: rolling committed frames + causal regime-boundary marker + CooccurrenceGraph
         self.max_short_term = max(int(max_short_term), 8)
         self.short_term: List[ShortTermFrame] = []
         self._regime_start_fact: int = 0
+        self.cooccurrence = CooccurrenceGraph(self.obs_names)
 
         # Long-Term & Archive Tier: bound expressions + lifted operator HomeostasisPool + derived nodes
         self.max_active_exprs = max(int(max_active_exprs), 1)
@@ -198,10 +294,13 @@ class UnifiedNodeStore:
         )
         if len(self.short_term) > self.max_short_term:
             self.short_term = self.short_term[-self.max_short_term :]
+        obs_vec = np.asarray([node_map.get(nm, 0.0) for nm in self.obs_names], dtype=np.float64)
+        self.cooccurrence.update(obs_vec, abs(float(actual_y) - float(baseline_pred)))
 
     def mark_regime_boundary(self, fact_index: int) -> None:
         """Mark a causal regime boundary so short-term study/wake reads only post-shift frames."""
         self._regime_start_fact = max(self._regime_start_fact, int(fact_index))
+        self.cooccurrence.reset()
 
     def current_regime_len(self) -> int:
         return sum(1 for fr in self.short_term if fr.fact_index >= self._regime_start_fact)

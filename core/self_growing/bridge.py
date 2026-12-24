@@ -37,6 +37,7 @@ from core.self_growing.operators import (
 )
 
 if TYPE_CHECKING:
+    from core.self_growing.nodes import CooccurrenceGraph
     from core.self_growing.symbolic import SymbolicPointerRule
 
 
@@ -160,11 +161,13 @@ class BidirectionalFrontierBridge:
         lifted_ops: Mapping[str, LiftedOperator],
         *,
         extra_nodes: Sequence[Tuple[ExprNode, np.ndarray]] = (),
+        cooccurrence: Optional["CooccurrenceGraph"] = None,
     ) -> List[FrontierNode]:
-        """Build depth-0 + depth-1 Forward Frontier on discovery fold."""
+        """Build depth-0 + depth-1 Forward Frontier on discovery fold (guided by CooccurrenceGraph)."""
         abs_t = np.abs(target_tr)
         seen: Set[Tuple[Any, ...]] = set()
         frontier: List[FrontierNode] = []
+        name_to_idx = {nm: i for i, nm in enumerate(cooccurrence.obs_names)} if cooccurrence is not None else {}
 
         def _add(expr: ExprNode, vec: Optional[np.ndarray], depth: int) -> None:
             if vec is None or not np.all(np.isfinite(vec)) or float(np.std(vec)) < 1e-8:
@@ -177,6 +180,11 @@ class BidirectionalFrontierBridge:
             # Mild associative boost from historically compatible operators
             if expr.kind == "call":
                 rel += 0.03 * min(self.assoc.op_prior(expr.referenced_vars(), str(expr.value)), 3.0)
+                # Co-occurrence graph guidance boost for pairwise interactions
+                if cooccurrence is not None and len(expr.args) == 2:
+                    vs = expr.referenced_vars()
+                    if len(vs) == 2 and vs[0] in name_to_idx and vs[1] in name_to_idx:
+                        rel += 0.25 * cooccurrence.pair_score(name_to_idx[vs[0]], name_to_idx[vs[1]])
             frontier.append(FrontierNode(expr=expr, vec_tr=vec, depth=depth, relevance=float(rel)))
 
         # Depth-0: base nominated variables + previously materialized intermediate nodes
@@ -281,8 +289,8 @@ class BidirectionalFrontierBridge:
             c = int(cols[idx])
             sg = subgoals[r]
             fn = frontier[c]
-            # Avoid degenerate self-cancellation like sub(x0, x0)
-            if sg.known_expr is not None and sg.known_expr.canonical_key() == fn.expr.canonical_key():
+            # Avoid degenerate self-cancellation like sub(sub(a,b), neg(sub(b,a))) == 0
+            if sg.known_expr is not None and (set(sg.known_expr.referenced_vars()) & set(fn.expr.referenced_vars())):
                 continue
             match_expr = fn.expr if sim[r, c] >= 0.0 else ExprNode("call", "neg", (fn.expr,))
             hyp = sg.splice(match_expr)
@@ -294,6 +302,69 @@ class BidirectionalFrontierBridge:
                     break
         return hyps
 
+    def _find_salient_zero_slice_hypotheses(
+        self,
+        frontier: Sequence[FrontierNode],
+        target_tr: np.ndarray,
+        *,
+        max_hypotheses: int = 12,
+    ) -> List[ExprNode]:
+        """v3.4 Salient Extreme-Intensity Slice Filter: resolves sign-ambiguous non-injective sq/abs!
+
+        When ``target_tr >= 0``, points near ``target_tr == 0`` form a salient zero-crossing slice
+        where ``sq(F_i + F_j) == 0  <=>  F_i + F_j == 0`` with ZERO sign ambiguity!
+        """
+        if not frontier or len(target_tr) < 10:
+            return []
+        if float(np.min(target_tr)) < -1e-6 or float(np.max(target_tr)) <= 1e-4:
+            return []
+        k_low = max(4, int(0.30 * len(target_tr)))
+        low_idx = np.argsort(target_tr)[:k_low]
+
+        pool = list(frontier[: min(48, len(frontier))])
+        n = len(pool)
+        # Pre-slice frontier vectors onto the salient zero-crossing subset
+        sliced = np.stack([fn.vec_tr[low_idx] for fn in pool], axis=0)  # (M, K)
+        scales = np.asarray([float(np.mean(np.abs(fn.vec_tr))) + 1e-8 for fn in pool], dtype=np.float64)
+
+        scored: List[Tuple[float, ExprNode]] = []
+        for i in range(n):
+            vi = sliced[i]
+            si = scales[i]
+            ei = pool[i].expr
+            fi_full = pool[i].vec_tr
+            vi_vars = set(ei.referenced_vars())
+            for j in range(i + 1, n):
+                ej = pool[j].expr
+                if vi_vars & set(ej.referenced_vars()):
+                    continue
+                vj = sliced[j]
+                denom = si + scales[j]
+                r_add = float(np.mean(np.abs(vi + vj))) / denom
+                if r_add < 0.42:
+                    full_sq = (fi_full + pool[j].vec_tr) ** 2
+                    corr = _abs_corr(full_sq, target_tr)
+                    if corr >= 0.85:
+                        scored.append((-corr, ExprNode("call", "sq", (ExprNode("call", "add", (ei, ej)),))))
+                r_sub = float(np.mean(np.abs(vi - vj))) / denom
+                if r_sub < 0.42:
+                    full_sq = (fi_full - pool[j].vec_tr) ** 2
+                    corr = _abs_corr(full_sq, target_tr)
+                    if corr >= 0.85:
+                        scored.append((-corr, ExprNode("call", "sq", (ExprNode("call", "sub", (ei, ej)),))))
+
+        scored.sort(key=lambda x: x[0])
+        out: List[ExprNode] = []
+        seen: Set[Tuple[Any, ...]] = set()
+        for _, hyp in scored:
+            ck = hyp.canonical_key()
+            if ck not in seen:
+                seen.add(ck)
+                out.append(hyp)
+                if len(out) >= max_hypotheses:
+                    break
+        return out
+
     def solve(
         self,
         mat_tr: Dict[str, np.ndarray],
@@ -304,6 +375,7 @@ class BidirectionalFrontierBridge:
         top_names: Sequence[str],
         *,
         lifted_ops: Mapping[str, LiftedOperator] = (),
+        cooccurrence: Optional["CooccurrenceGraph"] = None,
         budget_trials: int = 120,
         calibrate_linear: bool = False,
     ) -> BridgeResult:
@@ -327,7 +399,7 @@ class BidirectionalFrontierBridge:
             nonlocal trials_used
             trials_used += 1
             p_tr = expr.eval_batch(mat_tr, lifted_ops=lifted_map)
-            if p_tr is None:
+            if p_tr is None or float(np.std(p_tr)) < 1e-6:
                 return None
             p_va = expr.eval_batch(mat_va, lifted_ops=lifted_map)
             if p_va is None:
@@ -367,14 +439,23 @@ class BidirectionalFrontierBridge:
                 scored_cols.sort(key=lambda x: -x[0])
                 round_names = [nm for _, nm in scored_cols[: len(top_names)]]
 
-            # Build Forward Frontier on current residual
+            # Build Forward Frontier on current residual (guided by CooccurrenceGraph!)
             frontier = self._build_forward_frontier(
-                mat_tr, res_tr, round_names, lifted_map, extra_nodes=extra_nodes
+                mat_tr, res_tr, round_names, lifted_map, extra_nodes=extra_nodes, cooccurrence=cooccurrence
             )
 
-            # 2. Bidirectional Crack-Meeting on current residual
-            spliced = self._find_crack_collisions(
-                frontier, res_tr, max_hypotheses=min(28, max(budget_trials - trials_used, 1))
+            # 2. Salient Zero-Slice (high-confidence non-injective) + Bidirectional Crack-Meeting
+            spliced: List[ExprNode] = []
+            if cur_expr is None:
+                spliced.extend(
+                    self._find_salient_zero_slice_hypotheses(
+                        frontier, res_tr, max_hypotheses=min(8, max(budget_trials - trials_used, 1))
+                    )
+                )
+            spliced.extend(
+                self._find_crack_collisions(
+                    frontier, res_tr, max_hypotheses=min(24, max(budget_trials - trials_used, 1))
+                )
             )
             spliced_count += len(spliced)
             for hyp in spliced:

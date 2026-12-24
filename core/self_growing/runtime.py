@@ -257,7 +257,8 @@ class SelfGrowingRuntime:
                 ac = np.abs(col)
                 ac_std = float(np.std(ac)) + 1e-8
                 corr_mod = abs(float(np.mean((ac - ac.mean()) * (abs_res - abs_res.mean()))) / (ac_std * abs_res_std))
-                corr_scores.append((max(corr, corr_sq, corr_mod), nm))
+                sal_boost = 0.20 * self.store.cooccurrence.node_salience_score(self.store.name_to_idx[nm])
+                corr_scores.append((max(corr, corr_sq, corr_mod) + sal_boost, nm))
         corr_scores.sort(key=lambda x: -x[0])
 
         chosen: List[str] = []
@@ -265,6 +266,12 @@ class SelfGrowingRuntime:
         for _, nm in corr_scores[:n_att]:
             if nm not in chosen:
                 chosen.append(nm)
+        # Supplement with strongest extreme-frame co-occurring pair if not already nominated
+        for a_nm, b_nm, sc in self.store.cooccurrence.top_cooccurring_pairs(k=2):
+            if sc >= 0.35:
+                for pnm in (a_nm, b_nm):
+                    if pnm not in chosen and len(chosen) < k:
+                        chosen.append(pnm)
 
         col_trials = {nm: sum(c for (a, b), c in self._pair_trial_counts.items() if a == nm or b == nm) for nm in names}
         score_map = {n: s for s, n in corr_scores}
@@ -499,6 +506,7 @@ class SelfGrowingRuntime:
                 b_all[split:],
                 operands,
                 lifted_ops=lifted_all,
+                cooccurrence=self.store.cooccurrence,
                 budget_trials=rem_budget,
                 calibrate_linear=self.gcfg.calibrate_linear,
             )

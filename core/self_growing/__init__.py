@@ -17,6 +17,7 @@ from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConf
 from .ledger import GrowthCreditStats, ProvenanceLedger
 from .nodes import (
     SELF_MONITOR_NODES,
+    CooccurrenceGraph,
     DerivedNodeSpec,
     SelfGrowingNodeSpace,
     ShortTermFrame,
@@ -53,6 +54,7 @@ __all__ = [
     "BoundExpression",
     "BridgeResult",
     "ControlConfig",
+    "CooccurrenceGraph",
     "DerivedNodeSpec",
     "ExperienceProcessor",
     "ExprNode",

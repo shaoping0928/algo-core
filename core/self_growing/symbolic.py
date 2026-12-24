@@ -475,6 +475,21 @@ class SymbolicSelfGrowingRuntime:
             ):
                 mr.status = "archived"
                 demoted.append(rid)
+                # v3.4 Online Coarse-to-Fine Refinement: before abandoning a partially accurate coarse rule,
+                # contrast its Hits vs Misses in short-term memory to spawn refined multi-guard children!
+                if len(mr.rule.guards) < self.cfg.max_guards and len(self._short_term) >= 8:
+                    from .bridge import SymbolicBidirectionalBridge
+
+                    frames_3 = [(c, r, a) for c, r, a, _ in self._short_term[-32:]]
+                    refined_cands = SymbolicBidirectionalBridge.refine_coarse_rule(mr.rule, frames_3, max_refined=3)
+                    for rrule in refined_cands:
+                        if rrule not in self._rule_to_id:
+                            nrid = f"SR{self._next_rule_id:04d}"
+                            self._next_rule_id += 1
+                            self.rules[nrid] = ManagedSymbolicRule(
+                                rule_id=nrid, rule=rrule, origin_ref=mr.origin_ref, status="shadow"
+                            )
+                            self._rule_to_id[rrule] = nrid
 
         if promoted:
             demoted.extend(self._enforce_capacity(exclude=set(promoted)))
