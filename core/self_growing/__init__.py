@@ -30,6 +30,13 @@ from .runtime import (
     GrowthConfig,
     SelfGrowingRuntime,
 )
+from .symbolic import (
+    FrozenSymbolicForecast,
+    ManagedSymbolicRule,
+    SymbolicConfig,
+    SymbolicPointerRule,
+    SymbolicSelfGrowingRuntime,
+)
 
 __all__ = [
     "AtomicOp",
@@ -39,6 +46,7 @@ __all__ = [
     "ExperienceProcessor",
     "ExprNode",
     "FrozenForecast",
+    "FrozenSymbolicForecast",
     "GrowthConfig",
     "GrowthCreditStats",
     "HomeostasisPool",
@@ -48,6 +56,7 @@ __all__ = [
     "ImmutableKernel",
     "KernelConfig",
     "LiftedOperator",
+    "ManagedSymbolicRule",
     "ProvenanceLedger",
     "RuntimeRoutine",
     "SELF_MONITOR_NODES",
@@ -55,6 +64,9 @@ __all__ = [
     "SelfGrowingNodeSpace",
     "SelfGrowingRuntime",
     "ShortTermFrame",
+    "SymbolicConfig",
+    "SymbolicPointerRule",
+    "SymbolicSelfGrowingRuntime",
     "UnifiedNodeStore",
     "default_atomic_seed",
     "lift_expression",
