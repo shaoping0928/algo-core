@@ -16,7 +16,8 @@ class ActionDecision:
     action: int
 
     @classmethod
-    def issue(cls, system, state, initial, *, history, learn):
+    def issue(cls, system, state, initial, *, history, learn,
+              forecast=None, start=False, scratch=None):
         runtime = system.action_decisions
         # Copy only current scalar values. Operators never receive the host,
         # its mutable replay buffers, or a reference to its policy.
@@ -27,6 +28,15 @@ class ActionDecision:
         if inputs is not None:
             values.update((f"input.{name}", float(x)) for name, x in inputs(state).items())
         actions = {"actions": system.action_space}
+        attention = {}
+        if getattr(runtime, "attention", None) is not None:
+            predictions = {}
+            if forecast is not None and not start:
+                indices = (state.observed_mask.nonzero()[0] if state.observed_mask.size
+                           else range(system.encoder.dim))
+                if len(indices) == len(forecast):
+                    predictions = {f"x{i}": float(x) for i, x in zip(indices, forecast)}
+            attention = dict(predictions=predictions, start=start, scratch=scratch)
         if initial is None:
             # A fresh frame cannot inherit an earlier plan. Keep the live
             # policy and its history out of the operator's state snapshot.
@@ -41,11 +51,12 @@ class ActionDecision:
                 initial = int(actor.act(state, history=history))
                 return initial
 
-            run = runtime.issue(TransitionState(values, artifacts=actions), learn=learn, plan=plan)
+            run = runtime.issue(TransitionState(values, artifacts=actions), learn=learn,
+                                plan=plan, **attention)
         else:
             values["initial"] = initial
             values[runtime.output] = initial
-            run = runtime.issue(TransitionState(values, artifacts=actions), learn=learn)
+            run = runtime.issue(TransitionState(values, artifacts=actions), learn=learn, **attention)
         action = run.output
         # Never truncate fractional predictions into an unrelated action.
         if (isinstance(action, bool) or not isinstance(action, Real)
@@ -84,6 +95,10 @@ class ActionDecision:
                        cost=self.run.trace.cost, utility=utility)
         if getattr(self.runtime, "autonomous", False):
             summary["plan_called"] = self.initial is not None
+        if self.run.attention:
+            # Full per-step receipts live in the optional provenance log.
+            summary["attention"] = dict(nominations=self.run.attention[0]["native"],
+                                        **self.runtime.attention_feedback)
         return summary
 
     def cancel(self):

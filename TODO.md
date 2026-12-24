@@ -6,7 +6,7 @@
 - 环境适配负责输入、动作与真实反馈。任务语义标签只用于独立评测和事后解释，不得回流给学习器。模拟分支不产生真实经验或信用。
 - 新机制优先用匿名变量、列换位和不同任务验证。单任务收益只作为该任务的证据。
 
-> **当前主线（2026-12-24）**　[统一学习理论](docs/unified-learning-theory.md) · [架构审计](docs/unified-architecture-audit-2026-12-24.md) · [操作来源](docs/operation-provenance-2026-12-24.md) · [自主行动](docs/adaptive-runtime-2026-12-24.md) · [自主训练](docs/adaptive-training-2026-12-24.md) · [当前任务看板](docs/current-tasks.md)
+> **当前主线（2026-12-24）**　[统一学习理论](docs/unified-learning-theory.md) · [架构审计](docs/unified-architecture-audit-2026-12-24.md) · [操作来源](docs/operation-provenance-2026-12-24.md) · [自主行动](docs/adaptive-runtime-2026-12-24.md) · [自主训练](docs/adaptive-training-2026-12-24.md) · [注意与决策](docs/attention-audit-2026-12-24.md) · [当前任务看板](docs/current-tasks.md)
 > **记忆读取**　[自我学习设计](docs/self-learning-design.md) · [节点偏差与记忆回查](docs/node-reasoning.md) · [读后感知](docs/node-sensing.md) · [首读决策与关联传播](docs/node-passive.md) · [下一轮验收](#下一轮验收)
 > **规则与反馈**　[自主评价与延迟收益](docs/feedback-timing-2026-12-23.md) · [内部决策、概念复用与信用回溯](docs/internal-operation-control-2026-12-22.md) · [从预测残差到新规则](docs/mechanism-diagnosis-l1-l2-2026-12-21.md#rule-birth)
 > **控制与搜索反省**　[自主规则发现与搜索反省](docs/residual-rule-search-2026-12-17.md#reflection-results) · [前轮交接](docs/learning-system-handoff-2026-12-17.md) · [架构接线图](docs/architecture-2026-12-16.md)
@@ -378,6 +378,9 @@ CartPole 种子 2 显式开启后从 129.7 提升到 443.9 帧，两条规则从
 ## 四、后续发展方向
 
 ### 下一轮验收
+
+- [x] **追踪注意如何影响选择和规则研究。** [双槽选读与加法复测](docs/attention-audit-2026-12-24.md)分别定位了两类漏试。正确槽位在需要它的情境下从未被读取，两个操作数同时入选后也可能没有获得组合试算的机会。
+- [ ] **在相同预算下检验自主分配试算机会。** 保留已验证规则直接读取稳定节点的能力。比较不同问题下的有效读取、实际试过的算子与操作数组合、旧任务质量和总耗时。把扫描、提名与追踪成本计入对照。
 
 - [x] **P0　首次读取前接入已有节点和电路。** [变长等待对照](docs/node-passive.md)验证了慢电路响应的作用。树摘要的独立贡献仍待拆分。
 - [x] **P0　限制关联传播并验证抑制作用。** 固定总兴奋量，反转两路输入的含义后从头训练。两个方向均能区分 787 次必要读取和 237 次应跳过的读取，结果仅适用于该合成任务。

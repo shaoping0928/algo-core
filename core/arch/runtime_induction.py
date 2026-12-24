@@ -13,28 +13,60 @@ from .rule_selection import _relations
 MIN_FACTS = 4
 
 
+class InductionTrace:
+    """One optional search receipt, reset on each call to induce.
+
+    Attempts are in execution order, including invalid applications and
+    repeated expressions. Unscored guards and unused proposals do not count.
+    The winner retains its discovery order, before canonicalization. Gain
+    measures the held-out reduction in total squared error over the training
+    mean. It is unknown if the winner cannot make a complete prediction.
+    """
+
+    def __init__(self):
+        self._reset(0)
+
+    def _reset(self, visible):
+        self.visible = visible
+        self.eligible = self._scored = 0
+        self.columns = ()
+        self.attempts = []
+        self.winner = self.gain = None
+        self.status = "pending"
+
+    def summary(self):
+        return dict(visible=self.visible, eligible=self.eligible, admitted=len(self.columns),
+                    columns=list(self.columns), attempts=tuple(self.attempts),
+                    invalid=len(self.attempts) - self._scored, winner=self.winner,
+                    status=self.status, gain=self.gain)
+
+
 def _scalar(value):
     if type(value) in (bool, int, float) and isfinite(value):
         return value
     return None
 
 
-def evaluate(term, values):
-    """Replay tagged leaves and the existing scalar atoms. Missing inputs abstain."""
+def evaluate(term, values, *, reads=None):
+    """Replay a term, optionally recording visited node names, including misses."""
     if not isinstance(term, tuple) or len(term) < 2:
         return None
     op, *args = term
     try:
         if op == "node" and len(args) == 1:
+            if reads is not None:
+                reads.add(args[0])
             return _scalar(values.get(args[0]))
         if op == "const" and len(args) == 1:
             return _scalar(args[0])
         if op == "select" and len(args) == 3:
-            branch = evaluate(args[0], values)
-            return evaluate(args[1 if branch else 2], values) if type(branch) is bool else None
+            branch = evaluate(args[0], values, reads=reads)
+            if type(branch) is not bool:
+                return None
+            return evaluate(args[1 if branch else 2], values, reads=reads)
         if ((op == "not" and len(args) == 1)
                 or ((op in _BINARY or op in ("eq", "le")) and len(args) == 2)):
-            return _apply(op, tuple(evaluate(child, values) for child in args), {})
+            return _apply(op, tuple(evaluate(child, values, reads=reads) for child in args), {})
     except (ArithmeticError, TypeError):
         return None
     return None
@@ -142,26 +174,35 @@ def _canonical(term):
     return (op, *operands)
 
 
-def induce(rows, *, limit=256):
+def induce(rows, *, limit=256, trace=None):
     """Return one expression improving on the training mean on later facts.
 
     The limit bounds the number of scored terms. A single target must remain
     numeric or Boolean throughout. The search handles at most two atom layers.
+    An optional InductionTrace keeps at most limit terms and limit names.
     """
     if type(limit) is not int or limit <= 0:
         raise ValueError("expected a positive expression budget")
     rows = tuple(rows)
+    if trace is not None:
+        trace._reset(len(rows[0][0]) if rows else 0)
     if len(rows) < MIN_FACTS:
+        if trace is not None:
+            trace.status = "insufficient_facts"
         return None
     cut = len(rows) - max(1, len(rows) // 4)
     data, target = zip(*rows[:cut])
     boolean = type(target[0]) is bool
     try:
         if any(_scalar(y) is None or (type(y) is bool) != boolean for _, y in rows):
+            if trace is not None:
+                trace.status = "invalid_target"
             return None
         mean = fmean(target)
         error = _loss([mean] * cut, target)
         if error == 0.:
+            if trace is not None:
+                trace.status = "constant_target"
             return None
         # A wide layout spends its first trials on varying, associated columns.
         def association(item):
@@ -177,37 +218,44 @@ def induce(rows, *, limit=256):
             values = tuple(_scalar(row.get(name)) for row in data)
             if None not in values and len({type(v) is bool for v in values}) == 1:
                 columns["node", name] = values
+        if trace is not None:
+            trace.eligible = len(columns)
         columns = dict(sorted(columns.items(), key=association, reverse=True)[:limit])
+        if trace is not None:
+            trace.columns = tuple(name for _, name in columns)
         best, tried = None, 0
-
-        def score(term, values):
-            nonlocal error, best, tried
-            tried += 1
-            if None in values or (type(values[0]) is bool) != boolean:
-                return
-            loss = _loss(values, target)
-            if loss < error:
-                best, error = term, loss
-
         frontier = dict(columns)
 
-        def expand(terms, budget, remember):
-            nonlocal tried
-            for term in islice(terms, max(0, budget - tried)):
-                if not error:
-                    break
+        def score(term, values=None):
+            nonlocal error, best, tried
+            tried += 1
+            if trace is not None:
+                trace.attempts.append(term)
+            if values is None:
                 op, *args = term
                 operands = tuple(frontier[a] for a in args)
                 if op in _BINARY and op != "div":
                     # _atoms and _compositions already checked operand families.
                     values = tuple(map(_BINARY[op], *operands))
                     if not all(map(isfinite, values)):
-                        tried += 1
-                        continue
+                        return
                 else:
                     values = tuple(_apply(op, xs, {}) for xs in zip(*operands))
-                score(term, values)
-                if remember and None not in values:
+            if None in values or (type(values[0]) is bool) != boolean:
+                return
+            loss = _loss(values, target)
+            if trace is not None:
+                trace._scored += 1
+            if loss < error:
+                best, error = term, loss
+            return values
+
+        def expand(terms, budget, remember):
+            for term in islice(terms, max(0, budget - tried)):
+                if not error:
+                    break
+                values = score(term)
+                if remember and values is not None:
                     frontier[term] = values
 
         for term, values in columns.items():
@@ -225,12 +273,25 @@ def induce(rows, *, limit=256):
         if error:
             expand(_compositions(frontier, target), limit, False)
         if best is None:
+            if trace is not None:
+                trace.status = "no_gain"
             return None
+        if trace is not None:
+            trace.winner = best
+            trace.status = "rejected"
         actual = [y for _, y in rows[cut:]]
         predicted = [evaluate(best, x) for x, _ in rows[cut:]]
-        if (all(v is not None and (type(v) is bool) == boolean for v in predicted)
-                and _loss(predicted, actual) < _loss([mean] * len(actual), actual)):
-            return _canonical(best)
+        if all(v is not None and (type(v) is bool) == boolean for v in predicted):
+            loss = _loss(predicted, actual)
+            baseline = _loss([mean] * len(actual), actual)
+            if trace is not None and isfinite(baseline - loss):
+                trace.gain = baseline - loss
+            if loss < baseline:
+                if trace is not None:
+                    trace.status = "accepted"
+                return _canonical(best)
     except ArithmeticError:
+        if trace is not None:
+            trace.status = "arithmetic_error"
         return None
     return None

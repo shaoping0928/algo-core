@@ -1,5 +1,27 @@
 # 当前状态、配置与机制说明
 
+<a id="runtime-attention"></a>
+## 2026-12-24　追踪注意过程与启用注意摘要
+
+默认关闭。下面的配置在已有系统上启用旁路追踪。将 `feedback` 改为 `True` 后，决策器还可以从当前变化、已兑现的预测偏差和先前操作结果中学习条件。
+
+```python
+from core.arch import AdaptiveRuntime, AttentionConfig
+
+attention = AttentionConfig(width=8, capacity=256, feedback=False)
+runtime = AdaptiveRuntime(attention=attention)
+system.enable_action_decisions(runtime)
+rows = system.collect_round(32)
+for row in rows:
+    decision = row.info.get("action_decision")
+    if decision:
+        print(row.episode, row.step, decision["attention"]["nominations"])
+```
+
+`width` 限制原生提名数量和习得依赖的记录样本量。已学规则仍可读取名单之外的节点。`capacity` 控制保留多少个名称的历史基线和长期平均的时间尺度，独立于运行器的经验容量。当前仍会扫描已展开的标量输入。
+
+需要逐步回查时，创建系统时使用 `SystemConfig(experience_tree=True, provenance="attention")`。用 `system.experience_tree.provenance.events(row.info["fact_ref"].index)` 取得收据，查看 `runtime` 路径下的 `details["attention"]`。行动和训练要分别创建运行器。参见[记录字段与对照实验](attention-audit-2026-12-24.md)。
+
 ## 2026-12-24　自主选择训练对象和经验
 
 ```python

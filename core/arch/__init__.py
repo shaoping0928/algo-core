@@ -237,6 +237,7 @@ from .internal_decision import InternalAction, InternalChoice, NodeDecisionPolic
 from .sequential_decision import DecisionTrace, SequentialDecisionPolicy
 from .decision_runtime import DecisionRuntime, RuntimeFeedback, RuntimeRun
 from .adaptive_runtime import AdaptiveRuntime, RuntimeBinding
+from .runtime_attention import AttentionConfig
 from .runtime_routines import RoutineLibrary
 from .self_monitoring import SelfMonitor
 from .internal_transitions import InternalTransitions
@@ -488,6 +489,7 @@ __all__ = [
     "DecisionTrace",
     "DecisionRuntime",
     "AdaptiveRuntime",
+    "AttentionConfig",
     "RuntimeBinding",
     "RuntimeFeedback",
     "RuntimeRun",

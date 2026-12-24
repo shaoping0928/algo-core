@@ -16,7 +16,8 @@ from statistics import fmean
 
 from .decision_runtime import DecisionRuntime, RuntimeRun, _Staged, _bound
 from .internal_decision import InternalAction
-from .runtime_induction import MIN_FACTS, evaluate, induce
+from .runtime_attention import AttentionAudit, AttentionConfig
+from .runtime_induction import MIN_FACTS, InductionTrace, evaluate, induce
 from .sequential_decision import DecisionOption, DecisionStep, DecisionTrace, SequentialDecisionPolicy
 from .transition_kernel import TransitionOperator, TransitionState, validate_transition
 from .transition_runtime import TransitionSession
@@ -84,30 +85,36 @@ class _BindingPolicy(SequentialDecisionPolicy):
         return groups
 
     def decide(self, available, previous, nodes, groups, conditions, remaining, rng,
-               *, initial=()):
+               *, initial=(), audit=None, offered=0):
         numeric = {k: float(v) for k, v in nodes.items()}
         options = []
         forecasts = {}
+        baselines, rules = [], {}
         by_binding = defaultdict(list)
         for (binding, term), gains in conditions.items():
             by_binding[binding].append((term, gains))
         for kind, objects in available:
             key = _key(kind, objects, previous)
             samples = groups.get(key, ())
-            estimate = rule = None
+            baseline = estimate = rule = None
             if samples:
                 recent = [y for _, y in samples[-self.window:]]
                 baseline = estimate = fmean(recent)
                 best = 0.
                 candidates = []
                 for term, gains in by_binding[key]:
-                    predicted = evaluate(term, numeric)
+                    reads = set() if audit is not None else None
+                    predicted = evaluate(term, numeric, reads=reads)
                     if predicted is not None:
                         candidates.append((term, baseline, float(predicted)))
                         score = sum(gains)
                         if score > best:
                             estimate, rule, best = float(predicted), term, score
+                            if audit is not None:
+                                rules[len(options)] = sorted(reads)
                 forecasts[key] = tuple(candidates)
+            if audit is not None:
+                baselines.append(baseline)
             options.append(DecisionOption(kind, objects, estimate, len(samples), rule))
         options = tuple(options)
         known = [o for o in options if o.value is not None]
@@ -126,6 +133,8 @@ class _BindingPolicy(SequentialDecisionPolicy):
         else:
             choice, reason = max(known, key=lambda o: o.value), "greedy"
         selected = _key(choice.kind, choice.objects, previous)
+        if audit is not None:
+            audit.choose(options, choice, reason, baselines, rules, len(numeric), offered)
         return choice, reason, options, forecasts.get(selected, ())
 
     def cancel(self, trace):
@@ -164,6 +173,7 @@ class _AdaptiveStage(_Staged):
     conditions: dict
     forecasts: list
     studies: dict
+    audit: AttentionAudit | None = None
 
 
 class AdaptiveRuntime(DecisionRuntime):
@@ -179,12 +189,20 @@ class AdaptiveRuntime(DecisionRuntime):
     output = "output"
     routines = None
     readings = ()
+    attention = None  # Older checkpoints have no observer.
 
     def __init__(self, operations=(), *, budget=3, cost=.05, seed=0,
-                 exploration=.15, capacity=256, retain=(), window=32):
+                 exploration=.15, capacity=256, retain=(), window=32, attention=None):
         if type(budget) is not int or budget < 1 or not isfinite(budget * cost):
             raise ValueError("expected a positive, finite work budget")
         self.budget = budget
+        if attention is not None:
+            if not isinstance(attention, AttentionConfig):
+                raise TypeError("expected AttentionConfig")
+            self.attention = attention
+            self.signals = attention.signals()
+            self._attention_feedback = {}
+            self._rule_sources = {}
         self.retain = frozenset(retain)
         if (isinstance(retain, str) or self.retain.intersection(("runtime.feedback", "actions"))
                 or any(not isinstance(k, str) or not k for k in self.retain)):
@@ -207,17 +225,26 @@ class AdaptiveRuntime(DecisionRuntime):
     def conditions(self):
         return self.policy.conditions
 
+    @property
+    def attention_feedback(self):
+        """Detached, settled metrics. Empty before the first confirmation."""
+        return dict(getattr(self, "_attention_feedback", {}))
+
     def forget_policy(self):
         """Ablate decision experience without deleting learned computations."""
         if self.pending is not None:
             raise RuntimeError("pending decision")
         self.policy.history = ()
         self.policy.conditions = {}
+        if self.attention is not None:
+            self._rule_sources = {k: v for k, v in self._rule_sources.items() if k[0] == "output"}
 
     def forget_expressions(self):
         if self.pending is not None:
             raise RuntimeError("pending decision")
         self.expressions = ()
+        if self.attention is not None:
+            self._rule_sources = {k: v for k, v in self._rule_sources.items() if k[0] == "policy"}
 
     def _observe(self, current, remaining, last, success, expressions):
         values = _values(current.values)
@@ -240,11 +267,14 @@ class AdaptiveRuntime(DecisionRuntime):
             calls[address] = binding
         return {a: b for a, b in calls.items() if _bound(b.operation, current)}
 
-    def issue(self, state, *, learn=True, plan=None, bindings=None):
+    def issue(self, state, *, learn=True, plan=None, bindings=None,
+              predictions=None, start=False, scratch=None):
         """Rebind request-local operations on a snapshot before each paid choice.
 
         A provider may offer multiple addresses for one operation. Marking an
         address initial only breaks cold-start ties after an available plan.
+        Predictions, if supplied, must have been issued for the current
+        visible values. A frozen host may pass episode-local signal history.
         """
         if learn and self.pending is not None:
             raise RuntimeError("settle or cancel the previous request")
@@ -267,6 +297,12 @@ class AdaptiveRuntime(DecisionRuntime):
         if self._previous is not None:
             extra["runtime.feedback"] = self._previous
         current = deepcopy(state.with_artifacts(extra))
+        audit = None
+        if scratch is not None and (learn or self.attention is None or scratch is self.signals):
+            raise ValueError("expected detached attention history for frozen requests")
+        if self.attention is not None:
+            audit = AttentionAudit(self.signals if scratch is None else scratch,
+                                   _values(state.values), predictions, start)
         policy = self.policy
         bank = policy.bank
         groups = policy.samples()
@@ -284,6 +320,8 @@ class AdaptiveRuntime(DecisionRuntime):
         session = TransitionSession()
         while True:
             nodes = self._observe(current, remaining, last, success, expressions)
+            if audit is not None and self.attention.feedback:
+                nodes.update(audit.inputs(self._attention_feedback))
             missing = sorted(nodes.keys() - bank.input_ids.keys())
             if missing:
                 if bank is policy.bank:
@@ -307,6 +345,7 @@ class AdaptiveRuntime(DecisionRuntime):
                     if bindings is not None:
                         calls = self._calls(bindings, current)
                         available.extend(("call", address) for address in calls)
+            offered = len(available)
             available = [a for a in available if a not in used]
             if not answered and not replies and remaining == 1:
                 available = [a for a in available if a[0] == "plan" or (
@@ -314,24 +353,31 @@ class AdaptiveRuntime(DecisionRuntime):
                     and self.output in calls[a[1]].operation.spec.outputs)]
             if not available:
                 raise ValueError("no legal reply")
-            choice, reason, options, predictions = policy.decide(
+            choice, reason, options, estimates = policy.decide(
                 available, previous, nodes, groups, conditions, remaining, rng,
-                initial={address for address, b in calls.items() if b.initial})
+                initial={address for address, b in calls.items() if b.initial},
+                audit=audit, offered=offered)
             kind, objects = choice.kind, choice.objects
-            if len(options) > 1 and predictions:
-                forecasts.append((_key(kind, objects, previous), remaining, predictions))
+            if len(options) > 1 and estimates:
+                forecasts.append((_key(kind, objects, previous), remaining, estimates))
+                if audit is not None:
+                    audit.forecast_steps.append(len(steps))
             action = InternalAction(kind, objects, (float(last), float(success)))
             if kind == "stop":
                 steps.append(DecisionStep(action, remaining, options, reason, (), inputs))
+                if audit is not None:
+                    audit.finish(steps[-1], nodes, current.values)
                 break
 
             ok, result, source = True, "ok", ()
+            reads = spec = study = None
             if kind == "emit":
                 current = current.with_values({self.output: objects[0]})
             elif kind == "plan":
                 current = current.with_values({self.output: plan()})
             elif kind == "learn":
-                term = induce(studies[objects][-policy.window:])
+                study = InductionTrace() if audit is not None else None
+                term = induce(studies[objects][-policy.window:], trace=study)
                 studies_run[len(steps)] = term
                 if objects[0] == "output":
                     ok = term is not None and term not in expressions
@@ -346,7 +392,8 @@ class AdaptiveRuntime(DecisionRuntime):
                             del conditions[next(iter(conditions))]
                 result = "updated" if ok else "unchanged"
             elif kind == "apply":
-                prediction = evaluate(objects[0], nodes)
+                reads = set() if audit is not None else None
+                prediction = evaluate(objects[0], nodes, reads=reads)
                 ok = prediction is not None and (not replies or (
                     type(prediction) is not bool and prediction in replies))
                 if ok:
@@ -358,6 +405,7 @@ class AdaptiveRuntime(DecisionRuntime):
             else:
                 operation = (calls[objects].operation if kind == "call" and objects in calls
                              else self.operations[kind])
+                spec = operation.spec
                 source = ((operation.spec.transition_id, operation.spec.version),)
                 outcome = session.run(operation, deepcopy(current), advance=False)
                 ok, result = outcome.success, outcome.reason
@@ -366,23 +414,40 @@ class AdaptiveRuntime(DecisionRuntime):
                     if answered and self.output not in current.values:
                         raise ValueError("operation lost the available output")
             steps.append(DecisionStep(action, remaining, options, reason, (ok, result, source), inputs))
+            if audit is not None:
+                audit.finish(steps[-1], nodes, current.values, reads=reads, spec=spec, study=study)
             outputs.append(current.values.get(self.output))
             previous = kind, objects
             used.add(previous)
             remaining -= int(kind != "emit")
             last, success = policy.actions.index(kind), int(ok)
         trace = DecisionTrace(policy.count, tuple(steps), (self.budget - remaining) * policy.cost)
-        run = RuntimeRun(current, current.values[self.output], trace)
+        events = () if audit is None else tuple(deepcopy(audit.events) if learn else audit.events)
+        run = RuntimeRun(current, current.values[self.output], trace, events)
         if learn:
             saved = {k: current.artifacts[k] for k in self.retain if k in current.artifacts}
             self._staged = _AdaptiveStage(deepcopy(state.values), deepcopy(outputs), deepcopy(saved),
-                                           (), (), bank, expressions, conditions, forecasts, studies_run)
+                                           (), (), bank, expressions, conditions, forecasts, studies_run, audit)
             self.pending = run
             policy.pending, policy.staged_bank = trace, bank
+        elif scratch is not None:
+            audit.commit(scratch)
         return run
 
     def _records(self, batch, trace, utility):
         for receipt in super()._records(batch, trace, utility):
+            audit = self._staged.audit
+            if audit is not None:
+                i = receipt.ref.index
+                event = audit.events[i]
+                parents = dict.fromkeys(receipt.parents)
+                for step in event["sources"].values():
+                    parents[batch.fact.op("runtime", step)] = None
+                for origin in audit.parents[i]:
+                    if origin.fact.stream == batch.fact.stream and origin.fact.index <= batch.fact.index:
+                        parents[origin] = None
+                receipt = replace(receipt, parents=tuple(parents),
+                                  details=dict(receipt.details, attention=event))
             if receipt.kind != "learn":
                 yield receipt
                 continue
@@ -414,7 +479,10 @@ class AdaptiveRuntime(DecisionRuntime):
         # later fact. An untried operation has no outcome. A newly induced
         # model cannot inherit credit from its fit or evict its predecessor.
         conditions = dict(stage.conditions)
-        for key, remaining, predictions in stage.forecasts:
+        audit = stage.audit
+        if audit is not None:
+            audit.outcome(utility, run.trace.cost, kwargs.get("reference_utility"), observation)
+        for i, (key, remaining, predictions) in enumerate(stage.forecasts):
             actual = float(utility) - (remaining - run.trace.steps[-1].remaining) * self.policy.cost
             for term, baseline, forecast in predictions:
                 pair = key, term
@@ -422,7 +490,18 @@ class AdaptiveRuntime(DecisionRuntime):
                     gain = abs(baseline - actual) - abs(forecast - actual)
                     if isfinite(gain):
                         conditions[pair] = (*conditions[pair], gain)[-self.policy.window:]
+                        if audit is not None:
+                            event = audit.events[audit.forecast_steps[i]]
+                            event["checks"].append(dict(term=term, gain=gain))
+        if audit is not None:
+            sources = audit.link(self._rule_sources, run.trace, stage, provenance, _key)
         rows = super().settle(run, utility, observation=observation, provenance=provenance, **kwargs)
+        if audit is not None:
+            audit.commit(self.signals)
+            self._attention_feedback = audit.feedback(run.trace)
+            self._rule_sources = sources
+            for row, event in zip(rows, audit.events):
+                row.state.info["attention"] = event
         if provenance is not None:
             self._origins[run.trace.revision] = provenance.fact
             if len(self._origins) > self.policy.capacity:

@@ -598,6 +598,13 @@ class System:
             predicted = self.world.predict(state, action, history)
         return self._predicted_observed(predicted).copy()
 
+    def _attention_forecast(self, predicted):
+        # Carry only an already issued, fitted forecast to the next frame.
+        # The observer must never trigger an extra world-model call.
+        if predicted is not None and getattr(self.world, "weights", True) is not None:
+            return self._predicted_observed(predicted).copy()
+        return None
+
     def _step_node_circuit(self, obs: np.ndarray, *, predicted=None) -> None:
         if self.node_bank is None or getattr(self.node_bank, "circuit_field", None) is None:
             return
@@ -708,6 +715,7 @@ class System:
             rules = None
         action_decision = None
         autonomous = getattr(self.action_decisions, "autonomous", False)
+        attention = getattr(self.action_decisions, "attention", None)
         try:
             while len(transitions) < budget:
                 if tree is not None:
@@ -746,6 +754,7 @@ class System:
                 fast = getattr(self.value, "arrival_feedback", lambda: None)()
                 last_signal = None
                 last_transition = None
+                attention_forecast = None
                 inquiry_budget = int(getattr(self, "active_inquiry_budget", 0))
                 for step in range(self.config.max_episode_steps):
                     snapshot = self._replay_snapshot()
@@ -822,7 +831,9 @@ class System:
                     if (self.action_decisions is not None and not inquiry_action
                             and not (autonomous and inquiry_active)):
                         action_decision = ActionDecision.issue(
-                            self, state, action, history=history, learn=True)
+                            self, state, action, history=history, learn=True,
+                            forecast=attention_forecast,
+                            start=last_transition is None or "action_decision" not in last_transition.info)
                         action = action_decision.action
                         if query is not None and not action_decision.used_plan:
                             query.action_changed = True
@@ -885,6 +896,8 @@ class System:
                     if shadow is not None:
                         shadow.issue(tree, episode, step, self._predicted_observed(state),
                                      history, action, forecast, last_plan)
+                    if attention is not None:
+                        attention_forecast = self._attention_forecast(predicted)
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
@@ -1875,6 +1888,7 @@ class System:
         # Paired control reviews isolate the component under test.
         decide_action = self.action_decisions is not None and not review
         autonomous = decide_action and getattr(self.action_decisions, "autonomous", False)
+        attention = getattr(self.action_decisions, "attention", None) if decide_action else None
         action_count = action_changes = plan_calls = 0
         action_cost = 0.
         action_operations = Counter()
@@ -1924,6 +1938,9 @@ class System:
                 episode_return = 0.0
                 net_return = 0.0
                 world_pain = False
+                attention_forecast = None
+                attention_scratch = (copy.deepcopy(self.action_decisions.signals)
+                                     if attention is not None else None)
                 for _ in range(self.config.max_episode_steps):
                     if risk_review:
                         self.value.fast_risk_intervened = False
@@ -1969,7 +1986,9 @@ class System:
                                                              signal=last_signal)
                                 controlled += int(reference != action)
                     if decide_action:
-                        selection = ActionDecision.issue(self, state, action, history=history, learn=False)
+                        selection = ActionDecision.issue(
+                            self, state, action, history=history, learn=False, start=steps == 0,
+                            forecast=attention_forecast, scratch=attention_scratch)
                         action = selection.action
                         if details:
                             action_count += 1
@@ -1980,6 +1999,8 @@ class System:
                     if query is not None:
                         state.info.pop("stage_query", None)
                     predicted = self._feedback_prediction(state, action, history)
+                    if attention is not None:
+                        attention_forecast = self._attention_forecast(predicted)
                     if reasoning is not None:
                         baseline = self._recorded_forecast(state, action, history, predicted)
                         if baseline is not None:

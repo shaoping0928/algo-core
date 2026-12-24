@@ -24,6 +24,7 @@ class RuntimeRun:
     state: TransitionState
     output: object
     trace: DecisionTrace
+    attention: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
