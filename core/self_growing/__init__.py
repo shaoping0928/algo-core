@@ -79,6 +79,7 @@ from .unified import (
     FrozenHybridForecast,
     UnifiedHybridRuntime,
 )
+from .world_model import SelfGrowingWorldModel
 
 __all__ = [
     "ALL_META_THINKING",
@@ -131,6 +132,7 @@ __all__ = [
     "SelfGrowingControlAgent",
     "SelfGrowingNodeSpace",
     "SelfGrowingRuntime",
+    "SelfGrowingWorldModel",
     "StatefulDiscoveryResult",
     "ShortTermFrame",
     "SymbolicBidirectionalBridge",

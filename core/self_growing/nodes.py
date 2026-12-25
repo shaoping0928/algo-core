@@ -187,6 +187,7 @@ class UnifiedNodeStore:
         max_active_ops: int = 8,
         max_archived_ops: int = 64,
         max_active_exprs: int = 6,
+        max_derived_nodes: int = 4,
         ema_decay: float = 0.90,
     ) -> None:
         self.obs_names: Tuple[str, ...] = tuple(str(n) for n in obs_names)
@@ -219,11 +220,14 @@ class UnifiedNodeStore:
 
         # Long-Term & Archive Tier: bound expressions + lifted operator HomeostasisPool + derived nodes
         self.max_active_exprs = max(int(max_active_exprs), 1)
+        self.max_derived_nodes = max(int(max_derived_nodes), 1)
         self.bound_exprs: Dict[str, Any] = {}  # eid -> BoundExpression
         self._expr_canonical: Dict[Tuple[Any, ...], str] = {}
         self._other_calibrations: Dict[Tuple[Any, ...], List[str]] = {}
         self.op_pool = HomeostasisPool(max_active_ops=max_active_ops, max_archived_ops=max_archived_ops)
         self.derived_nodes: Dict[str, DerivedNodeSpec] = {}
+        self._derived_canonical: Dict[Tuple[Any, ...], str] = {}
+        self._next_derived_id: int = 0
         self.op_pool.protected_roots = self._protected_roots
         self.expr_wakeups: int = 0
 
@@ -232,6 +236,9 @@ class UnifiedNodeStore:
         self.__dict__.update(state)
         self.__dict__.setdefault("_other_calibrations", {})
         self.__dict__.setdefault("context_names", ())
+        self.__dict__.setdefault("max_derived_nodes", 4)
+        self.__dict__.setdefault("_derived_canonical", {})
+        self.__dict__.setdefault("_next_derived_id", len(self.derived_nodes))
 
     def _protected_roots(self) -> Iterator[str]:
         """Keep operator definitions needed for current predictions and shadow trials."""
@@ -556,7 +563,92 @@ class UnifiedNodeStore:
     def register_derived_node(self, name: str, expr: Any, origin_ref: OperationRef, *, status: str = "shadow") -> DerivedNodeSpec:
         spec = DerivedNodeSpec(name=str(name), expr=expr, origin_ref=origin_ref, status=str(status))
         self.derived_nodes[spec.name] = spec
+        if hasattr(expr, "canonical_key"):
+            self._derived_canonical[expr.canonical_key()] = spec.name
         return spec
+
+    def active_derived_names(self) -> Tuple[str, ...]:
+        return tuple(nm for nm, sp in self.derived_nodes.items() if sp.status == "active")
+
+    def promote_derived_concept(
+        self,
+        expr: Any,
+        origin_ref: OperationRef,
+        *,
+        initial_gain: float = 0.0,
+    ) -> Optional[DerivedNodeSpec]:
+        """Autonomously crystallize a compact, pure observed-var ExprNode into a shared DerivedNode.
+
+        Enforces deduplication by canonical tree, acyclic depth/size bounds, and F5-style
+        active capacity homeostasis (archiving idle concepts when full while protecting any
+        concept currently referenced by active rules).
+        """
+        if not isinstance(expr, ExprNode):
+            return None
+        # Only compact, pure observed-variable algebraic sub-structures become shared concepts
+        if not (1 <= expr.depth() <= 2 and 2 <= expr.size() <= 5):
+            return None
+        obs_set = set(self.obs_names)
+        ref_vars = expr.referenced_vars()
+        if not ref_vars or not set(ref_vars).issubset(obs_set):
+            return None
+        called = set(expr.called_ops())
+        if called & {"select", "lt", "gt"}:
+            return None
+        # Avoid constants inside crystallized concepts
+        pending = [expr]
+        while pending:
+            nd = pending.pop()
+            if nd.kind == "const":
+                return None
+            pending.extend(nd.args)
+
+        ckey = expr.canonical_key()
+        existing_name = self._derived_canonical.get(ckey)
+        if existing_name is not None and existing_name in self.derived_nodes:
+            sp = self.derived_nodes[existing_name]
+            if sp.status != "active":
+                sp.status = "active"
+            sp.net_gain += float(initial_gain)
+            self.enforce_derived_capacity(preferred={sp.name})
+            return sp
+
+        while f"d{self._next_derived_id}" in self.derived_nodes or f"d{self._next_derived_id}" in self.name_to_idx:
+            self._next_derived_id += 1
+        dname = f"d{self._next_derived_id}"
+        self._next_derived_id += 1
+        spec = self.register_derived_node(dname, expr, origin_ref, status="active")
+        spec.net_gain = float(initial_gain)
+        self.enforce_derived_capacity(preferred={spec.name})
+        return spec if spec.status == "active" else None
+
+    def enforce_derived_capacity(self, *, preferred: set[str] | None = None) -> List[str]:
+        """F5-style capacity homeostasis for derived concept nodes."""
+        pref = preferred or set()
+        actives = [nm for nm, sp in self.derived_nodes.items() if sp.status == "active"]
+        excess = len(actives) - self.max_derived_nodes
+        if excess <= 0:
+            return []
+        in_use: set[str] = set()
+        for be in self.active_exprs().values():
+            if isinstance(be.expr, ExprNode):
+                in_use.update(be.expr.referenced_vars())
+        candidates = sorted(
+            actives,
+            key=lambda nm: (
+                nm in in_use,
+                nm in pref,
+                self.derived_nodes[nm].uses,
+                self.derived_nodes[nm].net_gain,
+            ),
+        )
+        archived: List[str] = []
+        for nm in candidates[:excess]:
+            if nm in in_use:
+                continue
+            self.derived_nodes[nm].status = "archived"
+            archived.append(nm)
+        return archived
 
 
 # Backward-compatible alias

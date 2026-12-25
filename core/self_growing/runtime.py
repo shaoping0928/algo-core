@@ -62,6 +62,7 @@ class GrowthConfig:
     enable_stateful_growth: bool = False
     stateful_diag_threshold: float = 0.16
     stateful_min_rel_gain: float = 0.20
+    enable_derived_concepts: bool = False
     parsimony_penalty: float = 0.0
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
@@ -79,13 +80,14 @@ class GrowthConfig:
 
     @classmethod
     def recommended(cls, **overrides: Any) -> "GrowthConfig":
-        """Verified full v3.13 unified stack preset (bridge + revision + memory gate + gating + stateful growth)."""
+        """Verified full v3.14 unified stack preset (bridge + revision + memory gate + gating + stateful + concepts)."""
         params: Dict[str, Any] = dict(
             enable_bidirectional_bridge=True,
             enable_local_revision=True,
             enable_memory_study_gate=True,
             enable_conditional_gating=True,
             enable_stateful_growth=True,
+            enable_derived_concepts=True,
         )
         params.update(overrides)
         return cls(**params)
@@ -380,8 +382,9 @@ class SelfGrowingRuntime:
             return {"ran": False, "reason": "no_anchor"}, 0.0, None
 
         extra_drive = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        derived_active = self.store.active_derived_names() if self.gcfg.enable_derived_concepts else ()
         ctx_set = set(self.store.context_names)
-        extra = tuple(dict.fromkeys([*extra_drive, *self.store.context_names]))
+        extra = tuple(dict.fromkeys([*extra_drive, *derived_active, *self.store.context_names]))
         mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra)
         win = len(y_all)
         split = max(int(0.75 * win), 6)
@@ -627,8 +630,9 @@ class SelfGrowingRuntime:
         self._steps_since_study = 0
         # Only readings already visible when each prediction was frozen are eligible.
         extra_drive = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        derived_active = self.store.active_derived_names() if self.gcfg.enable_derived_concepts else ()
         ctx_set = set(self.store.context_names)
-        extra_all = tuple(dict.fromkeys([*extra_drive, *self.store.context_names]))
+        extra_all = tuple(dict.fromkeys([*extra_drive, *derived_active, *self.store.context_names]))
         mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra_all)
         win = len(y_all)
         split = max(int(0.75 * win), 6)
@@ -1151,12 +1155,27 @@ class SelfGrowingRuntime:
                 self.revision_monitor.apply_royalties(royalties)
             self._stagnation_steps = 0
 
-        # Promote lifted parents of newly promoted bound expressions
+        # Promote lifted parents & crystallize compact derived concepts from newly promoted rules
         for eid in report["promoted"]:
             be = self.store.bound_exprs.get(eid)
             if be is not None:
                 for lop_id in be.lifted_parents:
                     self.store.op_pool.promote(lop_id)
+                if self.gcfg.enable_derived_concepts and isinstance(be.expr, ExprNode):
+                    self.store.promote_derived_concept(
+                        be.expr,
+                        be.origin_ref,
+                        initial_gain=max(0.0, be.mean_shadow_gain),
+                    )
+        # Credit live uses & net gain to any derived concept nodes referenced by the executed rule
+        if self.gcfg.enable_derived_concepts and receipt.chosen_expr_id is not None:
+            be_live = self.store.bound_exprs.get(receipt.chosen_expr_id)
+            if be_live is not None and isinstance(be_live.expr, ExprNode):
+                for vname in be_live.expr.referenced_vars():
+                    dspec = self.store.derived_nodes.get(vname)
+                    if dspec is not None and dspec.status == "active":
+                        dspec.uses += 1
+                        dspec.net_gain += float(report["net_mae_gain"])
 
         # Experience-Driven Processor Dispatch over {NOOP_STOP, WAKE_ARCHIVE, STUDY}
         high_surprise = report["formal_err"] >= self.gcfg.study_surprise_threshold

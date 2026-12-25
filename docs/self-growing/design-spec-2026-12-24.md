@@ -486,3 +486,24 @@ flowchart TD
 | **S4 4D 线性斜坡动量 + 驱动**（`s_t = s_{t-1} + 0.75, y_t = s_t + x0`） | `31.2292` | **`0.0000`** | `3 / 3` |
 | **S5 纯噪声（80 步）→ 累加器（95 步）自解锁** | `2.4991` | **`0.0000`**（自动打破噪后停机锁死） | `3 / 3` |
 | **S6 10D 纯高斯噪声安全对照**（10 种子） | `0.9091` | **`0.9091`**（误晋升 **`0 / 10`**） | `0 / 10` |
+
+---
+
+## 二十、v3.14 衍生概念节点自主沉淀（`DerivedNode`）+ 自生长非线性世界模型（`SelfGrowingWorldModel`）
+
+打通设计蓝图中的最后两项底座能力——让系统既能把反复有用的结构沉淀为**可共享衍生概念节点**，又能反哺自身**非线性/接触分段动力学世界模型**（零改动 `ImmutableKernel` F1–F5 与 `core/arch/`）：
+
+1. **衍生概念节点自主结晶与稳态回收**（[nodes.py](../../core/self_growing/nodes.py)、[runtime.py](../../core/self_growing/runtime.py)）：
+   - 新增 `UnifiedNodeStore.promote_derived_concept` 与 `enforce_derived_capacity`（默认 `max_derived_nodes=4`）：规则通过 F4 影子门控晋升后，将紧凑且纯观测变量的代数子结构自动结晶为共享概念节点 `d0, d1, ...`，并按 `canonical_key` 去重；
+   - `encode_working` 在冻结预测前先计算活跃概念节点（严格遵循 F1 因果顺序），后续阶段 `STUDY / REVISE` 可直接把 `d0` 当作一等操作数引用，编译进 `Tape` 并累计真实 `uses` 与 `net_gain`；容量超限时按 `(在用保护, uses, net_gain)` 自动归档闲置概念。`GrowthConfig.recommended()` 默认启用。
+2. **自生长非线性与接触分段世界模型**（[world_model.py](../../core/self_growing/world_model.py)、[control.py](../../core/self_growing/control.py)）：
+   - `SelfGrowingWorldModel` 与 v2 `RidgeWorldModel` 接口完全兼容（`.fit / .predict`），先在所有线性维度保留极速精确的 `RidgeWorldModel`（零额外开销）；
+   - 仅对线性留出误差仍高的非线性/接触维度，用 v3 自生长内核（含连续条件门控）在按回合均衡的回放切片上生长符号/分段增量动力学 `Δs_j = f(s, a, hist)`，且采用每回合严格时间顺序的独立留出验证（单回合数据退化为标准时间切分，多回合闭环防止单一长回合淹没短失败回合，并保护已验证规则不被失败重拟合误删），**仅当独立留出集相对线性模型下降 ≥ 25% 时才正式替换**；通过 `ControlConfig.use_growing_world_model=True` 按需接入 `SelfGrowingControlAgent`。
+
+新增单测 [test_self_growing_concepts_and_world_model.py](../../tests/test_self_growing_concepts_and_world_model.py) 与基准探针 [v3_14_concepts_and_world_model.py](../../probes/self_growing/v3_14_concepts_and_world_model.py)，全量回归 **202 / 202 通过**（187 自生长 + 10 注意力 + 5 记忆收敛）：
+
+| 审计项目（3 种子配对消融，零物理硬编码） | 对照组（无概念 / 线性 `RidgeWorldModel`） | **v3.14（概念结晶 / `SelfGrowingWorldModel`）** | 自主发现结果 |
+| --- | :---: | :---: | --- |
+| **C1 概念沉淀与跨阶段组合**（P1 `x0*x1` → P2 `sq(x0*x1)+x3`） | P2 MAE `0.4315`，试算 `346.3` | **P2 MAE `0.0000`，试算 `206.3`（省 `1.68×`），`3/3` 种子复用 `d0`** | 结晶 `d0 = mul(x0, x1)` 后直接长出 `add(sq(d0), x3)` |
+| **W1 混合动力学留出 MAE**（线性 + 双线性 `0.6*a*s0` + 接触分段） | `[0.0000, 0.5480, 0.4705]` | **`[0.0000, 0.0000, 0.0000]`（线性维零开销，非线性维清零）** | `0.600*mul(s0, a)` 与 `select(lt(s0, 0), 0.5*sq(s1), -0.5*abs(s1))` |
+| **W2 非线性二次极性翻转闭环控制**（`Δx0 = 0.45*(2a-1)*(1-x1²)`，上限 120 步） | 均 `57.6 / 120` | **均 `120.0 / 120`（3 种子 × 10 局 `30/30` 全部打满！）** | `0.983*OP005(s0, a, s1)+0.005`（自动提升含 `s0, a, s1` 的门控/二次动力学算子） |

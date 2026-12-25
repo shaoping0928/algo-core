@@ -30,6 +30,7 @@ from core.arch.types import Signal, State, StateTransition
 from .kernel import KernelConfig
 from .operators import ExprNode, LiftedOperator
 from .runtime import GrowthConfig, INSTR_REVISE, INSTR_STUDY, SelfGrowingRuntime
+from .world_model import SelfGrowingWorldModel
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class ControlConfig:
     refit_every_episodes: int = 3
     epsilon_explore: float = 0.08
     max_rollout_seqs: int = 64
+    use_growing_world_model: bool = False
     seed: int = 0
 
 
@@ -67,15 +69,25 @@ class SelfGrowingControlAgent:
         self.cfg = config if config is not None else ControlConfig()
         self.rng = np.random.default_rng(self.cfg.seed)
 
-        # Borrow v2 RidgeWorldModel directly for multi-step dynamics rollout!
-        self.world_model = RidgeWorldModel(
-            state_dim=self.obs_dim,
-            action_space=self.action_space,
-            ridge=1e-4,
-            outcomes=False,
-            history_dim=self.cfg.lag,
-            select_history=(self.cfg.lag > 0),
-        )
+        # Borrow v2 RidgeWorldModel by default, or opt into v3.14 SelfGrowingWorldModel for nonlinear/contact physics!
+        if self.cfg.use_growing_world_model:
+            self.world_model = SelfGrowingWorldModel(
+                state_dim=self.obs_dim,
+                action_space=self.action_space,
+                ridge=1e-4,
+                outcomes=False,
+                history_dim=self.cfg.lag,
+                select_history=(self.cfg.lag > 0),
+            )
+        else:
+            self.world_model = RidgeWorldModel(
+                state_dim=self.obs_dim,
+                action_space=self.action_space,
+                ridge=1e-4,
+                outcomes=False,
+                history_dim=self.cfg.lag,
+                select_history=(self.cfg.lag > 0),
+            )
         self._transitions: List[StateTransition] = []
         self._world_fitted: bool = False
 
