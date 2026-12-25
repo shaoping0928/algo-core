@@ -103,6 +103,8 @@ class SelfGrowingControlAgent:
             enable_archive_wake=True,
             enable_experience_dispatch=True,
             enable_bidirectional_bridge=True,
+            enable_local_revision=True,
+            revision_budget=36,
             calibrate_linear=True,
             min_facts_to_study=24,
             study_cooldown=8,
@@ -193,9 +195,40 @@ class SelfGrowingControlAgent:
                     return val
         return float(self.risk_engine.kernel.predict_v2_baseline(zn))
 
+    @staticmethod
+    def filter_jump_transitions(transitions: Sequence[StateTransition]) -> List[StateTransition]:
+        """Exclude discontinuous teleport/reset jump transitions from smooth world-model fitting.
+
+        Strictly task-agnostic: detects step-delta outliers > 12x robust per-coordinate scale
+        so smooth dynamics (e.g. velocity/height integration) are not corrupted by boundary resets.
+        """
+        n = len(transitions)
+        if n < 24:
+            return list(transitions)
+        deltas = np.asarray(
+            [np.abs(tr.next_state.vector - tr.state.vector) for tr in transitions], dtype=np.float64
+        )
+        med = np.median(deltas, axis=0)
+        q75 = np.percentile(deltas, 75, axis=0)
+        q25 = np.percentile(deltas, 25, axis=0)
+        scale = np.maximum(np.maximum(med, q75 - q25), 1e-4)
+        ratios = np.max(deltas / scale, axis=1)
+        keep = [tr for tr, r in zip(transitions, ratios) if r <= 12.0]
+        return keep if len(keep) >= max(int(0.75 * n), 16) else list(transitions)
+
+    def _sample_explore_action(self) -> int:
+        """Duty-cycle diverse exploration during cold-start so asymmetric actuators explore both walls."""
+        if len(self.action_space) >= 2 and (not self._world_fitted or self.total_steps < self.cfg.cold_start_steps):
+            mode = self.episodes_seen % 3
+            if mode == 1:
+                return int(self.action_space[0]) if self.rng.random() < 0.80 else int(self.action_space[-1])
+            if mode == 2:
+                return int(self.action_space[-1]) if self.rng.random() < 0.80 else int(self.action_space[0])
+        return int(self.action_space[int(self.rng.integers(0, len(self.action_space)))])
+
     def select_action(self, obs: np.ndarray, action_history: Sequence[int], *, explore: bool = False) -> int:
         if not self._world_fitted or (explore and (self.total_steps < self.cfg.cold_start_steps or self.rng.random() < self.cfg.epsilon_explore)):
-            return int(self.action_space[int(self.rng.integers(0, len(self.action_space)))])
+            return self._sample_explore_action()
 
         hist0 = np.asarray(action_history, dtype=np.float64) if self.cfg.lag > 0 else np.zeros(0, dtype=np.float64)
         best_a = self.action_space[0]
@@ -273,7 +306,8 @@ class SelfGrowingControlAgent:
             if len(self._transitions) >= max(self.obs_dim * 4, 24) and (
                 not self._world_fitted or self.episodes_seen % self.cfg.refit_every_episodes == 0
             ):
-                self.world_model.fit(self._transitions)
+                smooth = self.filter_jump_transitions(self._transitions)
+                self.world_model.fit(smooth)
                 self._world_fitted = True
                 self._update_controllability_mask()
 
@@ -292,12 +326,24 @@ class SelfGrowingControlAgent:
             for t in range(n - 1, -1, -1):
                 running = max(ep_pains[t], self.cfg.risk_discount * running)
                 hazards[t] = running
-            # Subsample up to 16 informative frames (tail + uniform spread) into v3 SelfGrowingRuntime
+            # Detect unexpected catastrophic termination (active rule predicted low hazard right before pain!)
+            unexpected_catastrophe = (
+                n > 0
+                and ep_pains[-1] > 0.5
+                and bool(self.risk_engine.store.active_exprs())
+                and self._eval_hazard(ep_obs[-1]) < 0.45 * ep_pains[-1]
+            )
+            if unexpected_catastrophe:
+                self.risk_engine._stagnation_steps = 0
+                self.risk_engine._revise_failures_this_regime = 0
+            # Subsample up to 16 informative frames (focus more tightly near unexpected catastrophe!)
             if n <= 16:
                 idxs = list(range(n))
             else:
-                tail = list(range(max(0, n - 8), n))
-                head = np.linspace(0, max(0, n - 9), 8, dtype=int).tolist()
+                n_tail = 10 if unexpected_catastrophe else 8
+                n_head = 16 - n_tail
+                tail = list(range(max(0, n - n_tail), n))
+                head = np.linspace(0, max(0, n - n_tail - 1), n_head, dtype=int).tolist()
                 idxs = sorted(set(head + tail))
             for t in idxs:
                 zn = self._norm_obs(ep_obs[t])

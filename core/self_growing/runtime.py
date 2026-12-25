@@ -69,6 +69,17 @@ class GrowthConfig:
     min_ctx_trials: int = 4
     enable_internal_operands: bool = True
 
+    @classmethod
+    def recommended(cls, **overrides: Any) -> "GrowthConfig":
+        """Verified full v3.9 unified stack preset (bidirectional bridge + local revision + memory study gate)."""
+        params: Dict[str, Any] = dict(
+            enable_bidirectional_bridge=True,
+            enable_local_revision=True,
+            enable_memory_study_gate=True,
+        )
+        params.update(overrides)
+        return cls(**params)
+
 
 class ExperienceProcessor:
     """Experience-driven instruction selector: maps working-tier context -> instruction.
