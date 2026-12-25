@@ -120,7 +120,10 @@ class UnifiedSelfGrowingAgent:
             "total_cost": round(self.kernel.total_cost_spent, 4),
             "scheduler_probs": {
                 p: self.scheduler.action_probs(
-                    p, ("idle", "shortcut") if p in self.shortcut_ports else ("idle", "compose", "branch", "wire_prev", "tune")
+                    p,
+                    ("idle", "shortcut")
+                    if p in self.shortcut_ports
+                    else ("idle", "compose", "branch", "wire_prev", "tune", "cultivate_memory"),
                 )
                 for p in self.graph.target_names
             },
@@ -379,11 +382,12 @@ class UnifiedControlAgent:
                 prev_c = self._s1_cost_ema.get(s1_nid, act_cost)
                 self._s1_pain_ema[s1_nid] = (1.0 - alpha) * prev_p + alpha * pain
                 self._s1_cost_ema[s1_nid] = (1.0 - alpha) * prev_c + alpha * act_cost
-                # If this reflex suffers repeated pain (e.g. physics flipped!), archive it so a new one can grow
+                # If this reflex suffers repeated pain (e.g. physics flipped!), hibernate if consolidated
+                # or archive if provisional so System-2 takes over and a new reflex can grow!
                 if u >= 4 and self._s1_pain_ema[s1_nid] > 0.18:
                     nd = self.agent.graph.nodes.get(s1_nid)
-                    if nd is not None and nd.status == "active":
-                        nd.status = "archived"
+                    if nd is not None and nd.is_active:
+                        self.agent.kernel._demote_or_hibernate(nd)
                         self.agent.graph.invalidate_topo()
 
             # Build targets for the SINGLE unified graph:

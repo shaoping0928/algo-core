@@ -31,10 +31,11 @@ from ..program import RuleProgram
 from ..tape import Tape, instruction
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .kernel import UnifiedKernel
+from .memory import EpisodicMemoryBank, WritePolicy
 
 
 _ATOMICS = default_atomic_seed()
-_EDIT_ACTIONS: Tuple[str, ...] = ("idle", "compose", "branch", "wire_prev", "tune")
+_EDIT_ACTIONS: Tuple[str, ...] = ("idle", "compose", "branch", "wire_prev", "tune", "cultivate_memory")
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1052,214 @@ class AtomicGraphEditor:
             trials_used=trials,
         )
 
+    def _edit_cultivate_memory(self, port: str) -> Optional[WritePolicy]:
+        """Atomic Edit 6: Cultivate a rent-constrained ``WritePolicy`` for episodic case storage.
+
+        Discovers compact key subsets, write gate (``high_residual`` for rule+exception vs
+        ``always_novel`` for one-shot formula-free tables), payload kind, and match radius
+        strictly via causal replay on ``tr`` followed by ONE zero-peeking check on ``va``.
+        """
+        if len(self.graph.memory.shadow_policies(port)) >= 1 or len(self.graph.memory.active_policies(port)) >= 1:
+            return None
+        same_port_active = set(self.graph.active_nodes(port).keys())
+        sources = self._allowed_sources(port, exclude_same_port=True)
+        mat, y, r, valid = _build_history_matrices(
+            self.graph.history, port, sources, graph=self.graph, max_rows=128, stride=False
+        )
+        n = len(valid)
+        if n < max(self.min_history, 24) or not mat:
+            return None
+        split = max(16, int(0.70 * n))
+        if n - split < 8:
+            return None
+
+        tr_frames = valid[:split]
+        va_frames = valid[split:]
+        mat_tr = {k: v[:split] for k, v in mat.items()}
+        y_tr = y[:split]
+        r_tr = r[:split]
+
+        # Score candidate key channels by BOTH repeatability (do key values recur?) AND residual relevance!
+        # Completely general: identifies discrete keys & recurring exception landmarks without hardcoding.
+        active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
+        res_ranked = _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=5)
+        abs_r_tr = np.abs(r_tr)
+        has_rule = bool(same_port_active)
+        hi_mask = abs_r_tr > max(0.25, float(np.quantile(abs_r_tr, 0.75))) if has_rule else np.ones(split, dtype=bool)
+        key_scores: List[Tuple[float, str]] = []
+        for nm, arr in mat_tr.items():
+            std = float(np.std(arr))
+            if std < 1e-8:
+                continue
+            sub = arr[hi_mask] if int(np.sum(hi_mask)) >= 4 else arr
+            # Repeatability score: fraction of points with a close duplicate in the training slice
+            diffs = np.abs(sub[:, None] - sub[None, :])
+            np.fill_diagonal(diffs, 1e9)
+            rep_rate = float(np.mean(np.min(diffs, axis=1) <= 0.12 * std))
+            uniq_bonus = 0.45 if len(np.unique(np.round(arr, 3))) <= max(16, split // 2) else 0.0
+            corr_sc = _safe_corr(arr, r_tr) + 0.5 * _safe_corr(np.abs(arr), abs_r_tr)
+            key_scores.append((rep_rate + uniq_bonus + 0.5 * corr_sc, nm))
+        key_scores.sort(key=lambda x: -x[0])
+        top_keys = [nm for _, nm in key_scores[:4]]
+        for nm in res_ranked[:2]:
+            if nm not in top_keys:
+                top_keys.append(nm)
+        if not top_keys:
+            return None
+
+        # Candidate compact key tuples: top-1, top-2 pairs, and top-3 triple
+        key_tuples: List[Tuple[str, ...]] = [(top_keys[0],)]
+        for i in range(min(3, len(top_keys))):
+            for j in range(i + 1, min(4, len(top_keys))):
+                key_tuples.append((top_keys[i], top_keys[j]))
+        if len(top_keys) >= 3:
+            key_tuples.append(tuple(top_keys[:3]))
+
+        # Always offer BOTH selective high-residual storage (exception/surprise gating)
+        # AND novel storage (one-shot discrete lookup) — F2 write+rent economics selects the winner!
+        specs: List[Tuple[str, str, float, float]] = []
+        med_r = float(np.median(abs_r_tr))
+        std_r = float(np.std(r_tr))
+        thr = max(0.25, 2.2 * med_r, 0.50 * std_r)
+        p_hi = "residual" if has_rule else "actual"
+        for rad in (0.05, 0.15, 0.30):
+            specs.append((p_hi, "high_residual", thr, rad))
+            specs.append(("actual", "always_novel", 0.0, rad))
+
+        def _simulate_policy(
+            k_names: Tuple[str, ...],
+            k_scale: np.ndarray,
+            p_kind: str,
+            g_kind: str,
+            g_thr: float,
+            rad: float,
+            frames: Sequence[HistoryFrame],
+            bank: Optional[EpisodicMemoryBank] = None,
+            pol: Optional[WritePolicy] = None,
+        ) -> Tuple[EpisodicMemoryBank, WritePolicy, List[float], float]:
+            if bank is None or pol is None:
+                bank = EpisodicMemoryBank(
+                    max_slots=32,
+                    write_cost=self.graph.memory.write_cost,
+                    read_cost=self.graph.memory.read_cost,
+                    rent_per_step=self.graph.memory.rent_per_step,
+                    grace_steps=self.graph.memory.grace_steps,
+                )
+                pol = WritePolicy(
+                    policy_id="sim",
+                    target_port=port,
+                    key_names=k_names,
+                    key_scale=k_scale,
+                    payload_kind=p_kind,
+                    gate_kind=g_kind,
+                    gate_threshold=g_thr,
+                    match_radius=rad,
+                    origin_ref=self.kernel.charge_cost(0.0, phase="edit", kind="sim_mem", target=port),
+                    canonical_key="sim",
+                    status="provisional",
+                )
+                bank.policies["sim"] = pol
+            gains: List[float] = []
+            wcost_sum = 0.0
+            for f in frames:
+                y_f = float(f.targets[port])
+                # Reconstruct pre-memory rule prediction from settled frame
+                res_f = float(f.residuals.get(port, y_f - self.graph.port_mean[port]))
+                rpred_f = y_f - res_f
+                ref_err = abs(y_f - rpred_f)
+                hit = bank.read_for_policy(pol, f.node_values, rpred_f)
+                if hit is not None:
+                    mem_err = abs(y_f - hit.predicted_value)
+                    g = (ref_err - mem_err) - self.kernel.config.cost_weight * hit.read_cost
+                    gains.append(g)
+                    bank.settle_retrieval_credit(hit, gain=g, step=f.step, is_live=True)
+                _, wc = bank.maybe_write(pol, f.node_values, actual_y=y_f, base_pred=rpred_f, step=f.step)
+                rc, _ = bank.charge_rent_and_evaporate(f.step)
+                wcost_sum += wc + rc
+            return bank, pol, gains, wcost_sum
+
+        best_score = 0.0
+        best_pack = None
+        trials = 0
+
+        for k_names in key_tuples:
+            k_scale = np.asarray([max(float(np.std(mat_tr[nm])), 0.25) for nm in k_names], dtype=np.float64)
+            for p_kind, g_kind, g_thr, rad in specs:
+                trials += 1
+                sim_bank, sim_pol, tr_gains, tr_wcost = _simulate_policy(
+                    k_names, k_scale, p_kind, g_kind, g_thr, rad, tr_frames
+                )
+                if len(tr_gains) < 2:
+                    continue
+                # Charge full F2 write + rent cost (scaled so compact high-residual storage beats blind always_novel!)
+                net_tr = float(np.sum(tr_gains)) - 4.0 * tr_wcost
+                if net_tr > best_score and float(np.mean(tr_gains)) > 0.08:
+                    best_score = net_tr
+                    best_pack = (k_names, k_scale, p_kind, g_kind, g_thr, rad, sim_bank, sim_pol)
+
+        self.kernel.charge_cost(
+            trials * self.kernel.config.trial_cost,
+            phase="edit",
+            kind="cultivate_memory",
+            target=port,
+            details={"trials": trials},
+        )
+        if best_pack is None:
+            return None
+
+        k_names, k_scale, p_kind, g_kind, g_thr, rad, sim_bank, sim_pol = best_pack
+        canon = f"mem|{p_kind}|{g_kind}|{','.join(k_names)}|r={rad:.2f}"
+        if self.graph.memory.has_canonical_policy(port, canon):
+            return None
+
+        # Single zero-peeking causal continuation onto va_frames!
+        sim_bank, sim_pol, va_gains, va_wcost = _simulate_policy(
+            k_names, k_scale, p_kind, g_kind, g_thr, rad, va_frames, bank=sim_bank, pol=sim_pol
+        )
+        if len(va_gains) < 2:
+            return None
+        va_arr = np.asarray(va_gains, dtype=np.float64)
+        va_mean = float(np.mean(va_arr))
+        va_wr = float(np.mean(va_arr > 0.0))
+        va_se = float(np.std(va_arr, ddof=1)) / float(np.sqrt(len(va_arr))) if len(va_arr) > 1 else 0.0
+        va_lcb = va_mean - 0.8 * va_se
+        if va_lcb <= 0.0 or va_mean < 0.10 or va_wr < 0.70 or float(np.sum(va_arr)) <= va_wcost * 0.5:
+            return None
+
+        pid = self.graph.memory.allocate_policy_id()
+        origin = self.kernel.charge_cost(
+            0.0,
+            phase="edit",
+            kind="propose_memory_policy",
+            target=pid,
+            details={"port": port, "keys": list(k_names), "payload": p_kind, "va_mean_gain": round(va_mean, 4)},
+        )
+        policy = WritePolicy(
+            policy_id=pid,
+            target_port=port,
+            key_names=k_names,
+            key_scale=k_scale,
+            payload_kind=p_kind,
+            gate_kind=g_kind,
+            gate_threshold=g_thr,
+            match_radius=rad,
+            origin_ref=origin,
+            canonical_key=canon,
+            status="shadow",
+            created_step=self.kernel.step_clock,
+        )
+        self.graph.memory.policies[pid] = policy
+        # Seed shadow policy's memory slots strictly from causally settled past frames (zero future peeking!)
+        for f in valid:
+            y_f = float(f.targets[port])
+            res_f = float(f.residuals.get(port, y_f - self.graph.port_mean[port]))
+            rpred_f = y_f - res_f
+            self.graph.memory.maybe_write(policy, f.node_values, actual_y=y_f, base_pred=rpred_f, step=f.step)
+        # Reset write_cost_paid before F4 shadow trial clock starts so shadow tracks post-discovery cost cleanly
+        policy.write_cost_paid = 0.0
+        policy.writes_made = 0
+        return policy
+
     def _edit_shortcut(self, port: str) -> Optional[GraphNode]:
         """Atomic Edit 5: Distill a multi-step rollout port into a direct cheap Tape node."""
         # Try fast direct compose first, then conditional branch
@@ -1064,11 +1273,11 @@ class AtomicGraphEditor:
         port: str,
         *,
         is_shortcut_port: bool = False,
-    ) -> Tuple[str, Optional[GraphNode]]:
+    ) -> Tuple[str, Optional[GraphNode | WritePolicy]]:
         """Let the self-learned ``EditScheduler`` decide ``idle`` vs an atomic edit for ``port``."""
         if len(self.graph.history) < self.min_history:
             return "idle", None
-        if len(self.graph.shadow_nodes(port)) >= self.kernel.config.max_shadow_per_port:
+        if not is_shortcut_port and len(self.graph.shadow_nodes(port)) >= self.kernel.config.max_shadow_per_port:
             return "idle", None
         if not is_shortcut_port and self.graph.port_err_ema[port] <= 1e-4:
             return "idle", None
@@ -1079,19 +1288,21 @@ class AtomicGraphEditor:
             self.scheduler.update(port, "idle", 0.0)
             return "idle", None
 
-        node: Optional[GraphNode] = None
+        proposed: Optional[GraphNode | WritePolicy] = None
         if action == "compose":
-            node = self._edit_compose(port)
+            proposed = self._edit_compose(port)
         elif action == "branch":
-            node = self._edit_branch(port)
+            proposed = self._edit_branch(port)
         elif action == "wire_prev":
-            node = self._edit_wire_prev(port)
+            proposed = self._edit_wire_prev(port)
         elif action == "tune":
-            node = self._edit_tune(port)
+            proposed = self._edit_tune(port)
         elif action == "shortcut":
-            node = self._edit_shortcut(port)
+            proposed = self._edit_shortcut(port)
+        elif action == "cultivate_memory":
+            proposed = self._edit_cultivate_memory(port)
 
-        if node is None:
+        if proposed is None:
             # Small negative F2-cost signal so fruitless edit types naturally yield to ``idle``!
             self.scheduler.update(port, action, -0.015)
-        return action, node
+        return action, proposed

@@ -1,38 +1,55 @@
-"""v4.0 Primitive 3: Unified Immutable Kernel (F1-F5) over One Multi-Port Graph.
+"""v4.1 Primitive 3: Unified Immutable Kernel (F1-F5) with Capability Retention & Cross-Time Memory Credit.
 
-Enforces the exact 5 physical laws across ALL ports (dynamics, risk/pain,
-supervised targets, and direct action shortcuts) under ONE unified cost-vs-utility
-equation:
+Enforces the exact 5 physical laws across ALL ports (Tape rules AND cultivated episodic memory)
+under ONE unified cost-vs-utility law:
 
     utility(node) = -error(node) - cost_weight * f2_cost(node)
 
-  - F1. Causal Freeze: every port forecast is locked before any target arrives.
-  - F2. Unified Compute Budget: every Tape step, edit trial, and multi-step rollout
-        charges real cost on ``ProvenanceLedger``.
-  - F3. Provenance & Royalty Credit: positive live gain of a downstream node
-        propagates royalty credit to every active upstream dependency node.
-  - F4. Shadow-to-Commit Gate: candidates prove positive cost-adjusted utility gain
-        over the current port incumbent (or scalar baseline) on independent future
-        steps before gaining formal authority.
-  - F5. Active-Set Homeostasis: evicts lowest (direct + royalty) active nodes when
-        global or per-port capacity is exceeded.
+v4.1 Additions (Retain ONLY Proven Capability):
+  1. Statistical LCB + Robust Win-Rate F4 Gate: eliminates lucky pure-noise promotions while
+     protecting 24/25-exact trackers from 1-step jump false demotion via trimmed ``robust_err``.
+  2. 4-State Capability Lifecycle (``shadow -> provisional -> consolidated <-> dormant``):
+     only multi-window proven or load-bearing capabilities consolidate into long-term storage;
+     when a regime shifts, consolidated capabilities hibernate in ``dormant`` (0 active cost)
+     and wake up in a few steps when the regime returns.
+  3. Counterfactual Leave-One-Out Marginal Contribution Pruning (F5): redundant copies with
+     ``delta <= 0`` evaporate while load-bearing upstream concepts stay protected.
+  4. Cross-Time F3 Royalty for ``EpisodicMemoryBank``: retrieval gain at ``t2`` flows back to
+     both the retrieved case (offsetting F2 rent) and the ``WritePolicy`` that stored it at ``t1``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, sqrt
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+import numpy as np
 
 from core.arch.provenance import FactRef, OperationRef
 
 from ..ledger import ProvenanceLedger
 from .graph import GraphNode, UnifiedGraph
+from .memory import MemoryReadHit, WritePolicy
+
+
+def _lcb_and_winrate(gains: List[float], z: float = 1.0) -> Tuple[float, float, float]:
+    """Return ``(mean, lcb, win_rate)`` over per-step utility gains."""
+    n = len(gains)
+    if n == 0:
+        return 0.0, -1.0, 0.0
+    arr = np.asarray(gains, dtype=np.float64)
+    mean = float(np.mean(arr))
+    win_rate = float(np.mean(arr > 0.0))
+    if n < 2:
+        return mean, mean, win_rate
+    se = float(np.std(arr, ddof=1)) / sqrt(n)
+    return mean, mean - z * se, win_rate
 
 
 @dataclass(frozen=True)
 class UnifiedKernelConfig:
-    """Immutable physical laws of the v4.0 unified kernel."""
+    """Immutable physical laws of the v4.1 unified kernel."""
 
     max_active_nodes: int = 16
     max_active_per_port: int = 4
@@ -40,13 +57,16 @@ class UnifiedKernelConfig:
     min_shadow_trials: int = 9
     min_shadow_util_gain: float = 0.025
     min_shadow_rel_err_drop: float = 0.12
+    min_shadow_win_rate: float = 0.62
+    lcb_z: float = 1.0
+    consolidate_min_uses: int = 16
+    consolidate_min_win_rate: float = 0.65
     tape_step_cost: float = 0.0005  # F2 cost per executed Tape instruction unit
     trial_cost: float = 0.001       # F2 cost per candidate evaluation during edits
     cost_weight: float = 0.05       # lambda_cost in utility = -err - lambda * f2_cost
     royalty_share: float = 0.40     # F3 fraction of live gain credited to upstream deps
     royalty_decay: float = 0.85
     ema_decay: float = 0.85
-    demote_err_ratio: float = 1.35  # Archive/demote if active node degrades badly vs baseline
     demote_min_uses: int = 8
 
 
@@ -58,9 +78,12 @@ class FrozenStep:
     fact_ref: FactRef
     node_values: Mapping[str, float]
     formal_preds: Mapping[str, float]
+    rule_preds: Mapping[str, float]
     baseline_preds: Mapping[str, float]
     chosen_nodes: Mapping[str, Optional[str]]
     chosen_costs: Mapping[str, float]
+    chosen_memory_hits: Mapping[str, Optional[MemoryReadHit]]
+    shadow_memory_hits: Mapping[str, Tuple[MemoryReadHit, ...]]
     shadow_preds: Mapping[str, Mapping[str, float]]
     shadow_costs: Mapping[str, Mapping[str, float]]
     active_preds: Mapping[str, Mapping[str, float]]
@@ -69,7 +92,7 @@ class FrozenStep:
 
 
 class UnifiedKernel:
-    """F1-F5 physical law enforcer over a single ``UnifiedGraph``."""
+    """F1-F5 physical law enforcer over a single ``UnifiedGraph`` + ``EpisodicMemoryBank``."""
 
     def __init__(
         self,
@@ -120,7 +143,7 @@ class UnifiedKernel:
         candidates: Mapping[str, Tuple[float, float]],
         baseline_pred: float,
     ) -> Tuple[float, Optional[str], float]:
-        """Pick the highest cost-adjusted utility active node for ``port``, or baseline."""
+        """Pick the highest robust cost-adjusted utility active node for ``port``, or baseline."""
         if not candidates:
             return baseline_pred, None, 0.0
 
@@ -130,8 +153,8 @@ class UnifiedKernel:
         best_cost = 0.0
         for nid, (val, f2_cost) in candidates.items():
             nd = self.graph.nodes[nid]
-            # Use live EMA error if used, else shadow mean error
-            est_err = nd.recent_err_ema if nd.live_uses > 0 else nd.mean_shadow_err
+            # Robust trimmed recent error prevents 1-step jump outliers from dethroning exact trackers!
+            est_err = nd.robust_err
             score = -est_err - self.config.cost_weight * f2_cost
             if score > best_score:
                 best_score = score
@@ -141,7 +164,7 @@ class UnifiedKernel:
         return best_pred, best_nid, best_cost
 
     def freeze(self, obs_map: Mapping[str, float]) -> FrozenStep:
-        """F1: Evaluate the unified graph in topological order and freeze all port forecasts."""
+        """F1: Evaluate unified Tape graph + episodic memory reads BEFORE any outcome arrives."""
         self.ensure_ready()
         step = self.step_clock
         fact_ref = FactRef(self.ledger.stream, step)
@@ -156,8 +179,7 @@ class UnifiedKernel:
         active_preds_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         active_costs_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
 
-        # 2. Evaluate all ACTIVE nodes in DAG topological order -> each output immediately
-        # becomes readable by all downstream nodes in the SAME graph!
+        # 2. Evaluate all ACTIVE (provisional + consolidated) nodes in DAG topological order
         for nid in self.graph.active_topological_order():
             nd = self.graph.nodes[nid]
             if not self.graph.all_deps_available(nd, node_map):
@@ -173,7 +195,7 @@ class UnifiedKernel:
             else:
                 nd.faults += 1
 
-        # 3. Evaluate SHADOW nodes (may read external inputs AND active nodes!)
+        # 3. Evaluate SHADOW Tape nodes
         shadow_preds_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         shadow_costs_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         for nid, nd in list(self.graph.shadow_nodes().items()):
@@ -188,11 +210,15 @@ class UnifiedKernel:
             elif val is None:
                 nd.faults += 1
 
-        # 4. Choose formal prediction per port (strictly from ACTIVE nodes or baseline)
+        # 4. Choose rule prediction + evaluate F1-frozen episodic memory reads per port
+        rule_preds: Dict[str, float] = {}
         formal_preds: Dict[str, float] = {}
         baseline_preds: Dict[str, float] = {}
         chosen_nodes: Dict[str, Optional[str]] = {}
         chosen_costs: Dict[str, float] = {}
+        chosen_mem_hits: Dict[str, Optional[MemoryReadHit]] = {}
+        shadow_mem_hits: Dict[str, Tuple[MemoryReadHit, ...]] = {}
+
         for port in self.graph.target_names:
             bpred = float(self.graph.port_mean[port])
             baseline_preds[port] = bpred
@@ -200,10 +226,36 @@ class UnifiedKernel:
                 nid: (active_preds_by_port[port][nid], active_costs_by_port[port][nid])
                 for nid in active_preds_by_port[port]
             }
-            fpred, cnid, ccost = self._select_port_incumbent(port, cands, bpred)
-            formal_preds[port] = fpred
+            rpred, cnid, ccost = self._select_port_incumbent(port, cands, bpred)
+            rule_preds[port] = rpred
             chosen_nodes[port] = cnid
-            chosen_costs[port] = ccost
+
+            # Active episodic memory policies read BEFORE outcome arrives (F1!)
+            best_hit: Optional[MemoryReadHit] = None
+            for pol in self.graph.memory.active_policies(port).values():
+                hit = self.graph.memory.read_for_policy(pol, node_map, rpred)
+                eval_cost += self.graph.memory.read_cost
+                if hit is not None:
+                    if best_hit is None or hit.distance < best_hit.distance:
+                        best_hit = hit
+
+            if best_hit is not None:
+                formal_preds[port] = best_hit.predicted_value
+                chosen_costs[port] = ccost + best_hit.read_cost
+                chosen_mem_hits[port] = best_hit
+            else:
+                formal_preds[port] = rpred
+                chosen_costs[port] = ccost
+                chosen_mem_hits[port] = None
+
+            # Shadow memory policies also read in shadow mode (zero formal authority!)
+            sh_hits: List[MemoryReadHit] = []
+            for pol in self.graph.memory.shadow_policies(port).values():
+                hit = self.graph.memory.read_for_policy(pol, node_map, rpred)
+                eval_cost += self.graph.memory.read_cost
+                if hit is not None:
+                    sh_hits.append(hit)
+            shadow_mem_hits[port] = tuple(sh_hits)
 
         self.total_cost_spent += eval_cost
         frozen = FrozenStep(
@@ -211,9 +263,12 @@ class UnifiedKernel:
             fact_ref=fact_ref,
             node_values=MappingProxyType(dict(node_map)),
             formal_preds=MappingProxyType(formal_preds),
+            rule_preds=MappingProxyType(rule_preds),
             baseline_preds=MappingProxyType(baseline_preds),
             chosen_nodes=MappingProxyType(chosen_nodes),
             chosen_costs=MappingProxyType(chosen_costs),
+            chosen_memory_hits=MappingProxyType(chosen_mem_hits),
+            shadow_memory_hits=MappingProxyType(shadow_mem_hits),
             shadow_preds=MappingProxyType(
                 {p: MappingProxyType(d) for p, d in shadow_preds_by_port.items()}
             ),
@@ -242,7 +297,7 @@ class UnifiedKernel:
             if dep_id in visited or amount < 1e-6:
                 continue
             dep_node = self.graph.nodes.get(dep_id)
-            if dep_node is None or dep_node.status != "active":
+            if dep_node is None or not dep_node.is_active:
                 continue
             visited.add(dep_id)
             dep_node.royalty_gain += amount
@@ -252,44 +307,297 @@ class UnifiedKernel:
                     frontier.append((parent_dep, share))
 
     def _active_upstream_refs(self) -> set[str]:
-        """Return set of active node_ids currently referenced as dependencies by another active node."""
         refs: set[str] = set()
         for nd in self.graph.active_nodes().values():
             refs.update(nd.deps)
         return refs
 
+    def _counterfactual_marginal_delta(self, nid: str) -> float:
+        """Estimate counterfactual Leave-One-Out capability loss if ``nid`` were removed.
+
+        Evaluates recent settled frames: compares the port's best active error WITH ``nid``
+        against best active error WITHOUT ``nid`` (and any downstream nodes depending on ``nid``).
+        Positive delta => ``nid`` is load-bearing; delta <= 0 => redundant copy!
+        """
+        nd = self.graph.nodes.get(nid)
+        if nd is None:
+            return 0.0
+        # Upstream dependency of an active downstream node inherits positive load-bearing delta
+        if nid in self._active_upstream_refs():
+            return max(nd.royalty_gain, 0.25)
+        port = nd.target_port
+        recent = [f for f in self.graph.history[-24:] if port in f.targets and nid in f.node_values]
+        if len(recent) < 4:
+            return max(nd.live_gain_sum, 0.0)
+        other_active = [k for k in self.graph.active_nodes(port) if k != nid]
+        y = np.asarray([f.targets[port] for f in recent], dtype=np.float64)
+        base_mae = float(np.mean(np.abs(y - self.graph.port_mean[port])))
+
+        best_without = base_mae
+        for oid in other_active:
+            if all(oid in f.node_values for f in recent):
+                o_mae = float(np.mean(np.abs(y - np.asarray([f.node_values[oid] for f in recent]))))
+                if o_mae < best_without:
+                    best_without = o_mae
+        with_mae = float(np.mean(np.abs(y - np.asarray([f.node_values[nid] for f in recent]))))
+        return max(0.0, best_without - with_mae)
+
+    def _demote_or_hibernate(self, nd: GraphNode) -> None:
+        """Consolidated capabilities hibernate in ``dormant``; unproven provisional nodes evaporate."""
+        if nd.status == "consolidated":
+            nd.status = "dormant"
+        else:
+            nd.status = "archived"
+        nd.bad_streak = 0
+
     def _enforce_homeostasis(self) -> List[str]:
-        """F5: Enforce per-port and global active capacity by lowest (direct + royalty) value."""
-        archived: List[str] = []
+        """F5: Enforce per-port & global caps using counterfactual marginal delta + royalty."""
+        removed: List[str] = []
         refs = self._active_upstream_refs()
 
-        # Per-port cap (never evict a node actively feeding a downstream active node!)
+        def sort_key(n: GraphNode) -> Tuple[int, int, float, float, int]:
+            # Protect load-bearing upstream deps & consolidated nodes with positive counterfactual delta
+            is_dep = 1 if n.node_id in refs else 0
+            delta = self._counterfactual_marginal_delta(n.node_id)
+            is_cons = 1 if n.status == "consolidated" else 0
+            return (is_dep, 1 if delta > 0.01 else 0, round(delta, 4), n.total_value + 0.1 * is_cons, n.created_step)
+
         for port in self.graph.target_names:
             act = list(self.graph.active_nodes(port).values())
             if len(act) > self.config.max_active_per_port:
-                act.sort(key=lambda n: (1 if n.node_id in refs else 0, n.total_value, -n.recent_err_ema, n.created_step))
+                act.sort(key=sort_key)
                 while len(act) > self.config.max_active_per_port:
                     victim = act.pop(0)
                     if victim.node_id in refs:
                         break
-                    victim.status = "archived"
-                    archived.append(victim.node_id)
+                    self._demote_or_hibernate(victim)
+                    removed.append(victim.node_id)
 
-        # Global active cap
         all_act = list(self.graph.active_nodes().values())
         if len(all_act) > self.config.max_active_nodes:
             refs = self._active_upstream_refs()
-            all_act.sort(key=lambda n: (1 if n.node_id in refs else 0, n.total_value, -n.recent_err_ema, n.created_step))
+            all_act.sort(key=sort_key)
             while len(all_act) > self.config.max_active_nodes:
                 victim = all_act.pop(0)
                 if victim.node_id in refs:
                     break
-                victim.status = "archived"
-                archived.append(victim.node_id)
+                self._demote_or_hibernate(victim)
+                removed.append(victim.node_id)
 
-        if archived:
+        if removed:
             self.graph.invalidate_topo()
-        return archived
+        return removed
+
+    def try_wake_dormant(self, port: str) -> List[str]:
+        """Low-cost wakeup test for ``dormant`` consolidated capabilities when ``port`` needs help."""
+        dormant = self.graph.dormant_nodes(port)
+        if not dormant:
+            return []
+        recent = [f for f in self.graph.history[-12:] if port in f.targets]
+        if len(recent) < 5:
+            return []
+
+        y = np.asarray([f.targets[port] for f in recent], dtype=np.float64)
+        cur_mae = float(np.mean(np.abs([f.residuals.get(port, f.targets[port]) for f in recent])))
+        base_mae = float(np.mean(np.abs(y - self.graph.port_mean[port])))
+        ref_mae = min(cur_mae, base_mae)
+        if ref_mae <= 0.02:
+            return []
+
+        best_nid: Optional[str] = None
+        best_mae = ref_mae
+        best_img = None
+        replay_cost = 0.0
+
+        for nid, nd in dormant.items():
+            # Check upstream deps: only wake if deps are external inputs or active/dormant nodes
+            if any(d in self.graph.nodes and self.graph.nodes[d].status == "archived" for d in nd.deps):
+                continue
+            errs: List[float] = []
+            img = nd.program.tape if nd.stateful else nd.image
+            ok = True
+            for f in recent:
+                nmap = dict(f.node_values)
+                # If a dependency is dormant, evaluate it transiently too
+                for d in nd.deps:
+                    if d not in nmap and d in self.graph.nodes and self.graph.nodes[d].status == "dormant":
+                        d_nd = self.graph.nodes[d]
+                        d_val, d_run = self.graph.evaluate_node_forward(d_nd, nmap, trace=False)
+                        replay_cost += d_run.cost * self.config.tape_step_cost
+                        if d_val is not None:
+                            nmap[d] = d_val
+                if not self.graph.all_deps_available(nd, nmap):
+                    ok = False
+                    break
+                r_fwd = nd.program.run(nmap, image=img, feedback=False, trace=False)
+                replay_cost += r_fwd.cost * self.config.tape_step_cost
+                if r_fwd.status != "end":
+                    ok = False
+                    break
+                pred = float(r_fwd.image.cells[nd.program.output])
+                if not isfinite(pred) or abs(pred) > 1e7:
+                    ok = False
+                    break
+                errs.append(abs(float(f.targets[port]) - pred))
+                if nd.stateful:
+                    fb_map = dict(nmap)
+                    fb_map["feedback.actual"] = float(f.targets[port])
+                    r_fb = nd.program.run(fb_map, image=img, feedback=True, trace=False)
+                    replay_cost += r_fb.cost * self.config.tape_step_cost
+                    if r_fb.status != "end":
+                        ok = False
+                        break
+                    img = r_fb.image
+            if not ok or len(errs) < 5:
+                continue
+            # Skip first warm-up step for stateful replay
+            eval_errs = errs[1:] if nd.stateful and len(errs) > 5 else errs
+            cand_mae = float(np.mean(eval_errs))
+            if cand_mae < best_mae * 0.70 and (ref_mae - cand_mae) >= 0.05:
+                best_mae = cand_mae
+                best_nid = nid
+                best_img = img
+
+        if replay_cost > 0.0:
+            self.charge_cost(replay_cost, phase="kernel", kind="dormant_wakeup_check", target=port)
+
+        if best_nid is None:
+            return []
+
+        woken: List[str] = []
+        nd = self.graph.nodes[best_nid]
+        # Wake any dormant upstream dependencies first
+        for d in nd.deps:
+            dep_nd = self.graph.nodes.get(d)
+            if dep_nd is not None and dep_nd.status == "dormant":
+                dep_nd.status = "consolidated"
+                dep_nd.bad_streak = 0
+                dep_nd.wake_count += 1
+                woken.append(d)
+
+        nd.status = "consolidated"
+        if nd.stateful and best_img is not None:
+            nd.image = best_img
+        nd.bad_streak = 0
+        nd.recent_errs = [best_mae] * 4
+        nd.recent_err_ema = best_mae
+        nd.live_window_gains = []
+        nd.wake_count += 1
+        self.graph.port_err_ema[port] = best_mae
+        woken.append(best_nid)
+        self.graph.invalidate_topo()
+        self.ledger.record(
+            self.step_clock,
+            "kernel",
+            "wake_dormant",
+            parents=(nd.origin_ref,),
+            target=best_nid,
+            status="woken",
+            details={"port": port, "mae": round(best_mae, 4), "ref_mae": round(ref_mae, 4), "wakes": nd.wake_count},
+        )
+        return woken
+
+    def _settle_memory_policies(
+        self,
+        frozen: FrozenStep,
+        port: str,
+        y: float,
+        rpred: float,
+        bpred: float,
+        step: int,
+        promoted: List[str],
+        rejected: List[str],
+        demoted: List[str],
+        edit_outcomes: List[Tuple[str, str, float]],
+    ) -> float:
+        """Settle F3 cross-time credit, F4 promotion, writes, and rent for ``EpisodicMemoryBank``."""
+        mem_cost = 0.0
+        rule_err = abs(y - rpred)
+        base_err = abs(y - bpred)
+        ref_err = min(rule_err, base_err)
+
+        # 1. Credit active memory hit (if any)
+        live_hit = frozen.chosen_memory_hits[port]
+        if live_hit is not None:
+            mem_err = abs(y - live_hit.predicted_value)
+            gain = (rule_err - mem_err) - self.config.cost_weight * live_hit.read_cost
+            self.graph.memory.settle_retrieval_credit(live_hit, gain=gain, step=step, is_live=True)
+
+        # 2. Credit shadow memory hits & check F4 promotion / grace expiration
+        sh_hits_map = {h.policy_id: h for h in frozen.shadow_memory_hits[port]}
+        for pid, pol in list(self.graph.memory.shadow_policies(port).items()):
+            pol.shadow_steps += 1
+            hit = sh_hits_map.get(pid)
+            if hit is not None:
+                mem_err = abs(y - hit.predicted_value)
+                gain = (ref_err - mem_err) - self.config.cost_weight * hit.read_cost
+                self.graph.memory.settle_retrieval_credit(hit, gain=gain, step=step, is_live=False)
+
+            # Let shadow policy write newly observed cases during shadow observation!
+            _, wcost = self.graph.memory.maybe_write(
+                pol, frozen.node_values, actual_y=y, base_pred=rpred, step=step
+            )
+            mem_cost += wcost
+
+            if pol.shadow_hits >= 4:
+                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=0.8)
+                if lcb_g > 0.0 and mean_g >= 0.05 and wr >= 0.70:
+                    pol.status = "provisional"
+                    promoted.append(pid)
+                    edit_outcomes.append(("cultivate_memory", port, max(mean_g, 0.1)))
+                    self.ledger.record(
+                        step,
+                        "kernel",
+                        "promote_memory_policy",
+                        parents=(pol.origin_ref,),
+                        target=pid,
+                        status="promoted",
+                        details={"port": port, "spec": pol.format(), "mean_gain": round(mean_g, 4)},
+                    )
+                    continue
+                elif pol.shadow_hits >= 8 and (lcb_g <= 0.0 or wr < 0.55):
+                    pol.status = "archived"
+                    self.graph.memory.remove_policy_cases(pid)
+                    rejected.append(pid)
+                    edit_outcomes.append(("cultivate_memory", port, -0.02))
+                    continue
+
+            if pol.shadow_steps >= self.graph.memory.grace_steps and pol.shadow_hits < 4:
+                # Never got enough useful hits within grace window -> evaporate!
+                pol.status = "archived"
+                self.graph.memory.remove_policy_cases(pid)
+                rejected.append(pid)
+                edit_outcomes.append(("cultivate_memory", port, -0.02))
+
+        # 3. Active (provisional/consolidated) memory policies: write, consolidate, or demote
+        for pid, pol in list(self.graph.memory.active_policies(port).items()):
+            pol.live_steps += 1
+            _, wcost = self.graph.memory.maybe_write(
+                pol, frozen.node_values, actual_y=y, base_pred=rpred, step=step
+            )
+            mem_cost += wcost
+
+            if pol.status == "provisional" and pol.live_hits >= 6:
+                mean_g, lcb_g, wr = _lcb_and_winrate(pol.live_gains, z=0.8)
+                if lcb_g > 0.0 and wr >= 0.65 and pol.net_roi > 0.0:
+                    pol.status = "consolidated"
+
+            # Demote/evaporate if live hits are persistently harmful or unpaid past 2x grace
+            if pol.live_hits >= 6:
+                mean_g, _, wr = _lcb_and_winrate(pol.live_gains[-12:], z=0.8)
+                if mean_g < -0.05 and wr < 0.35:
+                    if pol.status == "consolidated":
+                        pol.status = "dormant"
+                    else:
+                        pol.status = "archived"
+                        self.graph.memory.remove_policy_cases(pid)
+                    demoted.append(pid)
+            elif pol.live_steps >= self.graph.memory.grace_steps * 2 and pol.net_roi < -0.08:
+                pol.status = "archived"
+                self.graph.memory.remove_policy_cases(pid)
+                demoted.append(pid)
+
+        return mem_cost
 
     def settle(
         self,
@@ -299,17 +607,7 @@ class UnifiedKernel:
         external_ref_costs: Optional[Mapping[str, float]] = None,
         external_ref_errs: Optional[Mapping[str, float]] = None,
     ) -> Dict[str, Any]:
-        """Settle all observed target ports under F1-F5, run Tape feedback, and update F4 gates.
-
-        Parameters
-        ----------
-        targets:
-            Real outcomes observed for any subset (or all) of ``graph.target_names``.
-        external_ref_costs / external_ref_errs:
-            Optional reference cost & error for a port (e.g. multi-step System-2 rollout on
-            action port ``a``), allowing direct Tape nodes to compete against expensive
-            rollouts under the EXACT same unified utility equation!
-        """
+        """Settle all observed target ports under F1-F5, LCB capability gates, and memory royalty."""
         if self._pending is None or self._pending is not frozen:
             raise RuntimeError("F1 violation: settle() must match the active FrozenStep")
         self._pending = None
@@ -318,9 +616,11 @@ class UnifiedKernel:
         self.step_clock += 1
 
         promoted: List[str] = []
+        consolidated: List[str] = []
         rejected: List[str] = []
         demoted: List[str] = []
-        edit_outcomes: List[Tuple[str, str, float]] = []  # (edit_kind, port, net_reward)
+        woken: List[str] = []
+        edit_outcomes: List[Tuple[str, str, float]] = []
         formal_errs: Dict[str, float] = {}
         residuals: Dict[str, float] = {}
         settled_targets: Dict[str, float] = {}
@@ -334,26 +634,30 @@ class UnifiedKernel:
                 continue
             settled_targets[port] = y
             fpred = frozen.formal_preds[port]
+            rpred = frozen.rule_preds[port]
             bpred = frozen.baseline_preds[port]
             ferr = abs(y - fpred)
             berr = abs(y - bpred)
             formal_errs[port] = ferr
             residuals[port] = y - fpred
 
-            # Determine reference error & reference F2 cost for F4 shadow comparison on this port:
-            # compare against current best formal predictor (or external System-2 rollout if supplied!)
-            ref_err = float(external_ref_errs[port]) if (external_ref_errs and port in external_ref_errs) else ferr
+            ref_err = float(external_ref_errs[port]) if (external_ref_errs and port in external_ref_errs) else abs(y - rpred)
             ref_cost = float(external_ref_costs[port]) if (external_ref_costs and port in external_ref_costs) else frozen.chosen_costs[port]
             ref_util = -ref_err - self.config.cost_weight * ref_cost
 
-            # 1. Update ALL active nodes on this port (live EMA + Tape feedback segment)
+            # 1. Update ALL active Tape nodes on this port
             chosen_nid = frozen.chosen_nodes[port]
             upstream_refs = self._active_upstream_refs()
             base_err_ema = self.graph.port_base_err_ema[port]
+
             for nid, pred_v in frozen.active_preds[port].items():
                 nd = self.graph.nodes[nid]
                 err_v = abs(y - pred_v)
                 c_v = frozen.active_costs[port][nid]
+                nd.recent_errs.append(err_v)
+                if len(nd.recent_errs) > 16:
+                    del nd.recent_errs[: len(nd.recent_errs) - 16]
+
                 if nd.live_uses == 0:
                     nd.recent_err_ema = err_v
                     nd.recent_util_ema = -err_v - self.config.cost_weight * c_v
@@ -362,32 +666,59 @@ class UnifiedKernel:
                     nd.recent_err_ema = d * nd.recent_err_ema + (1.0 - d) * err_v
                     nd.recent_util_ema = d * nd.recent_util_ema + (1.0 - d) * (-err_v - self.config.cost_weight * c_v)
 
+                step_gain = (berr - err_v) - self.config.cost_weight * c_v
                 if nid == chosen_nid:
                     nd.live_uses += 1
                     nd.live_cost_sum += c_v
-                    gain = (berr - err_v) - self.config.cost_weight * c_v
-                    nd.live_gain_sum += gain
-                    if gain > 0.0:
-                        self._propagate_royalty(nd, gain)
+                    nd.live_gain_sum += step_gain
+                    nd.live_window_gains.append(step_gain)
+                    if len(nd.live_window_gains) > 24:
+                        del nd.live_window_gains[: len(nd.live_window_gains) - 24]
+                    if step_gain > 0.0:
+                        self._propagate_royalty(nd, step_gain)
 
-                # Execute native Tape feedback segment for stateful active nodes
+                    # Check Provisional -> Consolidated capability upgrade!
+                    if nd.status == "provisional" and nd.live_uses >= self.config.consolidate_min_uses:
+                        w_mean, w_lcb, w_wr = _lcb_and_winrate(nd.live_window_gains, z=0.8)
+                        if (w_lcb > 0.0 and w_wr >= self.config.consolidate_min_win_rate) or nd.royalty_gain >= 0.5:
+                            nd.status = "consolidated"
+                            nd.consolidated_windows += 1
+                            consolidated.append(nid)
+                            # Upstream dependencies that enabled a consolidated capability also consolidate!
+                            for dep_id in nd.deps:
+                                dep_nd = self.graph.nodes.get(dep_id)
+                                if dep_nd is not None and dep_nd.status == "provisional":
+                                    dep_nd.status = "consolidated"
+                                    consolidated.append(dep_id)
+                            self.ledger.record(
+                                step,
+                                "kernel",
+                                "consolidate",
+                                parents=(nd.origin_ref,),
+                                target=nid,
+                                status="consolidated",
+                                details={"port": port, "win_rate": round(w_wr, 3), "expr": nd.display()},
+                            )
+
                 if nd.stateful:
                     fb_run = self.graph.step_node_feedback(nd, frozen.node_values, y, trace=False)
                     fb_cost_total += fb_run.cost * self.config.tape_step_cost
 
-                # Auto-demote if a leaf active node persistently degrades below the scalar baseline
-                # (streak >= 4 prevents 1-step regime-jump spikes from killing self-syncing stateful nodes,
-                #  while persistent drift or false noise rules still demote within 4 steps!)
+                # Robust degradation detection (immune to 1-step jumps, fast on real regime shifts!)
                 if nid not in upstream_refs and nd.live_uses >= self.config.demote_min_uses:
-                    step_bad = err_v > max(base_err_ema, 0.05) * 1.10 and nd.recent_err_ema > max(base_err_ema, 0.05) * 1.12
+                    step_bad = err_v > max(base_err_ema, 0.05) * 1.10 and nd.robust_err > max(base_err_ema, 0.05) * 1.12
                     nd.bad_streak = (nd.bad_streak + 1) if step_bad else 0
+                    win_fail = False
+                    if len(nd.live_window_gains) >= 10:
+                        _, _, w_wr = _lcb_and_winrate(nd.live_window_gains[-10:], z=0.5)
+                        win_fail = w_wr < 0.30 and float(np.mean(nd.live_window_gains[-10:])) < -0.05
                     net_negative = nd.live_gain_sum < -0.4 * max(base_err_ema, 0.25) * nd.live_uses * 0.15
-                    if nd.bad_streak >= 4 or net_negative:
-                        nd.status = "archived"
+                    if nd.bad_streak >= 4 or win_fail or net_negative:
+                        self._demote_or_hibernate(nd)
                         demoted.append(nid)
                         self.graph.invalidate_topo()
 
-            # 2. Update ALL shadow nodes on this port (F4 strict independent future verification!)
+            # 2. Update ALL shadow Tape nodes (F4 statistical LCB + win-rate gate!)
             for nid, spred in frozen.shadow_preds[port].items():
                 nd = self.graph.nodes.get(nid)
                 if nd is None or nd.status != "shadow":
@@ -402,14 +733,15 @@ class UnifiedKernel:
                 nd.shadow_ref_err_sum += ref_err
                 nd.shadow_cost_sum += scost
                 nd.shadow_util_gain_sum += util_gain
+                nd.shadow_gains.append(util_gain)
 
-                # Execute native Tape feedback segment so stateful shadows track state causally
                 if nd.stateful:
                     fb_run = self.graph.step_node_feedback(nd, frozen.node_values, y, trace=False)
                     fb_cost_total += fb_run.cost * self.config.tape_step_cost
 
                 if nd.shadow_trials >= self.config.min_shadow_trials:
-                    mean_ug = nd.mean_shadow_util_gain
+                    z = self.config.lcb_z + (0.25 if nd.edit_kind == "branch" else 0.0)
+                    mean_ug, lcb_ug, win_rate = _lcb_and_winrate(nd.shadow_gains, z=z)
                     mean_serr = nd.mean_shadow_err
                     mean_rerr = nd.shadow_ref_err_sum / nd.shadow_trials
                     scale_floor = max(
@@ -417,16 +749,17 @@ class UnifiedKernel:
                         0.03 * self.graph.port_abs_target_ema[port],
                     )
                     rel_ok = mean_serr <= mean_rerr * (1.0 - self.config.min_shadow_rel_err_drop)
+                    lcb_ok = lcb_ug > 0.0 and win_rate >= self.config.min_shadow_win_rate
                     # Also allow promotion when F2 cost savings strictly dominate at equal accuracy!
                     cost_saved = ref_cost - (nd.shadow_cost_sum / nd.shadow_trials)
-                    accuracy_close = (mean_serr <= mean_rerr + 0.05)
-                    shortcut_win = (cost_saved > 0.02 and accuracy_close and mean_ug > 0.0)
-                    if (mean_ug >= scale_floor and rel_ok) or shortcut_win:
-                        nd.status = "active"
-                        nd.recent_err_ema = nd.mean_shadow_err
-                        nd.recent_util_ema = -nd.mean_shadow_err - self.config.cost_weight * nd.mean_tape_cost
-                        # Seed small initial F3 royalty to active upstream deps so newly wired
-                        # concepts are immediately valued by F5 homeostasis!
+                    accuracy_close = mean_serr <= mean_rerr + 0.05
+                    shortcut_win = cost_saved > 0.02 and accuracy_close and mean_ug > 0.0
+
+                    if (mean_ug >= scale_floor and rel_ok and lcb_ok) or shortcut_win:
+                        nd.status = "provisional"
+                        nd.recent_err_ema = mean_serr
+                        nd.recent_errs = [mean_serr] * 4
+                        nd.recent_util_ema = -mean_serr - self.config.cost_weight * nd.mean_tape_cost
                         self._propagate_royalty(nd, max(mean_ug, 0.05))
                         self.graph.invalidate_topo()
                         promoted.append(nid)
@@ -437,28 +770,56 @@ class UnifiedKernel:
                             "promote",
                             parents=(nd.origin_ref,),
                             target=nid,
-                            status="promoted",
+                            status="provisional",
                             details={
                                 "port": port,
                                 "edit": nd.edit_kind,
                                 "mean_util_gain": round(mean_ug, 4),
+                                "lcb": round(lcb_ug, 4),
+                                "win_rate": round(win_rate, 3),
                                 "expr": nd.display(),
                             },
                         )
                     else:
-                        # Failed F4 gate -> cleanly remove shadow so it spends 0 future F2 cost
                         rejected.append(nid)
                         edit_outcomes.append((nd.edit_kind, port, -0.02))
                         self.graph.nodes.pop(nid, None)
 
+            # 3. Settle episodic memory credit, promotion, and writes for this port
+            fb_cost_total += self._settle_memory_policies(
+                frozen,
+                port,
+                y,
+                rpred,
+                bpred,
+                step,
+                promoted,
+                rejected,
+                demoted,
+                edit_outcomes,
+            )
+
             self.graph.update_port_baseline(port, y, ferr, base_err=berr)
 
+        # 4. Deduct F2 storage rent on all stored cases & evaporate expired unpaid cases
+        rent_cost, _ = self.graph.memory.charge_rent_and_evaporate(step)
+        fb_cost_total += rent_cost
+
         self.total_cost_spent += fb_cost_total
-        archived_cap = self._enforce_homeostasis()
-        demoted.extend(archived_cap)
+        removed_cap = self._enforce_homeostasis()
+        demoted.extend(removed_cap)
 
         # Record causally settled frame in the unified graph history
         self.graph.record_history(step, dict(frozen.node_values), settled_targets, residuals)
+
+        # 5. Low-cost dormant capability wakeup when any settled port lacks an active node or has high error
+        for port in settled_targets:
+            if self.graph.dormant_nodes(port):
+                needs_help = (not self.graph.active_nodes(port)) or (
+                    self.graph.port_err_ema[port] > max(self.graph.port_base_err_ema[port] * 0.45, 0.15)
+                )
+                if needs_help:
+                    woken.extend(self.try_wake_dormant(port))
 
         return {
             "step": step,
@@ -466,6 +827,8 @@ class UnifiedKernel:
             "residuals": residuals,
             "chosen_nodes": dict(frozen.chosen_nodes),
             "promoted": promoted,
+            "consolidated": consolidated,
+            "woken": woken,
             "rejected": rejected,
             "demoted": demoted,
             "edit_outcomes": edit_outcomes,

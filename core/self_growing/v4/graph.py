@@ -1,13 +1,18 @@
-"""v4.0 Primitive 1 & 2: Unified Single-Graph Substrate on Native Tape.
+"""v4.1 Primitive 1 & 2: Unified Single-Graph Substrate on Native Tape + Rent-Constrained Memory.
 
 All observables, grown intermediate concepts, next-state dynamics predictors,
-risk/pain predictors, and direct reflex policies are homogeneous nodes inside
-ONE single acyclic ``UnifiedGraph`` executing natively on ``Tape`` / ``RuleProgram``.
+risk/pain predictors, direct reflex policies, AND cultivated episodic case
+memories live inside ONE single acyclic ``UnifiedGraph`` executing natively on
+``Tape`` / ``RuleProgram``.
 
-There are NO separate world-model runtimes, NO separate risk runtimes, and NO
-separate ``DerivedNode`` container: every active node predicting ANY port
-automatically exposes its forward output as a first-class input node ``node_id``
-for every other node in the graph (in topological order).
+4-State Capability Lifecycle (Retain ONLY Proven Capability):
+  - ``"shadow"``       (Ephemeral hypothesis — zero authority, evaporates if LCB <= 0)
+  - ``"provisional"``  (Working authority — must sustain positive LCB across windows &
+                        counterfactual marginal contribution > 0 to consolidate)
+  - ``"consolidated"`` (Long-term proven capability — survives regime shifts via dormancy)
+  - ``"dormant"``      (Hibernating consolidated capability — 0 active F2 cost, fast wakeup
+                        when its matching regime returns)
+  - ``"archived"``     (Discarded provisional/unproven structure)
 """
 from __future__ import annotations
 
@@ -22,6 +27,10 @@ from core.arch.provenance import OperationRef
 from ..operators import ExprNode
 from ..program import RuleProgram
 from ..tape import Run, Tape
+from .memory import EpisodicMemoryBank
+
+
+_ACTIVE_STATES = ("provisional", "consolidated", "active")  # "active" kept as compat alias
 
 
 @dataclass
@@ -41,7 +50,7 @@ class GraphNode:
     bias: float = 0.0
     stateful: bool = False
     label: str = ""
-    status: str = "shadow"  # "shadow" | "active" | "archived"
+    status: str = "shadow"  # "shadow" | "provisional" | "consolidated" | "dormant" | "archived"
 
     # F4 shadow validation statistics (strictly independent post-discovery frames)
     shadow_trials: int = 0
@@ -49,17 +58,26 @@ class GraphNode:
     shadow_err_sum: float = 0.0
     shadow_ref_err_sum: float = 0.0
     shadow_cost_sum: float = 0.0
+    shadow_gains: List[float] = field(default_factory=list)
 
-    # F2 / F3 / F5 live accounting
+    # F2 / F3 / F5 live accounting & capability consolidation
     live_uses: int = 0
     live_gain_sum: float = 0.0
     live_cost_sum: float = 0.0
     royalty_gain: float = 0.0
     recent_err_ema: float = 0.0
     recent_util_ema: float = 0.0
+    recent_errs: List[float] = field(default_factory=list)
+    live_window_gains: List[float] = field(default_factory=list)
+    consolidated_windows: int = 0
+    wake_count: int = 0
     bad_streak: int = 0
     created_step: int = 0
     faults: int = 0
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in _ACTIVE_STATES
 
     @property
     def mean_shadow_util_gain(self) -> float:
@@ -68,6 +86,22 @@ class GraphNode:
     @property
     def mean_shadow_err(self) -> float:
         return self.shadow_err_sum / max(self.shadow_trials, 1)
+
+    @property
+    def robust_err(self) -> float:
+        """Trimmed recent error (drops single worst jump outlier when >= 6 live samples).
+
+        Prevents a 1-step regime jump from making a 24/25-exact tracker look worse
+        than a coarse high-error baseline.
+        """
+        if len(self.recent_errs) >= 6:
+            s = sorted(self.recent_errs)
+            return float(np.mean(s[:-1]))
+        if self.recent_errs:
+            return float(np.mean(self.recent_errs))
+        if self.live_uses > 0:
+            return self.recent_err_ema
+        return self.mean_shadow_err
 
     @property
     def mean_tape_cost(self) -> float:
@@ -104,7 +138,7 @@ class HistoryFrame:
 
 
 class UnifiedGraph:
-    """Single unified namespace & DAG of homogeneous Tape nodes across all ports."""
+    """Single unified namespace & DAG of homogeneous Tape nodes + episodic memory across all ports."""
 
     def __init__(
         self,
@@ -113,6 +147,7 @@ class UnifiedGraph:
         *,
         max_history: int = 128,
         ema_decay: float = 0.88,
+        memory: Optional[EpisodicMemoryBank] = None,
     ) -> None:
         if not input_names:
             raise ValueError("input_names must be non-empty")
@@ -124,6 +159,7 @@ class UnifiedGraph:
         self.ema_decay = float(ema_decay)
 
         self.nodes: Dict[str, GraphNode] = {}
+        self.memory: EpisodicMemoryBank = memory if memory is not None else EpisodicMemoryBank()
         self._next_node_num: int = 0
         self._topo_cache: Optional[List[str]] = None
 
@@ -150,11 +186,29 @@ class UnifiedGraph:
 
     def active_nodes(self, target_port: Optional[str] = None) -> Dict[str, GraphNode]:
         if target_port is None:
-            return {nid: n for nid, n in self.nodes.items() if n.status == "active"}
+            return {nid: n for nid, n in self.nodes.items() if n.is_active}
         return {
             nid: n
             for nid, n in self.nodes.items()
-            if n.status == "active" and n.target_port == target_port
+            if n.is_active and n.target_port == target_port
+        }
+
+    def consolidated_nodes(self, target_port: Optional[str] = None) -> Dict[str, GraphNode]:
+        if target_port is None:
+            return {nid: n for nid, n in self.nodes.items() if n.status == "consolidated"}
+        return {
+            nid: n
+            for nid, n in self.nodes.items()
+            if n.status == "consolidated" and n.target_port == target_port
+        }
+
+    def dormant_nodes(self, target_port: Optional[str] = None) -> Dict[str, GraphNode]:
+        if target_port is None:
+            return {nid: n for nid, n in self.nodes.items() if n.status == "dormant"}
+        return {
+            nid: n
+            for nid, n in self.nodes.items()
+            if n.status == "dormant" and n.target_port == target_port
         }
 
     def shadow_nodes(self, target_port: Optional[str] = None) -> Dict[str, GraphNode]:
@@ -177,7 +231,7 @@ class UnifiedGraph:
 
     def has_canonical(self, target_port: str, canonical_key: str) -> bool:
         for n in self.nodes.values():
-            if n.status in ("shadow", "active") and n.target_port == target_port and n.canonical_key == canonical_key:
+            if n.status in ("shadow", *_ACTIVE_STATES) and n.target_port == target_port and n.canonical_key == canonical_key:
                 return True
         return False
 
@@ -232,10 +286,10 @@ class UnifiedGraph:
         return True
 
     def active_topological_order(self) -> List[str]:
-        """Return active node_ids in dependency-first topological order."""
+        """Return active (provisional + consolidated) node_ids in dependency-first topological order."""
         if self._topo_cache is not None:
             return list(self._topo_cache)
-        active = {nid: n for nid, n in self.nodes.items() if n.status == "active"}
+        active = {nid: n for nid, n in self.nodes.items() if n.is_active}
         order: List[str] = []
         state: Dict[str, int] = {}  # 1 = visiting, 2 = done
 
@@ -346,11 +400,14 @@ class UnifiedGraph:
             "inputs": list(self.input_names),
             "targets": list(self.target_names),
             "n_active": len(active),
+            "n_consolidated": len(self.consolidated_nodes()),
+            "n_dormant": len(self.dormant_nodes()),
             "n_shadow": len(self.shadow_nodes()),
             "n_archived": len(self.archived_nodes()),
             "active_nodes": {
                 nid: {
                     "target": n.target_port,
+                    "status": n.status,
                     "edit": n.edit_kind,
                     "deps": list(n.deps),
                     "stateful": n.stateful,
@@ -359,8 +416,15 @@ class UnifiedGraph:
                     "gain": round(n.live_gain_sum, 4),
                     "royalty": round(n.royalty_gain, 4),
                     "err_ema": round(n.recent_err_ema, 4),
+                    "robust_err": round(n.robust_err, 4),
+                    "wakes": n.wake_count,
                     "tape_cost": round(n.mean_tape_cost, 1),
                 }
                 for nid, n in active.items()
             },
+            "dormant_nodes": {
+                nid: {"target": n.target_port, "expr": n.display(), "wakes": n.wake_count}
+                for nid, n in self.dormant_nodes().items()
+            },
+            "memory": self.memory.summary(),
         }
