@@ -182,6 +182,7 @@ class UnifiedNodeStore:
         self,
         obs_names: Sequence[str],
         *,
+        context_names: Sequence[str] = (),
         max_short_term: int = 128,
         max_active_ops: int = 8,
         max_archived_ops: int = 64,
@@ -192,6 +193,9 @@ class UnifiedNodeStore:
         if not self.obs_names:
             raise ValueError("obs_names must be non-empty")
         self.name_to_idx: Dict[str, int] = {n: i for i, n in enumerate(self.obs_names)}
+        self.context_names: Tuple[str, ...] = tuple(
+            str(n) for n in context_names if str(n) not in self.name_to_idx
+        )
 
         # Working Tier: genuine v2 NodeBank (observed nodes + internal self-monitoring nodes)
         v2_nodes = [
@@ -227,6 +231,7 @@ class UnifiedNodeStore:
         # Earlier checkpoints only stored the first binding of each tree.
         self.__dict__.update(state)
         self.__dict__.setdefault("_other_calibrations", {})
+        self.__dict__.setdefault("context_names", ())
 
     def _protected_roots(self) -> Iterator[str]:
         """Keep operator definitions needed for current predictions and shadow trials."""
@@ -249,6 +254,7 @@ class UnifiedNodeStore:
         obs: Mapping[str, float] | Sequence[float],
         *,
         sm_overrides: Optional[Mapping[str, float]] = None,
+        context_overrides: Optional[Mapping[str, float]] = None,
     ) -> Tuple[State, Dict[str, float], Dict[str, float]]:
         """Load current observation + self-monitoring readings into v2 NodeBank working tier."""
         vec = np.zeros(self.obs_dim, dtype=np.float64)
@@ -271,6 +277,11 @@ class UnifiedNodeStore:
         self._last_change_scores = change_scores.copy()
 
         node_map: Dict[str, float] = {name: float(vec[i]) for i, name in enumerate(self.obs_names)}
+        if self.context_names:
+            ctx_src = context_overrides if context_overrides is not None else (obs if isinstance(obs, Mapping) else {})
+            for cname in self.context_names:
+                cv = ctx_src.get(cname, 0.0)
+                node_map[cname] = float(cv) if isfinite(float(cv)) else 0.0
         sm_vals: Dict[str, float] = {
             "sm.change_max": float(change_scores.max()) if len(change_scores) else 0.0,
             "sm.surprise": 0.0,

@@ -21,6 +21,7 @@ from core.arch.types import State
 
 from .bridge import AssociativeIndex, BidirectionalFrontierBridge
 from .execution import RuleExecutor
+from .gating import discover_conditional_gate
 from .program import RuleProgram
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .nodes import SELF_MONITOR_NODES, UnifiedNodeStore
@@ -55,6 +56,8 @@ class GrowthConfig:
     memory_gate_min_gain: float = 0.04
     memory_gate_reopen_gain: float = 0.10
     memory_gate_probe_interval: int = 12
+    enable_conditional_gating: bool = False
+    gate_min_rel_gain: float = 0.15
     parsimony_penalty: float = 0.0
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
@@ -72,11 +75,12 @@ class GrowthConfig:
 
     @classmethod
     def recommended(cls, **overrides: Any) -> "GrowthConfig":
-        """Verified full v3.9 unified stack preset (bidirectional bridge + local revision + memory study gate)."""
+        """Verified full v3.12 unified stack preset (bridge + local revision + memory gate + conditional gating)."""
         params: Dict[str, Any] = dict(
             enable_bidirectional_bridge=True,
             enable_local_revision=True,
             enable_memory_study_gate=True,
+            enable_conditional_gating=True,
         )
         params.update(overrides)
         return cls(**params)
@@ -151,6 +155,7 @@ class SelfGrowingRuntime:
         self,
         obs_names: Sequence[str],
         *,
+        context_names: Sequence[str] = (),
         kernel_config: KernelConfig | None = None,
         growth_config: GrowthConfig | None = None,
         stream: str = "self_growing",
@@ -159,6 +164,7 @@ class SelfGrowingRuntime:
         self.gcfg = growth_config if growth_config is not None else GrowthConfig()
         self.store = UnifiedNodeStore(
             obs_names,
+            context_names=context_names,
             max_short_term=max(self.gcfg.history_window * 2, 128),
             max_active_ops=kcfg.max_active_ops,
             max_archived_ops=kcfg.max_archived_ops,
@@ -218,7 +224,7 @@ class SelfGrowingRuntime:
         """Admit a bounded candidate to the ordinary future-fact gate."""
         self.kernel.ensure_ready()
         self.executor.check(program)
-        allowed = {*self.store.obs_names, *SELF_MONITOR_NODES, *self.store.derived_nodes,
+        allowed = {*self.store.obs_names, *self.store.context_names, *SELF_MONITOR_NODES, *self.store.derived_nodes,
                    *(n for n in self.store.bank.input_ids if n.startswith("vm.")), "feedback.actual"}
         if any(name not in allowed for name, _ in program.inputs):
             raise ValueError("unknown program input")
@@ -233,7 +239,12 @@ class SelfGrowingRuntime:
             self._next_expr_id += 1
         return be.expr_id
 
-    def predict(self, obs: Mapping[str, float] | Sequence[float]) -> FrozenForecast:
+    def predict(
+        self,
+        obs: Mapping[str, float] | Sequence[float],
+        *,
+        context: Optional[Mapping[str, float]] = None,
+    ) -> FrozenForecast:
         """Load working tier & freeze formal + shadow predictions BEFORE seeing ``actual_y`` (Kernel F1)."""
         self.kernel.ensure_ready()
         sm_in = {
@@ -245,7 +256,7 @@ class SelfGrowingRuntime:
             "sm.archived_ops": float(len(self.store.op_pool.archived_operators())),
             "sm.study_roi": self.kernel.ledger.growth_kind_net_roi("study"),
         }
-        state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in)
+        state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in, context_overrides=context)
         return self.executor.predict(state, node_map)
 
     def _nominate_operands(self, mat: Dict[str, np.ndarray], y_arr: np.ndarray, base_arr: np.ndarray) -> List[str]:
@@ -363,7 +374,9 @@ class SelfGrowingRuntime:
         if anchor is None or not isinstance(anchor.expr, ExprNode):
             return {"ran": False, "reason": "no_anchor"}, 0.0, None
 
-        extra = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        extra_drive = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        ctx_set = set(self.store.context_names)
+        extra = tuple(dict.fromkeys([*extra_drive, *self.store.context_names]))
         mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra)
         win = len(y_all)
         split = max(int(0.75 * win), 6)
@@ -391,11 +404,13 @@ class SelfGrowingRuntime:
         anc_tr_mae = float(np.mean(np.abs(y_tr - anc_tr_pred)))
         anc_va_mae = float(np.mean(np.abs(y_va - anc_va_pred)))
 
-        # Compute residual-salience scores for variables (against anchor's residual!)
+        # Compute residual-salience scores for drive variables only (exclude gate-only context vars!)
         res_tr = y_tr - anc_tr_pred
         res_std = float(np.std(res_tr)) + 1e-8
         var_scores: Dict[str, float] = {}
         for nm, col in mat_tr.items():
+            if nm in ctx_set:
+                continue
             cs = float(np.std(col))
             if cs > 1e-8:
                 c1 = abs(float(np.mean((col - col.mean()) * (res_tr - res_tr.mean()))) / (cs * res_std))
@@ -405,10 +420,10 @@ class SelfGrowingRuntime:
             else:
                 var_scores[nm] = 0.0
 
-        # Focus variables: anchor vars + top attention nodes + top residual-correlated vars
-        focus: List[str] = list(anchor.expr.referenced_vars())
+        # Focus variables: drive anchor vars + top attention nodes + top residual-correlated drive vars
+        focus: List[str] = [nm for nm in anchor.expr.referenced_vars() if nm not in ctx_set]
         for nm in self.revision_monitor.recent_attention_names:
-            if nm in mat_tr and nm not in focus and len(focus) < self.gcfg.top_k_operands:
+            if nm in mat_tr and nm not in ctx_set and nm not in focus and len(focus) < self.gcfg.top_k_operands:
                 focus.append(nm)
         for nm, _ in sorted(var_scores.items(), key=lambda kv: -kv[1]):
             if nm not in focus and len(focus) < self.gcfg.top_k_operands:
@@ -460,11 +475,73 @@ class SelfGrowingRuntime:
                 if mae < 1e-3:
                     break
 
+        accepted_expr: Optional[ExprNode] = None
+        accepted_scale: float = best_scale
+        accepted_bias: float = best_bias
+        va_mae = anc_va_mae
+        const_va_mae = float(np.mean(np.abs(y_va - y_tr_mean)))
+        ref_va_mae = min(base_va_mae, const_va_mae, anc_va_mae)
+        rel_gain = 0.0
+        edit_kind = best_edit.kind if best_edit is not None else edits[0].kind
+        edit_op = _edit_op_name(best_edit) if best_edit is not None else _edit_op_name(edits[0])
+
+        if best_edit is not None:
+            va_arr = best_edit.expression.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+            if va_arr is not None:
+                cand_va = float(np.mean(np.abs(y_va - (best_scale * va_arr + best_bias))))
+                cand_gain = (ref_va_mae - cand_va) / max(ref_va_mae, 1e-8)
+                if cand_gain >= self.gcfg.min_holdout_rel_gain and cand_va < anc_va_mae * 0.90:
+                    accepted_expr = best_edit.expression
+                    va_mae = cand_va
+                    rel_gain = cand_gain
+
+        # v3.12: When algebraic local edits cannot reconcile partial rules, try stitching
+        # anchor + existing verified rules via a continuous conditional gate within F2 budget.
+        if (
+            self.gcfg.enable_conditional_gating
+            and (accepted_expr is None or va_mae > max(0.20 * anc_va_mae, 0.05))
+            and anc_va_mae >= 1e-2
+        ):
+            gate_budget = min(24, max(budget - trials_used, 12))
+            verified_branches: List[ExprNode] = [anchor.expr]
+            for be_v in self.store.bound_exprs.values():
+                if be_v.shadow_verified and isinstance(be_v.expr, ExprNode) and be_v.expr_id != anchor.expr_id:
+                    verified_branches.append(be_v.expr)
+            drive_ops = list(dict.fromkeys([*focus, *(nm for nm in self.store.obs_names if nm not in ctx_set)]))[: self.gcfg.top_k_operands]
+            gate_ops = list(dict.fromkeys([*self.store.obs_names, *self.store.context_names]))
+            cur_ref_va = min(ref_va_mae, va_mae)
+            gres = discover_conditional_gate(
+                mat_tr,
+                y_tr,
+                mat_va,
+                y_va,
+                drive_operands=drive_ops,
+                gate_operands=gate_ops,
+                best_global_va_mae=cur_ref_va,
+                global_pred_tr=anc_tr_pred,
+                extra_branch_exprs=verified_branches,
+                atomic_ops=self.atomics,
+                lifted_ops=lifted_all,
+                budget_trials=gate_budget,
+                calibrate_linear=self.gcfg.calibrate_linear,
+                min_gate_rel_gain=self.gcfg.gate_min_rel_gain,
+                parsimony_penalty=self.gcfg.parsimony_penalty,
+            )
+            trials_used += gres.trials_used
+            if gres.best_expr is not None:
+                cand_gain = (ref_va_mae - gres.best_val_mae) / max(ref_va_mae, 1e-8)
+                if cand_gain >= self.gcfg.min_holdout_rel_gain and gres.best_val_mae < anc_va_mae * 0.90:
+                    accepted_expr = gres.best_expr
+                    accepted_scale = 1.0
+                    accepted_bias = 0.0
+                    va_mae = gres.best_val_mae
+                    rel_gain = cand_gain
+                    edit_kind = "extend"
+                    edit_op = "select"
+
         self.total_search_trials += trials_used
         rev_cost = trials_used * self.kernel.config.trial_cost
         self.kernel.total_cost_spent += rev_cost
-        edit_kind = best_edit.kind if best_edit is not None else edits[0].kind
-        edit_op = _edit_op_name(best_edit) if best_edit is not None else _edit_op_name(edits[0])
         rev_rec = self.kernel.ledger.record(
             fact_index,
             "revise",
@@ -477,44 +554,35 @@ class SelfGrowingRuntime:
         )
 
         accepted = False
-        va_mae = anc_va_mae
         installed_id: Optional[str] = None
-        rel_gain = 0.0
-        if best_edit is not None:
-            va_arr = best_edit.expression.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
-            if va_arr is not None:
-                va_mae = float(np.mean(np.abs(y_va - (best_scale * va_arr + best_bias))))
-                const_va_mae = float(np.mean(np.abs(y_va - y_tr_mean)))
-                ref_va_mae = min(base_va_mae, const_va_mae, anc_va_mae)
-                rel_gain = (ref_va_mae - va_mae) / max(ref_va_mae, 1e-8)
-                if rel_gain >= self.gcfg.min_holdout_rel_gain and va_mae < anc_va_mae * 0.90:
-                    eid = f"E{self._next_expr_id:04d}"
-                    be_new = BoundExpression(
-                        expr_id=eid,
-                        expr=best_edit.expression,
-                        origin_ref=rev_rec.ref,
-                        status="shadow",
-                        scale=best_scale,
-                        bias=best_bias,
-                    )
-                    try:
-                        self.executor.prepare(be_new)
-                        reg_be, is_new_be = self.store.register_bound_expr(be_new)
-                        if is_new_be:
-                            self._next_expr_id += 1
-                        installed_id = reg_be.expr_id
-                        accepted = True
-                        self._stagnation_steps = 0
-                        self._revise_failures_this_regime = 0
-                    except ValueError:
-                        accepted = False
+        if accepted_expr is not None:
+            eid = f"E{self._next_expr_id:04d}"
+            be_new = BoundExpression(
+                expr_id=eid,
+                expr=accepted_expr,
+                origin_ref=rev_rec.ref,
+                status="shadow",
+                scale=accepted_scale,
+                bias=accepted_bias,
+            )
+            try:
+                self.executor.prepare(be_new)
+                reg_be, is_new_be = self.store.register_bound_expr(be_new)
+                if is_new_be:
+                    self._next_expr_id += 1
+                installed_id = reg_be.expr_id
+                accepted = True
+                self._stagnation_steps = 0
+                self._revise_failures_this_regime = 0
+            except ValueError:
+                accepted = False
 
         if not accepted:
             self._stagnation_steps += 1
             self._revise_failures_this_regime += 1
 
         attn_set = set(self.revision_monitor.recent_attention_names)
-        attn_hit = bool(best_edit is not None and (set(best_edit.expression.referenced_vars()) & attn_set))
+        attn_hit = bool(accepted_expr is not None and (set(accepted_expr.referenced_vars()) & attn_set))
         st_obj = self.store.bank.annotate(State(obs_vec))
         self.revision_monitor.record_revision(
             st_obj,
@@ -537,7 +605,7 @@ class SelfGrowingRuntime:
                 "edit_kind": edit_kind,
                 "trials": trials_used,
                 "installed": installed_id,
-                "expr": best_edit.expression.format() if (accepted and best_edit is not None) else None,
+                "expr": accepted_expr.format() if (accepted and accepted_expr is not None) else None,
                 "va_rel_gain": round(rel_gain, 4),
             },
             -rev_cost,
@@ -553,8 +621,10 @@ class SelfGrowingRuntime:
         self.total_studies += 1
         self._steps_since_study = 0
         # Only readings already visible when each prediction was frozen are eligible.
-        extra = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
-        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra)
+        extra_drive = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        ctx_set = set(self.store.context_names)
+        extra_all = tuple(dict.fromkeys([*extra_drive, *self.store.context_names]))
+        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra_all)
         win = len(y_all)
         split = max(int(0.75 * win), 6)
         if win - split < 3:
@@ -562,18 +632,20 @@ class SelfGrowingRuntime:
 
         mat_tr = {nm: arr[:split] for nm, arr in mat_all.items()}
         mat_va = {nm: arr[split:] for nm, arr in mat_all.items()}
+        mat_drive_tr = {nm: arr for nm, arr in mat_tr.items() if nm not in ctx_set}
         y_tr, y_va = y_all[:split], y_all[split:]
         b_va = b_all[split:]
         base_va_mae = float(np.mean(np.abs(y_va - b_va)))
         if base_va_mae < 1e-4:
             return {"ran": False, "reason": "baseline_already_exact"}, 0.0, None
 
-        operands = self._nominate_operands(mat_tr, y_tr, b_all[:split])
+        operands = self._nominate_operands(mat_drive_tr, y_tr, b_all[:split])
         lifted_active = self.store.op_pool.active_operators()
         lifted_all = self.store.op_pool.operators
         budget = self.kernel.config.max_search_trials
         bridge_reserve = min(96, budget // 3) if self.gcfg.enable_bidirectional_bridge else 0
-        shallow_budget = max(budget - bridge_reserve, 16)
+        gate_reserve = min(32, budget // 5) if self.gcfg.enable_conditional_gating else 0
+        shallow_budget = max(budget - bridge_reserve - gate_reserve, 16)
         trials_used = 0
 
         d1_pool: List[Tuple[float, ExprNode, np.ndarray]] = []
@@ -740,8 +812,9 @@ class SelfGrowingRuntime:
                             break
 
         # Phase D (v3.3): Bidirectional Crack-Meeting & Progressive Residual Refinement (strictly within F2 budget!)
-        if self.gcfg.enable_bidirectional_bridge and best_tr_mae >= 1e-2 and trials_used < budget:
-            rem_budget = budget - trials_used
+        bridge_cap = budget - gate_reserve
+        if self.gcfg.enable_bidirectional_bridge and best_tr_mae >= 1e-2 and trials_used < bridge_cap:
+            rem_budget = bridge_cap - trials_used
             bres = self.bridge.solve(
                 mat_tr,
                 y_tr,
@@ -773,6 +846,51 @@ class SelfGrowingRuntime:
                         best_scale = sc_b
                         best_bias = bi_b
                         best_tr_mae = float(np.mean(np.abs(y_tr - (sc_b * p_tr_b + bi_b))))
+
+        # Phase E (v3.12): Continuous Conditional Gating / Piecewise Rule Discovery (strictly within F2 budget!)
+        if self.gcfg.enable_conditional_gating and best_tr_mae >= 1e-2 and trials_used < budget:
+            rem_gate_budget = budget - trials_used
+            cur_va_mae = min(base_va_mae, float(np.mean(np.abs(y_va - y_tr_mean))))
+            global_pred_tr = None
+            if best_expr is not None:
+                va_cur = best_expr.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                if va_cur is not None:
+                    cur_va_mae = min(cur_va_mae, float(np.mean(np.abs(y_va - (best_scale * va_cur + best_bias)))))
+                tr_cur = best_expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                if tr_cur is not None:
+                    global_pred_tr = best_scale * tr_cur + best_bias
+            extra_branches: List[ExprNode] = []
+            if best_expr is not None:
+                extra_branches.append(best_expr)
+            d1_pool.sort(key=lambda item: item[0])
+            for _, ex_d1, _ in d1_pool[:12]:
+                extra_branches.append(ex_d1)
+            gate_ops = list(dict.fromkeys([*self.store.obs_names, *self.store.context_names]))
+            gres = discover_conditional_gate(
+                mat_tr,
+                y_tr,
+                mat_va,
+                y_va,
+                drive_operands=operands,
+                gate_operands=gate_ops,
+                best_global_va_mae=cur_va_mae,
+                global_pred_tr=global_pred_tr,
+                extra_branch_exprs=extra_branches,
+                atomic_ops=self.atomics,
+                lifted_ops=lifted_all,
+                budget_trials=rem_gate_budget,
+                calibrate_linear=self.gcfg.calibrate_linear,
+                min_gate_rel_gain=self.gcfg.gate_min_rel_gain,
+                parsimony_penalty=self.gcfg.parsimony_penalty,
+            )
+            trials_used += gres.trials_used
+            if gres.best_expr is not None:
+                p_tr_g = gres.best_expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                if p_tr_g is not None:
+                    best_expr = gres.best_expr
+                    best_scale = 1.0
+                    best_bias = 0.0
+                    best_tr_mae = float(np.mean(np.abs(y_tr - p_tr_g)))
 
         self.total_search_trials += trials_used
         study_cost = trials_used * self.kernel.config.trial_cost

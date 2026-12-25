@@ -13,6 +13,7 @@ from .bridge import (
 )
 from .control import ControlConfig, SelfGrowingControlAgent
 from .funding import FundingConfig
+from .gating import ConditionalGateResult, discover_conditional_gate
 from .homeostasis import HomeostasisPool
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .ledger import GrowthCreditStats, ProvenanceLedger
@@ -77,6 +78,7 @@ __all__ = [
     "BoundExpression",
     "BridgeResult",
     "ConditionalBoundExpression",
+    "ConditionalGateResult",
     "ControlConfig",
     "CooccurrenceGraph",
     "DerivedNodeSpec",
@@ -128,6 +130,7 @@ __all__ = [
     "UnifiedHybridRuntime",
     "UnifiedNodeStore",
     "default_atomic_seed",
+    "discover_conditional_gate",
     "instruction",
     "lift_expression",
 ]

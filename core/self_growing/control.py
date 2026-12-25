@@ -86,7 +86,9 @@ class SelfGrowingControlAgent:
         self._ctrl_mask = np.ones(self.obs_dim, dtype=np.float64)
 
         # v3 Self-Growing Hazard/Stability Engine over anonymous x0..x_{D-1}
+        # plus read-only unmasked context gates c0..c_{D-1} (never fed to v2_predictor or algebraic leaves!)
         obs_names = [f"x{i}" for i in range(self.obs_dim)]
+        ctx_names = [f"c{i}" for i in range(self.obs_dim)]
         kcfg = kernel_config if kernel_config is not None else KernelConfig(
             max_search_trials=160,
             max_active_ops=6,
@@ -104,6 +106,7 @@ class SelfGrowingControlAgent:
             enable_experience_dispatch=True,
             enable_bidirectional_bridge=True,
             enable_local_revision=True,
+            enable_conditional_gating=True,
             revision_budget=36,
             calibrate_linear=True,
             min_facts_to_study=24,
@@ -118,6 +121,7 @@ class SelfGrowingControlAgent:
         )
         self.risk_engine = SelfGrowingRuntime(
             obs_names,
+            context_names=ctx_names,
             kernel_config=kcfg,
             growth_config=gcfg,
             stream=stream,
@@ -189,16 +193,22 @@ class SelfGrowingControlAgent:
             if float(np.sum(mask)) >= 1.0:
                 self._ctrl_mask = mask
 
-    def _norm_obs(self, obs: np.ndarray) -> np.ndarray:
+    def _raw_norm_obs(self, obs: np.ndarray) -> np.ndarray:
         std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-4))
-        return np.clip((obs - self._obs_mean) / std, -8.0, 8.0) * self._ctrl_mask
+        return np.clip((obs - self._obs_mean) / std, -8.0, 8.0)
+
+    def _norm_obs(self, obs: np.ndarray) -> np.ndarray:
+        return self._raw_norm_obs(obs) * self._ctrl_mask
 
     def _eval_hazard(self, obs: np.ndarray) -> float:
         """Evaluate predicted failure hazard for an imagined state (grown expr if active, else v2 linear)."""
-        zn = self._norm_obs(obs)
+        raw_zn = self._raw_norm_obs(obs)
+        zn = raw_zn * self._ctrl_mask
         if self.cfg.enable_growth:
             if self.risk_engine.store.active_exprs():
                 nmap = {f"x{i}": float(zn[i]) for i in range(self.obs_dim)}
+                for i in range(self.obs_dim):
+                    nmap[f"c{i}"] = float(raw_zn[i])
                 val = self.risk_engine.executor.preview(nmap)
                 if val is not None:
                     return val
@@ -252,7 +262,7 @@ class SelfGrowingControlAgent:
         """Return the shadow-verified physical ExprNode with highest Empirical-Bayes closed-loop utility."""
         if not self.cfg.enable_growth or not self._rule_ep_count:
             return None
-        obs_set = set(self.risk_engine.store.obs_names)
+        allowed_vars = set(self.risk_engine.store.obs_names) | set(self.risk_engine.store.context_names)
         base_u = (
             self._baseline_ep_net_sum / self._baseline_ep_steps_sum
             if self._baseline_ep_steps_sum > 0.0
@@ -268,7 +278,7 @@ class SelfGrowingControlAgent:
                 be is None
                 or not be.shadow_verified
                 or not isinstance(be.expr, ExprNode)
-                or not set(be.expr.referenced_vars()).issubset(obs_set)
+                or not set(be.expr.referenced_vars()).issubset(allowed_vars)
             ):
                 continue
             u = self._shrunk_rule_utility(eid)
@@ -300,13 +310,13 @@ class SelfGrowingControlAgent:
             champ = self._select_closed_loop_champion()
             if champ is not None:
                 return champ
-        obs_set = set(self.risk_engine.store.obs_names)
+        allowed_vars = set(self.risk_engine.store.obs_names) | set(self.risk_engine.store.context_names)
         actives = [
             be
             for be in self.risk_engine.store.bound_exprs.values()
             if be.status == "active"
             and isinstance(be.expr, ExprNode)
-            and set(be.expr.referenced_vars()).issubset(obs_set)
+            and set(be.expr.referenced_vars()).issubset(allowed_vars)
         ]
         if not actives:
             return None
@@ -325,9 +335,12 @@ class SelfGrowingControlAgent:
 
     def _eval_hazards_batch(self, obs_batch: np.ndarray, obs_std: np.ndarray, fast_be) -> np.ndarray:
         """Vectorized batch hazard evaluation with exact numerical parity to RuleExecutor.preview."""
-        zn_batch = np.clip((obs_batch - self._obs_mean) / obs_std, -8.0, 8.0) * self._ctrl_mask
+        raw_batch = np.clip((obs_batch - self._obs_mean) / obs_std, -8.0, 8.0)
+        zn_batch = raw_batch * self._ctrl_mask
         if fast_be is not None:
             mat = {f"x{i}": zn_batch[:, i] for i in range(self.obs_dim)}
+            for i in range(self.obs_dim):
+                mat[f"c{i}"] = raw_batch[:, i]
             arr = fast_be.expr.eval_batch(
                 mat,
                 atomic_ops=self.risk_engine.atomics,
@@ -516,8 +529,10 @@ class SelfGrowingControlAgent:
                 head = np.linspace(0, max(0, n - n_tail - 1), n_head, dtype=int).tolist()
                 idxs = sorted(set(head + tail))
             for t in idxs:
-                zn = self._norm_obs(ep_obs[t])
-                rec = self.risk_engine.predict(zn)
+                raw_zn = self._raw_norm_obs(ep_obs[t])
+                zn = raw_zn * self._ctrl_mask
+                ctx = {f"c{i}": float(raw_zn[i]) for i in range(self.obs_dim)}
+                rec = self.risk_engine.predict(zn, context=ctx)
                 self.risk_engine.settle(rec, float(hazards[t]))
 
         return {
