@@ -1,5 +1,5 @@
 """Attention records are causal, optional and part of the settled decision stream."""
-from copy import deepcopy
+from copy import copy, deepcopy
 import pickle
 from random import Random
 import unittest
@@ -11,6 +11,21 @@ from tests.test_node_reasoning_loop import Echo
 
 
 class RuntimeAttentionTests(unittest.TestCase):
+    def test_frozen_shallow_copy_keeps_training_history_isolated(self):
+        model = AdaptiveRuntime(attention=AttentionConfig(feedback=True))
+        state = TransitionState({"x": 1, "output": -1})
+        model.settle(model.issue(state), 0.)
+        before = pickle.dumps(model)
+        scratch = copy(model.signals)
+        first = model.issue(state.with_values({"x": 9}), learn=False, scratch=scratch)
+        self.assertEqual(first.attention[0]["native"][0]["delta"], 8)
+        probe = state.with_values({"x": 4})
+        local = model.issue(probe, learn=False, scratch=scratch)
+        self.assertEqual(local.attention[0]["native"][0]["delta"], -5)
+        self.assertEqual(pickle.dumps(model), before)
+        original = model.issue(probe, learn=False)
+        self.assertEqual(original.attention[0]["native"][0]["delta"], 3)
+
     def test_cancel_retry_frozen_and_old_checkpoint(self):
         model = AdaptiveRuntime(attention=AttentionConfig(feedback=True))
         state = TransitionState({"x": 2, "output": -1})

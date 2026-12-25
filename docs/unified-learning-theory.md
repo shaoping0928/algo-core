@@ -116,3 +116,7 @@ $a$ 同时指明操作与对象。$o$ 是执行后才可见的结果，$c$ 是�
 | T6 | 整体效果 | 同等条件下，外部表现、总成本、旧能力和迁移是否同时被检验？ |
 
 相关设计见[分层状态](hierarchical-state-design.md)、[统一状态转移](transition-kernel-architecture-2026-12-17.md)、[记忆与指针](memory-tree-pointer-design.md)、[从经历中改进学习方式](self-learning-design.md)和[自监视的理论边界](self-monitoring-foundations-2026-12-24.md)。
+
+[从记忆提炼关系，计算怎样形成并逐渐稳定](memory-computation-convergence-2026-12-25.md)给出了固定任务和预算下的性能收敛条件，并用可穷举最优解的实验比较了已学策略与在线运行的收益。
+
+[用进废退与逐步收敛](self-growing/use-and-disuse-2026-12-25.md)用同一段可执行代码核对了调用频率、局部贡献和连续运行收益的差别，检验了保留定义、改变激活、重新获得证据三者对旧能力恢复的影响。

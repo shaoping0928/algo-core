@@ -14,18 +14,18 @@ and zero-counterexample archived structures live inside ONE unified node-address
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from math import isfinite
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from math import isclose, isfinite
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from core.arch.nodes import Node, NodeBank
-from core.arch.provenance import OperationRef
+from core.arch.provenance import FactRef, OperationRef
 from core.arch.types import State
 
 from .homeostasis import HomeostasisPool
-from .operators import LiftedOperator
+from .operators import ExprNode, LiftedOperator
 
 
 SELF_MONITOR_NODES: Tuple[str, ...] = (
@@ -42,13 +42,21 @@ SELF_MONITOR_NODES: Tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class ShortTermFrame:
-    """One committed fact stored in the Short-Term tier of UnifiedNodeStore."""
+    """One settled observation, indexed by the clock at forecast issuance.
+
+    The issued number and source survive refits and changes to the active pool.
+    Older records have no signed forecast. Never infer it from formal_err.
+    """
 
     fact_index: int
     node_map: Dict[str, float]
     actual_y: float
     baseline_pred: float
     formal_err: float
+    formal_pred: Optional[float] = None
+    fact_ref: Optional[FactRef] = None
+    chosen_source: Optional[str] = None
+    origin_ref: Optional[OperationRef] = None
 
 
 @dataclass
@@ -209,9 +217,25 @@ class UnifiedNodeStore:
         self.max_active_exprs = max(int(max_active_exprs), 1)
         self.bound_exprs: Dict[str, Any] = {}  # eid -> BoundExpression
         self._expr_canonical: Dict[Tuple[Any, ...], str] = {}
+        self._other_calibrations: Dict[Tuple[Any, ...], List[str]] = {}
         self.op_pool = HomeostasisPool(max_active_ops=max_active_ops, max_archived_ops=max_archived_ops)
         self.derived_nodes: Dict[str, DerivedNodeSpec] = {}
+        self.op_pool.protected_roots = self._protected_roots
         self.expr_wakeups: int = 0
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Earlier checkpoints only stored the first binding of each tree.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_other_calibrations", {})
+
+    def _protected_roots(self) -> Iterator[str]:
+        """Keep operator definitions needed for current predictions and shadow trials."""
+        for be in self.bound_exprs.values():
+            if be.status in ("active", "shadow") and isinstance(be.expr, ExprNode):
+                yield from be.expr.called_ops()
+        for spec in self.derived_nodes.values():
+            if spec.status == "active" and isinstance(spec.expr, ExprNode):
+                yield from spec.expr.called_ops()
 
     @property
     def obs_dim(self) -> int:
@@ -291,7 +315,14 @@ class UnifiedNodeStore:
         actual_y: float,
         baseline_pred: float,
         formal_err: float,
+        *,
+        formal_pred: Optional[float] = None,
+        fact_ref: Optional[FactRef] = None,
+        chosen_source: Optional[str] = None,
+        origin_ref: Optional[OperationRef] = None,
     ) -> None:
+        if fact_ref is not None and fact_ref.index != fact_index:
+            raise ValueError("forecast address does not match the committed fact")
         self.short_term.append(
             ShortTermFrame(
                 fact_index=int(fact_index),
@@ -299,12 +330,30 @@ class UnifiedNodeStore:
                 actual_y=float(actual_y),
                 baseline_pred=float(baseline_pred),
                 formal_err=float(formal_err),
+                formal_pred=float(formal_pred) if formal_pred is not None else None,
+                fact_ref=fact_ref,
+                chosen_source=chosen_source,
+                origin_ref=origin_ref,
             )
         )
         if len(self.short_term) > self.max_short_term:
             self.short_term = self.short_term[-self.max_short_term :]
         obs_vec = np.asarray([node_map.get(nm, 0.0) for nm in self.obs_names], dtype=np.float64)
         self.cooccurrence.update(obs_vec, abs(float(actual_y) - float(baseline_pred)))
+
+    def settled_history(self, window: int, *, stop: int) -> Tuple[ShortTermFrame, ...]:
+        """Return detached frames in [stop - window, stop), in fact order.
+
+        Pass the absolute fact clock as stop. A forecast issued at i first
+        becomes visible at i + 1, after settlement. Expired facts stay absent.
+        History spans regimes and never consults a later boundary marker.
+        """
+        if type(window) is not int or type(stop) is not int or window < 0 or stop < 0:
+            raise ValueError("expected a nonnegative window and exclusive fact clock")
+        return tuple(
+            replace(frame, node_map=frame.node_map.copy())
+            for frame in self.short_term if stop - window <= frame.fact_index < stop
+        )
 
     def mark_regime_boundary(self, fact_index: int) -> None:
         """Mark a causal regime boundary so short-term study/wake reads only post-shift frames."""
@@ -314,13 +363,21 @@ class UnifiedNodeStore:
     def current_regime_len(self) -> int:
         return sum(1 for fr in self.short_term if fr.fact_index >= self._regime_start_fact)
 
-    def recent_batch(self, window: int, *, post_shift_only: bool = True) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    def recent_batch(
+        self, window: int, *, post_shift_only: bool = True, extra_inputs: Sequence[str] = ()
+    ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+        """Include requested optional columns only where every issued frame had the input."""
         pool = [fr for fr in self.short_term if (not post_shift_only or fr.fact_index >= self._regime_start_fact)]
         if not pool:
             pool = self.short_term
         win = min(len(pool), max(int(window), 1))
         frames = pool[-win:]
         mat = {nm: np.asarray([fr.node_map[nm] for fr in frames], dtype=np.float64) for nm in self.obs_names}
+        for name in extra_inputs:
+            if name in mat or not frames:
+                continue
+            if all(fr.node_map.get(name) is not None and isfinite(fr.node_map[name]) for fr in frames):
+                mat[name] = np.asarray([fr.node_map[name] for fr in frames], dtype=np.float64)
         y = np.asarray([fr.actual_y for fr in frames], dtype=np.float64)
         base = np.asarray([fr.baseline_pred for fr in frames], dtype=np.float64)
         return mat, y, base
@@ -329,20 +386,49 @@ class UnifiedNodeStore:
     # Long-Term & Archive Tier Operations (Bound Expressions & Lifted Operators)
     # -------------------------------------------------------------------------
     def register_bound_expr(self, be: Any) -> Tuple[Any, bool]:
-        ckey = be.expr.canonical_key()
-        existing_id = self._expr_canonical.get(ckey)
-        if existing_id is not None and existing_id in self.bound_exprs:
-            ex = self.bound_exprs[existing_id]
+        """Deduplicate executable versions, keeping each refit's evidence separate."""
+        numeric = isinstance(be.expr, ExprNode)
+        ckey = be.expr.canonical_key() if numeric else ("program", be.expr.key())
+        primary = self._expr_canonical.get(ckey)
+        indexed = (primary, *self._other_calibrations.get(ckey, ()))
+        versions = [eid for eid in indexed if eid in self.bound_exprs]
+        for eid in versions:
+            ex = self.bound_exprs[eid]
+            if numeric and not (
+                isclose(ex.scale, be.scale, rel_tol=1e-12)
+                and isclose(ex.bias, be.bias, rel_tol=1e-12, abs_tol=1e-12)
+            ):
+                continue
             if ex.status == "archived":
                 ex.status = "shadow"
+                ex.shadow_verified = False
                 ex.shadow_trials = 0
                 ex.shadow_mae_gain_sum = 0.0
                 ex.shadow_base_err_sum = 0.0
                 ex.shadow_expr_err_sum = 0.0
+                ex.live_uses = 0
+                ex.live_mae_gain_sum = 0.0
+                ex.recent_err_ema = 0.0
+                ex.image = ex.image_ref = None
                 self.expr_wakeups += 1
             return ex, False
+        if be.expr_id in self.bound_exprs:
+            raise ValueError("different binding already uses this expression ID")
+        be.lifted_parents = self.op_pool.direct_ids(be.expr) if numeric else ()
+        # Bound noisy refits per tree. Reserve room beyond the active budget for
+        # a verified archive and a fresh trial. Ties discard the oldest first.
+        if numeric and len(versions) >= self.max_active_exprs + 2:
+            inactive = (self.bound_exprs[eid] for eid in versions if self.bound_exprs[eid].status != "active")
+            old = min(inactive, key=lambda v: (v.shadow_verified, v.status == "shadow"))
+            versions.remove(old.expr_id)
+            del self.bound_exprs[old.expr_id]
         self.bound_exprs[be.expr_id] = be
-        self._expr_canonical[ckey] = be.expr_id
+        versions.append(be.expr_id)
+        self._expr_canonical[ckey] = versions[0]
+        if len(versions) > 1:
+            self._other_calibrations[ckey] = versions[1:]
+        else:
+            self._other_calibrations.pop(ckey, None)
         return be, True
 
     def active_exprs(self) -> Dict[str, Any]:
@@ -351,48 +437,76 @@ class UnifiedNodeStore:
     def archived_exprs(self) -> Dict[str, Any]:
         return {k: v for k, v in self.bound_exprs.items() if v.status == "archived"}
 
+    def can_wake(self, exclude: Sequence[str]) -> bool:
+        return any(eid not in exclude and (isinstance(be.expr, ExprNode) or be.shadow_verified)
+                   for eid, be in self.archived_exprs().items())
+
+    def expression_overflow(
+        self, utilities: Mapping[str, Tuple[float, float]], *, preferred: set[str]
+    ) -> List[str]:
+        """Prefer new promotions or wakes but count every expression against F5."""
+        excess = len(utilities) - self.max_active_exprs
+        if excess <= 0:
+            return []
+        return sorted(utilities, key=lambda eid: (eid in preferred, utilities[eid]))[:excess]
+
     def enforce_expr_capacity(self, *, exclude: set[str] | None = None) -> List[str]:
-        excl = exclude or set()
-        active = [be for be in self.active_exprs().values() if be.expr_id not in excl]
-        demoted: List[str] = []
-        if len(self.active_exprs()) > self.max_active_exprs:
-            active.sort(key=lambda b: (-b.recent_err_ema, b.live_mae_gain_sum))
-            need = len(self.active_exprs()) - self.max_active_exprs
-            for be in active[:need]:
-                be.status = "archived"
-                demoted.append(be.expr_id)
+        demoted = self.expression_overflow(
+            {eid: (-be.recent_err_ema, be.live_mae_gain_sum) for eid, be in self.active_exprs().items()},
+            preferred=exclude or set(),
+        )
+        for eid in demoted:
+            self.bound_exprs[eid].status = "archived"
         return demoted
 
     def wake_matching_archived_exprs(
         self,
         atomic_ops: Mapping[str, Any],
         *,
+        exclude: Sequence[str] = (),
         window: int = 8,
         min_rel_gain: float = 0.40,
+        replayed: Mapping[str, Any] | None = None,
     ) -> List[str]:
         """Low-cost archive scan: wake archived expressions that immediately fit recent frames!"""
-        archived = self.archived_exprs()
-        if not archived or self.current_regime_len() < 3:
+        # A program's mutable state cannot be recovered by replaying independent rows.
+        archived = {eid: be for eid, be in self.archived_exprs().items() if isinstance(be.expr, ExprNode)}
+        for eid in exclude:
+            archived.pop(eid, None)
+        if (not archived and not replayed) or self.current_regime_len() < 3:
             return []
-        mat, y, base = self.recent_batch(window, post_shift_only=True)
+        inputs = tuple(dict.fromkeys(name for be in archived.values() for name in be.expr.referenced_vars()))
+        mat, y, base = self.recent_batch(window, post_shift_only=True, extra_inputs=inputs)
         base_mae = float(np.mean(np.abs(y - base)))
-        if base_mae < 1e-4:
-            return []
         best_eid: Optional[str] = None
         best_mae: float = 1e18
         lifted_all = self.op_pool.operators
         for eid, be in archived.items():
+            if base_mae < 1e-4:
+                break
             arr = be.expr.eval_batch(mat, atomic_ops=atomic_ops, lifted_ops=lifted_all)
             if arr is None:
                 continue
-            mae = float(np.mean(np.abs(y - arr)))
+            mae = float(np.mean(np.abs(y - (be.scale * arr + be.bias))))
             rel_gain = (base_mae - mae) / max(base_mae, 1e-8)
             if rel_gain >= min_rel_gain and mae < best_mae:
                 best_mae = mae
                 best_eid = eid
+        for eid, replay in (replayed or {}).items():
+            if eid in exclude or replay.baseline < 1e-4:
+                continue
+            if replay.mae <= (1. - min_rel_gain) * replay.baseline and replay.mae < best_mae:
+                best_mae, best_eid = replay.mae, eid
         woken: List[str] = []
         if best_eid is not None:
-            be = archived[best_eid]
+            be = self.bound_exprs[best_eid]
+            if not be.shadow_verified:
+                # The window selected this candidate. It cannot also validate it.
+                self.register_bound_expr(be)
+                return []
+            if replayed and best_eid in replayed:
+                replay = replayed[best_eid]
+                be.image, be.image_ref = replay.image, replay.ref
             for lop_id in be.lifted_parents:
                 self.op_pool.wake_archived(lop_id)
             be.status = "active"

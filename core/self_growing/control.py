@@ -18,9 +18,8 @@ ZERO hardcoded physics or coordinate names:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import product
-from math import isfinite
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -187,15 +186,11 @@ class SelfGrowingControlAgent:
         """Evaluate predicted failure hazard for an imagined state (grown expr if active, else v2 linear)."""
         zn = self._norm_obs(obs)
         if self.cfg.enable_growth:
-            active = self.risk_engine.store.active_exprs()
-            if active:
+            if self.risk_engine.store.active_exprs():
                 nmap = {f"x{i}": float(zn[i]) for i in range(self.obs_dim)}
-                lifted_all = self.risk_engine.store.op_pool.operators
-                # Use the best active grown hazard expression (lowest recent_err_ema)
-                best_be = min(active.values(), key=lambda b: b.recent_err_ema)
-                val = best_be.expr.eval_dict(nmap, atomic_ops=self.risk_engine.atomics, lifted_ops=lifted_all)
-                if val is not None and isfinite(val):
-                    return float(best_be.scale * float(val) + best_be.bias)
+                val = self.risk_engine.executor.preview(nmap)
+                if val is not None:
+                    return val
         return float(self.risk_engine.kernel.predict_v2_baseline(zn))
 
     def select_action(self, obs: np.ndarray, action_history: Sequence[int], *, explore: bool = False) -> int:
@@ -321,7 +316,8 @@ class SelfGrowingControlAgent:
         out: List[LiftedOperator] = []
         for op in self.risk_engine.store.op_pool.operators.values():
             if op.status in ("active", "archived") and op.counterexamples == 0:
-                out.append(op)
+                # The expression tree is immutable. Keep mutable usage counters local.
+                out.append(replace(op))
         return out
 
     def import_lifted_operators(self, ops: Sequence[LiftedOperator]) -> int:
@@ -329,6 +325,9 @@ class SelfGrowingControlAgent:
         runtime = self.risk_engine
         pool = runtime.store.op_pool
         kernel = runtime.kernel
+        if not ops:
+            return 0
+        kernel.ensure_ready()
         ledger = kernel.ledger
         # Lifted names are local to the exporting system. Resolve nested calls only
         # against definitions in this batch, never by looking up a donor ID locally.
@@ -344,11 +343,20 @@ class SelfGrowingControlAgent:
         def rebind(node: ExprNode, stream: str) -> ExprNode:
             if node.kind != "call":
                 return node
-            name = node.value if node.value in runtime.atomics else local_ids[stream, node.value]
+            name = node.value
+            if name not in runtime.atomics:
+                name = local_ids[stream, name]
+                if name not in pool.operators:
+                    raise KeyError(name)  # Already evicted by an earlier batch member.
             return ExprNode("call", name, tuple(rebind(arg, stream) for arg in node.args))
 
         added = 0
         pending = list(ops)
+        # Resolve existing matches first when the batch could fill the entire pool.
+        # Replaying an oversized export must not churn a full set of matching entries.
+        limit = pool.max_active_ops + pool.max_archived_ops
+        checking = min(len(pending), len(pool.operators)) >= limit
+        matched = set()
         while pending:
             deferred = []
             for op in pending:
@@ -359,7 +367,17 @@ class SelfGrowingControlAgent:
                     deferred.append(op)
                     continue
                 local = pool.lookup_signature((op.arity, body.canonical_key()))
+                if checking:
+                    if local is None:
+                        deferred.append(op)
+                        continue
+                    if local.status != "shadow":
+                        matched.add(local.op_id)
+                        if len(matched) == limit:
+                            return 0
                 if local is None:
+                    if not pool.can_admit(body):
+                        continue
                     # A fresh local address is required even if the streams have the
                     # same name. Donor provenance is audit data, never a credit edge.
                     serial = ledger.kind_count.get("import_operator", 0) + 1
@@ -370,6 +388,7 @@ class SelfGrowingControlAgent:
                     origin = ledger.record(
                         kernel.fact_clock, "import", "import_operator",
                         phase="transfer", target=op_id, is_growth_origin=True,
+                        parents=tuple(pool.operators[name].origin_ref for name in pool.direct_ids(body)),
                         details={"source_op_id": op.op_id, "source_ref": asdict(op.origin_ref)},
                     )
                     local = LiftedOperator(
@@ -383,6 +402,8 @@ class SelfGrowingControlAgent:
                 if key not in ambiguous:
                     local_ids[key] = local.op_id
             if len(deferred) == len(pending):
-                break  # Missing, ambiguous or cyclic dependencies cannot be transferred.
+                if not checking:
+                    break  # Missing, ambiguous or cyclic dependencies cannot be transferred.
+                checking = False
             pending = deferred
         return added

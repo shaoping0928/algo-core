@@ -10,6 +10,24 @@ from core.self_growing import (
 
 
 class ForecastIsolationTests(unittest.TestCase):
+    def test_nonfinite_feedback_is_rejected_before_learning_and_can_be_corrected(self):
+        for runtime in (SelfGrowingRuntime, MetaStrategyRuntime, UnifiedHybridRuntime):
+            with self.subTest(runtime=runtime.__name__):
+                model = runtime(["x"])
+                receipt = model.predict([2.])
+                for bad in (np.nan, np.inf, -np.inf):
+                    with self.assertRaisesRegex(ValueError, "finite"):
+                        model.settle(receipt, bad)
+                    self.assertEqual(model.kernel.fact_clock, 0)
+                    self.assertFalse(model.store.short_term)
+                    self.assertFalse(model.kernel._v2_transitions)
+                    self.assertFalse(model.kernel.ledger.records)
+                model.settle(receipt, 3.)
+                second = model.predict([4.])
+                self.assertEqual(second.formal_pred, 3.)
+                model.settle(second, 5.)
+                self.assertEqual([row.actual_y for row in model.store.short_term], [3., 5.])
+
     def test_foreign_replaced_and_stale_receipts_cannot_consume_a_pending_fact(self):
         for runtime in (SelfGrowingRuntime, MetaStrategyRuntime):
             for stream in ("other", "same"):

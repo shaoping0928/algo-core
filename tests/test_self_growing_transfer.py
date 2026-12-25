@@ -24,7 +24,92 @@ def _train(runtime, count):
         runtime.settle(receipt, float(x[0] ** 2 + x[1]))
 
 
+def _nested():
+    child = _operator(FactRef("donor", 2).op("lift", 0), "neg")
+    inner = ExprNode("call", child.op_id, (ExprNode("param", 0),))
+    parent = LiftedOperator(
+        "OP002", 2, ExprNode("call", "add", (ExprNode("call", "sq", (inner,)), ExprNode("param", 1))),
+        FactRef("donor", 3).op("lift", 0), status="active",
+    )
+    return child, parent
+
+
 class TransferTests(unittest.TestCase):
+    def test_export_is_a_snapshot_of_the_donor(self):
+        donor = SelfGrowingControlAgent(2, (0, 1))
+        _train(donor.risk_engine, 60)
+        exported, = donor.export_lifted_operators()
+        original = donor.risk_engine.store.op_pool.operators[exported.op_id]
+        before = asdict(original)
+        exported.live_uses += 1
+        exported.status = "archived"
+        self.assertEqual(asdict(original), before)
+
+    def test_import_during_pending_prediction_is_rejected_without_side_effects(self):
+        target = SelfGrowingControlAgent(2, (0, 1))
+        runtime = target.risk_engine
+        receipt = runtime.predict([2., 0.])
+        self.assertEqual(target.import_lifted_operators([]), 0)
+        with self.assertRaises(RuntimeError):
+            target.import_lifted_operators(_nested())
+        self.assertFalse(runtime.store.op_pool.operators)
+        self.assertFalse(runtime.kernel.ledger.records)
+        runtime.settle(receipt, 4.)
+        self.assertEqual(target.import_lifted_operators(_nested()), 2)
+
+    def test_nested_import_credits_each_executed_local_definition_once(self):
+        target = SelfGrowingControlAgent(2, (0, 1))
+        runtime = target.risk_engine
+        ledger = runtime.kernel.ledger
+        self.assertEqual(target.import_lifted_operators(_nested()), 2)
+        pool = runtime.store.op_pool
+        child, parent = pool.operators.values()
+        self.assertEqual(ledger.records[parent.origin_ref].parents, (child.origin_ref,))
+        self.assertEqual(pool.dependency_ids([parent.op_id, child.op_id, parent.op_id]),
+                         (parent.op_id, child.op_id))
+        _train(runtime, 60)
+        self.assertGreater(parent.live_uses, 0)
+        self.assertEqual(child.live_uses, parent.live_uses)
+        credits = ledger.growth_stats[parent.origin_ref].credit_events
+        self.assertGreater(credits, 0)
+        self.assertEqual(ledger.growth_stats[child.origin_ref].credit_events, credits)
+
+    def test_tight_capacity_keeps_executable_dependencies_and_rejects_overflow(self):
+        target = SelfGrowingControlAgent(2, (0, 1))
+        runtime = target.risk_engine
+        pool = runtime.store.op_pool
+        pool.max_active_ops = pool.max_archived_ops = 1
+        child, parent = _nested()
+        other = _operator(FactRef("elsewhere", 0).op("lift", 0))
+        self.assertEqual(target.import_lifted_operators([child, other]), 2)
+        self.assertEqual(target.import_lifted_operators([parent, child]), 1)
+        composite, = pool.active_operators().values()
+        self.assertEqual(composite.eval_args([-3, 2], lifted_ops=pool.operators), 11.)
+        self.assertEqual(len(pool.archived_operators()), 1)
+        _train(runtime, 24)
+        self.assertTrue(any(be.status == "shadow" for be in runtime.store.bound_exprs.values()))
+        for _ in range(2):
+            before = len(runtime.kernel.ledger.records)
+            self.assertEqual(target.import_lifted_operators([other]), 0)
+            self.assertEqual(len(runtime.kernel.ledger.records), before)
+            self.assertEqual(len(pool.active_operators()), 1)
+            self.assertEqual(len(pool.archived_operators()), 1)
+            self.assertEqual(composite.eval_args([-3, 2], lifted_ops=pool.operators), 11.)
+            _train(runtime, 10)
+            self.assertTrue(runtime.store.active_exprs())
+
+    def test_oversized_batch_matching_the_full_pool_does_not_repeat_origins(self):
+        target = SelfGrowingControlAgent(2, (0, 1))
+        pool = target.risk_engine.store.op_pool
+        pool.max_active_ops = pool.max_archived_ops = 1
+        child, parent = _nested()
+        other = _operator(FactRef("other", 0).op("lift", 0))
+        self.assertEqual(target.import_lifted_operators([child, parent]), 2)
+        for batch in ([child, other, parent], [parent, other, child]):
+            self.assertEqual(target.import_lifted_operators(batch), 0)
+        self.assertEqual(len(pool.operators), 2)
+        self.assertEqual(len(target.risk_engine.kernel.ledger.records), 2)
+
     def test_first_live_execution_and_subsequent_settlements(self):
         donor = SelfGrowingControlAgent(2, (0, 1), stream="donor")
         _train(donor.risk_engine, 60)

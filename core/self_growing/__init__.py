@@ -12,6 +12,7 @@ from .bridge import (
     TransitionPathResult,
 )
 from .control import ControlConfig, SelfGrowingControlAgent
+from .funding import FundingConfig
 from .homeostasis import HomeostasisPool
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .ledger import GrowthCreditStats, ProvenanceLedger
@@ -41,6 +42,9 @@ from .operators import (
     default_atomic_seed,
     lift_expression,
 )
+from .program import RuleProgram
+from .recursive import RecursiveConfig, RecursiveRuntime
+from .tape import Tape, instruction
 from .runtime import (
     INSTR_NOOP,
     INSTR_STUDY,
@@ -78,6 +82,7 @@ __all__ = [
     "FrozenForecast",
     "FrozenHybridForecast",
     "FrozenSymbolicForecast",
+    "FundingConfig",
     "GrowthConfig",
     "GrowthCreditStats",
     "HomeostasisPool",
@@ -97,6 +102,9 @@ __all__ = [
     "MetaStrategyConfig",
     "MetaStrategyRuntime",
     "ProvenanceLedger",
+    "RecursiveConfig",
+    "RecursiveRuntime",
+    "RuleProgram",
     "RuntimeRoutine",
     "SELF_MONITOR_NODES",
     "SelfGrowingControlAgent",
@@ -107,9 +115,11 @@ __all__ = [
     "SymbolicConfig",
     "SymbolicPointerRule",
     "SymbolicSelfGrowingRuntime",
+    "Tape",
     "TransitionPathResult",
     "UnifiedHybridRuntime",
     "UnifiedNodeStore",
     "default_atomic_seed",
+    "instruction",
     "lift_expression",
 ]

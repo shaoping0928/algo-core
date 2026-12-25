@@ -57,6 +57,10 @@ class ConditionalBoundExpression:
     def mean_shadow_gain(self) -> float:
         return self.shadow_gain_sum / max(self.shadow_trials, 1)
 
+    @property
+    def selection_score(self) -> float:
+        return -self.recent_err_ema + 0.05 * self.mean_shadow_gain
+
     def eval_one(
         self,
         node_map: Mapping[str, float],
@@ -187,7 +191,7 @@ class UnifiedHybridRuntime:
                 continue
             h_shadows[rid] = float(val)
             if hrule.status == "active":
-                score = -hrule.recent_err_ema + 0.05 * hrule.mean_shadow_gain
+                score = hrule.selection_score
                 if score > best_active_score:
                     best_active_score = score
                     best_active_id = rid
@@ -202,6 +206,7 @@ class UnifiedHybridRuntime:
             chosen_expr_id=None,
             shadow_preds={},
             eval_cost_spent=eval_cost,
+            origin_ref=self.hybrid_rules[best_active_id].origin_ref if best_active_id is not None else None,
         )
         receipt = FrozenHybridForecast(
             kernel_receipt=k_receipt,
@@ -485,6 +490,17 @@ class UnifiedHybridRuntime:
             elif hrule.status == "active" and hrule.live_uses >= 5 and err > max(base_err * 1.25, 0.35):
                 hrule.status = "archived"
                 demoted.append(rid)
+
+        if promoted:
+            overflow = self.store.expression_overflow(
+                {rid: (rule.selection_score, rule.live_net_gain) for rid, rule in self.active_hybrid_rules().items()},
+                preferred=set(promoted),
+            )
+            for rid in overflow:
+                self.hybrid_rules[rid].status = "archived"
+            report["capacity_demoted"] = overflow
+            demoted.extend(overflow)
+            promoted = [rid for rid in promoted if self.hybrid_rules[rid].status == "active"]
 
         # 2. Credit live execution & cross-round Royalty Credit (Kernel F3)
         royalties: List[Tuple[OperationRef, float]] = []

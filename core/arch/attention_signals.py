@@ -1,6 +1,7 @@
 """Read-only nominations from already visible scalar nodes."""
 from collections import OrderedDict, deque
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from heapq import nsmallest
 from math import isfinite, isqrt
@@ -57,6 +58,10 @@ class AttentionSignals:
         self.capacity, self.width = capacity, width
         self._history = OrderedDict()
         self._clock = 0
+
+    def __copy__(self):
+        """Keep episode-local updates to mutable baselines out of training history."""
+        return deepcopy(self)
 
     def _events(self, values, predictions, start):
         if predictions is None:

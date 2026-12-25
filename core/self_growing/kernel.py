@@ -13,7 +13,7 @@ Hardware Bus / Clock / MMU analogy:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -24,9 +24,12 @@ from core.arch.provenance import FactRef, OperationRef
 from core.arch.reference import RidgeWorldModel
 from core.arch.types import Signal, State, StateTransition
 
+from .execution import ExecutionBatch, replay_archived
 from .ledger import ProvenanceLedger
 from .nodes import UnifiedNodeStore
 from .operators import ExprNode
+from .program import RuleProgram
+from .tape import Tape
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class KernelConfig:
     baseline_window: int = 256
     royalty_decay: float = 0.85
     royalty_share: float = 0.50
+    max_program_steps: int = 256
+    max_program_cells: int = 4096
 
 
 @dataclass
@@ -54,7 +59,7 @@ class BoundExpression:
     """One concrete bound expression stored in ``UnifiedNodeStore``."""
 
     expr_id: str
-    expr: ExprNode
+    expr: ExprNode | RuleProgram
     origin_ref: OperationRef
     lifted_parents: Tuple[str, ...] = ()
     scale: float = 1.0
@@ -67,6 +72,11 @@ class BoundExpression:
     live_uses: int = 0
     live_mae_gain_sum: float = 0.0
     recent_err_ema: float = 0.0
+    shadow_verified: bool = False
+    compiled: tuple[tuple[ExprNode, float, float], RuleProgram] | None = field(
+        default=None, init=False, repr=False, compare=False)
+    image: Tape | None = None
+    image_ref: OperationRef | None = None
 
     @property
     def mean_shadow_gain(self) -> float:
@@ -93,6 +103,7 @@ class FrozenForecast:
     chosen_expr_id: Optional[str]
     shadow_preds: Mapping[str, float]
     eval_cost_spent: float
+    origin_ref: Optional[OperationRef] = None
 
 
 class ImmutableKernel:
@@ -125,6 +136,7 @@ class ImmutableKernel:
         self._v2_fitted: bool = False
         self._y_history: List[float] = []
         self._pending: Optional[FrozenForecast] = None
+        self._execution: ExecutionBatch | None = None
         self.fact_clock: int = 0
         self.total_cost_spent: float = 0.0
 
@@ -149,6 +161,21 @@ class ImmutableKernel:
         if self._pending is not None:
             raise RuntimeError("F1 violation: previous frozen forecast must be settled before next request")
 
+    def wake_for_fact(self, atomics: Mapping[str, Any], report: Dict[str, Any]) -> List[str]:
+        """Preserve this fact's capacity decision without hiding other archives."""
+        active = self.store.active_exprs()
+        replayed, cost = replay_archived(self, report["fact_index"], report["capacity_demoted"])
+        report["replay_cost"] = cost
+        self.total_cost_spent += cost
+        woken = self.store.wake_matching_archived_exprs(
+            atomics, exclude=report["capacity_demoted"], replayed=replayed)
+        if woken:
+            displaced = [eid for eid, be in active.items() if be.status == "archived"]
+            report["capacity_demoted"].extend(displaced)
+            report["demoted"] = [eid for eid in report["demoted"] if eid not in woken] + displaced
+            report["promoted"] = [eid for eid in report["promoted"] if eid not in report["demoted"]]
+        return woken
+
     def freeze_forecast(
         self,
         obs_vec: np.ndarray,
@@ -158,10 +185,17 @@ class ImmutableKernel:
         chosen_expr_id: Optional[str],
         shadow_preds: Dict[str, float],
         eval_cost_spent: float,
+        *,
+        origin_ref: Optional[OperationRef] = None,
+        execution: ExecutionBatch | None = None,
     ) -> FrozenForecast:
         self.ensure_ready()
         idx = self.fact_clock
         base_pred = self.predict_v2_baseline(obs_vec)
+        # Resolve numeric origins now. Hybrid expressions live in their own
+        # pool and supply their origin without masquerading as a numeric rule.
+        if chosen_expr_id is not None and chosen_expr_id in self.store.bound_exprs:
+            origin_ref = self.store.bound_exprs[chosen_expr_id].origin_ref
         # An immutable buffer prevents the caller from re-enabling NumPy writes.
         snapshot = np.asarray(obs_vec, dtype=np.float64).tobytes()
         receipt = FrozenForecast(
@@ -175,8 +209,10 @@ class ImmutableKernel:
             chosen_expr_id=chosen_expr_id,
             shadow_preds=MappingProxyType(dict(shadow_preds)),
             eval_cost_spent=float(eval_cost_spent),
+            origin_ref=origin_ref,
         )
         self._pending = receipt
+        self._execution = execution
         self.total_cost_spent += receipt.eval_cost_spent
         return receipt
 
@@ -189,7 +225,13 @@ class ImmutableKernel:
         y = float(actual_y)
         base_err = abs(y - receipt.baseline_pred)
         formal_err = abs(y - receipt.formal_pred)
+        if not (isfinite(y) and isfinite(base_err) and isfinite(formal_err)):
+            raise ValueError("expected a finite outcome and finite prediction errors")
         net_mae_gain = base_err - formal_err
+        execution = self._execution.commit(self, receipt, y) if self._execution else None
+        failed = execution["failed"] if execution else {}
+        if execution:
+            self.total_cost_spent += execution["feedback_cost"]
 
         # 1. Commit real frame into UnifiedNodeStore Short-Term tier + update v2 RidgeWorldModel
         self.store.commit_short_term(
@@ -198,6 +240,10 @@ class ImmutableKernel:
             actual_y=y,
             baseline_pred=receipt.baseline_pred,
             formal_err=formal_err,
+            formal_pred=receipt.formal_pred,
+            fact_ref=receipt.fact_ref,
+            chosen_source=receipt.chosen_source,
+            origin_ref=receipt.origin_ref,
         )
         x_pad = np.zeros(self.obs_dim + 1, dtype=np.float64)
         # Read the frozen bytes independently of the public view's shape or dtype.
@@ -228,6 +274,12 @@ class ImmutableKernel:
         promoted: List[str] = []
         demoted_exprs: List[str] = []
         for eid, be in bound_exprs.items():
+            if eid in failed:
+                # A partial transaction can never qualify as validation evidence.
+                be.status = "archived"
+                be.shadow_verified = False
+                demoted_exprs.append(eid)
+                continue
             if eid not in receipt.shadow_preds:
                 continue
             pred_e = receipt.shadow_preds[eid]
@@ -241,63 +293,72 @@ class ImmutableKernel:
                 be.shadow_expr_err_sum += err_e
                 if be.shadow_trials >= self.config.min_shadow_trials:
                     if be.mean_shadow_gain >= self.config.min_shadow_mae_gain and be.shadow_expr_err_sum < 0.85 * be.shadow_base_err_sum:
+                        be.shadow_verified = True
                         be.status = "active"
                         promoted.append(eid)
-                        self.ledger.record(
-                            receipt.fact_index,
-                            "gate",
-                            "promote_expr",
-                            parents=(be.origin_ref,),
-                            target=eid,
-                            cost=0.0,
-                            reason=f"shadow_gain={be.mean_shadow_gain:.4f}",
-                        )
                     elif be.mean_shadow_gain <= 0.0:
                         be.status = "archived"
                         demoted_exprs.append(eid)
 
+        capacity_demoted = []
         if promoted:
-            demoted_exprs.extend(self.store.enforce_expr_capacity(exclude=set(promoted)))
+            capacity_demoted = self.store.enforce_expr_capacity(exclude=set(promoted))
+            demoted_exprs.extend(capacity_demoted)
+            promoted = [eid for eid in promoted if bound_exprs[eid].status == "active"]
+            for eid in promoted:
+                be = bound_exprs[eid]
+                self.ledger.record(
+                    receipt.fact_index, "gate", "promote_expr",
+                    parents=(be.origin_ref,), target=eid,
+                    reason=f"shadow_gain={be.mean_shadow_gain:.4f}",
+                )
 
         # 3. Credit live execution & back-propagate deduplicated Royalty Credit along provenance!
         royalties: List[Tuple[OperationRef, float]] = []
-        if receipt.chosen_expr_id is not None and receipt.chosen_expr_id in bound_exprs:
+        if receipt.chosen_expr_id in bound_exprs and receipt.chosen_expr_id not in failed:
             be = bound_exprs[receipt.chosen_expr_id]
             be.live_uses += 1
             be.live_mae_gain_sum += net_mae_gain
-            parent_refs = [be.origin_ref]
-            for lop_id in be.lifted_parents:
-                lop = self.store.op_pool.operators.get(lop_id)
-                if lop is not None:
-                    lop.live_uses += 1
-                    lop.live_net_gain += net_mae_gain - self.config.eval_cost
-                    if net_mae_gain > 0.0:
-                        lop.live_wins += 1
-                    else:
-                        lop.counterexamples += 1
-                    if lop.newborn_trials_remaining > 0:
-                        lop.newborn_trials_remaining -= 1
-                    parent_refs.append(lop.origin_ref)
+            # Count each dependency once per fact. Only direct calls are ledger
+            # parents so that nested credit still decays along the original edges.
+            direct = be.lifted_parents
+            parent_refs = [be.origin_ref, *(self.pool.operators[name].origin_ref for name in direct)]
+            if execution and execution["live_ref"] is not None:
+                parent_refs.append(execution["live_ref"])
+            live_cost = execution["live_cost"] if execution else receipt.eval_cost_spent
+            for lop_id in self.pool.dependency_ids(direct):
+                lop = self.pool.operators[lop_id]
+                lop.live_uses += 1
+                lop.live_net_gain += net_mae_gain - live_cost
+                if net_mae_gain > 0.0:
+                    lop.live_wins += 1
+                else:
+                    lop.counterexamples += 1
+                if lop.newborn_trials_remaining > 0:
+                    lop.newborn_trials_remaining -= 1
             use_rec = self.ledger.record(
                 receipt.fact_index,
                 "exec",
                 "apply_expr",
-                parents=tuple(parent_refs),
+                parents=tuple(dict.fromkeys(parent_refs)),
                 target=be.expr_id,
-                cost=receipt.eval_cost_spent,
+                cost=0.0 if execution else receipt.eval_cost_spent,
             )
-            if net_mae_gain - receipt.eval_cost_spent > 0.0:
+            if net_mae_gain > live_cost:
                 royalties = self.ledger.credit_royalty(
                     use_rec.ref,
                     receipt.fact_ref,
-                    net_mae_gain - receipt.eval_cost_spent,
+                    net_mae_gain - live_cost,
                 )
-            # If an active bound expression degrades sharply (regime shift!), demote it cleanly to archive!
-            if be.status == "active" and be.live_uses >= 3 and be.recent_err_ema > base_err * 1.15 + 0.15:
+            # A win on this fact cannot be evidence of degradation just because
+            # the baseline happened to be more accurate than on earlier facts.
+            if (be.status == "active" and be.live_uses >= 3 and net_mae_gain < 0.
+                    and be.recent_err_ema > base_err * 1.15 + 0.15):
                 be.status = "archived"
                 demoted_exprs.append(be.expr_id)
 
         self._pending = None
+        self._execution = None
         self.fact_clock += 1
 
         return {
@@ -308,5 +369,7 @@ class ImmutableKernel:
             "net_mae_gain": net_mae_gain,
             "promoted": promoted,
             "demoted": demoted_exprs,
+            "capacity_demoted": capacity_demoted,
             "royalties": royalties,
+            **({"execution": execution} if execution else {}),
         }

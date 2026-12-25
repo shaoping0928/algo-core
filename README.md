@@ -2,7 +2,9 @@
 
 ## 当前进展（2026-12-25）
 
-[自生长系统](docs/self-growing/design-spec-2026-12-24.md)位于 `core/self_growing`，可独立运行，现有 `System.run()` 默认路径保持不变。预测只能由签发它的运行器凭原回执结算一次。跨环境迁移算子时，目标系统重新验证具体表达式，在本地记录收益，保留来源信息供追踪。
+[第三版自生长学习系统总览](core/self_growing/README.md)介绍了规则怎样从原子算子与指令组合中产生，如何利用已执行的内部操作继续学习，以及旧规则如何恢复。系统可独立运行，现有 `System.run()` 默认路径保持不变。早期方案与分阶段实验见[设计规格](docs/self-growing/design-spec-2026-12-24.md)。
+
+预测只能由签发它的运行器凭原回执结算一次。跨环境迁移算子时，目标系统重新验证具体表达式，在本地记录收益，保留来源信息供追踪。
 
 [注意过程追踪与可学习摘要](docs/attention-audit-2026-12-24.md)已接入 `AdaptiveRuntime`，默认关闭。系统可以记录节点因何获得关注、哪些组合实际试过，以及最终采用的规则来自哪次研究。把变化信号交给决策后，依赖前后变化的双槽选读从 384/768 提高到 704/768。Flappy 和 MountainCar 短测回报持平。参见[设计依据](docs/unified-attention-2026-12-24.md)和[启用方法](docs/current-status-and-config.md#runtime-attention)。
 

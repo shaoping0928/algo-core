@@ -138,6 +138,17 @@ class ExprNode:
             return 1
         return 1 + sum(a.size() for a in self.args)
 
+    def called_ops(self) -> Tuple[str, ...]:
+        """Distinct calls in expression order, including atomics and lifted names."""
+        names = {}
+        pending = [self]
+        while pending:
+            node = pending.pop()
+            if node.kind == "call":
+                names[node.value] = None
+                pending.extend(reversed(node.args))
+        return tuple(names)
+
     def referenced_vars(self) -> Tuple[str, ...]:
         seen: List[str] = []
 

@@ -19,8 +19,10 @@ import numpy as np
 from core.arch.provenance import OperationRef
 
 from .bridge import AssociativeIndex, BidirectionalFrontierBridge
+from .execution import RuleExecutor
+from .program import RuleProgram
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
-from .nodes import UnifiedNodeStore
+from .nodes import SELF_MONITOR_NODES, UnifiedNodeStore
 from .operators import (
     AtomicOp,
     ExprNode,
@@ -55,6 +57,7 @@ class GrowthConfig:
     history_window: int = 48
     stagnation_threshold: int = 4
     min_ctx_trials: int = 4
+    enable_internal_operands: bool = True
 
 
 class ExperienceProcessor:
@@ -142,6 +145,7 @@ class SelfGrowingRuntime:
         # Backward-compatible alias
         self.nodes = self.store
         self.kernel = ImmutableKernel(self.store, config=kcfg, stream=stream)
+        self.executor = RuleExecutor(self.kernel)
         self.processor = ExperienceProcessor(min_ctx_trials=self.gcfg.min_ctx_trials)
         self.atomics: Dict[str, AtomicOp] = default_atomic_seed()
         self.assoc_index = AssociativeIndex()
@@ -169,8 +173,28 @@ class SelfGrowingRuntime:
     def _uncovered_pair_ratio(self) -> float:
         d = self.store.obs_dim
         tot_pairs = max(d * (d - 1) // 2, 1)
-        tried = sum(1 for c in self._pair_trial_counts.values() if c > 0)
+        tried = sum(1 for (a, b), c in self._pair_trial_counts.items()
+                    if c > 0 and a in self.store.name_to_idx and b in self.store.name_to_idx)
         return float(max(0.0, 1.0 - tried / tot_pairs))
+
+    def propose_program(self, program: RuleProgram) -> str:
+        """Admit a bounded candidate to the ordinary future-fact gate."""
+        self.kernel.ensure_ready()
+        self.executor.check(program)
+        allowed = {*self.store.obs_names, *SELF_MONITOR_NODES, *self.store.derived_nodes,
+                   *(n for n in self.store.bank.input_ids if n.startswith("vm.")), "feedback.actual"}
+        if any(name not in allowed for name, _ in program.inputs):
+            raise ValueError("unknown program input")
+        cost = self.kernel.config.trial_cost
+        origin = self.kernel.ledger.record(
+            self.kernel.fact_clock, "study", "propose_program",
+            cost=cost, reason=program.format(), is_growth_origin=True)
+        self.kernel.total_cost_spent += cost
+        eid = f"E{self._next_expr_id:04d}"
+        be, created = self.store.register_bound_expr(BoundExpression(eid, program, origin.ref))
+        if created:
+            self._next_expr_id += 1
+        return be.expr_id
 
     def predict(self, obs: Mapping[str, float] | Sequence[float]) -> FrozenForecast:
         """Load working tier & freeze formal + shadow predictions BEFORE seeing ``actual_y`` (Kernel F1)."""
@@ -185,56 +209,22 @@ class SelfGrowingRuntime:
             "sm.study_roi": self.kernel.ledger.growth_kind_net_roi("study"),
         }
         state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in)
-        obs_vec = state.as_array()
-        base_pred = self.kernel.predict_v2_baseline(obs_vec)
-
-        lifted_all = self.store.op_pool.operators
-        shadow_preds: Dict[str, float] = {}
-        best_active_id: Optional[str] = None
-        best_active_pred: Optional[float] = None
-        best_active_score: float = -1e18
-        eval_cost = 0.0
-
-        for eid, be in self.store.bound_exprs.items():
-            if be.status not in ("shadow", "active"):
-                continue
-            val = be.expr.eval_dict(node_map, atomic_ops=self.atomics, lifted_ops=lifted_all)
-            eval_cost += self.kernel.config.eval_cost
-            if val is None or not isfinite(val):
-                continue
-            val = float(be.scale * float(val) + be.bias)
-            if not isfinite(val):
-                continue
-            shadow_preds[eid] = val
-            if be.status == "active":
-                score = -be.recent_err_ema + 0.05 * be.mean_shadow_gain
-                if score > best_active_score:
-                    best_active_score = score
-                    best_active_id = eid
-                    best_active_pred = float(val)
-
-        if best_active_id is not None and best_active_pred is not None:
-            formal_pred = best_active_pred
-            chosen_src = best_active_id
-            chosen_eid: Optional[str] = best_active_id
-        else:
-            formal_pred = base_pred
-            chosen_src = "v2_ridge"
-            chosen_eid = None
-
-        return self.kernel.freeze_forecast(
-            obs_vec=obs_vec,
-            node_map=node_map,
-            formal_pred=formal_pred,
-            chosen_source=chosen_src,
-            chosen_expr_id=chosen_eid,
-            shadow_preds=shadow_preds,
-            eval_cost_spent=eval_cost,
-        )
+        return self.executor.predict(state, node_map)
 
     def _nominate_operands(self, mat: Dict[str, np.ndarray], y_arr: np.ndarray, base_arr: np.ndarray) -> List[str]:
         """Coverage-aware operand nomination (linear + quadratic + magnitude-modulation + least-tried)."""
         names = list(self.store.obs_names)
+        if len(mat) > len(names):
+            # A copy or an in-place update often exposes the same number through
+            # several ports. Spend only one nomination on a single training signal.
+            seen = {mat[name].tobytes() for name in names}
+            for name, col in mat.items():
+                if name in self.store.name_to_idx or np.all(col == col[0]):
+                    continue
+                key = col.tobytes()
+                if key not in seen:
+                    names.append(name)
+                    seen.add(key)
         k = min(self._dynamic_top_k, len(names))
         if not self.gcfg.enable_coverage_nomination:
             return names[:k]
@@ -260,7 +250,7 @@ class SelfGrowingRuntime:
                 corr_mod = abs(float(np.mean((ac - ac.mean()) * (abs_res - abs_res.mean()))) / (ac_std * abs_res_std))
                 sal_boost = (
                     0.15 * self.store.cooccurrence.node_salience_score(self.store.name_to_idx[nm])
-                    if self.store.cooccurrence.is_confident()
+                    if nm in self.store.name_to_idx and self.store.cooccurrence.is_confident()
                     else 0.0
                 )
                 corr_scores.append((max(corr, corr_sq, corr_mod) + sal_boost, nm))
@@ -286,14 +276,14 @@ class SelfGrowingRuntime:
                 chosen.append(nm)
         return chosen[:k]
 
-    def _exec_wake_archive(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
+    def _exec_wake_archive(self, report: Dict[str, Any]) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
         """Processor instruction WAKE_ARCHIVE: low-cost scan of archived zero-CE structures."""
         self._steps_since_wake = 0
         cost = self.kernel.config.wake_cost
         self.kernel.total_cost_spent += cost
-        woken = self.store.wake_matching_archived_exprs(self.atomics, window=8, min_rel_gain=0.40)
+        woken = self.kernel.wake_for_fact(self.atomics, report)
         rec = self.kernel.ledger.record(
-            fact_index,
+            report["fact_index"],
             "wake",
             "wake_archive",
             cost=cost,
@@ -304,8 +294,8 @@ class SelfGrowingRuntime:
             self.total_wakes += 1
             self._stagnation_steps = 0
             # Immediate utility signal: waking an archived exact rule avoids a full STUDY!
-            return {"ran": True, "woken": woken}, 0.25 - cost, rec.ref
-        return {"ran": True, "woken": []}, -cost, rec.ref
+            return {"ran": True, "woken": woken}, 0.25 - cost - report["replay_cost"], rec.ref
+        return {"ran": True, "woken": []}, -cost - report["replay_cost"], rec.ref
 
     def _exec_study(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
         """Processor instruction STUDY: recursive search over atomic ops + active LiftedOperators."""
@@ -315,7 +305,9 @@ class SelfGrowingRuntime:
 
         self.total_studies += 1
         self._steps_since_study = 0
-        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window)
+        # Only readings already visible when each prediction was frozen are eligible.
+        extra = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra)
         win = len(y_all)
         split = max(int(0.75 * win), 6)
         if win - split < 3:
@@ -342,7 +334,6 @@ class SelfGrowingRuntime:
         best_scale: float = 1.0
         best_bias: float = 0.0
         best_tr_mae: float = float(np.mean(np.abs(y_tr - b_all[:split])))
-        best_lifted_used: Tuple[str, ...] = ()
         y_tr_mean = float(np.mean(y_tr))
         y_tr_c = y_tr - y_tr_mean
 
@@ -362,8 +353,8 @@ class SelfGrowingRuntime:
                 return 1.0, 0.0
             return sc, bi
 
-        def _try_expr(expr: ExprNode, lifted_ids: Tuple[str, ...]) -> Optional[np.ndarray]:
-            nonlocal trials_used, best_expr, best_scale, best_bias, best_tr_mae, best_lifted_used
+        def _try_expr(expr: ExprNode) -> Optional[np.ndarray]:
+            nonlocal trials_used, best_expr, best_scale, best_bias, best_tr_mae
             if trials_used >= budget:
                 return None
             trials_used += 1
@@ -378,7 +369,6 @@ class SelfGrowingRuntime:
                 best_expr = expr
                 best_scale = sc
                 best_bias = bi
-                best_lifted_used = lifted_ids
             return arr
 
         ordered_lifted = sorted(
@@ -399,7 +389,7 @@ class SelfGrowingRuntime:
                     if trials_used >= budget:
                         break
                     ex = ExprNode("call", lop.op_id, (ExprNode("var", a),))
-                    arr = _try_expr(ex, (lop.op_id,))
+                    arr = _try_expr(ex)
                     if arr is not None:
                         d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
             elif lop.arity == 2:
@@ -407,7 +397,7 @@ class SelfGrowingRuntime:
                     if trials_used >= budget:
                         break
                     ex = ExprNode("call", lop.op_id, (ExprNode("var", a), ExprNode("var", b)))
-                    arr = _try_expr(ex, (lop.op_id,))
+                    arr = _try_expr(ex)
                     if arr is not None:
                         d1_pool.append((float(np.mean(np.abs(y_tr - arr))), ex, arr))
                     if best_tr_mae < 1e-3:
@@ -419,7 +409,7 @@ class SelfGrowingRuntime:
                             if k == i or k == j or trials_used >= budget:
                                 continue
                             ex = ExprNode("call", lop.op_id, (ExprNode("var", operands[i]), ExprNode("var", operands[j]), ExprNode("var", operands[k])))
-                            arr = _try_expr(ex, (lop.op_id,))
+                            arr = _try_expr(ex)
                             if arr is not None:
                                 a_std = float(np.std(arr)) + 1e-8
                                 y_std = float(np.std(y_tr)) + 1e-8
@@ -438,7 +428,7 @@ class SelfGrowingRuntime:
                     break
                 for uop in ("sq", "abs", "neg"):
                     ex = ExprNode("call", uop, (ExprNode("var", a),))
-                    arr = _try_expr(ex, ())
+                    arr = _try_expr(ex)
                     if arr is not None:
                         sc_u, bi_u = _fit_affine(arr)
                         u_mae = float(np.mean(np.abs(y_tr - (sc_u * arr + bi_u))))
@@ -453,7 +443,7 @@ class SelfGrowingRuntime:
                     if trials_used >= budget:
                         break
                     ex = ExprNode("call", bop, (ExprNode("var", a), ExprNode("var", b)))
-                    arr = _try_expr(ex, ())
+                    arr = _try_expr(ex)
                     if arr is not None:
                         sc_b, bi_b = _fit_affine(arr)
                         b_mae = float(np.mean(np.abs(y_tr - (sc_b * arr + bi_b))))
@@ -476,7 +466,7 @@ class SelfGrowingRuntime:
                     for bop in ("add", "max2"):
                         if trials_used >= budget:
                             break
-                        _try_expr(ExprNode("call", bop, (ex_i, ex_j)), ())
+                        _try_expr(ExprNode("call", bop, (ex_i, ex_j)))
                         if best_tr_mae < 1e-3:
                             break
 
@@ -487,7 +477,6 @@ class SelfGrowingRuntime:
             for _, sub_ex, _ in top_d1:
                 if trials_used >= shallow_budget or best_tr_mae < 1e-3:
                     break
-                sub_lifted = (str(sub_ex.value),) if sub_ex.value in lifted_active else ()
                 sub_vars = set(sub_ex.referenced_vars())
                 for c in [v for v in operands if v not in sub_vars]:
                     if trials_used >= shallow_budget or best_tr_mae < 1e-3:
@@ -496,7 +485,7 @@ class SelfGrowingRuntime:
                         if trials_used >= shallow_budget:
                             break
                         ex2 = ExprNode("call", bop, (sub_ex, ExprNode("var", c)))
-                        _try_expr(ex2, sub_lifted)
+                        _try_expr(ex2)
                         if best_tr_mae < 1e-3:
                             break
 
@@ -530,7 +519,6 @@ class SelfGrowingRuntime:
                         best_scale = sc_b
                         best_bias = bi_b
                         best_tr_mae = float(np.mean(np.abs(y_tr - (sc_b * p_tr_b + bi_b))))
-                        best_lifted_used = ()
 
         self.total_search_trials += trials_used
         study_cost = trials_used * self.kernel.config.trial_cost
@@ -585,11 +573,16 @@ class SelfGrowingRuntime:
             expr_id=eid,
             expr=best_expr,
             origin_ref=study_rec.ref,
-            lifted_parents=best_lifted_used,
             scale=best_scale,
             bias=best_bias,
             status="shadow",
         )
+        try:
+            self.executor.prepare(be_new)
+        except ValueError as exc:
+            self._stagnation_steps += 1
+            return {"ran": True, "trials": trials_used, "diagnosis": "invalid_program",
+                    "reason": str(exc), "installed": None, "lifted": None}, -study_cost, study_rec.ref
         reg_be, is_new_be = self.store.register_bound_expr(be_new)
         if is_new_be:
             self._next_expr_id += 1
@@ -597,23 +590,13 @@ class SelfGrowingRuntime:
 
         # Autonomous Lifting into UnifiedNodeStore op_pool
         lifted_id: Optional[str] = None
-        if self.gcfg.enable_lifting and best_expr.size() >= 3:
+        if self.gcfg.enable_lifting and best_expr.depth() >= 2:
             op_id = f"OP{self._next_op_id:03d}"
             mdl_gain = float((base_va_mae - va_mae) * len(y_va))
-            lift_rec = self.kernel.ledger.record(
-                fact_index,
-                "lift",
-                "lift_operator",
-                parents=(study_rec.ref,),
-                target=op_id,
-                cost=self.kernel.config.lift_cost,
-                is_growth_origin=True,
-            )
-            self.kernel.total_cost_spent += self.kernel.config.lift_cost
             lop = lift_expression(
                 best_expr,
                 op_id,
-                lift_rec.ref,
+                study_rec.ref,
                 mdl_gain=mdl_gain,
                 newborn_trials=self.gcfg.newborn_trials,
                 status="shadow",
@@ -621,6 +604,13 @@ class SelfGrowingRuntime:
             if lop is not None:
                 reg_op, is_new_op = self.store.op_pool.register_shadow(lop)
                 if is_new_op:
+                    # A rejected or already known definition has no new growth origin.
+                    reg_op.origin_ref = self.kernel.ledger.record(
+                        fact_index, "lift", "lift_operator",
+                        parents=(study_rec.ref, *(lifted_all[n].origin_ref for n in reg_be.lifted_parents)),
+                        target=op_id, cost=self.kernel.config.lift_cost, is_growth_origin=True,
+                    ).ref
+                    self.kernel.total_cost_spent += self.kernel.config.lift_cost
                     self._next_op_id += 1
                 if rel_gain >= 0.75:
                     self.store.op_pool.promote(reg_op.op_id)
@@ -684,7 +674,7 @@ class SelfGrowingRuntime:
 
         # Experience-Driven Processor Dispatch over {NOOP_STOP, WAKE_ARCHIVE, STUDY}
         high_surprise = report["formal_err"] >= self.gcfg.study_surprise_threshold
-        has_archive = bool(self.store.archived_exprs())
+        has_archive = self.store.can_wake(report["capacity_demoted"])
         regime_len = self.store.current_regime_len()
         evidence_mature = regime_len >= 36
         # When evidence matures for the first time in a regime, clear early-sample stagnation once
@@ -715,7 +705,7 @@ class SelfGrowingRuntime:
 
         instr_out: Dict[str, Any] = {"instruction": chosen_instr, "ctx": ctx_key}
         if chosen_instr == INSTR_WAKE:
-            detail, imm_net, oref = self._exec_wake_archive(receipt.fact_index)
+            detail, imm_net, oref = self._exec_wake_archive(report)
             self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
             instr_out.update(detail)
         elif chosen_instr == INSTR_STUDY:

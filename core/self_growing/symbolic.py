@@ -100,6 +100,14 @@ class ManagedSymbolicRule:
     live_hits: int = 0
     live_net_gain: float = 0.0
     recent_acc_ema: float = 0.8
+    shadow_verified: bool = False
+
+    def restart_shadow(self) -> None:
+        self.status = "shadow"
+        self.shadow_verified = False
+        self.shadow_trials = 0
+        self.shadow_hits = 0
+        self.shadow_improvements = 0
 
     @property
     def shadow_precision(self) -> float:
@@ -187,12 +195,13 @@ class SymbolicSelfGrowingRuntime:
         return {k: v for k, v in self.rules.items() if v.status == "archived"}
 
     def _enforce_capacity(self, *, exclude: set[str] | None = None) -> List[str]:
-        excl = exclude or set()
-        active = [mr for mr in self.active_rules().values() if mr.rule_id not in excl]
+        # Prefer this batch, but even a single batch may exceed the entire budget.
+        preferred = exclude or set()
+        active = list(self.active_rules().values())
         demoted: List[str] = []
-        if len(self.active_rules()) > self.cfg.max_active_rules:
-            active.sort(key=lambda r: (r.smoothed_precision, r.live_net_gain, len(r.rule.guards)))
-            need = len(self.active_rules()) - self.cfg.max_active_rules
+        if len(active) > self.cfg.max_active_rules:
+            active.sort(key=lambda r: (r.rule_id in preferred, r.smoothed_precision, r.live_net_gain, len(r.rule.guards)))
+            need = len(active) - self.cfg.max_active_rules
             for mr in active[:need]:
                 mr.status = "archived"
                 demoted.append(mr.rule_id)
@@ -202,11 +211,12 @@ class SymbolicSelfGrowingRuntime:
             for mr in archived[: len(archived) - self.cfg.max_archived_rules]:
                 self._rule_to_id.pop(mr.rule, None)
                 self.rules.pop(mr.rule_id, None)
-        shadows = [mr for mr in self.rules.values() if mr.status == "shadow" and mr.rule_id not in excl]
+        shadows = [mr for mr in self.rules.values() if mr.status == "shadow"]
         if len(shadows) > self.cfg.max_shadow_rules:
             # Keep promising high-precision / multi-guard shadows; evict low-precision or 0-guard noise first
             shadows.sort(
                 key=lambda r: (
+                    r.rule_id in preferred,
                     r.shadow_trials >= 2 and r.shadow_precision >= self.cfg.min_precision,
                     r.shadow_precision if r.shadow_trials >= 2 else 0.5,
                     len(r.rule.guards),
@@ -380,12 +390,13 @@ class SymbolicSelfGrowingRuntime:
                     break
         return proposed
 
-    def _exec_wake_archive(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
+    def _exec_wake_archive(
+        self, fact_index: int, archived: Mapping[str, ManagedSymbolicRule]
+    ) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
         """Low-cost archive scan: wake archived symbolic rules that accurately solve recent frames."""
         self._steps_since_wake = 0
         cost = self.cfg.wake_cost
         self.total_cost_spent += cost
-        archived = self.archived_rules()
         rec = self.ledger.record(fact_index, "wake", "wake_archive", cost=cost, is_growth_origin=True)
         if not archived or len(self._short_term) < 3:
             return {"ran": True, "woken": []}, -cost, rec.ref
@@ -411,12 +422,16 @@ class SymbolicSelfGrowingRuntime:
 
         if best_rid is not None:
             mr = archived[best_rid]
+            if not mr.shadow_verified:
+                mr.restart_shadow()
+                self._enforce_capacity(exclude={best_rid})
+                return {"ran": True, "woken": []}, -cost, rec.ref
             mr.status = "active"
             mr.recent_acc_ema = 0.9
             self.total_wakes += 1
             self._stagnation_steps = 0
-            self._enforce_capacity(exclude={best_rid})
-            return {"ran": True, "woken": [best_rid]}, 0.30 - cost, rec.ref
+            demoted = self._enforce_capacity(exclude={best_rid})
+            return {"ran": True, "woken": [best_rid], "demoted": demoted}, 0.30 - cost, rec.ref
         return {"ran": True, "woken": []}, -cost, rec.ref
 
     def _exec_study(
@@ -439,10 +454,7 @@ class SymbolicSelfGrowingRuntime:
                 if existing.status == "archived" and not (
                     existing.live_uses >= 15 and (existing.live_hits / existing.live_uses) < self.cfg.min_precision * 0.90
                 ):
-                    existing.status = "shadow"
-                    existing.shadow_trials = 0
-                    existing.shadow_hits = 0
-                    existing.shadow_improvements = 0
+                    existing.restart_shadow()
                 continue
             rid = f"SR{self._next_rule_id:04d}"
             self._next_rule_id += 1
@@ -450,9 +462,11 @@ class SymbolicSelfGrowingRuntime:
             self.rules[rid] = mr
             self._rule_to_id[rule] = rid
             added.append(rid)
-        if added:
-            self._enforce_capacity(exclude=set(added))
-        else:
+        if cands:
+            # Count re-shadowed rules too. Repeated proposals retain evidence from prior trials.
+            self._enforce_capacity(exclude={self._rule_to_id[rule] for rule in cands})
+            added = [rid for rid in added if rid in self.rules]
+        if not added:
             self._stagnation_steps += 1
         return {"ran": True, "proposed": len(cands), "added": added}, -cost, rec.ref
 
@@ -489,6 +503,7 @@ class SymbolicSelfGrowingRuntime:
                 )
                 if mr.shadow_trials >= req_trials:
                     if mr.shadow_precision >= self.cfg.min_precision and mr.shadow_improvements > 0:
+                        mr.shadow_verified = True
                         mr.status = "active"
                         promoted.append(rid)
                     elif mr.shadow_precision < self.cfg.min_precision * 0.75:
@@ -519,9 +534,6 @@ class SymbolicSelfGrowingRuntime:
                             )
                             self._rule_to_id[rrule] = nrid
 
-        if promoted:
-            demoted.extend(self._enforce_capacity(exclude=set(promoted)))
-
         # 2. Credit live execution & route cross-round Royalty Credit!
         royalties: List[Tuple[OperationRef, float]] = []
         if receipt.chosen_rule_id is not None and receipt.chosen_rule_id in self.rules:
@@ -543,6 +555,11 @@ class SymbolicSelfGrowingRuntime:
                 self.processor.apply_royalties(royalties)
                 self._stagnation_steps = 0
 
+        # Trim after credit so even an evicted rule receives feedback for its last prediction.
+        if promoted or demoted:
+            demoted.extend(self._enforce_capacity(exclude=set(promoted)))
+            promoted = [rid for rid in promoted if rid in self.rules and self.rules[rid].status == "active"]
+
         if demoted:
             self._stagnation_steps = 0
             for ck in list(self.processor.ctx_counts.keys()):
@@ -552,9 +569,16 @@ class SymbolicSelfGrowingRuntime:
 
         # 3. ExperienceProcessor Dispatch over {NOOP_STOP, WAKE_ARCHIVE, STUDY}
         failed = not formal_ok
-        has_archive = bool(self.archived_rules())
+        # A wake on this same fact must not undo the gate's capacity decision.
+        wake_candidates = self.archived_rules()
+        has_archive = bool(wake_candidates)
+        for rid in demoted:
+            wake_candidates.pop(rid, None)
         stagnant = self._stagnation_steps >= self.cfg.stagnation_threshold
-        can_wake = has_archive and self.cfg.enable_archive_wake and self._steps_since_wake >= self.cfg.wake_cooldown
+        can_wake = (
+            bool(wake_candidates) and self.cfg.max_active_rules > 0 and self.cfg.enable_archive_wake
+            and self._steps_since_wake >= self.cfg.wake_cooldown
+        )
 
         ctx_key = (failed, has_archive, stagnant)
         legal: List[str] = [INSTR_NOOP]
@@ -573,7 +597,10 @@ class SymbolicSelfGrowingRuntime:
 
         proc_out: Dict[str, Any] = {"instruction": chosen_instr}
         if chosen_instr == INSTR_WAKE:
-            det, imm, oref = self._exec_wake_archive(receipt.fact_index)
+            det, imm, oref = self._exec_wake_archive(receipt.fact_index, wake_candidates)
+            if det["woken"]:
+                demoted.extend(det.pop("demoted"))
+                promoted = [rid for rid in promoted if rid not in demoted]
             self.processor.record_execution(ctx_key, chosen_instr, imm, origin_ref=oref)
             proc_out.update(det)
         elif chosen_instr == INSTR_STUDY:

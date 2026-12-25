@@ -29,6 +29,7 @@ import numpy as np
 from core.arch.provenance import OperationRef
 
 from .bridge import AssociativeIndex, BidirectionalFrontierBridge
+from .execution import RuleExecutor
 from .kernel import BoundExpression, FrozenForecast, ImmutableKernel, KernelConfig
 from .nodes import UnifiedNodeStore
 from .operators import (
@@ -108,6 +109,7 @@ class MetaStrategyRuntime:
             max_active_exprs=kcfg.max_active_exprs,
         )
         self.kernel = ImmutableKernel(self.store, config=kcfg, stream=stream)
+        self.executor = RuleExecutor(self.kernel)
         self.meta_bank = (
             meta_bank if meta_bank is not None else MetaKnowledgeBank(min_ctx_trials=self.mcfg.min_meta_trials_per_ctx)
         )
@@ -144,52 +146,7 @@ class MetaStrategyRuntime:
             "sm.archived_ops": float(len(self.store.op_pool.archived_operators())),
         }
         state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in)
-        obs_vec = state.as_array()
-        base_pred = self.kernel.predict_v2_baseline(obs_vec)
-
-        lifted_all = self.store.op_pool.operators
-        shadow_preds: Dict[str, float] = {}
-        best_active_id: Optional[str] = None
-        best_active_pred: Optional[float] = None
-        best_active_score: float = -1e18
-        eval_cost = 0.0
-
-        for eid, be in self.store.bound_exprs.items():
-            if be.status not in ("shadow", "active"):
-                continue
-            val = be.expr.eval_dict(node_map, atomic_ops=self.atomics, lifted_ops=lifted_all)
-            eval_cost += self.kernel.config.eval_cost
-            if val is None or not isfinite(val):
-                continue
-            val = float(be.scale * float(val) + be.bias)
-            if not isfinite(val):
-                continue
-            shadow_preds[eid] = val
-            if be.status == "active":
-                score = -be.recent_err_ema + 0.05 * be.mean_shadow_gain
-                if score > best_active_score:
-                    best_active_score = score
-                    best_active_id = eid
-                    best_active_pred = float(val)
-
-        if best_active_id is not None and best_active_pred is not None:
-            formal_pred = best_active_pred
-            chosen_src = best_active_id
-            chosen_eid: Optional[str] = best_active_id
-        else:
-            formal_pred = base_pred
-            chosen_src = "v2_ridge"
-            chosen_eid = None
-
-        return self.kernel.freeze_forecast(
-            obs_vec=obs_vec,
-            node_map=node_map,
-            formal_pred=formal_pred,
-            chosen_source=chosen_src,
-            chosen_expr_id=chosen_eid,
-            shadow_preds=shadow_preds,
-            eval_cost_spent=eval_cost,
-        )
+        return self.executor.predict(state, node_map)
 
     def _nominate(self, mat_tr: Dict[str, np.ndarray], y_tr: np.ndarray, b_tr: np.ndarray) -> List[str]:
         res = y_tr - b_tr
@@ -427,6 +384,12 @@ class MetaStrategyRuntime:
             origin_ref=rec.ref,
             status="shadow",
         )
+        try:
+            self.executor.prepare(be_new)
+        except ValueError as exc:
+            self._stagnation_steps += 1
+            return {"ran": True, "meta_instr": instr, "trials": trials_used, "installed": None,
+                    "diagnosis": "invalid_program", "reason": str(exc)}, -cost, rec.ref
         reg_be, is_new = self.store.register_bound_expr(be_new)
         if is_new:
             self._next_expr_id += 1
@@ -508,7 +471,7 @@ class MetaStrategyRuntime:
             folded_routine = self._maybe_fold_routine(royalties)
 
         high_surprise = cur_err >= self.gcfg.study_surprise_threshold
-        has_archive = bool(self.store.archived_exprs())
+        has_archive = self.store.can_wake(report["capacity_demoted"])
         regime_len = self.store.current_regime_len()
         can_wake = has_archive and self._steps_since_wake >= self.gcfg.wake_cooldown and regime_len >= 3
         can_study = regime_len >= self.gcfg.min_facts_to_study and self._steps_since_study >= self.gcfg.study_cooldown
@@ -549,9 +512,9 @@ class MetaStrategyRuntime:
                 self._steps_since_wake = 0
                 cost = self.kernel.config.wake_cost
                 self.kernel.total_cost_spent += cost
-                woken = self.store.wake_matching_archived_exprs(self.atomics, window=8, min_rel_gain=0.40)
+                woken = self.kernel.wake_for_fact(self.atomics, report)
                 rec = self.kernel.ledger.record(receipt.fact_index, "wake", "wake_archive", cost=cost, is_growth_origin=True)
-                imm = (0.25 - cost) if woken else -cost
+                imm = (0.25 if woken else 0.) - cost - report["replay_cost"]
                 self.processor.record_execution(sm_ctx, chosen_instr, imm, origin_ref=rec.ref)
                 proc_out["woken"] = woken
             elif chosen_instr in ALL_META_THINKING:
