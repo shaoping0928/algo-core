@@ -87,3 +87,91 @@ class StudyValue:
         gate = self.gate.updated(vote, net)
         self.value = self.value.updated(outcome)
         self.gate = gate
+
+
+@dataclass(frozen=True)
+class MemoryGateReading:
+    """Causal memory-based learnability reading computed strictly from settled frames."""
+
+    mae: float
+    recall_gain: float
+    full_gain: float
+    salient_gain: float
+    distance_pairs: int
+    n_frames: int
+
+
+class MemoryStudyGate:
+    """Causal learnability & re-open gate over settled short-term frames (v3.9).
+
+    Uses ``residual_evidence`` (nearest-earlier signed-error recall) on both the full input
+    vector and the top-k salient columns selected strictly on the first half ``[:split]``
+    (zero leakage from ``[split:]`` targets).
+    """
+
+    def __init__(self, *, window: int = 32, salient_k: int = 4) -> None:
+        self.window = max(int(window), 16)
+        self.salient_k = max(int(salient_k), 2)
+        self.total_checks: int = 0
+        self.total_vetoes: int = 0
+        self.total_reopens: int = 0
+
+    def evaluate(self, frames, obs_names) -> MemoryGateReading | None:
+        """Compute causal ``MemoryGateReading`` from settled ``ShortTermFrame`` records."""
+        valid = [
+            fr for fr in frames[-self.window :]
+            if fr.formal_pred is not None and isfinite(float(fr.formal_pred)) and isfinite(float(fr.actual_y))
+        ]
+        n = len(valid)
+        if n < 16 or not obs_names:
+            return None
+        self.total_checks += 1
+        x = np.asarray([[float(fr.node_map.get(nm, 0.0)) for nm in obs_names] for fr in valid], dtype=float)
+        r = np.asarray([float(fr.actual_y) - float(fr.formal_pred) for fr in valid], dtype=float)
+        if not (np.isfinite(x).all() and np.isfinite(r).all()):
+            return None
+
+        ev_full = residual_evidence(x, r)
+        best_gain = ev_full.recall_gain
+        sal_gain = ev_full.recall_gain
+        pairs = ev_full.distance_pairs
+
+        d = x.shape[1]
+        if d > self.salient_k:
+            split = n // 2
+            x_early = x[:split]
+            r_early = r[:split]
+            r_c = r_early - float(r_early.mean())
+            r_std = float(r_early.std()) + 1e-8
+            ar_early = np.abs(r_early)
+            ar_c = ar_early - float(ar_early.mean())
+            ar_std = float(ar_early.std()) + 1e-8
+            scores = []
+            for j in range(d):
+                col = x_early[:, j]
+                cs = float(col.std())
+                if cs < 1e-8:
+                    scores.append((0.0, j))
+                    continue
+                c1 = abs(float(np.mean((col - col.mean()) * r_c)) / (cs * r_std))
+                sq = col * col
+                c2 = abs(float(np.mean((sq - sq.mean()) * r_c)) / ((float(sq.std()) + 1e-8) * r_std))
+                ac = np.abs(col)
+                c3 = abs(float(np.mean((ac - ac.mean()) * ar_c)) / ((float(ac.std()) + 1e-8) * ar_std))
+                scores.append((max(c1, c2, c3), j))
+            scores.sort(key=lambda t: -t[0])
+            top_idx = [j for _, j in scores[: self.salient_k]]
+            ev_sal = residual_evidence(x[:, top_idx], r)
+            sal_gain = ev_sal.recall_gain
+            pairs += ev_sal.distance_pairs
+            if sal_gain > best_gain:
+                best_gain = sal_gain
+
+        return MemoryGateReading(
+            mae=ev_full.mae,
+            recall_gain=float(best_gain),
+            full_gain=float(ev_full.recall_gain),
+            salient_gain=float(sal_gain),
+            distance_pairs=int(pairs),
+            n_frames=n,
+        )

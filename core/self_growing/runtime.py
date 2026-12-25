@@ -31,6 +31,7 @@ from .operators import (
     lift_expression,
 )
 from .revision_monitor import RevisionMonitor, _edit_op_name
+from .study_value import MemoryStudyGate
 
 
 INSTR_NOOP = "NOOP_STOP"
@@ -50,6 +51,10 @@ class GrowthConfig:
     enable_bidirectional_bridge: bool = False
     enable_local_revision: bool = False
     revision_budget: int = 36
+    enable_memory_study_gate: bool = False
+    memory_gate_min_gain: float = 0.04
+    memory_gate_reopen_gain: float = 0.10
+    memory_gate_probe_interval: int = 12
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
     study_cooldown: int = 6
@@ -163,6 +168,13 @@ class SelfGrowingRuntime:
         self._last_anchor_id: Optional[str] = None
         self._revise_failures_this_regime: int = 0
         self.total_revisions: int = 0
+        self.memory_gate: Optional[MemoryStudyGate] = (
+            MemoryStudyGate(window=min(self.gcfg.history_window, 36), salient_k=min(self.store.obs_dim, 4))
+            if self.gcfg.enable_memory_study_gate
+            else None
+        )
+        self._steps_since_gate_probe: int = 999
+        self._last_recall_gain: Optional[float] = None
 
         self._next_expr_id: int = 1
         self._next_op_id: int = 1
@@ -862,6 +874,7 @@ class SelfGrowingRuntime:
         self._last_surprise = cur_err
         self._steps_since_study += 1
         self._steps_since_wake += 1
+        self._steps_since_gate_probe += 1
 
         # General self-monitoring regime-shift detection:
         # Either an active expression degraded & demoted, OR surprise spiked sharply after a calm streak!
@@ -939,6 +952,67 @@ class SelfGrowingRuntime:
         if high_surprise and can_study:
             legal.append(INSTR_STUDY)
 
+        # v3.9 MemoryStudyGate: causal signed-error learnability check (vetoes pure-noise waste & breaks NOOP lock!)
+        gate_event: Optional[Dict[str, Any]] = None
+        if self.memory_gate is not None and high_surprise:
+            is_stopped_or_stagnant = stagnant or self.processor.ctx_value[ctx_key].get(INSTR_STUDY, 0.0) < 0.0
+            want_probe_reopen = (
+                is_stopped_or_stagnant
+                and self._steps_since_gate_probe >= self.gcfg.memory_gate_probe_interval
+                and len(self.store.short_term) >= 24
+            )
+            want_pre_veto = (can_study or can_revise) and regime_len >= 24
+            if want_probe_reopen or want_pre_veto:
+                frames_for_gate = (
+                    self.store.short_term[-36:]
+                    if is_stopped_or_stagnant
+                    else [fr for fr in self.store.short_term if fr.fact_index >= self.store._regime_start_fact][-36:]
+                )
+                reading = self.memory_gate.evaluate(frames_for_gate, self.store.obs_names)
+                if reading is not None:
+                    self._steps_since_gate_probe = 0
+                    self._last_recall_gain = reading.recall_gain
+                    obs_cost = reading.distance_pairs * self.kernel.config.eval_cost * 0.02
+                    self.kernel.total_cost_spent += obs_cost
+                    self.kernel.ledger.record(
+                        receipt.fact_index,
+                        "observe",
+                        "memory_study_gate",
+                        cost=obs_cost,
+                        reason=f"gain={reading.recall_gain:.4f},n={reading.n_frames}",
+                    )
+                    gate_event = {
+                        "recall_gain": round(reading.recall_gain, 4),
+                        "obs_cost": round(obs_cost, 5),
+                        "action": "pass",
+                    }
+                    if is_stopped_or_stagnant and reading.recall_gain >= self.gcfg.memory_gate_reopen_gain:
+                        # World became learnable again after noise/stop -> break irreversible NOOP lock!
+                        self.memory_gate.total_reopens += 1
+                        boundary = max(0, receipt.fact_index - reading.n_frames)
+                        self.store.mark_regime_boundary(boundary)
+                        self._stagnation_steps = 0
+                        self._revise_failures_this_regime = 0
+                        for ck in list(self.processor.ctx_counts.keys()):
+                            if ck[0]:
+                                self.processor.ctx_counts[ck][INSTR_REVISE] = 0
+                                self.processor.ctx_counts[ck][INSTR_STUDY] = 0
+                                if self.processor.ctx_value[ck].get(INSTR_STUDY, 0.0) < 0.0:
+                                    self.processor.ctx_value[ck][INSTR_STUDY] = 0.0
+                                if self.processor.ctx_value[ck].get(INSTR_REVISE, 0.0) < 0.0:
+                                    self.processor.ctx_value[ck][INSTR_REVISE] = 0.0
+                        stagnant = False
+                        ctx_key = (high_surprise, has_archive, stagnant, True)
+                        if INSTR_STUDY not in legal:
+                            legal.append(INSTR_STUDY)
+                        gate_event["action"] = "reopen"
+                    elif want_pre_veto and reading.recall_gain < self.gcfg.memory_gate_min_gain:
+                        # Similar inputs show no consistent error -> veto wasteful search on noise!
+                        self.memory_gate.total_vetoes += 1
+                        legal = [i for i in legal if i not in (INSTR_STUDY, INSTR_REVISE)]
+                        self._stagnation_steps += 1
+                        gate_event["action"] = "veto"
+
         if self.gcfg.enable_experience_dispatch:
             # Periodic ultra-low-cost WAKE_ARCHIVE heartbeat during prolonged stagnation so the
             # system can detect when the world exits an unlearnable noise regime back into known territory!
@@ -952,6 +1026,8 @@ class SelfGrowingRuntime:
             chosen_instr = INSTR_STUDY if INSTR_STUDY in legal else INSTR_NOOP
 
         instr_out: Dict[str, Any] = {"instruction": chosen_instr, "ctx": ctx_key}
+        if gate_event is not None:
+            instr_out["memory_gate"] = gate_event
         if chosen_instr == INSTR_WAKE:
             detail, imm_net, oref = self._exec_wake_archive(report)
             self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)

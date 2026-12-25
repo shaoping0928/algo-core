@@ -45,6 +45,7 @@ from .operators import (
 from .program import RuleProgram
 from .recursive import RecursiveConfig, RecursiveRuntime
 from .revision_monitor import EDIT_KINDS, RevisionMonitor
+from .study_value import MemoryGateReading, MemoryStudyGate
 from .tape import Tape, instruction
 from .runtime import (
     INSTR_NOOP,
@@ -102,6 +103,8 @@ __all__ = [
     "META_SALIENT_SLICE",
     "META_SHALLOW",
     "ManagedSymbolicRule",
+    "MemoryGateReading",
+    "MemoryStudyGate",
     "MetaKnowledgeBank",
     "MetaStrategyConfig",
     "MetaStrategyRuntime",

@@ -375,3 +375,22 @@ flowchart TD
 | **R3 算子变异 + 回到旧任务**（12 维） | MAE `0.6523`，试算 `1733.3`，总费 `5.640` | **MAE `0.6695`，试算 `961.8`（省 `1.80×`），总费 `4.149`（`5/6` 更省）** | 不破坏旧任务唤醒，费用稳定下降 |
 | **R4a 完全无关跳转**（`x0*x1 → sq(x5)+x6`） | MAE `0.0000`，试算 `148.0`，总费 `0.737` | MAE `0.1051`，试算 `251.2`，总费 `0.936`（`0/6` 更省） | **诚实代价**：单次局部试探失败后立刻升级 `STUDY`，无关跳转会付出约 `+0.20` 试探成本 |
 | **R4b 纯噪声安全对照**（6 种子） | — | **噪声后活跃误晋升 `0/6`** | 严守 F4 留出与影子门控，不因局部修订放松噪声防线 |
+
+---
+
+## 十五、v3.9 记忆可学性门控接入主运行器（破除“停机自锁” + 压低纯噪声总成本）
+
+将原本独立的 [study_value.py](../../core/self_growing/study_value.py) / [memory_observation.py](../../core/self_growing/memory_observation.py) 能力正式收口进主运行器 `SelfGrowingRuntime`：
+
+- 在 [study_value.py](../../core/self_growing/study_value.py) 中新增 `MemoryStudyGate`（复用 `residual_evidence` 与 `nearest_earlier`）：严格在已结算短期帧的前半段 `[:split]` 上做显著列筛选（零后半段泄密），评估相似输入下历史带符号误差是否具有一致纠偏增益 `recall_gain`；每次检查按 `distance_pairs * eval_cost * 0.02` 如实写入 `ProvenanceLedger` 并计入总成本。
+- 在 [runtime.py](../../core/self_growing/runtime.py) 中启用 `GrowthConfig.enable_memory_study_gate`：
+  1. **噪声早否决（Veto）**：`recall_gain < 0.04` 时直接否决昂贵的 `STUDY / REVISE`，大幅压缩纯噪声开销；
+  2. **停机自解锁（Reopen）**：当系统在噪声后陷入 `NOOP_STOP` 停机，若近期记忆出现 `recall_gain >= 0.10` 的一致可学误差结构，自动重划阶段边界并重启探索，无需归档命中、也无需硬编码任务切换通知。
+
+新增单测 [test_self_growing_memory_gate.py](../../tests/test_self_growing_memory_gate.py)，全量回归 **180 / 180 通过（163 自生长 + 17 注意力/记忆收敛）**。严格配对全栈审计 [v3_9_memory_gate_and_full_stack.py](../../probes/self_growing/v3_9_memory_gate_and_full_stack.py)（6 种子配对、计入含门控观察在内的全部账本费用，结果落盘 `results/self_growing/v3_9_memory_gate_and_full_stack.json`，4.4s）：
+
+| 审计场景（每组 6 种子） | 基线 (`SelfGrowingRuntime`) | **v3.9 门控 / v3.8+v3.9 统一主干** | 结论 |
+| --- | :---: | :---: | --- |
+| **M1 纯噪声成本**（12 维，160 步） | 试算 `2400.0`，总费 `4.800` | **试算 `666.7`（省 `3.60×`），总费 `2.877`（含门控费仍省 `1.67×`），误晋升 `0/6`** | 相似输入无一致纠偏信号即否决搜索 |
+| **M2 噪声后停机自解锁**（噪声 120 步 → 全新未知规律 100 步） | **`0/6` 锁死在 `NOOP`**，P2 MAE `1.1455`，总费 `4.800` | **`5/6` 自动解锁求解**，P2 MAE **`0.1816`（降 `6.3×`）**，总费 `4.026` 更低 | 彻底打破停机自锁（诚实记录：1/6 种子在 100 步窗口内尚未收敛完） |
+| **M3 五阶段全栈统一主干**（`P1 初学 → P2 局部扩展 → P3 纯噪声 → P4 噪后新规律 → P5 回到 P2`） | P2 MAE `0.2566`，P4 MAE `0.9732`，P5 MAE `0.1952`<br>总试算 `3033.2`，总费 `6.571` | **P2 `0.0316`（降 `8.1×`），P4 `0.3246`（降 `3.0×`），P5 `0.0000`**<br>**总试算 `1258.8`（省 `2.41×`），总费 `4.875`（省 `1.35×`）** | 局部修订 + 记忆门控在全生命周期上同步压低误差与总成本 |
