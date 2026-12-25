@@ -287,7 +287,7 @@ class UnifiedNodeStore:
     def commit_short_term(
         self,
         fact_index: int,
-        node_map: Dict[str, float],
+        node_map: Mapping[str, float],
         actual_y: float,
         baseline_pred: float,
         formal_err: float,

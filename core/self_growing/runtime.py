@@ -174,6 +174,7 @@ class SelfGrowingRuntime:
 
     def predict(self, obs: Mapping[str, float] | Sequence[float]) -> FrozenForecast:
         """Load working tier & freeze formal + shadow predictions BEFORE seeing ``actual_y`` (Kernel F1)."""
+        self.kernel.ensure_ready()
         sm_in = {
             "sm.surprise": self._last_surprise,
             "sm.budget_left": 1.0,

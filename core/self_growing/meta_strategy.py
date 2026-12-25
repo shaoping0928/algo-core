@@ -136,6 +136,7 @@ class MetaStrategyRuntime:
 
     def predict(self, obs: Mapping[str, float] | Sequence[float]) -> FrozenForecast:
         """Freeze formal + shadow predictions BEFORE observing ``actual_y`` (Kernel F1)."""
+        self.kernel.ensure_ready()
         sm_in = {
             "sm.surprise": self._last_surprise,
             "sm.stagnation": float(self._stagnation_steps),

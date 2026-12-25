@@ -66,6 +66,7 @@ class ProvenanceLedger:
         version: str | int | None = None,
         cost: float = 0.0,
         reason: str | None = None,
+        details: Optional[Dict[str, Any]] = None,
         is_growth_origin: bool = False,
     ) -> OperationRecord:
         ref = self.next_op_ref(fact_index, lane)
@@ -79,6 +80,7 @@ class ProvenanceLedger:
             version=version,
             reason=reason,
             cost=float(cost),
+            details=dict(details or {}),
         )
         self.records[ref] = rec
         self.ordered_refs.append(ref)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
+from types import MappingProxyType
 from typing import Any, Dict, Hashable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -100,14 +101,14 @@ class ConditionalBoundExpression:
         return f"if({self.sym_key}=={self.sym_val!r} ? {self.expr_true.format()} : {ef})"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrozenHybridForecast:
     """Immutable pre-fact hybrid receipt (Kernel F1)."""
 
     kernel_receipt: FrozenForecast
-    obs_sym: Dict[str, Hashable]
+    obs_sym: Mapping[str, Hashable]
     chosen_hybrid_id: Optional[str]
-    hybrid_shadow_preds: Dict[str, float]
+    hybrid_shadow_preds: Mapping[str, float]
     formal_pred: float
 
 
@@ -138,6 +139,7 @@ class UnifiedHybridRuntime:
         self.bridge = BidirectionalFrontierBridge(associative_index=self.assoc_index)
 
         # Parallel discrete symbol memory aligned 1-to-1 with UnifiedNodeStore.short_term frames
+        self._pending: Optional[FrozenHybridForecast] = None
         self._sym_history: List[Tuple[int, Dict[str, Hashable]]] = []
         self.hybrid_rules: Dict[str, ConditionalBoundExpression] = {}
         self._rule_sigs: Dict[Tuple[Any, ...], str] = {}
@@ -158,6 +160,7 @@ class UnifiedHybridRuntime:
         obs_sym: Optional[Mapping[str, Hashable]] = None,
     ) -> FrozenHybridForecast:
         """Freeze formal + shadow hybrid predictions BEFORE observing ``actual_y`` (Kernel F1)."""
+        self.kernel.ensure_ready()
         sym_dict: Dict[str, Hashable] = dict(obs_sym) if obs_sym else {}
         sm_in = {
             "sm.surprise": self._last_surprise,
@@ -200,13 +203,15 @@ class UnifiedHybridRuntime:
             shadow_preds={},
             eval_cost_spent=eval_cost,
         )
-        return FrozenHybridForecast(
+        receipt = FrozenHybridForecast(
             kernel_receipt=k_receipt,
-            obs_sym=sym_dict,
+            obs_sym=MappingProxyType(sym_dict),
             chosen_hybrid_id=best_active_id,
-            hybrid_shadow_preds=h_shadows,
+            hybrid_shadow_preds=MappingProxyType(h_shadows),
             formal_pred=formal_pred,
         )
+        self._pending = receipt
+        return receipt
 
     def _recent_hybrid_batch(
         self, window: int
@@ -444,8 +449,11 @@ class UnifiedHybridRuntime:
 
     def settle(self, receipt: FrozenHybridForecast, actual_y: float) -> Dict[str, Any]:
         """Settle frozen hybrid forecast, run shadow gate, route royalties, and dispatch next instruction."""
+        if self._pending is None or receipt is not self._pending:
+            raise RuntimeError("F1 violation: hybrid settlement does not match pending forecast")
         report = self.kernel.commit_fact(receipt.kernel_receipt, actual_y)
-        self._sym_history.append((receipt.kernel_receipt.fact_index, receipt.obs_sym))
+        self._pending = None
+        self._sym_history.append((receipt.kernel_receipt.fact_index, dict(receipt.obs_sym)))
         if len(self._sym_history) > self.store.max_short_term:
             self._sym_history = self._sym_history[-self.store.max_short_term :]
 

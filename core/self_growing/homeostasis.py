@@ -24,12 +24,16 @@ class HomeostasisPool:
         self.demotions: int = 0
         self.wakeups: int = 0
 
+    def lookup_signature(self, signature: Tuple) -> Optional[LiftedOperator]:
+        """Find an existing definition without waking it or changing its trial budget."""
+        op_id = self._sig_to_id.get(signature)
+        return self.operators.get(op_id) if op_id is not None else None
+
     def register_shadow(self, op: LiftedOperator) -> Tuple[LiftedOperator, bool]:
         """Register a lifted operator if its canonical structure is not already known."""
         sig = op.canonical_signature()
-        existing_id = self._sig_to_id.get(sig)
-        if existing_id is not None and existing_id in self.operators:
-            existing = self.operators[existing_id]
+        existing = self.lookup_signature(sig)
+        if existing is not None:
             # If it was archived, wake it up for shadow/active reuse!
             if existing.status == "archived":
                 existing.status = "shadow"

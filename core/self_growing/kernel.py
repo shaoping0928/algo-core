@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
+from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -78,19 +79,19 @@ class BoundExpression:
         return f"{self.scale:.3f}*{s}{self.bias:+.3f}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrozenForecast:
     """Immutable pre-fact receipt locked before real outcome arrives (F1)."""
 
     fact_index: int
     fact_ref: FactRef
     obs_vec: np.ndarray
-    node_map: Dict[str, float]
+    node_map: Mapping[str, float]
     baseline_pred: float
     formal_pred: float
     chosen_source: str  # "v2_ridge" | expr_id
     chosen_expr_id: Optional[str]
-    shadow_preds: Dict[str, float]
+    shadow_preds: Mapping[str, float]
     eval_cost_spent: float
 
 
@@ -123,8 +124,7 @@ class ImmutableKernel:
         self._v2_transitions: List[StateTransition] = []
         self._v2_fitted: bool = False
         self._y_history: List[float] = []
-        self._pending_fact_index: Optional[int] = None
-        self._settled_indices: set[int] = set()
+        self._pending: Optional[FrozenForecast] = None
         self.fact_clock: int = 0
         self.total_cost_spent: float = 0.0
 
@@ -144,6 +144,11 @@ class ImmutableKernel:
             return float(np.mean(self._y_history[-32:]))
         return 0.0
 
+    def ensure_ready(self) -> None:
+        """Check before encoding an observation, which advances the change detector."""
+        if self._pending is not None:
+            raise RuntimeError("F1 violation: previous frozen forecast must be settled before next request")
+
     def freeze_forecast(
         self,
         obs_vec: np.ndarray,
@@ -154,30 +159,31 @@ class ImmutableKernel:
         shadow_preds: Dict[str, float],
         eval_cost_spent: float,
     ) -> FrozenForecast:
-        if self._pending_fact_index is not None:
-            raise RuntimeError("F1 violation: previous frozen forecast must be settled before next request")
+        self.ensure_ready()
         idx = self.fact_clock
-        self._pending_fact_index = idx
         base_pred = self.predict_v2_baseline(obs_vec)
-        self.total_cost_spent += float(eval_cost_spent)
-        return FrozenForecast(
+        # An immutable buffer prevents the caller from re-enabling NumPy writes.
+        snapshot = np.asarray(obs_vec, dtype=np.float64).tobytes()
+        receipt = FrozenForecast(
             fact_index=idx,
             fact_ref=FactRef(self.ledger.stream, idx),
-            obs_vec=obs_vec.copy(),
-            node_map=dict(node_map),
+            obs_vec=np.frombuffer(snapshot, dtype=np.float64),
+            node_map=MappingProxyType(dict(node_map)),
             baseline_pred=base_pred,
             formal_pred=float(formal_pred),
             chosen_source=str(chosen_source),
             chosen_expr_id=chosen_expr_id,
-            shadow_preds=dict(shadow_preds),
+            shadow_preds=MappingProxyType(dict(shadow_preds)),
             eval_cost_spent=float(eval_cost_spent),
         )
+        self._pending = receipt
+        self.total_cost_spent += receipt.eval_cost_spent
+        return receipt
 
     def commit_fact(self, receipt: FrozenForecast, actual_y: float) -> Dict[str, Any]:
         """Settle one frozen forecast against real ``actual_y``, update v2 predictor, store & shadow gates."""
-        if receipt.fact_index in self._settled_indices:
-            raise RuntimeError(f"F1 violation: fact {receipt.fact_index} already settled")
-        if self._pending_fact_index != receipt.fact_index:
+        # Fact coordinates may coincide across independent runtimes.
+        if self._pending is None or receipt is not self._pending:
             raise RuntimeError("F1 violation: settlement does not match pending frozen forecast")
 
         y = float(actual_y)
@@ -194,7 +200,8 @@ class ImmutableKernel:
             formal_err=formal_err,
         )
         x_pad = np.zeros(self.obs_dim + 1, dtype=np.float64)
-        x_pad[: self.obs_dim] = receipt.obs_vec[: self.obs_dim]
+        # Read the frozen bytes independently of the public view's shape or dtype.
+        x_pad[: self.obs_dim] = np.frombuffer(receipt.obs_vec, dtype=np.float64)[: self.obs_dim]
         y_pad = np.zeros(self.obs_dim + 1, dtype=np.float64)
         y_pad[-1] = y
         self._v2_transitions.append(
@@ -290,8 +297,7 @@ class ImmutableKernel:
                 be.status = "archived"
                 demoted_exprs.append(be.expr_id)
 
-        self._settled_indices.add(receipt.fact_index)
-        self._pending_fact_index = None
+        self._pending = None
         self.fact_clock += 1
 
         return {

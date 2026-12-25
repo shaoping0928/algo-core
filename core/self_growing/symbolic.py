@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Dict, Hashable, List, Mapping, Optional, Sequence, Tuple
 
 from core.arch.provenance import FactRef, OperationRef
@@ -142,7 +143,7 @@ class SymbolicConfig:
     wake_cooldown: int = 4
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrozenSymbolicForecast:
     """Immutable pre-fact symbolic receipt (Kernel F1)."""
 
@@ -153,7 +154,7 @@ class FrozenSymbolicForecast:
     baseline_pred: Optional[Hashable]
     formal_pred: Optional[Hashable]
     chosen_rule_id: Optional[str]
-    shadow_preds: Dict[str, Hashable]
+    shadow_preds: Mapping[str, Hashable]
 
 
 class SymbolicSelfGrowingRuntime:
@@ -171,7 +172,7 @@ class SymbolicSelfGrowingRuntime:
         # Short-term symbolic frames for WAKE_ARCHIVE & regime tracking
         self._short_term: List[Tuple[Tuple[Hashable, ...], Tuple[Tuple[Hashable, ...], ...], Hashable, Optional[Hashable]]] = []
         self._max_short_term: int = 64
-        self._pending_fact_index: Optional[int] = None
+        self._pending: Optional[FrozenSymbolicForecast] = None
         self.fact_clock: int = 0
         self.total_cost_spent: float = 0.0
         self.total_studies: int = 0
@@ -250,7 +251,7 @@ class SymbolicSelfGrowingRuntime:
         arbitration: an active symbolic rule overrides the baseline only when its conservative
         empirical reliability exceeds ``baseline_confidence + confidence_margin``.
         """
-        if freeze and self._pending_fact_index is not None:
+        if freeze and self._pending is not None:
             raise RuntimeError("F1 violation: previous symbolic forecast must be settled first")
         ctx_t = tuple(context[-self.cfg.window :])
         recs_t = tuple(tuple(r) for r in records if r)
@@ -279,10 +280,7 @@ class SymbolicSelfGrowingRuntime:
                 chosen_val, chosen_rid = None, None
         formal_pred = chosen_val if chosen_val is not None else baseline
         idx = self.fact_clock
-        if freeze:
-            self._pending_fact_index = idx
-            self.total_cost_spent += self.cfg.eval_cost * max(len(shadow_preds), 1)
-        return FrozenSymbolicForecast(
+        receipt = FrozenSymbolicForecast(
             fact_index=idx,
             fact_ref=FactRef(self.ledger.stream, idx),
             context=ctx_t,
@@ -290,8 +288,12 @@ class SymbolicSelfGrowingRuntime:
             baseline_pred=baseline,
             formal_pred=formal_pred,
             chosen_rule_id=chosen_rid,
-            shadow_preds=shadow_preds,
+            shadow_preds=MappingProxyType(shadow_preds),
         )
+        if freeze:
+            self._pending = receipt
+            self.total_cost_spent += self.cfg.eval_cost * max(len(shadow_preds), 1)
+        return receipt
 
     def _propose_multi_guard_rules(
         self,
@@ -456,7 +458,7 @@ class SymbolicSelfGrowingRuntime:
 
     def settle(self, receipt: FrozenSymbolicForecast, actual: Hashable) -> Dict[str, Any]:
         """Settle frozen symbolic forecast, update shadow gates, route royalties, and dispatch next instruction."""
-        if self._pending_fact_index != receipt.fact_index:
+        if self._pending is None or receipt is not self._pending:
             raise RuntimeError("F1 violation: symbolic settlement does not match pending forecast")
 
         base_ok = (receipt.baseline_pred == actual)
@@ -579,7 +581,7 @@ class SymbolicSelfGrowingRuntime:
             self.processor.record_execution(ctx_key, chosen_instr, imm, origin_ref=oref)
             proc_out.update(det)
 
-        self._pending_fact_index = None
+        self._pending = None
         self.fact_clock += 1
         return {
             "fact_index": receipt.fact_index,

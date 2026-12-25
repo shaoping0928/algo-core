@@ -18,7 +18,7 @@ ZERO hardcoded physics or coordinate names:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import product
 from math import isfinite
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -29,7 +29,7 @@ from core.arch.reference import RidgeWorldModel
 from core.arch.types import Signal, State, StateTransition
 
 from .kernel import KernelConfig
-from .operators import LiftedOperator
+from .operators import ExprNode, LiftedOperator
 from .runtime import GrowthConfig, SelfGrowingRuntime
 
 
@@ -325,21 +325,64 @@ class SelfGrowingControlAgent:
         return out
 
     def import_lifted_operators(self, ops: Sequence[LiftedOperator]) -> int:
-        """Import transferred parameter-slot LiftedOperators into a brand-new world's store."""
-        added = 0
+        """Transfer definitions only. Local bindings must still pass shadow verification."""
+        runtime = self.risk_engine
+        pool = runtime.store.op_pool
+        kernel = runtime.kernel
+        ledger = kernel.ledger
+        # Lifted names are local to the exporting system. Resolve nested calls only
+        # against definitions in this batch, never by looking up a donor ID locally.
+        signatures = {}
+        ambiguous = set()
         for op in ops:
-            clone = LiftedOperator(
-                op_id=f"TX_{op.op_id}",
-                arity=op.arity,
-                body=op.body,
-                origin_ref=op.origin_ref,
-                cost=op.cost,
-                mdl_gain=op.mdl_gain,
-                status="active",
-                newborn_trials_remaining=8,
-            )
-            reg, is_new = self.risk_engine.store.op_pool.register_shadow(clone)
-            if is_new:
-                self.risk_engine.store.op_pool.promote(reg.op_id)
-                added += 1
+            key = (op.origin_ref.fact.stream, op.op_id)
+            sig = op.canonical_signature()
+            if signatures.setdefault(key, sig) != sig:
+                ambiguous.add(key)
+        local_ids: Dict[Tuple[str, str], str] = {}
+
+        def rebind(node: ExprNode, stream: str) -> ExprNode:
+            if node.kind != "call":
+                return node
+            name = node.value if node.value in runtime.atomics else local_ids[stream, node.value]
+            return ExprNode("call", name, tuple(rebind(arg, stream) for arg in node.args))
+
+        added = 0
+        pending = list(ops)
+        while pending:
+            deferred = []
+            for op in pending:
+                stream = op.origin_ref.fact.stream
+                try:
+                    body = rebind(op.body, stream)
+                except KeyError:
+                    deferred.append(op)
+                    continue
+                local = pool.lookup_signature((op.arity, body.canonical_key()))
+                if local is None:
+                    # A fresh local address is required even if the streams have the
+                    # same name. Donor provenance is audit data, never a credit edge.
+                    serial = ledger.kind_count.get("import_operator", 0) + 1
+                    op_id = f"TX_OP{serial:03d}"
+                    while op_id in pool.operators:
+                        serial += 1
+                        op_id = f"TX_OP{serial:03d}"
+                    origin = ledger.record(
+                        kernel.fact_clock, "import", "import_operator",
+                        phase="transfer", target=op_id, is_growth_origin=True,
+                        details={"source_op_id": op.op_id, "source_ref": asdict(op.origin_ref)},
+                    )
+                    local = LiftedOperator(
+                        op_id=op_id, arity=op.arity, body=body, origin_ref=origin.ref,
+                        cost=op.cost, newborn_trials_remaining=runtime.gcfg.newborn_trials,
+                    )
+                    pool.register_shadow(local)
+                    pool.promote(local.op_id)
+                    added += 1
+                key = (stream, op.op_id)
+                if key not in ambiguous:
+                    local_ids[key] = local.op_id
+            if len(deferred) == len(pending):
+                break  # Missing, ambiguous or cyclic dependencies cannot be transferred.
+            pending = deferred
         return added
