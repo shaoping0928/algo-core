@@ -1,0 +1,1097 @@
+"""v4.0 Primitive 4: Five General Atomic Graph Edits + Self-Learned Edit Scheduler.
+
+Replaces v3's Phase A-F waterfall, hardcoded 4 stateful templates, dedicated
+gating engine, and manual study-cooldown gates with:
+  1. ``EditScheduler``: an online F2/F4-credit bandit over ``("idle", "compose",
+     "branch", "wire_prev", "tune", "shortcut")`` — learns autonomously when to
+     stay idle (e.g. on pure noise), which structural edit pays off, and which
+     source nodes deserve higher salience.
+  2. Five domain-free atomic graph edits compiling directly onto native ``Tape``:
+     - ``compose``: wire 1-2 source nodes (inputs OR active internal nodes) via
+       atomic ops + affine calibration.
+     - ``branch``: wrap a conditional ``select(lt(g, c), L, R)`` branch over
+       any graph node ``g`` with 1D threshold calibration.
+     - ``wire_prev``: wire a private state cell ``S`` (and optional first-order
+       delta ``V = S - S_prev``) to ANY graph node ``u`` via universal algebraic
+       wiring laws (``add`` / ``mul`` + their exact inverses ``sub`` / guarded ``div``).
+     - ``tune``: recalibrate or add a 1-node residual term to an active node.
+     - ``shortcut``: distill an expensive multi-step rollout port into a direct
+       cheap ``RuleProgram`` competing under the exact same F4 utility law.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import exp, isfinite
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..operators import ExprNode, default_atomic_seed
+from ..program import RuleProgram
+from ..tape import Tape, instruction
+from .graph import GraphNode, HistoryFrame, UnifiedGraph
+from .kernel import UnifiedKernel
+
+
+_ATOMICS = default_atomic_seed()
+_EDIT_ACTIONS: Tuple[str, ...] = ("idle", "compose", "branch", "wire_prev", "tune")
+
+
+# ---------------------------------------------------------------------------
+# Universal numerical helpers (zero domain knowledge!)
+# ---------------------------------------------------------------------------
+
+def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 4:
+        return 0.0
+    sa = float(np.std(a))
+    sb = float(np.std(b))
+    if sa < 1e-9 or sb < 1e-9:
+        return 0.0
+    c = float(np.mean((a - np.mean(a)) * (b - np.mean(b))) / (sa * sb))
+    return abs(c) if isfinite(c) else 0.0
+
+
+def _fit_affine_1d(x: np.ndarray, y: np.ndarray) -> Tuple[float, float, float]:
+    """Fit ``s * x + b ≈ y`` on training slice; return ``(scale, bias, mae)``."""
+    mx = float(np.mean(x))
+    my = float(np.mean(y))
+    dx = x - mx
+    var = float(np.mean(dx * dx))
+    if var < 1e-10:
+        b = my
+        mae = float(np.mean(np.abs(y - b)))
+        return 0.0, b, mae
+    cov = float(np.mean(dx * (y - my)))
+    s = cov / var
+    b = my - s * mx
+    if not (isfinite(s) and isfinite(b)) or abs(s) > 1e4 or abs(b) > 1e4:
+        return 0.0, my, float(np.mean(np.abs(y - my)))
+    if abs(s - round(s)) < 1e-4 and abs(round(s)) <= 10:
+        s = float(round(s))
+    if abs(b) < 1e-4:
+        b = 0.0
+    pred = s * x + b
+    return float(s), float(b), float(np.mean(np.abs(y - pred)))
+
+
+def _fit_linear_2d(u: np.ndarray, v: np.ndarray, y: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
+    """Fit ``w1 * u + w2 * v + b ≈ y`` via 3x3 ridge-stabilized OLS on training slice."""
+    X = np.column_stack([u, v, np.ones_like(u)])
+    try:
+        xtx = X.T @ X + 1e-6 * np.eye(3)
+        w = np.linalg.solve(xtx, X.T @ y)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(w)) or np.max(np.abs(w)) > 1e4:
+        return None
+    w1, w2, b = float(w[0]), float(w[1]), float(w[2])
+    if abs(w1) < 1e-3 or abs(w2) < 1e-3:
+        return None
+    pred = w1 * u + w2 * v + b
+    return w1, w2, b, float(np.mean(np.abs(y - pred)))
+
+
+def _make_affine_expr(base: ExprNode, scale: float, bias: float) -> ExprNode:
+    expr = base
+    if abs(scale - 1.0) >= 1e-3:
+        expr = ExprNode("call", "mul", (ExprNode("const", round(scale, 5)), expr))
+    if abs(bias) >= 1e-3:
+        expr = ExprNode("call", "add", (expr, ExprNode("const", round(bias, 5))))
+    return expr
+
+
+def _build_history_matrices(
+    history: Sequence[HistoryFrame],
+    port: str,
+    source_names: Sequence[str],
+    *,
+    graph: Optional[UnifiedGraph] = None,
+    max_rows: Optional[int] = None,
+    stride: bool = True,
+) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray, List[HistoryFrame]]:
+    """Extract aligned numeric arrays for frames where ``port`` exists.
+
+    For newly promoted stateless active nodes that did not yet exist during earlier settled
+    frames, deterministically backfills their values from past settled inputs (zero leakage!)
+    so downstream multi-layer / stateful / cross-head edits can wire them immediately.
+    """
+    valid = [f for f in history if port in f.targets]
+    if not valid:
+        return {}, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), []
+    if max_rows is not None and len(valid) > max_rows:
+        if stride:
+            idxs = np.linspace(0, len(valid) - 1, max_rows, dtype=int)
+            valid = [valid[int(i)] for i in idxs]
+        else:
+            valid = valid[-max_rows:]
+
+    # Backfill missing stateless active nodes in topological order (pure function of settled past inputs)
+    if graph is not None:
+        topo = graph.active_topological_order()
+        src_set = set(source_names)
+        needed = [
+            nid
+            for nid in topo
+            if nid in src_set and not graph.nodes[nid].stateful
+        ]
+        if needed:
+            for f in valid:
+                for nid in needed:
+                    if nid in f.node_values:
+                        continue
+                    nd = graph.nodes[nid]
+                    if graph.all_deps_available(nd, f.node_values):
+                        val, _ = graph.evaluate_node_forward(nd, f.node_values, trace=False)
+                        if val is not None:
+                            f.node_values[nid] = val
+
+    y = np.asarray([f.targets[port] for f in valid], dtype=np.float64)
+    r = np.asarray([f.residuals.get(port, f.targets[port]) for f in valid], dtype=np.float64)
+    mat: Dict[str, np.ndarray] = {}
+    for nm in source_names:
+        if all(nm in f.node_values for f in valid):
+            arr = np.asarray([f.node_values[nm] for f in valid], dtype=np.float64)
+            if np.all(np.isfinite(arr)):
+                mat[nm] = arr
+    return mat, y, r, valid
+
+
+def _rank_sources(
+    mat_tr: Mapping[str, np.ndarray],
+    y_tr: np.ndarray,
+    r_tr: np.ndarray,
+    active_ids: Sequence[str],
+    salience: Mapping[str, float],
+    *,
+    top_k: int = 8,
+    temporal: bool = False,
+) -> List[str]:
+    """Universal error-modulated source ranking (works identically from 2D to 128D+)."""
+    abs_r = np.abs(r_tr)
+    dy = np.diff(y_tr) if len(y_tr) >= 6 else np.zeros(0)
+    scored: List[Tuple[float, str]] = []
+    active_set = set(active_ids)
+
+    for nm, arr in mat_tr.items():
+        if float(np.std(arr)) < 1e-9:
+            continue
+        sc = max(
+            _safe_corr(arr, r_tr),
+            _safe_corr(arr, y_tr),
+            _safe_corr(arr * arr, r_tr),
+            _safe_corr(np.abs(arr), r_tr),
+            # Contrastive magnitude correlation: catches pure zero-mean bilinear x_a * x_b in 64D+!
+            0.95 * _safe_corr(np.abs(arr), abs_r),
+        )
+        if temporal and len(dy) >= 4:
+            abs_dy = np.abs(dy)
+            sc_t = max(
+                _safe_corr(arr[1:], dy),
+                _safe_corr(np.diff(arr), dy),
+                # Magnitude of temporal diff cancels arbitrary hidden bias drift (catches x0*x1 + bias_t!)
+                0.95 * _safe_corr(np.abs(arr[1:]), abs_dy),
+                0.95 * _safe_corr(np.abs(np.diff(arr)), abs_dy),
+            )
+            # Also check piecewise-constant ratio y / arr persistence (multiplicative hidden scale!)
+            nz = np.abs(arr) > 0.15
+            if int(np.sum(nz)) >= 8:
+                ratios = y_tr[nz] / arr[nz]
+                if np.all(np.isfinite(ratios)) and float(np.std(ratios)) > 1e-6:
+                    r_lag = _safe_corr(ratios[:-1], ratios[1:])
+                    if r_lag > 0.70:
+                        sc_t = max(sc_t, 0.9 * r_lag)
+            sc = max(sc, sc_t)
+        # Gentle learned salience bonus from past F4 promotions + active internal node bonus
+        sc += 0.12 * min(float(salience.get(nm, 0.0)), 1.5)
+        if nm in active_set:
+            sc += 0.15
+        scored.append((sc, nm))
+
+    scored.sort(key=lambda x: -x[0])
+    chosen = [nm for _, nm in scored[:top_k]]
+    # Ensure at least the top 2 active internal nodes are always reachable for multi-layer/cross-head reuse
+    for nid in active_ids:
+        if nid in mat_tr and nid not in chosen and len(chosen) < top_k + 2:
+            chosen.append(nid)
+    return chosen
+
+
+def _eval_expr_batch(expr: ExprNode, mat: Mapping[str, np.ndarray]) -> Optional[np.ndarray]:
+    arr = expr.eval_batch(mat, atomic_ops=_ATOMICS, lifted_ops=None)
+    if arr is None or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > 1e6:
+        return None
+    return arr
+
+
+# ---------------------------------------------------------------------------
+# Universal algebraic Tape builders for ``wire_prev`` (3 general wiring laws)
+# ---------------------------------------------------------------------------
+
+def _compile_inline_expr(
+    expr: ExprNode,
+    data: List[float],
+    words: List[Tuple[int, ...]],
+    ports: Dict[str, int],
+) -> int:
+    """Compile a compact ``ExprNode`` directly onto the shared ``Tape`` cells/words."""
+    def cell(v: float = 0.0) -> int:
+        pos = 2 + len(data)
+        data.append(float(v))
+        return pos
+
+    if expr.kind == "const":
+        return cell(float(expr.value))
+    if expr.kind == "var":
+        nm = str(expr.value)
+        if nm not in ports:
+            ports[nm] = cell(0.0)
+        return ports[nm]
+    if expr.kind == "call":
+        arg_cells = [_compile_inline_expr(a, data, words, ports) for a in expr.args]
+        dst = cell(0.0)
+        words.append(instruction(str(expr.value), dst, *arg_cells))
+        return dst
+    raise ValueError(f"unsupported inline expr kind: {expr.kind}")
+
+
+def _build_wire_prev_program(
+    law: str,
+    drive_expr: Optional[ExprNode],
+    init_state: float,
+    init_vel: float = 0.0,
+) -> Tuple[RuleProgram, Tuple[str, ...], str]:
+    """Assemble a native 2-phase stateful ``RuleProgram`` on ``Tape`` for one universal wiring law.
+
+    ``drive_expr`` may be ``None``, a single graph node (input or active internal node), or
+    any compact ``ExprNode`` (e.g. ``sq(x0)``, ``mul(x0, x1)``), compiled natively inline onto Tape!
+
+    Laws:
+      - ``"add_accum"``:  fwd: ``pred = S + u``;        fb: ``S <- actual``
+      - ``"add_track"``:  fwd: ``pred = S + u``;        fb: ``S <- actual - u`` (inverse of add)
+      - ``"mul_track"``:  fwd: ``pred = S * u``;        fb: ``if |u| > 1e-3: S <- actual / u`` (inverse of mul)
+      - ``"add_delta"``:  fwd: ``pred = (S + V) + u``;  fb: ``S_new = actual - u; V <- S_new - S; S <- S_new``
+    """
+    data: List[float] = []
+    words: List[Tuple[int, ...]] = []
+    ports: Dict[str, int] = {}
+
+    def cell(v: float = 0.0) -> int:
+        pos = 2 + len(data)
+        data.append(float(v))
+        return pos
+
+    c_actual = cell(0.0)
+    ports["feedback.actual"] = c_actual
+    c_u: Optional[int] = None
+    deps: Tuple[str, ...] = ()
+    drive_label = "0"
+    if drive_expr is not None:
+        c_u = _compile_inline_expr(drive_expr, data, words, ports)
+        deps = tuple(sorted(drive_expr.referenced_vars()))
+        drive_label = drive_expr.format()
+
+    c_state = cell(init_state)
+    c_out = cell(init_state)
+
+    if law == "add_accum":
+        if c_u is not None:
+            words.append(instruction("add", c_out, c_state, c_u))
+        else:
+            words.append(instruction("copy", c_out, c_state))
+        split = len(words)
+        words.append(instruction("copy", c_state, c_actual))
+        label = f"prev(S)+{drive_label} [S<-y]"
+    elif law == "add_track":
+        if c_u is not None:
+            words.append(instruction("add", c_out, c_state, c_u))
+        else:
+            words.append(instruction("copy", c_out, c_state))
+        split = len(words)
+        if c_u is not None:
+            words.append(instruction("sub", c_state, c_actual, c_u))
+        else:
+            words.append(instruction("copy", c_state, c_actual))
+        label = f"prev(S)+{drive_label} [S<-y-u]"
+    elif law == "mul_track":
+        assert c_u is not None
+        c_eps = cell(1e-3)
+        c_abs_u = cell(0.0)
+        c_guard = cell(0.0)
+        words.append(instruction("mul", c_out, c_state, c_u))
+        split = len(words)
+        # Native Tape when=GUARD zero-division guard: update S <- actual / u only if |u| > eps
+        words.append(instruction("abs", c_abs_u, c_u))
+        words.append(instruction("lt", c_guard, c_eps, c_abs_u))
+        words.append(instruction("div", c_state, c_actual, c_u, when=c_guard))
+        label = f"prev(S)*{drive_label} [guard:S<-y/u]"
+    elif law == "add_delta":
+        c_vel = cell(init_vel)
+        c_s_pred = cell(0.0)
+        c_s_new = cell(0.0)
+        words.append(instruction("add", c_s_pred, c_state, c_vel))
+        if c_u is not None:
+            words.append(instruction("add", c_out, c_s_pred, c_u))
+        else:
+            words.append(instruction("copy", c_out, c_s_pred))
+        split = len(words)
+        if c_u is not None:
+            words.append(instruction("sub", c_s_new, c_actual, c_u))
+        else:
+            words.append(instruction("copy", c_s_new, c_actual))
+        words.append(instruction("sub", c_vel, c_s_new, c_state))
+        words.append(instruction("copy", c_state, c_s_new))
+        label = f"prev(S+dS)+{drive_label}"
+    else:
+        raise ValueError(f"unknown wiring law: {law}")
+
+    prog = RuleProgram(Tape.assemble(data, words), tuple(ports.items()), c_out, split, limit=128)
+    return prog, deps, label
+
+
+def _roll_program_causally(
+    prog: RuleProgram,
+    frames: Sequence[HistoryFrame],
+    port: str,
+    *,
+    init_image: Optional[Tape] = None,
+) -> Tuple[Optional[Tape], List[float], int]:
+    """Roll a stateful ``RuleProgram`` causally over settled frames, returning final Tape image."""
+    img = prog.tape if init_image is None else init_image
+    errs: List[float] = []
+    cost_units = 0
+    for f in frames:
+        if port not in f.targets:
+            continue
+        r_fwd = prog.run(f.node_values, image=img, feedback=False, trace=False)
+        cost_units += r_fwd.cost
+        if r_fwd.status != "end":
+            return None, errs, cost_units
+        pred = float(r_fwd.image.cells[prog.output])
+        y = float(f.targets[port])
+        if not isfinite(pred) or abs(pred) > 1e7:
+            return None, errs, cost_units
+        errs.append(abs(y - pred))
+        fb_map = dict(f.node_values)
+        fb_map["feedback.actual"] = y
+        r_fb = prog.run(fb_map, image=img, feedback=True, trace=False)
+        cost_units += r_fb.cost
+        if r_fb.status != "end":
+            return None, errs, cost_units
+        img = r_fb.image
+    return img, errs, cost_units
+
+
+# ---------------------------------------------------------------------------
+# Self-Learned Edit Scheduler (Replaces Phase A-F & Manual Cooldowns!)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _ArmStats:
+    pulls: int = 0
+    reward_ema: float = 0.02  # slight optimistic prior so all edits are explored initially
+
+
+class EditScheduler:
+    """Self-learned meta-scheduler choosing ``idle`` vs the 5 atomic edits by F2/F4 ROI."""
+
+    def __init__(
+        self,
+        *,
+        seed: int = 0,
+        eps_explore: float = 0.12,
+        decay: float = 0.90,
+        temperature: float = 0.015,
+    ) -> None:
+        self.rng = np.random.default_rng(seed)
+        self.eps_explore = float(eps_explore)
+        self.decay = float(decay)
+        self.temperature = float(temperature)
+        self.arms: Dict[Tuple[str, str], _ArmStats] = {}
+        self.node_salience: Dict[str, float] = {}
+
+    def _get_arm(self, port: str, action: str) -> _ArmStats:
+        key = (port, action)
+        if key not in self.arms:
+            # Neutral 0.0 prior for idle; tiny optimistic prior for edits so each gets tried
+            init = 0.0 if action == "idle" else 0.015
+            self.arms[key] = _ArmStats(pulls=0, reward_ema=init)
+        return self.arms[key]
+
+    def choose_action(self, port: str, allowed_actions: Sequence[str] = _EDIT_ACTIONS) -> str:
+        """Sample an edit action (or ``idle``) via decayed reward-softmax + exploration floor."""
+        acts = list(allowed_actions)
+        # Ensure every arm gets at least 1 initial probe before settling
+        unpulled = [a for a in acts if a != "idle" and self._get_arm(port, a).pulls == 0]
+        if unpulled:
+            return unpulled[int(self.rng.integers(0, len(unpulled)))]
+        if float(self.rng.random()) < self.eps_explore:
+            return acts[int(self.rng.integers(0, len(acts)))]
+        scores = np.asarray([self._get_arm(port, a).reward_ema for a in acts], dtype=np.float64)
+        scaled = (scores - np.max(scores)) / max(self.temperature, 1e-4)
+        probs = np.exp(np.clip(scaled, -20.0, 0.0))
+        probs /= float(np.sum(probs))
+        return acts[int(self.rng.choice(len(acts), p=probs))]
+
+    def update(self, port: str, action: str, reward: float, deps: Sequence[str] = ()) -> None:
+        arm = self._get_arm(port, action)
+        arm.pulls += 1
+        r = float(np.clip(reward, -0.5, 2.0))
+        arm.reward_ema = self.decay * arm.reward_ema + (1.0 - self.decay) * r
+        if reward > 0.0 and deps:
+            for d in deps:
+                self.node_salience[d] = 0.85 * self.node_salience.get(d, 0.0) + 0.15 * min(reward, 1.0)
+
+    def action_probs(self, port: str, allowed_actions: Sequence[str] = _EDIT_ACTIONS) -> Dict[str, float]:
+        acts = list(allowed_actions)
+        scores = np.asarray([self._get_arm(port, a).reward_ema for a in acts], dtype=np.float64)
+        scaled = (scores - np.max(scores)) / max(self.temperature, 1e-4)
+        probs = np.exp(np.clip(scaled, -20.0, 0.0))
+        probs /= float(np.sum(probs))
+        return {a: round(float(p), 3) for a, p in zip(acts, probs)}
+
+
+# ---------------------------------------------------------------------------
+# The 5 General Atomic Graph Edits
+# ---------------------------------------------------------------------------
+
+class AtomicGraphEditor:
+    """Executes the 5 domain-free atomic graph edits under F2 cost accounting and 0-peeking validation."""
+
+    def __init__(
+        self,
+        graph: UnifiedGraph,
+        kernel: UnifiedKernel,
+        scheduler: EditScheduler,
+        *,
+        min_history: int = 20,
+        min_rel_val_gain: float = 0.12,
+    ) -> None:
+        self.graph = graph
+        self.kernel = kernel
+        self.scheduler = scheduler
+        self.min_history = int(min_history)
+        self.min_rel_val_gain = float(min_rel_val_gain)
+        self.forbidden_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
+
+    def _allowed_sources(
+        self,
+        port: str,
+        *,
+        exclude_same_port: bool = True,
+        exclude_same_port_stateful: bool = False,
+    ) -> List[str]:
+        forb = self.forbidden_inputs_by_port.get(port, ())
+        if exclude_same_port:
+            blocked = set(self.graph.active_nodes(port).keys())
+        elif exclude_same_port_stateful:
+            blocked = {nid for nid, nd in self.graph.active_nodes(port).items() if nd.stateful}
+        else:
+            blocked = set()
+        return [
+            s
+            for s in self.graph.available_source_names()
+            if s not in blocked and not self.graph.depends_on_any(s, forb)
+        ]
+
+    def _current_va_ref_mae(
+        self,
+        port: str,
+        mat_va: Mapping[str, np.ndarray],
+        y_va: np.ndarray,
+        y_tr: np.ndarray,
+    ) -> float:
+        """Compute current incumbent's MAE on ``va`` (or training-mean baseline if no active node)."""
+        ref_mae = float(np.mean(np.abs(y_va - float(np.mean(y_tr)))))
+        # Compare against the best active stateless/stateful incumbent on this port
+        act_nodes = self.graph.active_nodes(port)
+        if not act_nodes:
+            return ref_mae
+        # Use recorded node_values from va frames if available (works for BOTH stateless & stateful!)
+        for nid in act_nodes:
+            if nid in mat_va:
+                mae_n = float(np.mean(np.abs(y_va - mat_va[nid])))
+                if mae_n < ref_mae:
+                    ref_mae = mae_n
+        return ref_mae
+
+    def _register_stateless_candidate(
+        self,
+        port: str,
+        edit_kind: str,
+        expr: ExprNode,
+        scale: float,
+        bias: float,
+        mat_tr: Mapping[str, np.ndarray],
+        y_tr: np.ndarray,
+        mat_va: Mapping[str, np.ndarray],
+        y_va: np.ndarray,
+        *,
+        allow_tie_for_shortcut: bool = False,
+        trials_used: int = 1,
+    ) -> Optional[GraphNode]:
+        """Single zero-peeking holdout check + compile to native Tape + register F4 shadow."""
+        self.kernel.charge_cost(
+            trials_used * self.kernel.config.trial_cost,
+            phase="edit",
+            kind=edit_kind,
+            target=port,
+            details={"trials": trials_used},
+        )
+        arr_va = _eval_expr_batch(expr, mat_va)
+        if arr_va is None:
+            return None
+        va_mae = float(np.mean(np.abs(y_va - (scale * arr_va + bias))))
+        ref_mae = self._current_va_ref_mae(port, mat_va, y_va, y_tr)
+
+        if allow_tie_for_shortcut:
+            # For shortcut distillation, matching accuracy (low error on recorded actions) is sufficient!
+            if va_mae > max(0.35, ref_mae * 1.05):
+                return None
+        else:
+            if va_mae > ref_mae * (1.0 - self.min_rel_val_gain):
+                return None
+            if ref_mae - va_mae < 1e-3:
+                return None
+
+        canon = f"{expr.canonical_key()}|s={round(scale, 2)}|b={round(bias, 2)}"
+        if self.graph.has_canonical(port, canon):
+            return None
+
+        try:
+            prog = RuleProgram.compile(expr, scale=scale, bias=bias, limit=128)
+        except ValueError:
+            return None
+
+        deps = tuple(sorted(expr.referenced_vars()))
+        nid = self.graph.allocate_node_id()
+        origin = self.kernel.charge_cost(
+            0.0,
+            phase="edit",
+            kind=f"propose_{edit_kind}",
+            target=nid,
+            details={"port": port, "expr": expr.format(), "va_mae": round(va_mae, 4)},
+        )
+        node = GraphNode(
+            node_id=nid,
+            target_port=port,
+            program=prog,
+            image=prog.tape,
+            deps=deps,
+            edit_kind=edit_kind,
+            origin_ref=origin,
+            canonical_key=canon,
+            expr_tree=expr,
+            scale=scale,
+            bias=bias,
+            stateful=False,
+            created_step=self.kernel.step_clock,
+        )
+        if not self.graph.register_node(node):
+            return None
+        return node
+
+    def _edit_compose(self, port: str, *, as_shortcut: bool = False) -> Optional[GraphNode]:
+        """Atomic Edit 1: Wire & compose 1-2 nodes from the unified graph via atomic ops."""
+        edit_kind = "shortcut" if as_shortcut else "compose"
+        same_port_active = set(self.graph.active_nodes(port).keys())
+        sources = self._allowed_sources(port, exclude_same_port=True)
+        # When a port has no active model yet (cold start or just demoted after a regime shift),
+        # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
+        use_stride = bool(same_port_active) or as_shortcut
+        max_r = 96 if use_stride else 72
+        mat, y, r, _ = _build_history_matrices(
+            self.graph.history, port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+        )
+        n = len(y)
+        if n < max(self.min_history, 28) or not mat:
+            return None
+        split = max(20, int(0.75 * n))
+        if n - split < 7:
+            return None
+
+        mat_tr = {k: v[:split] for k, v in mat.items()}
+        mat_va = {k: v[split:] for k, v in mat.items()}
+        y_tr, y_va = y[:split], y[split:]
+        r_tr = r[:split]
+
+        active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
+        top_src = _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=7)
+        if not top_src:
+            return None
+
+        best_tr_mae = float("inf")
+        best_spec: Optional[Tuple[ExprNode, float, float]] = None
+        trials = 0
+
+        def consider(expr: ExprNode, arr: Optional[np.ndarray]) -> None:
+            nonlocal best_tr_mae, best_spec, trials
+            if arr is None:
+                return
+            trials += 1
+            s, b, mae = _fit_affine_1d(arr, y_tr)
+            if mae + 1e-4 * expr.size() < best_tr_mae:
+                best_tr_mae = mae + 1e-4 * expr.size()
+                best_spec = (expr, s, b)
+
+        # 1. Unary atomic ops over top sources
+        for u_nm in top_src:
+            u = ExprNode("var", u_nm)
+            u_arr = mat_tr[u_nm]
+            consider(u, u_arr)
+            for uop in ("sq", "abs", "sign", "sqrt"):
+                e = ExprNode("call", uop, (u,))
+                consider(e, _eval_expr_batch(e, mat_tr))
+
+        # 2. Binary atomic ops & 2-term linear combinations over top-6 sources
+        pair_src = top_src[:6]
+        for i in range(len(pair_src)):
+            u_nm = pair_src[i]
+            u = ExprNode("var", u_nm)
+            u_arr = mat_tr[u_nm]
+            for j in range(i + 1, len(pair_src)):
+                v_nm = pair_src[j]
+                v = ExprNode("var", v_nm)
+                v_arr = mat_tr[v_nm]
+                for bop in ("mul", "add", "sub", "div"):
+                    e = ExprNode("call", bop, (u, v))
+                    consider(e, _eval_expr_batch(e, mat_tr))
+                # General 2-input affine combo (e.g. 0.5*s1 + 0.2*a) compiled natively to Tape
+                lin2 = _fit_linear_2d(u_arr, v_arr, y_tr)
+                if lin2 is not None:
+                    w1, w2, b, mae2 = lin2
+                    trials += 1
+                    e_lin = ExprNode(
+                        "call",
+                        "add",
+                        (
+                            ExprNode("call", "mul", (ExprNode("const", round(w1, 5)), u)),
+                            ExprNode("call", "mul", (ExprNode("const", round(w2, 5)), v)),
+                        ),
+                    )
+                    if mae2 + 1e-4 * e_lin.size() < best_tr_mae:
+                        best_tr_mae = mae2 + 1e-4 * e_lin.size()
+                        best_spec = (e_lin, 1.0, b)
+
+        # 3. Depth-2 unary-in-binary over top-4 sources (e.g. sq(n0) + x3, w1*sq(n0) + w2*s2 + b)
+        d2_src = top_src[:4]
+        for u_nm in d2_src:
+            u = ExprNode("var", u_nm)
+            for uop in ("sq", "abs"):
+                un = ExprNode("call", uop, (u,))
+                un_arr = _eval_expr_batch(un, mat_tr)
+                if un_arr is None:
+                    continue
+                for v_nm in d2_src:
+                    if v_nm == u_nm:
+                        continue
+                    v = ExprNode("var", v_nm)
+                    v_arr = mat_tr[v_nm]
+                    for bop in ("add", "mul"):
+                        e = ExprNode("call", bop, (un, v))
+                        consider(e, _eval_expr_batch(e, mat_tr))
+                    lin2 = _fit_linear_2d(un_arr, v_arr, y_tr)
+                    if lin2 is not None:
+                        w1, w2, b, mae2 = lin2
+                        trials += 1
+                        e_lin = ExprNode(
+                            "call",
+                            "add",
+                            (
+                                ExprNode("call", "mul", (ExprNode("const", round(w1, 5)), un)),
+                                ExprNode("call", "mul", (ExprNode("const", round(w2, 5)), v)),
+                            ),
+                        )
+                        if mae2 + 1e-4 * e_lin.size() < best_tr_mae:
+                            best_tr_mae = mae2 + 1e-4 * e_lin.size()
+                            best_spec = (e_lin, 1.0, b)
+
+        if best_spec is None:
+            self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind, target=port)
+            return None
+        expr, s, b = best_spec
+        return self._register_stateless_candidate(
+            port,
+            edit_kind,
+            expr,
+            s,
+            b,
+            mat_tr,
+            y_tr,
+            mat_va,
+            y_va,
+            allow_tie_for_shortcut=as_shortcut,
+            trials_used=trials,
+        )
+
+    def _fit_branch_leaf(
+        self,
+        sub_mat: Mapping[str, np.ndarray],
+        sub_y: np.ndarray,
+        cand_names: Sequence[str],
+    ) -> Tuple[ExprNode, float, int]:
+        """Fit the simplest accurate leaf expression on one side of a conditional branch."""
+        best_mae = float(np.mean(np.abs(sub_y - float(np.mean(sub_y)))))
+        best_expr = ExprNode("const", round(float(np.mean(sub_y)), 5))
+        trials = 1
+        for nm in cand_names:
+            arr = sub_mat[nm]
+            if float(np.std(arr)) < 1e-8:
+                continue
+            v = ExprNode("var", nm)
+            for e_raw in (v, ExprNode("call", "sq", (v,)), ExprNode("call", "abs", (v,))):
+                earr = _eval_expr_batch(e_raw, sub_mat)
+                if earr is None:
+                    continue
+                trials += 1
+                s, b, mae = _fit_affine_1d(earr, sub_y)
+                if mae + 5e-4 < best_mae:
+                    best_mae = mae
+                    best_expr = _make_affine_expr(e_raw, s, b)
+        return best_expr, best_mae, trials
+
+    def _edit_branch(self, port: str, *, as_shortcut: bool = False) -> Optional[GraphNode]:
+        """Atomic Edit 2: Conditional fork ``select(lt(g, c), L, R)`` over any unified graph node."""
+        edit_kind = "shortcut" if as_shortcut else "branch"
+        same_port_active = set(self.graph.active_nodes(port).keys())
+        sources = self._allowed_sources(port, exclude_same_port=True)
+        # When a port has no active model yet (cold start or just demoted after a regime shift),
+        # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
+        use_stride = bool(same_port_active) or as_shortcut
+        max_r = 96 if use_stride else 72
+        mat, y, r, _ = _build_history_matrices(
+            self.graph.history, port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+        )
+        n = len(y)
+        if n < max(self.min_history, 28) or not mat:
+            return None
+        split = max(20, int(0.75 * n))
+        if n - split < 7:
+            return None
+
+        mat_tr = {k: v[:split] for k, v in mat.items()}
+        mat_va = {k: v[split:] for k, v in mat.items()}
+        y_tr, y_va = y[:split], y[split:]
+        r_tr = r[:split]
+
+        active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
+        top_src = _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=6)
+        # Also include low-cardinality / switching external inputs (like binary action ``a``) as candidate gates
+        gate_cands = list(top_src[:5])
+        for nm in self.graph.input_names:
+            if nm in mat_tr and nm not in gate_cands and len(np.unique(np.round(mat_tr[nm], 3))) <= 4:
+                gate_cands.append(nm)
+        if not gate_cands:
+            return None
+
+        leaf_cands = top_src[:4]
+        min_side = 5
+        best_tr_mae = float("inf")
+        best_expr: Optional[ExprNode] = None
+        trials = 0
+
+        for g_nm in gate_cands:
+            g_arr = mat_tr[g_nm]
+            if float(np.std(g_arr)) < 1e-8:
+                continue
+            thresholds = [0.0, float(np.median(g_arr))]
+            uniq = np.unique(g_arr)
+            if len(uniq) == 2:
+                thresholds.append(0.5 * float(uniq[0] + uniq[1]))
+            else:
+                thresholds.extend([float(np.quantile(g_arr, 0.30)), float(np.quantile(g_arr, 0.70))])
+            seen_t: List[float] = []
+            for tau in thresholds:
+                if any(abs(tau - prev) < 1e-3 for prev in seen_t):
+                    continue
+                seen_t.append(tau)
+                left_mask = g_arr < tau
+                right_mask = ~left_mask
+                nl = int(np.sum(left_mask))
+                nr = int(np.sum(right_mask))
+                if nl < min_side or nr < min_side:
+                    continue
+                l_mat = {k: v[left_mask] for k, v in mat_tr.items()}
+                r_mat = {k: v[right_mask] for k, v in mat_tr.items()}
+                l_expr, l_mae, t1 = self._fit_branch_leaf(l_mat, y_tr[left_mask], leaf_cands)
+                r_expr, r_mae, t2 = self._fit_branch_leaf(r_mat, y_tr[right_mask], leaf_cands)
+                trials += t1 + t2
+                comb_mae = (nl * l_mae + nr * r_mae) / float(nl + nr)
+                if comb_mae < best_tr_mae:
+                    best_tr_mae = comb_mae
+                    cond = ExprNode("call", "lt", (ExprNode("var", g_nm), ExprNode("const", round(tau, 5))))
+                    best_expr = ExprNode("call", "select", (cond, l_expr, r_expr))
+
+        if best_expr is None:
+            self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind, target=port)
+            return None
+        return self._register_stateless_candidate(
+            port,
+            edit_kind,
+            best_expr,
+            1.0,
+            0.0,
+            mat_tr,
+            y_tr,
+            mat_va,
+            y_va,
+            allow_tie_for_shortcut=as_shortcut,
+            trials_used=trials,
+        )
+
+    def _edit_wire_prev(self, port: str) -> Optional[GraphNode]:
+        """Atomic Edit 3: Wire a private state cell ``S`` (and optional delta ``dS``) onto Tape.
+
+        Zero hand-written task templates — purely the 3 universal algebraic state-wiring laws
+        (``add_accum``, ``add_track``, ``mul_track``, ``add_delta``) over ANY node in the unified graph!
+        """
+        # Allow wiring state on top of external inputs, other ports' active nodes, AND
+        # already-active stateless nodes on THIS port (enabling natural multi-layer composition
+        # like compose -> n0 = x0*x1, then wire_prev -> prev(S) + n0 for nonlinear bias drift!).
+        same_port_stateful = {nid for nid, nd in self.graph.active_nodes(port).items() if nd.stateful}
+        sources = self._allowed_sources(port, exclude_same_port=False, exclude_same_port_stateful=True)
+        mat, y, r, valid_frames = _build_history_matrices(
+            self.graph.history, port, sources, graph=self.graph, max_rows=96, stride=False
+        )
+        n = len(valid_frames)
+        if n < self.min_history or not mat:
+            return None
+        split = max(12, int(0.75 * n))
+        if n - split < 5:
+            return None
+        tr_frames = valid_frames[:split]
+        va_frames = valid_frames[split:]
+        mat_tr = {k: v[:split] for k, v in mat.items()}
+        mat_va = {k: v[split:] for k, v in mat.items()}
+        y_tr, y_va = y[:split], y[split:]
+        r_tr = r[:split]
+
+        active_stateless = [
+            nid for nid in self.graph.active_topological_order() if nid not in same_port_stateful
+        ]
+        # Rank sources with temporal difference correlation enabled!
+        top_drives = _rank_sources(
+            mat_tr,
+            y_tr,
+            r_tr,
+            active_stateless,
+            self.scheduler.node_salience,
+            top_k=5,
+            temporal=True,
+        )
+        # Build compact ExprNode drive candidates: None, top single nodes, active stateless nodes,
+        # plus depth-1 sq(u) & mul(u, v) over top-3 temporal-ranked sources (compiled natively on Tape!)
+        drive_exprs: List[Tuple[Optional[ExprNode], Tuple[str, ...]]] = [
+            (None, ("add_accum", "add_delta"))
+        ]
+        for nm in top_drives[:4]:
+            drive_exprs.append((ExprNode("var", nm), ("add_accum", "add_track", "mul_track", "add_delta")))
+        for nid, nd in self.graph.active_nodes(port).items():
+            if not nd.stateful and nid in mat_tr and nid not in top_drives[:4]:
+                drive_exprs.append((ExprNode("var", nid), ("add_track", "mul_track")))
+        top3 = top_drives[:3]
+        for i, u_nm in enumerate(top3):
+            u_e = ExprNode("var", u_nm)
+            drive_exprs.append((ExprNode("call", "sq", (u_e,)), ("add_track", "mul_track")))
+            for j in range(i + 1, len(top3)):
+                drive_exprs.append((ExprNode("call", "mul", (u_e, ExprNode("var", top3[j]))), ("add_track", "mul_track")))
+
+        y0 = float(y_tr[0])
+        best_tr_mae = float("inf")
+        best_cand: Optional[Tuple[RuleProgram, Tape, Tuple[str, ...], str, str]] = None
+        trials = 0
+
+        for d_expr, laws in drive_exprs:
+            u0 = 0.0
+            if d_expr is not None:
+                u_arr = _eval_expr_batch(d_expr, mat_tr)
+                if u_arr is None:
+                    continue
+                u0 = float(u_arr[0])
+            for law in laws:
+                if law == "mul_track" and d_expr is None:
+                    continue
+                if d_expr is not None:
+                    if law == "mul_track":
+                        init_s = (y0 / u0) if abs(u0) > 1e-3 else 1.0
+                    elif law in ("add_track", "add_delta"):
+                        init_s = y0 - u0
+                    else:
+                        init_s = y0
+                else:
+                    init_s = y0
+                prog, deps, label = _build_wire_prev_program(law, d_expr, init_s)
+                # Strictly causal rollout on tr_frames ONLY (skip 1st warm-up step for error scoring!)
+                img_tr, errs_tr, _ = _roll_program_causally(prog, tr_frames, port)
+                trials += 1
+                if img_tr is None or len(errs_tr) < 6:
+                    continue
+                tr_mae = float(np.mean(errs_tr[2:]))
+                if tr_mae + 1e-4 * prog.tape.size < best_tr_mae:
+                    best_tr_mae = tr_mae + 1e-4 * prog.tape.size
+                    canon = f"wire_prev|{law}|{d_expr.canonical_key() if d_expr is not None else 'none'}"
+                    best_cand = (prog, img_tr, deps, label, canon)
+
+        self.kernel.charge_cost(
+            trials * self.kernel.config.trial_cost,
+            phase="edit",
+            kind="wire_prev",
+            target=port,
+            details={"trials": trials},
+        )
+        if best_cand is None:
+            return None
+
+        prog, img_tr, deps, label, canon = best_cand
+        if self.graph.has_canonical(port, canon):
+            return None
+
+        # Single zero-peeking causal continuation onto va_frames!
+        img_va, errs_va, _ = _roll_program_causally(prog, va_frames, port, init_image=img_tr)
+        if img_va is None or len(errs_va) < 4:
+            return None
+        va_mae = float(np.mean(errs_va))
+        ref_mae = self._current_va_ref_mae(port, mat_va, y_va, y_tr)
+        if va_mae > ref_mae * (1.0 - self.min_rel_val_gain) or (ref_mae - va_mae) < 1e-3:
+            return None
+
+        nid = self.graph.allocate_node_id()
+        origin = self.kernel.charge_cost(
+            0.0,
+            phase="edit",
+            kind="propose_wire_prev",
+            target=nid,
+            details={"port": port, "label": label, "va_mae": round(va_mae, 4)},
+        )
+        node = GraphNode(
+            node_id=nid,
+            target_port=port,
+            program=prog,
+            image=img_va,  # Carries exact synchronized live Tape state into F4 shadow!
+            deps=deps,
+            edit_kind="wire_prev",
+            origin_ref=origin,
+            canonical_key=canon,
+            expr_tree=None,
+            stateful=True,
+            label=label,
+            created_step=self.kernel.step_clock,
+        )
+        if not self.graph.register_node(node):
+            return None
+        return node
+
+    def _edit_tune(self, port: str) -> Optional[GraphNode]:
+        """Atomic Edit 4: Recalibrate or add a 1-node residual term to an existing active node."""
+        act = [n for n in self.graph.active_nodes(port).values() if n.expr_tree is not None and not n.stateful]
+        if not act:
+            return None
+        # Pick the currently lowest-error active stateless node on this port to refine
+        act.sort(key=lambda n: n.recent_err_ema)
+        inc = act[0]
+
+        same_port_active = set(self.graph.active_nodes(port).keys())
+        sources = self._allowed_sources(port, exclude_same_port=True)
+        mat, y, r, _ = _build_history_matrices(
+            self.graph.history, port, sources, graph=self.graph, max_rows=96, stride=True
+        )
+        n = len(y)
+        if n < self.min_history or not mat:
+            return None
+        split = max(12, int(0.75 * n))
+        if n - split < 5:
+            return None
+        mat_tr = {k: v[:split] for k, v in mat.items()}
+        mat_va = {k: v[split:] for k, v in mat.items()}
+        y_tr, y_va = y[:split], y[split:]
+
+        base_tr = _eval_expr_batch(inc.expr_tree, mat_tr)
+        if base_tr is None:
+            return None
+
+        trials = 1
+        # Candidate A: recalibrate (scale, bias) on recent training window
+        s_re, b_re, mae_re = _fit_affine_1d(base_tr, y_tr)
+        best_tr_mae = mae_re
+        best_spec: Tuple[ExprNode, float, float] = (inc.expr_tree, s_re, b_re)
+
+        # Candidate B: additive residual term inc_cal + w * f(z)
+        inc_cal_tr = inc.scale * base_tr + inc.bias
+        res_tr = y_tr - inc_cal_tr
+        active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
+        top_src = _rank_sources(mat_tr, res_tr, res_tr, active_other, self.scheduler.node_salience, top_k=5)
+        inc_expr_cal = _make_affine_expr(inc.expr_tree, inc.scale, inc.bias)
+
+        for z_nm in top_src:
+            z = ExprNode("var", z_nm)
+            for z_expr in (z, ExprNode("call", "sq", (z,)), ExprNode("call", "abs", (z,))):
+                z_arr = _eval_expr_batch(z_expr, mat_tr)
+                if z_arr is None:
+                    continue
+                trials += 1
+                sz, bz, mae_z = _fit_affine_1d(z_arr, res_tr)
+                if abs(sz) < 1e-3:
+                    continue
+                if mae_z + 1e-3 < best_tr_mae:
+                    best_tr_mae = mae_z
+                    comb = ExprNode("call", "add", (inc_expr_cal, _make_affine_expr(z_expr, sz, bz)))
+                    best_spec = (comb, 1.0, 0.0)
+
+        expr, s, b = best_spec
+        return self._register_stateless_candidate(
+            port,
+            "tune",
+            expr,
+            s,
+            b,
+            mat_tr,
+            y_tr,
+            mat_va,
+            y_va,
+            trials_used=trials,
+        )
+
+    def _edit_shortcut(self, port: str) -> Optional[GraphNode]:
+        """Atomic Edit 5: Distill a multi-step rollout port into a direct cheap Tape node."""
+        # Try fast direct compose first, then conditional branch
+        node = self._edit_compose(port, as_shortcut=True)
+        if node is not None:
+            return node
+        return self._edit_branch(port, as_shortcut=True)
+
+    def maybe_edit_port(
+        self,
+        port: str,
+        *,
+        is_shortcut_port: bool = False,
+    ) -> Tuple[str, Optional[GraphNode]]:
+        """Let the self-learned ``EditScheduler`` decide ``idle`` vs an atomic edit for ``port``."""
+        if len(self.graph.history) < self.min_history:
+            return "idle", None
+        if len(self.graph.shadow_nodes(port)) >= self.kernel.config.max_shadow_per_port:
+            return "idle", None
+        if not is_shortcut_port and self.graph.port_err_ema[port] <= 1e-4:
+            return "idle", None
+
+        allowed = ("idle", "shortcut") if is_shortcut_port else _EDIT_ACTIONS
+        action = self.scheduler.choose_action(port, allowed_actions=allowed)
+        if action == "idle":
+            self.scheduler.update(port, "idle", 0.0)
+            return "idle", None
+
+        node: Optional[GraphNode] = None
+        if action == "compose":
+            node = self._edit_compose(port)
+        elif action == "branch":
+            node = self._edit_branch(port)
+        elif action == "wire_prev":
+            node = self._edit_wire_prev(port)
+        elif action == "tune":
+            node = self._edit_tune(port)
+        elif action == "shortcut":
+            node = self._edit_shortcut(port)
+
+        if node is None:
+            # Small negative F2-cost signal so fruitless edit types naturally yield to ``idle``!
+            self.scheduler.update(port, action, -0.015)
+        return action, node
