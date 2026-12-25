@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from core.arch.provenance import OperationRef
+from core.arch.types import State
 
 from .bridge import AssociativeIndex, BidirectionalFrontierBridge
 from .execution import RuleExecutor
@@ -29,10 +30,12 @@ from .operators import (
     default_atomic_seed,
     lift_expression,
 )
+from .revision_monitor import RevisionMonitor, _edit_op_name
 
 
 INSTR_NOOP = "NOOP_STOP"
 INSTR_WAKE = "WAKE_ARCHIVE"
+INSTR_REVISE = "REVISE"
 INSTR_STUDY = "STUDY"
 
 
@@ -45,6 +48,8 @@ class GrowthConfig:
     enable_archive_wake: bool = True
     enable_experience_dispatch: bool = True
     enable_bidirectional_bridge: bool = False
+    enable_local_revision: bool = False
+    revision_budget: int = 36
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
     study_cooldown: int = 6
@@ -150,6 +155,14 @@ class SelfGrowingRuntime:
         self.atomics: Dict[str, AtomicOp] = default_atomic_seed()
         self.assoc_index = AssociativeIndex()
         self.bridge = BidirectionalFrontierBridge(associative_index=self.assoc_index)
+        self.revision_monitor: Optional[RevisionMonitor] = (
+            RevisionMonitor(self.store.bank, self.store.obs_names, attn_width=self.gcfg.top_k_operands)
+            if self.gcfg.enable_local_revision
+            else None
+        )
+        self._last_anchor_id: Optional[str] = None
+        self._revise_failures_this_regime: int = 0
+        self.total_revisions: int = 0
 
         self._next_expr_id: int = 1
         self._next_op_id: int = 1
@@ -296,6 +309,216 @@ class SelfGrowingRuntime:
             # Immediate utility signal: waking an archived exact rule avoids a full STUDY!
             return {"ran": True, "woken": woken}, 0.25 - cost - report["replay_cost"], rec.ref
         return {"ran": True, "woken": []}, -cost - report["replay_cost"], rec.ref
+
+    def _select_revision_anchor(self) -> Optional[BoundExpression]:
+        """Pick an existing verified/active ExprNode anchor for cheap local revision."""
+        active_exprs = [
+            be for be in self.store.active_exprs().values() if isinstance(be.expr, ExprNode)
+        ]
+        if active_exprs:
+            return min(active_exprs, key=lambda b: b.recent_err_ema)
+        if self._last_anchor_id is not None:
+            prev = self.store.bound_exprs.get(self._last_anchor_id)
+            if prev is not None and isinstance(prev.expr, ExprNode) and prev.shadow_verified:
+                return prev
+        archived_verified = [
+            be for be in self.store.archived_exprs().values()
+            if isinstance(be.expr, ExprNode) and be.shadow_verified
+        ]
+        if archived_verified:
+            return max(archived_verified, key=lambda b: (b.live_uses, b.mean_shadow_gain))
+        return None
+
+    def _exec_revise(
+        self, fact_index: int, obs_vec: np.ndarray
+    ) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
+        """Processor instruction REVISE: self-monitored local revision of an existing rule anchor."""
+        if self.revision_monitor is None:
+            return {"ran": False, "reason": "disabled"}, 0.0, None
+        anchor = self._select_revision_anchor()
+        if anchor is None or not isinstance(anchor.expr, ExprNode):
+            return {"ran": False, "reason": "no_anchor"}, 0.0, None
+
+        extra = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
+        mat_all, y_all, b_all = self.store.recent_batch(self.gcfg.history_window, extra_inputs=extra)
+        win = len(y_all)
+        split = max(int(0.75 * win), 6)
+        if win - split < 3:
+            return {"ran": False, "reason": "holdout_too_small"}, 0.0, None
+
+        mat_tr = {nm: arr[:split] for nm, arr in mat_all.items()}
+        mat_va = {nm: arr[split:] for nm, arr in mat_all.items()}
+        y_tr, y_va = y_all[:split], y_all[split:]
+        b_va = b_all[split:]
+        base_va_mae = float(np.mean(np.abs(y_va - b_va)))
+        if base_va_mae < 1e-4:
+            return {"ran": False, "reason": "baseline_already_exact"}, 0.0, None
+
+        lifted_all = self.store.op_pool.operators
+        anc_tr = anchor.expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+        anc_va = anchor.expr.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+        if anc_tr is None or anc_va is None:
+            return {"ran": False, "reason": "anchor_unavailable"}, 0.0, None
+
+        self.total_revisions += 1
+        self._steps_since_study = 0
+        anc_tr_pred = anchor.scale * anc_tr + anchor.bias
+        anc_va_pred = anchor.scale * anc_va + anchor.bias
+        anc_tr_mae = float(np.mean(np.abs(y_tr - anc_tr_pred)))
+        anc_va_mae = float(np.mean(np.abs(y_va - anc_va_pred)))
+
+        # Compute residual-salience scores for variables (against anchor's residual!)
+        res_tr = y_tr - anc_tr_pred
+        res_std = float(np.std(res_tr)) + 1e-8
+        var_scores: Dict[str, float] = {}
+        for nm, col in mat_tr.items():
+            cs = float(np.std(col))
+            if cs > 1e-8:
+                c1 = abs(float(np.mean((col - col.mean()) * (res_tr - res_tr.mean()))) / (cs * res_std))
+                sq = col * col
+                c2 = abs(float(np.mean((sq - sq.mean()) * (res_tr - res_tr.mean()))) / ((float(np.std(sq)) + 1e-8) * res_std))
+                var_scores[nm] = max(c1, c2)
+            else:
+                var_scores[nm] = 0.0
+
+        # Focus variables: anchor vars + top attention nodes + top residual-correlated vars
+        focus: List[str] = list(anchor.expr.referenced_vars())
+        for nm in self.revision_monitor.recent_attention_names:
+            if nm in mat_tr and nm not in focus and len(focus) < self.gcfg.top_k_operands:
+                focus.append(nm)
+        for nm, _ in sorted(var_scores.items(), key=lambda kv: -kv[1]):
+            if nm not in focus and len(focus) < self.gcfg.top_k_operands:
+                focus.append(nm)
+
+        budget = min(int(self.gcfg.revision_budget), int(self.kernel.config.max_search_trials))
+        edits = self.revision_monitor.prioritize_edits(
+            anchor.expr, focus, self.atomics, var_scores=var_scores, limit=budget
+        )
+        if not edits:
+            return {"ran": False, "reason": "no_edits"}, 0.0, None
+
+        y_tr_mean = float(np.mean(y_tr))
+        y_tr_c = y_tr - y_tr_mean
+
+        def _fit_affine(arr: np.ndarray) -> Tuple[float, float]:
+            if not self.gcfg.calibrate_linear:
+                return 1.0, 0.0
+            a_mean = float(np.mean(arr))
+            a_c = arr - a_mean
+            denom = float(np.dot(a_c, a_c))
+            if denom < 1e-8:
+                return 1.0, 0.0
+            sc = float(np.dot(a_c, y_tr_c) / denom)
+            bi = y_tr_mean - sc * a_mean
+            if not (isfinite(sc) and isfinite(bi)):
+                return 1.0, 0.0
+            if abs(sc - 1.0) < 1e-3 and abs(bi) < 1e-3:
+                return 1.0, 0.0
+            return sc, bi
+
+        best_edit = None
+        best_tr_mae = anc_tr_mae
+        best_scale, best_bias = 1.0, 0.0
+        trials_used = 0
+        for ed in edits:
+            if trials_used >= budget:
+                break
+            trials_used += 1
+            arr = ed.expression.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
+            if arr is None or float(np.std(arr)) < 1e-6:
+                continue
+            sc, bi = _fit_affine(arr)
+            mae = float(np.mean(np.abs(y_tr - (sc * arr + bi))))
+            if mae < best_tr_mae - 1e-6:
+                best_tr_mae = mae
+                best_edit = ed
+                best_scale, best_bias = sc, bi
+                if mae < 1e-3:
+                    break
+
+        self.total_search_trials += trials_used
+        rev_cost = trials_used * self.kernel.config.trial_cost
+        self.kernel.total_cost_spent += rev_cost
+        edit_kind = best_edit.kind if best_edit is not None else edits[0].kind
+        edit_op = _edit_op_name(best_edit) if best_edit is not None else _edit_op_name(edits[0])
+        rev_rec = self.kernel.ledger.record(
+            fact_index,
+            "revise",
+            f"revise_{edit_kind}",
+            parents=(anchor.origin_ref,),
+            target=anchor.expr_id,
+            cost=rev_cost,
+            reason=f"trials={trials_used},kind={edit_kind}",
+            is_growth_origin=True,
+        )
+
+        accepted = False
+        va_mae = anc_va_mae
+        installed_id: Optional[str] = None
+        rel_gain = 0.0
+        if best_edit is not None:
+            va_arr = best_edit.expression.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
+            if va_arr is not None:
+                va_mae = float(np.mean(np.abs(y_va - (best_scale * va_arr + best_bias))))
+                const_va_mae = float(np.mean(np.abs(y_va - y_tr_mean)))
+                ref_va_mae = min(base_va_mae, const_va_mae, anc_va_mae)
+                rel_gain = (ref_va_mae - va_mae) / max(ref_va_mae, 1e-8)
+                if rel_gain >= self.gcfg.min_holdout_rel_gain and va_mae < anc_va_mae * 0.90:
+                    eid = f"E{self._next_expr_id:04d}"
+                    be_new = BoundExpression(
+                        expr_id=eid,
+                        expr=best_edit.expression,
+                        origin_ref=rev_rec.ref,
+                        status="shadow",
+                        scale=best_scale,
+                        bias=best_bias,
+                    )
+                    try:
+                        self.executor.prepare(be_new)
+                        reg_be, is_new_be = self.store.register_bound_expr(be_new)
+                        if is_new_be:
+                            self._next_expr_id += 1
+                        installed_id = reg_be.expr_id
+                        accepted = True
+                        self._stagnation_steps = 0
+                        self._revise_failures_this_regime = 0
+                    except ValueError:
+                        accepted = False
+
+        if not accepted:
+            self._stagnation_steps += 1
+            self._revise_failures_this_regime += 1
+
+        attn_set = set(self.revision_monitor.recent_attention_names)
+        attn_hit = bool(best_edit is not None and (set(best_edit.expression.referenced_vars()) & attn_set))
+        st_obj = self.store.bank.annotate(State(obs_vec))
+        self.revision_monitor.record_revision(
+            st_obj,
+            edit_kind=edit_kind,
+            op_name=edit_op,
+            anchor_depth=anchor.expr.depth(),
+            err_before=anc_va_mae,
+            err_after=va_mae,
+            trials_used=trials_used,
+            budget=budget,
+            accepted=accepted,
+            immediate_net=-rev_cost,
+            attn_hit=attn_hit,
+            origin_ref=rev_rec.ref,
+        )
+        return (
+            {
+                "ran": True,
+                "anchor": anchor.expr_id,
+                "edit_kind": edit_kind,
+                "trials": trials_used,
+                "installed": installed_id,
+                "expr": best_edit.expression.format() if (accepted and best_edit is not None) else None,
+                "va_rel_gain": round(rel_gain, 4),
+            },
+            -rev_cost,
+            rev_rec.ref,
+        )
 
     def _exec_study(self, fact_index: int) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
         """Processor instruction STUDY: recursive search over atomic ops + active LiftedOperators."""
@@ -650,19 +873,36 @@ class SelfGrowingRuntime:
         self._surprise_ema = 0.85 * self._surprise_ema + 0.15 * cur_err if receipt.fact_index > 0 else cur_err
 
         if report["demoted"] or surprise_spike:
+            if report["demoted"]:
+                for did in report["demoted"]:
+                    be_d = self.store.bound_exprs.get(did)
+                    if be_d is not None and isinstance(be_d.expr, ExprNode) and be_d.shadow_verified:
+                        self._last_anchor_id = did
             boundary = receipt.fact_index if surprise_spike else max(0, receipt.fact_index - 2)
             self.store.mark_regime_boundary(boundary)
             self._stagnation_steps = 0
+            self._revise_failures_this_regime = 0
             self._dynamic_top_k = int(self.gcfg.top_k_operands)
             for ck in list(self.processor.ctx_counts.keys()):
                 if ck[0] and not ck[2]:  # re-open fresh exploration in non-stagnant high-surprise contexts
                     self.processor.ctx_counts[ck][INSTR_WAKE] = 0
+                    self.processor.ctx_counts[ck][INSTR_REVISE] = 0
                     self.processor.ctx_counts[ck][INSTR_STUDY] = 0
 
-        # Route cross-round Royalty Credit straight into ExperienceProcessor!
+        if self.revision_monitor is not None:
+            self.revision_monitor.observe_committed_fact(
+                receipt.node_map,
+                formal_pred=receipt.formal_pred,
+                actual_y=actual_y,
+                regime_reset=bool(report["demoted"] or surprise_spike),
+            )
+
+        # Route cross-round Royalty Credit straight into ExperienceProcessor & RevisionMonitor!
         royalties = report["royalties"]
         if royalties:
             self.processor.apply_royalties(royalties)
+            if self.revision_monitor is not None:
+                self.revision_monitor.apply_royalties(royalties)
             self._stagnation_steps = 0
 
         # Promote lifted parents of newly promoted bound expressions
@@ -683,11 +923,19 @@ class SelfGrowingRuntime:
         stagnant = self._stagnation_steps >= self.gcfg.stagnation_threshold
         can_wake = has_archive and self.gcfg.enable_archive_wake and self._steps_since_wake >= self.gcfg.wake_cooldown and regime_len >= 3
         can_study = regime_len >= self.gcfg.min_facts_to_study and self._steps_since_study >= self.gcfg.study_cooldown
+        can_revise = (
+            self.revision_monitor is not None
+            and can_study
+            and self._revise_failures_this_regime < 1
+            and self._select_revision_anchor() is not None
+        )
 
         ctx_key = (high_surprise, has_archive, stagnant, evidence_mature)
         legal: List[str] = [INSTR_NOOP]
         if high_surprise and can_wake:
             legal.append(INSTR_WAKE)
+        if high_surprise and can_revise:
+            legal.append(INSTR_REVISE)
         if high_surprise and can_study:
             legal.append(INSTR_STUDY)
 
@@ -707,6 +955,11 @@ class SelfGrowingRuntime:
         if chosen_instr == INSTR_WAKE:
             detail, imm_net, oref = self._exec_wake_archive(report)
             self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
+            instr_out.update(detail)
+        elif chosen_instr == INSTR_REVISE:
+            detail, imm_net, oref = self._exec_revise(receipt.fact_index, receipt.obs_vec)
+            if detail.get("ran"):
+                self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
             instr_out.update(detail)
         elif chosen_instr == INSTR_STUDY:
             detail, imm_net, oref = self._exec_study(receipt.fact_index)

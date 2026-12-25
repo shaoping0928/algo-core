@@ -353,3 +353,25 @@ flowchart TD
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest -q tests.test_self_growing_receipts tests.test_self_growing_transfer
 ```
+
+---
+
+## 十四、v3.8 瘦内核收口：v2 自监视 + 注意力定向 + `REVISE` 局部修订接入主运行器
+
+将第二版学习内核里最核心的自监视与注意力原语（`AttentionSignals`、`InternalTransitions`、`LocalTransitionLearner`）与第三版 `local_revision.local_edits`、`Tape / RuleExecutor` 及跨轮版税账本收口进唯一主干 `SelfGrowingRuntime`：
+
+- 新增 [revision_monitor.py](../../core/self_growing/revision_monitor.py)（`RevisionMonitor`）：
+  1. 在已结算事实上推进只读/因果隔离的 v2 `AttentionSignals`，提取变化/惊讶/频移节点；
+  2. 在宿主 `NodeBank` 上注册 `rev.*` 通道的 v2 `InternalTransitions`，记录每次局部修订的修改类型（`rebind / bypass / operator / extend`）、前后误差与试算比例；
+  3. 接收 `ProvenanceLedger` 跨轮版税回流，实时重排后续 `local_edits` 枚举顺序。
+- 在 [runtime.py](../../core/self_growing/runtime.py) 中为 `ExperienceProcessor` 新增一等指令 `INSTR_REVISE`（`GrowthConfig.enable_local_revision`）：遇到新误差时优先在已有锚点规则附近以极低预算（默认 36 次试算）做定向局部修订，经 `RuleExecutor.prepare` 编译为 `Tape` 并过 F4 影子门控；若同阶段局部修订未命中，立刻让位于全量 `STUDY`，避免饿死或自锁。
+
+新增单测 [test_self_growing_revision_monitor.py](../../tests/test_self_growing_revision_monitor.py)，全量 `test_self_growing*.py` + 注意力回归 **177 / 177 全通过**。严格配对审计 [v3_8_self_monitored_revision.py](../../probes/self_growing/v3_8_self_monitored_revision.py)（6 种子配对，计入全部搜索、修订、唤醒与影子费用，结果落盘 `results/self_growing/v3_8_self_monitored_revision.json`，5.8s）：
+
+| 场景（每组 6 种子） | 仅全量 `STUDY` 基线 | **v3.8 自监视局部修订 (`REVISE` + `STUDY`)** | 结论与诚实边界 |
+| --- | :---: | :---: | --- |
+| **R1 局部扩展**（12 维：`x0*x1 → +x2 → -x2`） | MAE `0.9028`，试算 `1292.5`，总费 `3.126` | **MAE `0.0376`（降 `24×`），试算 `257.3`（省 `5.02×`），总费 `1.077`（`6/6` 更省）** | 版税回流 `extend: +42.31`，第三段仅 `6` 次试算完成修订 |
+| **R2 连续重绑定**（16 维：`x0*x1 → x4 → x9 → x13`） | MAE `0.0000`，试算 `1014.2`，总费 `2.613` | **MAE `0.0405`，试算 `290.2`（省 `3.50×`），总费 `1.167`（`6/6` 更省）** | 版税回流 `rebind: +32.68`，末段 16 维仅 `12` 次试算命中 |
+| **R3 算子变异 + 回到旧任务**（12 维） | MAE `0.6523`，试算 `1733.3`，总费 `5.640` | **MAE `0.6695`，试算 `961.8`（省 `1.80×`），总费 `4.149`（`5/6` 更省）** | 不破坏旧任务唤醒，费用稳定下降 |
+| **R4a 完全无关跳转**（`x0*x1 → sq(x5)+x6`） | MAE `0.0000`，试算 `148.0`，总费 `0.737` | MAE `0.1051`，试算 `251.2`，总费 `0.936`（`0/6` 更省） | **诚实代价**：单次局部试探失败后立刻升级 `STUDY`，无关跳转会付出约 `+0.20` 试探成本 |
+| **R4b 纯噪声安全对照**（6 种子） | — | **噪声后活跃误晋升 `0/6`** | 严守 F4 留出与影子门控，不因局部修订放松噪声防线 |

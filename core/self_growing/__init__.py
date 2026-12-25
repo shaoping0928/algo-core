@@ -44,9 +44,11 @@ from .operators import (
 )
 from .program import RuleProgram
 from .recursive import RecursiveConfig, RecursiveRuntime
+from .revision_monitor import EDIT_KINDS, RevisionMonitor
 from .tape import Tape, instruction
 from .runtime import (
     INSTR_NOOP,
+    INSTR_REVISE,
     INSTR_STUDY,
     INSTR_WAKE,
     ExperienceProcessor,
@@ -77,6 +79,7 @@ __all__ = [
     "ControlConfig",
     "CooccurrenceGraph",
     "DerivedNodeSpec",
+    "EDIT_KINDS",
     "ExperienceProcessor",
     "ExprNode",
     "FrozenForecast",
@@ -87,6 +90,7 @@ __all__ = [
     "GrowthCreditStats",
     "HomeostasisPool",
     "INSTR_NOOP",
+    "INSTR_REVISE",
     "INSTR_STUDY",
     "INSTR_WAKE",
     "ImmutableKernel",
@@ -104,6 +108,7 @@ __all__ = [
     "ProvenanceLedger",
     "RecursiveConfig",
     "RecursiveRuntime",
+    "RevisionMonitor",
     "RuleProgram",
     "RuntimeRoutine",
     "SELF_MONITOR_NODES",
