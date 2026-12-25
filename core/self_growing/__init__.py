@@ -46,6 +46,16 @@ from .operators import (
 from .program import RuleProgram
 from .recursive import RecursiveConfig, RecursiveRuntime
 from .revision_monitor import EDIT_KINDS, RevisionMonitor
+from .stateful import (
+    HiddenStateReading,
+    StatefulDiscoveryResult,
+    build_accumulator_program,
+    build_bias_tracker_program,
+    build_momentum_program,
+    build_scale_tracker_program,
+    diagnose_hidden_state,
+    discover_stateful_program,
+)
 from .study_value import MemoryGateReading, MemoryStudyGate
 from .tape import Tape, instruction
 from .runtime import (
@@ -91,6 +101,7 @@ __all__ = [
     "FundingConfig",
     "GrowthConfig",
     "GrowthCreditStats",
+    "HiddenStateReading",
     "HomeostasisPool",
     "INSTR_NOOP",
     "INSTR_REVISE",
@@ -120,6 +131,7 @@ __all__ = [
     "SelfGrowingControlAgent",
     "SelfGrowingNodeSpace",
     "SelfGrowingRuntime",
+    "StatefulDiscoveryResult",
     "ShortTermFrame",
     "SymbolicBidirectionalBridge",
     "SymbolicConfig",
@@ -129,8 +141,14 @@ __all__ = [
     "TransitionPathResult",
     "UnifiedHybridRuntime",
     "UnifiedNodeStore",
+    "build_accumulator_program",
+    "build_bias_tracker_program",
+    "build_momentum_program",
+    "build_scale_tracker_program",
     "default_atomic_seed",
+    "diagnose_hidden_state",
     "discover_conditional_gate",
+    "discover_stateful_program",
     "instruction",
     "lift_expression",
 ]

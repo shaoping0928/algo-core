@@ -32,6 +32,7 @@ from .operators import (
     lift_expression,
 )
 from .revision_monitor import RevisionMonitor, _edit_op_name
+from .stateful import diagnose_hidden_state, discover_stateful_program
 from .study_value import MemoryStudyGate
 
 
@@ -58,6 +59,9 @@ class GrowthConfig:
     memory_gate_probe_interval: int = 12
     enable_conditional_gating: bool = False
     gate_min_rel_gain: float = 0.15
+    enable_stateful_growth: bool = False
+    stateful_diag_threshold: float = 0.16
+    stateful_min_rel_gain: float = 0.20
     parsimony_penalty: float = 0.0
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
@@ -75,12 +79,13 @@ class GrowthConfig:
 
     @classmethod
     def recommended(cls, **overrides: Any) -> "GrowthConfig":
-        """Verified full v3.12 unified stack preset (bridge + local revision + memory gate + conditional gating)."""
+        """Verified full v3.13 unified stack preset (bridge + revision + memory gate + gating + stateful growth)."""
         params: Dict[str, Any] = dict(
             enable_bidirectional_bridge=True,
             enable_local_revision=True,
             enable_memory_study_gate=True,
             enable_conditional_gating=True,
+            enable_stateful_growth=True,
         )
         params.update(overrides)
         return cls(**params)
@@ -892,6 +897,60 @@ class SelfGrowingRuntime:
                     best_bias = 0.0
                     best_tr_mae = float(np.mean(np.abs(y_tr - p_tr_g)))
 
+        # Phase F (v3.13): Hidden-State Diagnostic Routing -> Online Stateful RuleProgram Growth!
+        # Only activates when causal temporal self-diagnosis detects unobserved hidden-state dynamics
+        # (zero wasted trials on pure noise or solved stateless laws!).
+        stateful_prog: Optional[RuleProgram] = None
+        stateful_desc: Optional[str] = None
+        stateful_va_mae: Optional[float] = None
+        if self.gcfg.enable_stateful_growth and best_tr_mae >= 1e-2:
+            cur_tr_mae = float(np.mean(np.abs(y_tr - b_all[:split])))
+            cur_va_mae = min(base_va_mae, float(np.mean(np.abs(y_va - y_tr_mean))))
+            pred_all = b_all
+            if best_expr is not None:
+                p_all = best_expr.eval_batch(mat_all, atomic_ops=self.atomics, lifted_ops=lifted_all)
+                if p_all is not None and len(p_all) == len(y_all):
+                    cal_all = best_scale * p_all + best_bias
+                    pred_all = cal_all
+                    cur_tr_mae = min(cur_tr_mae, float(np.mean(np.abs(y_tr - cal_all[:split]))))
+                    cur_va_mae = min(cur_va_mae, float(np.mean(np.abs(y_va - cal_all[split:]))))
+            hs = diagnose_hidden_state(
+                y_all,
+                pred_all,
+                mat={nm: mat_all[nm] for nm in self.store.obs_names if nm in mat_all},
+                threshold=self.gcfg.stateful_diag_threshold,
+            )
+            if hs.is_stateful and cur_va_mae >= 1e-2:
+                pool = [fr for fr in self.store.short_term if fr.fact_index >= self.store._regime_start_fact]
+                if not pool:
+                    pool = self.store.short_term
+                seq_frames = [(fr.node_map, float(fr.actual_y)) for fr in pool[-win:]]
+                extra_drv: List[ExprNode] = []
+                if best_expr is not None:
+                    extra_drv.append(best_expr)
+                d1_pool.sort(key=lambda item: item[0])
+                for _, ex_d1, _ in d1_pool[:8]:
+                    extra_drv.append(ex_d1)
+                rem_st = max(budget - trials_used, 0)
+                if rem_st < 24:
+                    rem_st = min(36, budget)
+                sres = discover_stateful_program(
+                    seq_frames,
+                    operands=operands,
+                    extra_drive_exprs=extra_drv,
+                    lifted_ops=lifted_all,
+                    best_stateless_tr_mae=cur_tr_mae,
+                    best_stateless_va_mae=cur_va_mae,
+                    budget_trials=rem_st,
+                    min_rel_gain=self.gcfg.stateful_min_rel_gain,
+                    max_program_steps=self.kernel.config.max_program_steps,
+                )
+                trials_used += sres.trials_used
+                if sres.program is not None:
+                    stateful_prog = sres.program
+                    stateful_desc = sres.description
+                    stateful_va_mae = sres.val_mae
+
         self.total_search_trials += trials_used
         study_cost = trials_used * self.kernel.config.trial_cost
         self.kernel.total_cost_spent += study_cost
@@ -903,6 +962,43 @@ class SelfGrowingRuntime:
             reason=f"trials={trials_used}",
             is_growth_origin=True,
         )
+
+        if stateful_prog is not None and stateful_va_mae is not None:
+            const_va_mae = float(np.mean(np.abs(y_va - y_tr_mean)))
+            ref_va_mae = min(base_va_mae, const_va_mae)
+            st_rel_gain = (ref_va_mae - stateful_va_mae) / max(ref_va_mae, 1e-8)
+            if st_rel_gain >= self.gcfg.min_holdout_rel_gain:
+                eid = f"E{self._next_expr_id:04d}"
+                be_st = BoundExpression(
+                    expr_id=eid,
+                    expr=stateful_prog,
+                    origin_ref=study_rec.ref,
+                    status="shadow",
+                )
+                try:
+                    self.executor.prepare(be_st)
+                    reg_be, is_new_be = self.store.register_bound_expr(be_st)
+                    if is_new_be:
+                        self._next_expr_id += 1
+                    self._stagnation_steps = 0
+                    return (
+                        {
+                            "ran": True,
+                            "trials": trials_used,
+                            "budget_hit": trials_used >= budget,
+                            "diagnosis": "verified_holdout",
+                            "nominated": operands,
+                            "installed": reg_be.expr_id,
+                            "expr": stateful_desc or stateful_prog.format(),
+                            "stateful": True,
+                            "lifted": None,
+                            "va_rel_gain": round(st_rel_gain, 4),
+                        },
+                        -study_cost,
+                        study_rec.ref,
+                    )
+                except ValueError:
+                    pass
 
         if best_expr is None:
             self._stagnation_steps += 1
@@ -1107,8 +1203,26 @@ class SelfGrowingRuntime:
                 )
                 reading = self.memory_gate.evaluate(frames_for_gate, self.store.obs_names)
                 if reading is not None:
+                    eff_gain = reading.recall_gain
+                    temp_score = 0.0
+                    if self.gcfg.enable_stateful_growth and len(frames_for_gate) >= 12:
+                        y_g = np.asarray([float(fr.actual_y) for fr in frames_for_gate], dtype=np.float64)
+                        p_g = np.asarray(
+                            [float(fr.formal_pred if fr.formal_pred is not None else fr.baseline_pred) for fr in frames_for_gate],
+                            dtype=np.float64,
+                        )
+                        mat_g = {
+                            nm: np.asarray([float(fr.node_map.get(nm, 0.0)) for fr in frames_for_gate], dtype=np.float64)
+                            for nm in self.store.obs_names
+                        }
+                        hs_g = diagnose_hidden_state(
+                            y_g, p_g, mat=mat_g, threshold=self.gcfg.stateful_diag_threshold
+                        )
+                        temp_score = hs_g.temporal_score
+                        if temp_score > eff_gain:
+                            eff_gain = temp_score
                     self._steps_since_gate_probe = 0
-                    self._last_recall_gain = reading.recall_gain
+                    self._last_recall_gain = eff_gain
                     obs_cost = reading.distance_pairs * self.kernel.config.eval_cost * 0.02
                     self.kernel.total_cost_spent += obs_cost
                     self.kernel.ledger.record(
@@ -1116,14 +1230,15 @@ class SelfGrowingRuntime:
                         "observe",
                         "memory_study_gate",
                         cost=obs_cost,
-                        reason=f"gain={reading.recall_gain:.4f},n={reading.n_frames}",
+                        reason=f"gain={eff_gain:.4f},temp={temp_score:.4f},n={reading.n_frames}",
                     )
                     gate_event = {
-                        "recall_gain": round(reading.recall_gain, 4),
+                        "recall_gain": round(eff_gain, 4),
+                        "temporal_score": round(temp_score, 4),
                         "obs_cost": round(obs_cost, 5),
                         "action": "pass",
                     }
-                    if is_stopped_or_stagnant and reading.recall_gain >= self.gcfg.memory_gate_reopen_gain:
+                    if is_stopped_or_stagnant and eff_gain >= self.gcfg.memory_gate_reopen_gain:
                         # World became learnable again after noise/stop -> break irreversible NOOP lock!
                         self.memory_gate.total_reopens += 1
                         boundary = max(0, receipt.fact_index - reading.n_frames)
@@ -1143,7 +1258,7 @@ class SelfGrowingRuntime:
                         if INSTR_STUDY not in legal:
                             legal.append(INSTR_STUDY)
                         gate_event["action"] = "reopen"
-                    elif want_pre_veto and reading.recall_gain < self.gcfg.memory_gate_min_gain:
+                    elif want_pre_veto and eff_gain < self.gcfg.memory_gate_min_gain:
                         # Similar inputs show no consistent error -> veto wasteful search on noise!
                         self.memory_gate.total_vetoes += 1
                         legal = [i for i in legal if i not in (INSTR_STUDY, INSTR_REVISE)]
