@@ -55,6 +55,7 @@ class GrowthConfig:
     memory_gate_min_gain: float = 0.04
     memory_gate_reopen_gain: float = 0.10
     memory_gate_probe_interval: int = 12
+    parsimony_penalty: float = 0.0
     calibrate_linear: bool = False
     min_facts_to_study: int = 16
     study_cooldown: int = 6
@@ -580,6 +581,7 @@ class SelfGrowingRuntime:
         best_scale: float = 1.0
         best_bias: float = 0.0
         best_tr_mae: float = float(np.mean(np.abs(y_tr - b_all[:split])))
+        best_tr_obj: float = best_tr_mae
         y_tr_mean = float(np.mean(y_tr))
         y_tr_c = y_tr - y_tr_mean
 
@@ -600,7 +602,7 @@ class SelfGrowingRuntime:
             return sc, bi
 
         def _try_expr(expr: ExprNode) -> Optional[np.ndarray]:
-            nonlocal trials_used, best_expr, best_scale, best_bias, best_tr_mae
+            nonlocal trials_used, best_expr, best_scale, best_bias, best_tr_mae, best_tr_obj
             if trials_used >= budget:
                 return None
             trials_used += 1
@@ -610,7 +612,9 @@ class SelfGrowingRuntime:
             sc, bi = _fit_affine(arr)
             pred_tr = sc * arr + bi
             mae = float(np.mean(np.abs(y_tr - pred_tr)))
-            if mae < best_tr_mae - 1e-6:
+            obj = mae + self.gcfg.parsimony_penalty * expr.size()
+            if obj < best_tr_obj - 1e-6:
+                best_tr_obj = obj
                 best_tr_mae = mae
                 best_expr = expr
                 best_scale = sc
@@ -752,12 +756,16 @@ class SelfGrowingRuntime:
             )
             trials_used += bres.trials_used
             if bres.best_expr is not None:
-                cur_best_va = base_va_mae
+                cur_best_obj = base_va_mae
                 if best_expr is not None:
                     va_cur = best_expr.eval_batch(mat_va, atomic_ops=self.atomics, lifted_ops=lifted_all)
                     if va_cur is not None:
-                        cur_best_va = float(np.mean(np.abs(y_va - (best_scale * va_cur + best_bias))))
-                if bres.best_val_mae + 1e-6 < cur_best_va:
+                        cur_best_obj = (
+                            float(np.mean(np.abs(y_va - (best_scale * va_cur + best_bias))))
+                            + self.gcfg.parsimony_penalty * best_expr.size()
+                        )
+                bridge_obj = bres.best_val_mae + self.gcfg.parsimony_penalty * bres.best_expr.size()
+                if bridge_obj + 1e-6 < cur_best_obj:
                     p_tr_b = bres.best_expr.eval_batch(mat_tr, atomic_ops=self.atomics, lifted_ops=lifted_all)
                     if p_tr_b is not None:
                         sc_b, bi_b = _fit_affine(p_tr_b)

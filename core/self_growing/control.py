@@ -29,7 +29,7 @@ from core.arch.types import Signal, State, StateTransition
 
 from .kernel import KernelConfig
 from .operators import ExprNode, LiftedOperator
-from .runtime import GrowthConfig, SelfGrowingRuntime
+from .runtime import GrowthConfig, INSTR_REVISE, INSTR_STUDY, SelfGrowingRuntime
 
 
 @dataclass(frozen=True)
@@ -114,6 +114,7 @@ class SelfGrowingControlAgent:
             min_holdout_rel_gain=0.12,
             history_window=96,
             min_ctx_trials=4,
+            enable_internal_operands=False,
         )
         self.risk_engine = SelfGrowingRuntime(
             obs_names,
@@ -136,6 +137,14 @@ class SelfGrowingControlAgent:
         self._action_seqs: Tuple[Tuple[int, ...], ...] = tuple(all_seqs)
         self.episodes_seen: int = 0
         self.total_steps: int = 0
+        self._dying_without_active: int = 0
+        # Outer closed-loop episode outcome memory per shadow-verified hazard rule (task-agnostic!)
+        self._rule_ep_count: Dict[str, int] = {}
+        self._rule_ep_net_sum: Dict[str, float] = {}
+        self._rule_ep_steps_sum: Dict[str, float] = {}
+        self._baseline_ep_count: int = 0
+        self._baseline_ep_net_sum: float = 0.0
+        self._baseline_ep_steps_sum: float = 0.0
 
     def _update_scale(self, obs: np.ndarray) -> None:
         self._obs_count += 1
@@ -226,33 +235,150 @@ class SelfGrowingControlAgent:
                 return int(self.action_space[-1]) if self.rng.random() < 0.80 else int(self.action_space[0])
         return int(self.action_space[int(self.rng.integers(0, len(self.action_space)))])
 
-    def select_action(self, obs: np.ndarray, action_history: Sequence[int], *, explore: bool = False) -> int:
+    def _shrunk_rule_utility(self, eid: str) -> float:
+        """Empirical-Bayes shrunk step-weighted net utility rate (immune to Jensen 1/steps distortion)."""
+        if self._baseline_ep_count > 0 and self._baseline_ep_steps_sum > 0.0:
+            prior_net = self._baseline_ep_net_sum / self._baseline_ep_count
+            prior_steps = self._baseline_ep_steps_sum / self._baseline_ep_count
+        else:
+            prior_net = -1.0
+            prior_steps = 20.0
+        steps = self._rule_ep_steps_sum.get(eid, 0.0)
+        if steps <= 0.0:
+            return prior_net / prior_steps
+        return (self._rule_ep_net_sum.get(eid, 0.0) + prior_net) / (steps + prior_steps)
+
+    def _select_closed_loop_champion(self):
+        """Return the shadow-verified physical ExprNode with highest Empirical-Bayes closed-loop utility."""
+        if not self.cfg.enable_growth or not self._rule_ep_count:
+            return None
+        obs_set = set(self.risk_engine.store.obs_names)
+        base_u = (
+            self._baseline_ep_net_sum / self._baseline_ep_steps_sum
+            if self._baseline_ep_steps_sum > 0.0
+            else -float("inf")
+        )
+        best_be = None
+        best_key = (-float("inf"), -float("inf"))
+        for eid, n in self._rule_ep_count.items():
+            if n <= 0:
+                continue
+            be = self.risk_engine.store.bound_exprs.get(eid)
+            if (
+                be is None
+                or not be.shadow_verified
+                or not isinstance(be.expr, ExprNode)
+                or not set(be.expr.referenced_vars()).issubset(obs_set)
+            ):
+                continue
+            u = self._shrunk_rule_utility(eid)
+            if self._baseline_ep_steps_sum > 0.0 and u <= base_u:
+                continue
+            key = (u, -be.recent_err_ema + 0.05 * be.mean_shadow_gain)
+            if key > best_key:
+                best_key = key
+                best_be = be
+        return best_be
+
+    def best_hazard_expr(self) -> Optional[str]:
+        """Return the highest-utility verified hazard expression (or active expression if none tested yet)."""
+        be = self._select_active_fast_expr(explore=False)
+        return be.expr.format() if be is not None else None
+
+    def _select_active_fast_expr(self, *, explore: bool = True):
+        """Return the winning BoundExpression for rollout evaluation.
+
+        During greedy deployment (explore=False), prefers the shadow-verified rule with highest
+        Empirical-Bayes closed-loop survival utility (immune to Prevention-Paradox churn!).
+        During training (explore=True), explores untested active rules first and otherwise balances
+        closed-loop utility with inner supervised score (preserving exact RuleExecutor parity when
+        no closed-loop episodes have been recorded yet).
+        """
+        if not self.cfg.enable_growth:
+            return None
+        if not explore:
+            champ = self._select_closed_loop_champion()
+            if champ is not None:
+                return champ
+        obs_set = set(self.risk_engine.store.obs_names)
+        actives = [
+            be
+            for be in self.risk_engine.store.bound_exprs.values()
+            if be.status == "active"
+            and isinstance(be.expr, ExprNode)
+            and set(be.expr.referenced_vars()).issubset(obs_set)
+        ]
+        if not actives:
+            return None
+        if not self._rule_ep_count:
+            return max(actives, key=lambda be: -be.recent_err_ema + 0.05 * be.mean_shadow_gain)
+        untested = [be for be in actives if self._rule_ep_count.get(be.expr_id, 0) == 0]
+        if explore and untested:
+            return max(untested, key=lambda be: -be.recent_err_ema + 0.05 * be.mean_shadow_gain)
+        return max(
+            actives,
+            key=lambda be: (
+                self._shrunk_rule_utility(be.expr_id),
+                -be.recent_err_ema + 0.05 * be.mean_shadow_gain,
+            ),
+        )
+
+    def _eval_hazards_batch(self, obs_batch: np.ndarray, obs_std: np.ndarray, fast_be) -> np.ndarray:
+        """Vectorized batch hazard evaluation with exact numerical parity to RuleExecutor.preview."""
+        zn_batch = np.clip((obs_batch - self._obs_mean) / obs_std, -8.0, 8.0) * self._ctrl_mask
+        if fast_be is not None:
+            mat = {f"x{i}": zn_batch[:, i] for i in range(self.obs_dim)}
+            arr = fast_be.expr.eval_batch(
+                mat,
+                atomic_ops=self.risk_engine.atomics,
+                lifted_ops=self.risk_engine.store.op_pool.operators,
+            )
+            if arr is not None:
+                vals = fast_be.scale * arr + fast_be.bias
+                if np.all(np.isfinite(vals)):
+                    return vals
+        return np.asarray([self._eval_hazard(obs_batch[i]) for i in range(len(obs_batch))], dtype=np.float64)
+
+    def select_action(
+        self,
+        obs: np.ndarray,
+        action_history: Sequence[int],
+        *,
+        explore: bool = False,
+        driver_be=None,
+    ) -> int:
         if not self._world_fitted or (explore and (self.total_steps < self.cfg.cold_start_steps or self.rng.random() < self.cfg.epsilon_explore)):
             return self._sample_explore_action()
 
         hist0 = np.asarray(action_history, dtype=np.float64) if self.cfg.lag > 0 else np.zeros(0, dtype=np.float64)
-        best_a = self.action_space[0]
-        best_cost = 1e18
+        n_seqs = len(self._action_seqs)
+        eff_horizon = len(self._action_seqs[0])
+        obs_std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-4))
+        fast_be = driver_be if driver_be is not None else self._select_active_fast_expr(explore=explore)
 
-        for seq in self._action_seqs:
-            st = State(obs.copy())
-            h = hist0.copy()
-            cost = 0.0
-            disc = 1.0
-            for step_i, a in enumerate(seq):
-                st = self.world_model.predict(st, int(a), h)
-                # Only score post-lag states that the chosen action sequence can actually influence!
-                if step_i >= self.cfg.lag:
-                    cost += disc * self._eval_hazard(st.vector)
-                    disc *= self.cfg.gamma
+        # Roll out all M candidate action sequences in lockstep and batch-evaluate hazards per post-lag step!
+        states = [State(obs.copy()) for _ in range(n_seqs)]
+        hists = [hist0.copy() for _ in range(n_seqs)]
+        costs = np.zeros(n_seqs, dtype=np.float64)
+        obs_buf = np.empty((n_seqs, self.obs_dim), dtype=np.float64)
+        disc = 1.0
+
+        for step_i in range(eff_horizon):
+            for idx in range(n_seqs):
+                a = int(self._action_seqs[idx][step_i])
+                st = self.world_model.predict(states[idx], a, hists[idx])
+                states[idx] = st
+                obs_buf[idx] = st.vector
                 if self.cfg.lag > 0:
                     if self.cfg.lag > 1:
-                        h[:-1] = h[1:]
-                    h[-1] = float(a)
-            if cost < best_cost:
-                best_cost = cost
-                best_a = int(seq[0])
-        return best_a
+                        hists[idx][:-1] = hists[idx][1:]
+                    hists[idx][-1] = float(a)
+            if step_i >= self.cfg.lag:
+                costs += disc * self._eval_hazards_batch(obs_buf, obs_std, fast_be)
+                disc *= self.cfg.gamma
+
+        best_idx = int(np.argmin(costs))
+        return int(self._action_seqs[best_idx][0])
 
     def run_episode(self, env, *, max_steps: int = 500, train: bool = True) -> Dict[str, Any]:
         """Run one episode in ``env``; if ``train=True``, settle transitions & grow hazard rules."""
@@ -264,12 +390,16 @@ class SelfGrowingControlAgent:
         total_dopamine = 0.0
         total_pain = 0.0
         steps = 0
+        was_warm = self._world_fitted and (not train or self.total_steps >= self.cfg.cold_start_steps)
+        ep_be = self._select_active_fast_expr(explore=train) if was_warm else None
 
         for step in range(max_steps):
             if train:
                 self._update_scale(obs)
             h_arr = np.asarray(list(hist), dtype=np.float64) if self.cfg.lag > 0 else np.zeros(0, dtype=np.float64)
-            action = self.select_action(obs, list(hist) if self.cfg.lag > 0 else (), explore=train)
+            action = self.select_action(
+                obs, list(hist) if self.cfg.lag > 0 else (), explore=train, driver_be=ep_be
+            )
             nxt, signal, done = env.step(action)
             nxt = np.asarray(nxt, dtype=np.float64).reshape(-1)
 
@@ -319,6 +449,29 @@ class SelfGrowingControlAgent:
                     "active_hazard_exprs": [],
                 }
 
+            # Credit real closed-loop control outcome to the rule that drove this warm episode!
+            if was_warm and steps > 0:
+                ep_net = total_dopamine - total_pain
+                if ep_be is not None:
+                    eid = ep_be.expr_id
+                    self._rule_ep_count[eid] = self._rule_ep_count.get(eid, 0) + 1
+                    self._rule_ep_net_sum[eid] = self._rule_ep_net_sum.get(eid, 0.0) + ep_net
+                    self._rule_ep_steps_sum[eid] = self._rule_ep_steps_sum.get(eid, 0.0) + float(steps)
+                else:
+                    self._baseline_ep_count += 1
+                    self._baseline_ep_net_sum += ep_net
+                    self._baseline_ep_steps_sum += float(steps)
+
+            # Anti-Prevention-Paradox: a completely pain-free episode drove by a verified rule succeeded;
+            # settling 16 zero-hazard frames would falsely punish the very rule that prevented all pain.
+            if ep_be is not None and total_pain <= 1e-9:
+                return {
+                    "steps": steps,
+                    "dopamine": round(total_dopamine, 3),
+                    "pain": round(total_pain, 3),
+                    "active_hazard_exprs": [be.expr.format() for be in self.risk_engine.store.active_exprs().values()],
+                }
+
             # Compute real discounted terminal-pain hazard targets for this episode (strictly post-episode!)
             n = len(ep_obs)
             hazards = np.zeros(n, dtype=np.float64)
@@ -326,16 +479,33 @@ class SelfGrowingControlAgent:
             for t in range(n - 1, -1, -1):
                 running = max(ep_pains[t], self.cfg.risk_discount * running)
                 hazards[t] = running
-            # Detect unexpected catastrophic termination (active rule predicted low hazard right before pain!)
+            # Detect unexpected catastrophe OR persistent dying with 0 active rules (never lock in NOOP while dying!)
+            has_active = bool(self.risk_engine.store.active_exprs())
+            if has_active:
+                self._dying_without_active = 0
+            elif n > 0 and ep_pains[-1] > 0.5:
+                self._dying_without_active += 1
+
             unexpected_catastrophe = (
                 n > 0
                 and ep_pains[-1] > 0.5
-                and bool(self.risk_engine.store.active_exprs())
+                and has_active
                 and self._eval_hazard(ep_obs[-1]) < 0.45 * ep_pains[-1]
             )
-            if unexpected_catastrophe:
+            need_reopen = self.cfg.enable_growth and (
+                unexpected_catastrophe or (not has_active and self._dying_without_active >= 4 and self._dying_without_active % 4 == 0)
+            )
+            if need_reopen:
                 self.risk_engine._stagnation_steps = 0
                 self.risk_engine._revise_failures_this_regime = 0
+                for ck in list(self.risk_engine.processor.ctx_counts.keys()):
+                    if ck[0]:
+                        self.risk_engine.processor.ctx_counts[ck][INSTR_REVISE] = 0
+                        self.risk_engine.processor.ctx_counts[ck][INSTR_STUDY] = 0
+                        if self.risk_engine.processor.ctx_value[ck].get(INSTR_STUDY, 0.0) < 0.0:
+                            self.risk_engine.processor.ctx_value[ck][INSTR_STUDY] = 0.0
+                        if self.risk_engine.processor.ctx_value[ck].get(INSTR_REVISE, 0.0) < 0.0:
+                            self.risk_engine.processor.ctx_value[ck][INSTR_REVISE] = 0.0
             # Subsample up to 16 informative frames (focus more tightly near unexpected catastrophe!)
             if n <= 16:
                 idxs = list(range(n))

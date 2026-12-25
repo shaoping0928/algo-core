@@ -451,12 +451,38 @@ class UnifiedNodeStore:
         return sorted(utilities, key=lambda eid: (eid in preferred, utilities[eid]))[:excess]
 
     def enforce_expr_capacity(self, *, exclude: set[str] | None = None) -> List[str]:
-        demoted = self.expression_overflow(
+        preferred = exclude or set()
+        demoted: List[str] = []
+        # Deduplicate active calibrated variants of the same canonical ExprNode tree:
+        # keep only the strongest active calibration per tree so refits never occupy
+        # multiple active slots simultaneously.
+        by_tree: Dict[Tuple[Any, ...], List[str]] = {}
+        for eid, be in self.active_exprs().items():
+            if isinstance(be.expr, ExprNode):
+                by_tree.setdefault(be.expr.canonical_key(), []).append(eid)
+        for eids in by_tree.values():
+            if len(eids) <= 1:
+                continue
+            keeper = max(
+                eids,
+                key=lambda eid: (
+                    eid in preferred,
+                    -self.bound_exprs[eid].recent_err_ema,
+                    self.bound_exprs[eid].live_mae_gain_sum,
+                ),
+            )
+            for eid in eids:
+                if eid != keeper:
+                    self.bound_exprs[eid].status = "archived"
+                    demoted.append(eid)
+
+        cap_demoted = self.expression_overflow(
             {eid: (-be.recent_err_ema, be.live_mae_gain_sum) for eid, be in self.active_exprs().items()},
-            preferred=exclude or set(),
+            preferred=preferred,
         )
-        for eid in demoted:
+        for eid in cap_demoted:
             self.bound_exprs[eid].status = "archived"
+        demoted.extend(cap_demoted)
         return demoted
 
     def wake_matching_archived_exprs(
