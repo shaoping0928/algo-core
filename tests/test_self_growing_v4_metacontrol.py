@@ -56,6 +56,7 @@ class TestMetaControl(unittest.TestCase):
             self.assertTrue(0.0 <= vec["int_novelty"] <= 1.0)
             self.assertTrue(0.0 <= vec["int_fail_streak"] <= 1.5)
             self.assertIn(vec["int_has_active"], (0.0, 1.0))
+            self.assertTrue(0.0 <= vec["int_tail_err"] <= 3.0)
 
     def test_force_think_bypasses_hardcoded_idle_shortcut_without_affecting_default(self) -> None:
         base = UnifiedSelfGrowingAgent(["x0", "x1"], ("y",), min_history=10, seed=3)

@@ -31,6 +31,7 @@ from .edits import AtomicGraphEditor, EditScheduler
 from .graph import UnifiedGraph
 from .kernel import FrozenStep, UnifiedKernel, UnifiedKernelConfig
 from .memory import EpisodicMemoryBank
+from .metacontrol import MetaControlAgent, SelfPlasticityConfig, SelfPlasticityController
 
 
 _ATOMICS = default_atomic_seed()
@@ -51,6 +52,10 @@ class UnifiedSelfGrowingAgent:
         memory_max_slots: int = 48,
         seed: int = 0,
         stream: str = "v4_unified",
+        enable_self_meta: bool = False,
+        plasticity_config: SelfPlasticityConfig | None = None,
+        shortcut_ports: Sequence[str] = (),
+        shared_meta: Optional[MetaControlAgent] = None,
     ) -> None:
         self.graph = UnifiedGraph(
             input_names,
@@ -58,11 +63,14 @@ class UnifiedSelfGrowingAgent:
             max_history=max_history,
             memory=EpisodicMemoryBank(max_slots=memory_max_slots),
         )
+        eff_activity_cfg = activity_config
+        if enable_self_meta and eff_activity_cfg is None:
+            eff_activity_cfg = ActivityConfig(independent_growth=False, adaptive_history=True)
         self.kernel = UnifiedKernel(
-            self.graph, kernel_config, stream=stream, use_shadow_evidence=activity_config is not None
+            self.graph, kernel_config, stream=stream, use_shadow_evidence=eff_activity_cfg is not None
         )
         self.scheduler = EditScheduler(seed=seed)
-        self.activity = ActivityField(activity_config, seed) if activity_config is not None else None
+        self.activity = ActivityField(eff_activity_cfg, seed) if eff_activity_cfg is not None else None
         self.editor = AtomicGraphEditor(
             self.graph,
             self.kernel,
@@ -70,8 +78,17 @@ class UnifiedSelfGrowingAgent:
             min_history=min_history,
             activity=self.activity,
         )
-        self.shortcut_ports: set[str] = set()
+        self.shortcut_ports: set[str] = set(shortcut_ports)
         self.edit_history: List[Tuple[int, str, str]] = []
+        self.plasticity_ctrl: Optional[SelfPlasticityController] = (
+            SelfPlasticityController(
+                self,
+                plasticity_config if plasticity_config is not None else SelfPlasticityConfig(seed=seed),
+                shared_meta=shared_meta,
+            )
+            if enable_self_meta
+            else None
+        )
 
     def _obs_to_map(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> Dict[str, float]:
         if isinstance(obs, Mapping):
@@ -130,6 +147,11 @@ class UnifiedSelfGrowingAgent:
             if nid in self.graph.nodes
         }
         if allow_edits:
+            x_vec = (
+                np.asarray([frozen.node_values.get(nm, 0.0) for nm in self.graph.input_names], dtype=np.float64)
+                if self.plasticity_ctrl is not None
+                else None
+            )
             # Error-modulated port attention: defer expensive cold-start mutations on a port that
             # just woke a dormant node or is within its 5-step dormant wakeup collection window!
             # Missing or invalid labels are not additional evidence for another search.
@@ -140,10 +162,14 @@ class UnifiedSelfGrowingAgent:
                 if self.kernel.dormant_wait_steps.get(port, 0) > 0 and self.graph.dormant_nodes(port):
                     edits_taken[port] = "wait_dormant"
                     continue
+                u_plast: Optional[float] = None
+                if self.plasticity_ctrl is not None and port in self.plasticity_ctrl.monitors:
+                    u_plast = self.plasticity_ctrl.on_settle(port, x_vec, frozen, rep)
                 act, proposed = self.editor.maybe_edit_port(
                     port,
                     is_shortcut_port=(port in self.shortcut_ports),
                     force_think=force_think,
+                    plasticity=u_plast,
                 )
                 edits_taken[port] = act
                 if proposed is not None:
@@ -157,6 +183,7 @@ class UnifiedSelfGrowingAgent:
         return {
             "graph": self.graph.summary(),
             **({"activity": self.activity.summary()} if self.activity is not None else {}),
+            **({"self_meta": self.plasticity_ctrl.summary()} if self.plasticity_ctrl is not None else {}),
             "total_cost": round(self.kernel.total_cost_spent, 4),
             "scheduler_probs": {
                 p: self.scheduler.action_probs(
@@ -184,6 +211,7 @@ class UnifiedControlConfig:
     rollout_cost_scale: float = 0.0005  # Same F2 tape_step_cost scale for multi-step rollout!
     reflex_cost_weight: float = 0.25    # Utility weight on F2 cost for action-mode competition
     explore_eps: float = 0.08
+    enable_self_meta: bool = False
     seed: int = 0
 
 
@@ -211,6 +239,7 @@ class UnifiedControlAgent:
         kernel_config: UnifiedKernelConfig | None = None,
         activity_config: ActivityConfig | None = None,
         stream: str = "v4_control",
+        shared_meta: Optional[MetaControlAgent] = None,
     ) -> None:
         self.obs_dim = int(obs_dim)
         self.action_space: Tuple[int, ...] = tuple(int(a) for a in action_space)
@@ -242,7 +271,13 @@ class UnifiedControlAgent:
             memory_max_slots=self.config.memory_max_slots,
             seed=self.config.seed,
             stream=stream,
+            enable_self_meta=self.config.enable_self_meta,
+            shortcut_ports=("a_reflex",),
+            shared_meta=shared_meta,
         )
+        self._ep_util_history: List[float] = []
+        self._watched_promotions: List[Dict[str, Any]] = []
+        self._ratchet_demotions: List[Tuple[str, str, float]] = []
         self.agent.shortcut_ports.add("a_reflex")
         # F1 causality: direct action policy ``a_reflex`` cannot read action ``a`` before ``a`` is chosen!
         self.agent.editor.forbidden_inputs_by_port["a_reflex"] = ("a",)
@@ -655,6 +690,67 @@ class UnifiedControlAgent:
         if self._episodes_seen % 5 == 0:
             self._update_controllable_inputs()
 
+    def _wake_best_dormant(self, port: str) -> Optional[str]:
+        """Restore the highest-value dormant capability on ``port`` if present."""
+        dormant = self.agent.graph.dormant_nodes(port)
+        if not dormant:
+            return None
+        best_nd = max(dormant.values(), key=lambda n: (n.total_value, -n.robust_err))
+        if any(
+            d in self.agent.graph.nodes and self.agent.graph.nodes[d].status == "archived"
+            for d in best_nd.deps
+        ):
+            return None
+        for d in best_nd.deps:
+            dep_nd = self.agent.graph.nodes.get(d)
+            if dep_nd is not None and dep_nd.status == "dormant":
+                dep_nd.status = "consolidated"
+                dep_nd.bad_streak = 0
+                dep_nd.wake_count += 1
+        best_nd.status = "consolidated"
+        best_nd.bad_streak = 0
+        best_nd.live_uses = 0
+        best_nd.live_gain_sum = 0.0
+        best_nd.live_cost_sum = 0.0
+        best_nd.live_window_gains = []
+        best_nd.wake_count += 1
+        self.agent.graph.port_err_ema[port] = best_nd.recent_err_ema
+        self.agent.graph.invalidate_topo()
+        return best_nd.node_id
+
+    def _on_episode_end_ratchet(self, ep_steps: int, max_steps: int, ep_pain: float) -> None:
+        """Task-level F5 ratchet: demote harmful newly promoted nodes and feed delta back."""
+        if not self.config.enable_self_meta:
+            return
+        ep_util = float(ep_steps) / float(max(max_steps, 1)) - 0.5 * float(ep_pain)
+        self._ep_util_history.append(ep_util)
+        if len(self._ep_util_history) > 20:
+            del self._ep_util_history[: len(self._ep_util_history) - 20]
+
+        kept: List[Dict[str, Any]] = []
+        for item in self._watched_promotions:
+            nd = self.agent.graph.nodes.get(item["nid"])
+            if nd is None or nd.status != "provisional":
+                continue
+            item["eps_checked"] += 1
+            item["ep_utils"].append(ep_util)
+            if item["eps_checked"] < 3:
+                kept.append(item)
+                continue
+            delta = float(np.mean(item["ep_utils"])) - float(item["pre_util"])
+            port = str(item["port"])
+            if delta < -0.12:
+                self.agent.kernel._demote_or_hibernate(nd)
+                self.agent.graph.invalidate_topo()
+                self._wake_best_dormant(port)
+                self._ratchet_demotions.append((item["nid"], port, round(delta, 4)))
+                if self.agent.plasticity_ctrl is not None:
+                    self.agent.plasticity_ctrl.record_task_feedback(port, delta)
+            else:
+                if self.agent.plasticity_ctrl is not None:
+                    self.agent.plasticity_ctrl.record_task_feedback(port, max(delta, 0.0))
+        self._watched_promotions = kept
+
     def run_episode(self, env: Any, *, max_steps: int = 120, train: bool = True) -> Dict[str, Any]:
         s = np.asarray(env.reset(), dtype=np.float64).reshape(-1)
         pending: Deque[int] = deque([0] * self.lag, maxlen=max(self.lag, 1))
@@ -741,13 +837,27 @@ class UnifiedControlAgent:
                 ext_costs["a_reflex"] = act_cost
                 ext_errs["a_reflex"] = 0.0
 
-            self.agent.settle(
+            settle_rep = self.agent.settle(
                 frozen,
                 targets,
                 allow_edits=(train and (step_idx % 3 == 0 or done or pain > 0.0)),
                 external_ref_costs=ext_costs if ext_costs else None,
                 external_ref_errs=ext_errs if ext_errs else None,
             )
+            if train and self.config.enable_self_meta and settle_rep.get("promoted"):
+                baseline_u = float(np.mean(self._ep_util_history[-5:])) if self._ep_util_history else 0.0
+                for nid in settle_rep["promoted"]:
+                    nd = self.agent.graph.nodes.get(nid)
+                    if nd is not None and nd.status == "provisional" and nd.target_port != "a_reflex":
+                        self._watched_promotions.append(
+                            {
+                                "nid": nid,
+                                "port": nd.target_port,
+                                "pre_util": baseline_u,
+                                "eps_checked": 0,
+                                "ep_utils": [],
+                            }
+                        )
 
             if self.lag > 0:
                 pending.append(int(action))
@@ -756,6 +866,7 @@ class UnifiedControlAgent:
             if done:
                 if train:
                     self._finish_episode(ep_next_states, ep_pains)
+                    self._on_episode_end_ratchet(step_idx + 1, max_steps, ep_pain)
                 return {
                     "steps": step_idx + 1,
                     "pain": ep_pain,
@@ -766,6 +877,7 @@ class UnifiedControlAgent:
 
         if train:
             self._finish_episode(ep_next_states, ep_pains)
+            self._on_episode_end_ratchet(max_steps, max_steps, ep_pain)
         return {
             "steps": max_steps,
             "pain": ep_pain,

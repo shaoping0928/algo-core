@@ -20,7 +20,7 @@ gating engine, and manual study-cooldown gates with:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import exp, isfinite
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -218,6 +218,65 @@ def _rank_sources(
         if nid in mat_tr and nid not in chosen and len(chosen) < top_k + 2:
             chosen.append(nid)
     return chosen
+
+
+def _balance_tail_training_slice(
+    mat_tr: Mapping[str, np.ndarray],
+    y_tr: np.ndarray,
+    r_tr: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Balance worst-residual tail rows with routine contrast rows on training slice ONLY."""
+    n = len(y_tr)
+    if n < 20:
+        return dict(mat_tr), y_tr, r_tr
+    abs_r = np.abs(r_tr)
+    if float(np.quantile(abs_r, 0.90)) <= max(2.2 * float(np.median(abs_r)), 0.15):
+        return dict(mat_tr), y_tr, r_tr
+    k = max(8, n // 3)
+    order = np.argsort(abs_r, kind="mergesort")
+    hi_idx = order[-k:]
+    lo_pool = order[:-k]
+    if len(lo_pool) > 0:
+        take = min(k, len(lo_pool))
+        lo_pick = lo_pool[np.linspace(0, len(lo_pool) - 1, take, dtype=int)]
+        sel = np.unique(np.concatenate((hi_idx, lo_pick)))
+    else:
+        sel = np.sort(hi_idx)
+    return {nm: arr[sel] for nm, arr in mat_tr.items()}, y_tr[sel], r_tr[sel]
+
+
+def _split_balanced_sign(
+    mat: Mapping[str, np.ndarray],
+    y: np.ndarray,
+    r: np.ndarray,
+    *,
+    max_rows: int = 96,
+) -> Optional[
+    Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray, Dict[str, np.ndarray], np.ndarray]
+]:
+    """Chronological within-class stratified split preventing mono-class bursts from collapsing holdout."""
+    pos_idx = np.flatnonzero(y > 0.0)
+    neg_idx = np.flatnonzero(y <= 0.0)
+    if len(pos_idx) < 4 or len(neg_idx) < 4:
+        return None
+    half = max(8, int(max_rows) // 2)
+    cap_pos = min(len(pos_idx), half, 2 * len(neg_idx))
+    cap_neg = min(len(neg_idx), half, 2 * len(pos_idx))
+    pos_pick = pos_idx if cap_pos == len(pos_idx) else pos_idx[np.linspace(0, len(pos_idx) - 1, cap_pos, dtype=int)]
+    neg_pick = neg_idx if cap_neg == len(neg_idx) else neg_idx[np.linspace(0, len(neg_idx) - 1, cap_neg, dtype=int)]
+    n_p_va = max(2, len(pos_pick) // 4)
+    n_n_va = max(2, len(neg_pick) // 4)
+    pos_tr, pos_va = pos_pick[:-n_p_va], pos_pick[-n_p_va:]
+    neg_tr, neg_va = neg_pick[:-n_n_va], neg_pick[-n_n_va:]
+    tr_idx = np.sort(np.concatenate((pos_tr, neg_tr)))
+    va_idx = np.sort(np.concatenate((pos_va, neg_va)))
+    return (
+        {k: v[tr_idx] for k, v in mat.items()},
+        y[tr_idx],
+        r[tr_idx],
+        {k: v[va_idx] for k, v in mat.items()},
+        y[va_idx],
+    )
 
 
 def _eval_expr_batch(expr: ExprNode, mat: Mapping[str, np.ndarray]) -> Optional[np.ndarray]:
@@ -495,6 +554,9 @@ class AtomicGraphEditor:
         # Ports whose settled frames are NOT consecutive time steps (e.g. post-episode hazard):
         # stateful ``wire_prev`` is meaningless there.
         self.non_temporal_ports: set[str] = set()
+        # Ports predicting conditional expected sign/value (e.g. meta_voc) where online data
+        # arrives in mono-class temporal bursts and requires balanced stratified train/val splits.
+        self.balanced_sign_ports: set[str] = set()
         # Uncontrollable inputs (external clocks) excluded from regression terms on a port but
         # still usable as read-only conditional gates in ``branch``.
         self.gate_only_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
@@ -623,29 +685,54 @@ class AtomicGraphEditor:
             return None
         return node
 
-    def _edit_compose(self, port: str, *, as_shortcut: bool = False) -> Optional[GraphNode]:
+    def _edit_compose(
+        self,
+        port: str,
+        *,
+        as_shortcut: bool = False,
+        focus_tail: bool = False,
+        deep_compose: bool = False,
+    ) -> Optional[GraphNode]:
         """Atomic Edit 1: Wire & compose 1-2 nodes from the unified graph via atomic ops."""
         edit_kind = "shortcut" if as_shortcut else "compose"
         same_port_active = set(self.graph.active_nodes(port).keys())
         sources = self._allowed_sources(port, exclude_same_port=True)
         # When a port has no active model yet (cold start or just demoted after a regime shift),
         # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
-        use_stride = bool(same_port_active) or as_shortcut
-        max_r = 96 if use_stride else 72
-        mat, y, r, _ = _build_history_matrices(
-            self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
-        )
-        n = len(y)
-        if n < max(self.min_history, 28) or not mat:
-            return None
-        split = max(20, int(0.75 * n))
-        if n - split < 7:
-            return None
+        if port in self.balanced_sign_ports:
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port),
+                port,
+                sources,
+                graph=self.graph,
+                max_rows=max(len(self.graph.history), 96),
+                stride=False,
+            )
+            if len(y) < max(self.min_history, 16) or not mat:
+                return None
+            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            if bal is None:
+                return None
+            mat_tr, y_tr, r_tr, mat_va, y_va = bal
+        else:
+            use_stride = bool(same_port_active) or as_shortcut
+            max_r = 96 if use_stride else 72
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+            )
+            n = len(y)
+            if n < max(self.min_history, 28) or not mat:
+                return None
+            split = max(20, int(0.75 * n))
+            if n - split < 7:
+                return None
 
-        mat_tr = {k: v[:split] for k, v in mat.items()}
-        mat_va = {k: v[split:] for k, v in mat.items()}
-        y_tr, y_va = y[:split], y[split:]
-        r_tr = r[:split]
+            mat_tr = {k: v[:split] for k, v in mat.items()}
+            mat_va = {k: v[split:] for k, v in mat.items()}
+            y_tr, y_va = y[:split], y[split:]
+            r_tr = r[:split]
+            if focus_tail:
+                mat_tr, y_tr, r_tr = _balance_tail_training_slice(mat_tr, y_tr, r_tr)
 
         active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
         top_src = _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=7)
@@ -747,8 +834,14 @@ class AtomicGraphEditor:
         # Rehearsal buys more train-only trials. Exactly one winner sees the holdout.
         initial_best = best_spec
         search_ref = None
-        if field is not None and best_tr_mae > 1e-3:
-            candidates, search_ref = field.expand(port, seeds, mat_tr, y_tr, r_tr, _eval_expr_batch, self.kernel)
+        if field is not None and (best_tr_mae > 1e-3 or deep_compose):
+            orig_cfg = field.config
+            if deep_compose and not orig_cfg.independent_growth:
+                field.config = replace(orig_cfg, independent_growth=True)
+            try:
+                candidates, search_ref = field.expand(port, seeds, mat_tr, y_tr, r_tr, _eval_expr_batch, self.kernel)
+            finally:
+                field.config = orig_cfg
             for expr, arr in candidates:
                 consider(expr, arr, rehearsed=True)
 
@@ -799,7 +892,13 @@ class AtomicGraphEditor:
                     best_expr = _make_affine_expr(e_raw, s, b)
         return best_expr, best_mae, trials
 
-    def _edit_branch(self, port: str, *, as_shortcut: bool = False) -> Optional[GraphNode]:
+    def _edit_branch(
+        self,
+        port: str,
+        *,
+        as_shortcut: bool = False,
+        focus_tail: bool = False,
+    ) -> Optional[GraphNode]:
         """Atomic Edit 2: Conditional fork ``select(lt(g, c), L, R)`` over any unified graph node."""
         edit_kind = "shortcut" if as_shortcut else "branch"
         same_port_active = set(self.graph.active_nodes(port).keys())
@@ -810,27 +909,49 @@ class AtomicGraphEditor:
                 sources.append(g_nm)
         # When a port has no active model yet (cold start or just demoted after a regime shift),
         # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
-        use_stride = bool(same_port_active) or as_shortcut
-        max_r = 96 if use_stride else 72
-        mat, y, r, _ = _build_history_matrices(
-            self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
-        )
-        n = len(y)
-        if n < max(self.min_history, 28) or not mat:
-            return None
-        split = max(20, int(0.75 * n))
-        if n - split < 7:
-            return None
+        if port in self.balanced_sign_ports:
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port),
+                port,
+                sources,
+                graph=self.graph,
+                max_rows=max(len(self.graph.history), 96),
+                stride=False,
+            )
+            if len(y) < max(self.min_history, 16) or not mat:
+                return None
+            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            if bal is None:
+                return None
+            mat_tr, y_tr, r_tr, mat_va, y_va = bal
+        else:
+            use_stride = bool(same_port_active) or as_shortcut
+            max_r = 96 if use_stride else 72
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+            )
+            n = len(y)
+            if n < max(self.min_history, 28) or not mat:
+                return None
+            split = max(20, int(0.75 * n))
+            if n - split < 7:
+                return None
 
-        mat_tr = {k: v[:split] for k, v in mat.items()}
-        mat_va = {k: v[split:] for k, v in mat.items()}
-        y_tr, y_va = y[:split], y[split:]
-        r_tr = r[:split]
+            mat_tr = {k: v[:split] for k, v in mat.items()}
+            mat_va = {k: v[split:] for k, v in mat.items()}
+            y_tr, y_va = y[:split], y[split:]
+            r_tr = r[:split]
+            if focus_tail:
+                mat_tr, y_tr, r_tr = _balance_tail_training_slice(mat_tr, y_tr, r_tr)
 
         active_other = [nid for nid in self.graph.active_topological_order() if nid not in same_port_active]
         top_src = _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=6)
-        # Also include low-cardinality / switching external inputs (like binary action ``a``) as candidate gates
+        # Also include low-cardinality / switching external inputs (like binary action ``a``)
+        # and explicit gate-only variables (uncontrollable external clocks) as candidate gates
         gate_cands = list(top_src[:5])
+        for g_nm in self.gate_only_inputs_by_port.get(port, ()):
+            if g_nm in mat_tr and g_nm not in gate_cands:
+                gate_cands.append(g_nm)
         for nm in self.graph.input_names:
             if nm in mat_tr and nm not in gate_cands and len(np.unique(np.round(mat_tr[nm], 3))) <= 4:
                 gate_cands.append(nm)
@@ -838,7 +959,7 @@ class AtomicGraphEditor:
             return None
 
         leaf_cands = top_src[:4]
-        min_side = 5
+        min_side = 4 if port in self.balanced_sign_ports else 5
         best_tr_mae = float("inf")
         best_expr: Optional[ExprNode] = None
         trials = 0
@@ -1045,18 +1166,34 @@ class AtomicGraphEditor:
 
         same_port_active = set(self.graph.active_nodes(port).keys())
         sources = self._allowed_sources(port, exclude_same_port=True)
-        mat, y, r, _ = _build_history_matrices(
-            self._fit_history(port), port, sources, graph=self.graph, max_rows=96, stride=True
-        )
-        n = len(y)
-        if n < self.min_history or not mat:
-            return None
-        split = max(12, int(0.75 * n))
-        if n - split < 5:
-            return None
-        mat_tr = {k: v[:split] for k, v in mat.items()}
-        mat_va = {k: v[split:] for k, v in mat.items()}
-        y_tr, y_va = y[:split], y[split:]
+        if port in self.balanced_sign_ports:
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port),
+                port,
+                sources,
+                graph=self.graph,
+                max_rows=max(len(self.graph.history), 96),
+                stride=False,
+            )
+            if len(y) < max(self.min_history, 16) or not mat:
+                return None
+            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            if bal is None:
+                return None
+            mat_tr, y_tr, _, mat_va, y_va = bal
+        else:
+            mat, y, r, _ = _build_history_matrices(
+                self._fit_history(port), port, sources, graph=self.graph, max_rows=96, stride=True
+            )
+            n = len(y)
+            if n < self.min_history or not mat:
+                return None
+            split = max(12, int(0.75 * n))
+            if n - split < 5:
+                return None
+            mat_tr = {k: v[:split] for k, v in mat.items()}
+            mat_va = {k: v[split:] for k, v in mat.items()}
+            y_tr, y_va = y[:split], y[split:]
 
         base_tr = _eval_expr_batch(inc.expr_tree, mat_tr)
         if base_tr is None:
@@ -1104,7 +1241,7 @@ class AtomicGraphEditor:
             trials_used=trials,
         )
 
-    def _edit_cultivate_memory(self, port: str) -> Optional[WritePolicy]:
+    def _edit_cultivate_memory(self, port: str, *, sparse_surprise: bool = False) -> Optional[WritePolicy]:
         """Atomic Edit 6: Cultivate a rent-constrained ``WritePolicy`` for episodic case storage.
 
         Discovers compact key subsets, write gate (``high_residual`` for rule+exception vs
@@ -1174,8 +1311,10 @@ class AtomicGraphEditor:
         std_r = float(np.std(r_tr))
         thr = max(0.25, 2.2 * med_r, 0.50 * std_r)
         p_hi = "residual" if has_rule else "actual"
-        for rad in (0.05, 0.15, 0.30):
+        radii = (0.05, 0.15, 0.30, 0.45) if sparse_surprise else (0.05, 0.15, 0.30)
+        for rad in radii:
             specs.append((p_hi, "high_residual", thr, rad))
+        for rad in (0.05, 0.15, 0.30):
             specs.append(("actual", "always_novel", 0.0, rad))
 
         def _simulate_policy(
@@ -1241,7 +1380,8 @@ class AtomicGraphEditor:
                 sim_bank, sim_pol, tr_gains, tr_wcost = _simulate_policy(
                     k_names, k_scale, p_kind, g_kind, g_thr, rad, tr_frames
                 )
-                if len(tr_gains) < 2:
+                min_tr_hits = 1 if (sparse_surprise and g_kind == "high_residual") else 2
+                if len(tr_gains) < min_tr_hits:
                     continue
                 # Charge full F2 write + rent cost (scaled so compact high-residual storage beats blind always_novel!)
                 net_tr = float(np.sum(tr_gains)) - 4.0 * tr_wcost
@@ -1268,18 +1408,31 @@ class AtomicGraphEditor:
         sim_bank, sim_pol, va_gains, va_wcost = _simulate_policy(
             k_names, k_scale, p_kind, g_kind, g_thr, rad, va_frames, bank=sim_bank, pol=sim_pol
         )
-        if len(va_gains) < 2:
-            return None
-        va_arr = np.asarray(va_gains, dtype=np.float64)
-        va_mean = float(np.mean(va_arr))
-        va_wr = float(np.mean(va_arr > 0.0))
-        va_se = float(np.std(va_arr, ddof=1)) / float(np.sqrt(len(va_arr))) if len(va_arr) > 1 else 0.0
-        va_lcb = va_mean - 0.8 * va_se
-        if va_lcb <= 0.0 or va_mean < 0.10 or va_wr < 0.70 or float(np.sum(va_arr)) <= va_wcost * 0.5:
-            return None
+        # Selective single-hit sparse-surprise allowance ONLY when residuals truly exhibit a sharp spike tail
+        true_sparse_tail = sparse_surprise and (
+            float(np.quantile(abs_r_tr, 0.90)) > max(2.2 * med_r, 0.25)
+        )
+        if true_sparse_tail and g_kind == "high_residual":
+            if len(va_gains) < 1:
+                return None
+            va_arr = np.asarray(va_gains, dtype=np.float64)
+            va_mean = float(np.mean(va_arr))
+            va_wr = float(np.mean(va_arr > 0.0))
+            if va_mean < 0.35 or va_wr < 0.80 or float(np.sum(va_arr)) <= va_wcost * 0.5:
+                return None
+        else:
+            if len(va_gains) < 2:
+                return None
+            va_arr = np.asarray(va_gains, dtype=np.float64)
+            va_mean = float(np.mean(va_arr))
+            va_wr = float(np.mean(va_arr > 0.0))
+            va_se = float(np.std(va_arr, ddof=1)) / float(np.sqrt(len(va_arr))) if len(va_arr) > 1 else 0.0
+            va_lcb = va_mean - 0.8 * va_se
+            if va_lcb <= 0.0 or va_mean < 0.10 or va_wr < 0.70 or float(np.sum(va_arr)) <= va_wcost * 0.5:
+                return None
         # Guard: a case table must not replace smooth continuous dynamics (large residual spread
         # on held-out frames means lookup is only a coarse patch, not real recall).
-        if p_kind == "actual":
+        if p_kind == "actual" and not (true_sparse_tail and g_kind == "high_residual"):
             y_va_arr = np.asarray([float(f.targets[port]) for f in va_frames], dtype=np.float64)
             if va_mean < 0.35 * max(float(np.std(y_va_arr)), 0.1) and not has_rule:
                 return None
@@ -1332,13 +1485,26 @@ class AtomicGraphEditor:
         *,
         is_shortcut_port: bool = False,
         force_think: bool = False,
+        focus_tail: bool = False,
+        deep_compose: bool = False,
+        sparse_surprise: bool = False,
+        plasticity: Optional[float] = None,
     ) -> Tuple[str, Optional[GraphNode | WritePolicy]]:
         """Let the self-learned ``EditScheduler`` decide ``idle`` vs an atomic edit for ``port``."""
+        meta_active_think = plasticity is not None and float(plasticity) >= 0.20
+        if plasticity is not None:
+            p_val = float(plasticity)
+            if p_val < 0.20:
+                return "meta_idle", None
+            deep = p_val >= 0.65
+            focus_tail = focus_tail or deep
+            deep_compose = deep_compose or deep
+            sparse_surprise = sparse_surprise or deep
         if len(self.graph.history) < self.min_history:
             return "idle", None
         if not is_shortcut_port and len(self.graph.shadow_nodes(port)) >= self.kernel.config.max_shadow_per_port:
             return "idle", None
-        if not force_think:
+        if not force_think and not meta_active_think and not focus_tail and not deep_compose and not sparse_surprise:
             if not is_shortcut_port and self.graph.port_err_ema[port] <= 1e-4:
                 return "idle", None
             # Immediately idle once the last 3 settled frames are already exact (avoids wasting trials
@@ -1348,33 +1514,52 @@ class AtomicGraphEditor:
                 if len(tail_res) == 3 and max(tail_res) <= 1e-3:
                     return "idle", None
 
-        allowed = ("idle", "shortcut") if is_shortcut_port else tuple(
-            a for a in _EDIT_ACTIONS if not (a == "wire_prev" and port in self.non_temporal_ports)
-        )
-        if force_think:
-            allowed = tuple(a for a in allowed if a != "idle")
-            if not allowed:
+        orig_act_cfg = self.activity.config if self.activity is not None else None
+        if plasticity is not None and self.activity is not None:
+            scaled_budget = max(24, int(round(72 * min(max(float(plasticity), 0.25), 1.0))))
+            self.activity.config = replace(orig_act_cfg, trial_budget=scaled_budget)
+        try:
+            if (
+                sparse_surprise
+                and not is_shortcut_port
+                and self.graph.memory.max_slots > 0
+                and not self.graph.memory.shadow_policies(port)
+                and not self.graph.memory.active_policies(port)
+            ):
+                mem_pol = self._edit_cultivate_memory(port, sparse_surprise=True)
+                if mem_pol is not None:
+                    return "cultivate_memory", mem_pol
+
+            allowed = ("idle", "shortcut") if is_shortcut_port else tuple(
+                a for a in _EDIT_ACTIONS if not (a == "wire_prev" and port in self.non_temporal_ports)
+            )
+            if force_think or meta_active_think:
+                allowed = tuple(a for a in allowed if a != "idle")
+                if not allowed:
+                    return "idle", None
+            action = self.scheduler.choose_action(port, allowed_actions=allowed)
+            if action == "idle":
+                self.scheduler.update(port, "idle", 0.0)
                 return "idle", None
-        action = self.scheduler.choose_action(port, allowed_actions=allowed)
-        if action == "idle":
-            self.scheduler.update(port, "idle", 0.0)
-            return "idle", None
 
-        proposed: Optional[GraphNode | WritePolicy] = None
-        if action == "compose":
-            proposed = self._edit_compose(port)
-        elif action == "branch":
-            proposed = self._edit_branch(port)
-        elif action == "wire_prev":
-            proposed = self._edit_wire_prev(port)
-        elif action == "tune":
-            proposed = self._edit_tune(port)
-        elif action == "shortcut":
-            proposed = self._edit_shortcut(port)
-        elif action == "cultivate_memory":
-            proposed = self._edit_cultivate_memory(port)
+            proposed: Optional[GraphNode | WritePolicy] = None
+            if action == "compose":
+                proposed = self._edit_compose(port, focus_tail=focus_tail, deep_compose=deep_compose)
+            elif action == "branch":
+                proposed = self._edit_branch(port, focus_tail=focus_tail)
+            elif action == "wire_prev":
+                proposed = self._edit_wire_prev(port)
+            elif action == "tune":
+                proposed = self._edit_tune(port)
+            elif action == "shortcut":
+                proposed = self._edit_shortcut(port)
+            elif action == "cultivate_memory":
+                proposed = self._edit_cultivate_memory(port, sparse_surprise=sparse_surprise)
 
-        if proposed is None:
-            # Small negative F2-cost signal so fruitless edit types naturally yield to ``idle``!
-            self.scheduler.update(port, action, -0.015)
-        return action, proposed
+            if proposed is None:
+                # Small negative F2-cost signal so fruitless edit types naturally yield to ``idle``!
+                self.scheduler.update(port, action, -0.015)
+            return action, proposed
+        finally:
+            if orig_act_cfg is not None and self.activity is not None:
+                self.activity.config = orig_act_cfg

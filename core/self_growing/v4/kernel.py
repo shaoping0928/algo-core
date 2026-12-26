@@ -577,6 +577,28 @@ class UnifiedKernel:
             )
             mem_cost += wcost
 
+            if pol.gate_kind == "high_residual" and 2 <= pol.shadow_hits < 4:
+                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=0.8)
+                if lcb_g > 0.08 and mean_g >= 0.25 and wr >= 0.99:
+                    pol.status = "provisional"
+                    promoted.append(pid)
+                    edit_outcomes.append(("cultivate_memory", port, max(mean_g, 0.15)))
+                    self.ledger.record(
+                        step,
+                        "kernel",
+                        "promote_memory_policy",
+                        parents=(pol.origin_ref,),
+                        target=pid,
+                        status="promoted",
+                        details={
+                            "port": port,
+                            "spec": pol.format(),
+                            "mean_gain": round(mean_g, 4),
+                            "hits": pol.shadow_hits,
+                        },
+                    )
+                    continue
+
             if pol.shadow_hits >= 4:
                 mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=0.8)
                 if lcb_g > 0.0 and mean_g >= 0.05 and wr >= 0.70:

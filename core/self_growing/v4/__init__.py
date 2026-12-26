@@ -11,6 +11,9 @@ from .metacontrol import (
     InternalStateMonitor,
     MetaControlAgent,
     MetaControlConfig,
+    SelfPlasticityConfig,
+    SelfPlasticityController,
+    audit_meta_rules,
 )
 
 __all__ = [
@@ -28,6 +31,8 @@ __all__ = [
     "MemoryReadHit",
     "MetaControlAgent",
     "MetaControlConfig",
+    "SelfPlasticityConfig",
+    "SelfPlasticityController",
     "UnifiedControlAgent",
     "UnifiedControlConfig",
     "UnifiedGraph",
@@ -35,5 +40,6 @@ __all__ = [
     "UnifiedKernelConfig",
     "UnifiedSelfGrowingAgent",
     "WritePolicy",
+    "audit_meta_rules",
     "select_fit_history",
 ]
