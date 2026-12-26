@@ -21,6 +21,8 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import product
 from math import isfinite
+import os
+from pathlib import Path
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -30,6 +32,7 @@ from .activity import ActivityConfig, ActivityField
 from .edits import AtomicGraphEditor, EditScheduler
 from .graph import UnifiedGraph
 from .kernel import FrozenStep, UnifiedKernel, UnifiedKernelConfig
+from .learning_core import LearningCore, compute_edit_context
 from .memory import EpisodicMemoryBank
 from .metacontrol import MetaControlAgent, SelfPlasticityConfig, SelfPlasticityController
 
@@ -56,6 +59,7 @@ class UnifiedSelfGrowingAgent:
         plasticity_config: SelfPlasticityConfig | None = None,
         shortcut_ports: Sequence[str] = (),
         shared_meta: Optional[MetaControlAgent] = None,
+        learning_core: Optional[LearningCore] = None,
     ) -> None:
         self.graph = UnifiedGraph(
             input_names,
@@ -80,11 +84,16 @@ class UnifiedSelfGrowingAgent:
         )
         self.shortcut_ports: set[str] = set(shortcut_ports)
         self.edit_history: List[Tuple[int, str, str]] = []
+        self.learning_core: Optional[LearningCore] = learning_core
+        eff_shared_meta = shared_meta if shared_meta is not None else (learning_core.meta if learning_core is not None else None)
+        if learning_core is not None:
+            self.scheduler.meta_strategy = learning_core.strategy
+            self.editor.motif_bank = learning_core.motifs
         self.plasticity_ctrl: Optional[SelfPlasticityController] = (
             SelfPlasticityController(
                 self,
                 plasticity_config if plasticity_config is not None else SelfPlasticityConfig(seed=seed),
-                shared_meta=shared_meta,
+                shared_meta=eff_shared_meta,
             )
             if enable_self_meta
             else None
@@ -130,7 +139,7 @@ class UnifiedSelfGrowingAgent:
                 for nid in rep[outcome]:
                     self.activity.feedback(nid, outcome == "promoted", self.kernel)
 
-        # Feed real F4 promotion / rejection outcomes back into the self-learned EditScheduler!
+        # Feed real F4 promotion / rejection outcomes back into EditScheduler & LearningCore!
         for edit_kind, port, reward in rep["edit_outcomes"]:
             deps: Tuple[str, ...] = ()
             for nid in rep["promoted"]:
@@ -139,6 +148,40 @@ class UnifiedSelfGrowingAgent:
                     deps = nd.deps
                     break
             self.scheduler.update(port, edit_kind, reward, deps=deps)
+            if self.learning_core is not None and port not in self.shortcut_ports:
+                ctx = self.editor.pending_action_contexts.get((port, edit_kind))
+                if ctx is not None:
+                    self.learning_core.strategy.update(edit_kind, ctx, reward)
+
+        if self.learning_core is not None:
+            for nid in rep.get("promoted", ()):
+                mid = self.editor.pending_motifs.pop(nid, None)
+                nd = self.graph.nodes.get(nid)
+                if mid is not None:
+                    gain = nd.mean_shadow_util_gain if nd is not None else 0.05
+                    self.learning_core.motifs.record_outcome(mid, True, gain)
+                if (
+                    nd is not None
+                    and not nd.stateful
+                    and nd.target_port not in self.shortcut_ports
+                    and nd.target_port not in self.editor.balanced_sign_ports
+                    and nd.shadow_trials > 0
+                    and nd.mean_shadow_err < 0.15
+                ):
+                    self.learning_core.motifs.harvest_from_expr(nd.expr_tree)
+            for nid in rep.get("rejected", ()):
+                mid = self.editor.pending_motifs.pop(nid, None)
+                if mid is not None:
+                    self.learning_core.motifs.record_outcome(mid, False, -0.02)
+            for nid in rep.get("consolidated", ()):
+                nd = self.graph.nodes.get(nid)
+                if (
+                    nd is not None
+                    and not nd.stateful
+                    and nd.target_port not in self.shortcut_ports
+                    and nd.target_port not in self.editor.balanced_sign_ports
+                ):
+                    self.learning_core.motifs.harvest_from_expr(nd.expr_tree)
 
         edits_taken: Dict[str, str] = {}
         woken_ports = {
@@ -163,13 +206,21 @@ class UnifiedSelfGrowingAgent:
                     edits_taken[port] = "wait_dormant"
                     continue
                 u_plast: Optional[float] = None
+                mon = None
                 if self.plasticity_ctrl is not None and port in self.plasticity_ctrl.monitors:
+                    mon = self.plasticity_ctrl.monitors[port]
                     u_plast = self.plasticity_ctrl.on_settle(port, x_vec, frozen, rep)
+                edit_ctx = (
+                    compute_edit_context(self.graph, port, mon)
+                    if self.learning_core is not None and port not in self.shortcut_ports
+                    else None
+                )
                 act, proposed = self.editor.maybe_edit_port(
                     port,
                     is_shortcut_port=(port in self.shortcut_ports),
                     force_think=force_think,
                     plasticity=u_plast,
+                    edit_context=edit_ctx,
                 )
                 edits_taken[port] = act
                 if proposed is not None:
@@ -195,6 +246,22 @@ class UnifiedSelfGrowingAgent:
                 for p in self.graph.target_names
             },
         }
+
+    def save(self, path: str | os.PathLike[str]) -> Path:
+        """Persist this streaming agent cleanly as a versioned JSON checkpoint."""
+        from .checkpoint import save_checkpoint
+
+        return save_checkpoint(self, path)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> "UnifiedSelfGrowingAgent":
+        """Load a saved ``UnifiedSelfGrowingAgent`` checkpoint for seamless resume."""
+        from .checkpoint import load_checkpoint
+
+        loaded = load_checkpoint(path)
+        if not isinstance(loaded, cls):
+            raise TypeError(f"Checkpoint at {path} is {type(loaded).__name__}, expected {cls.__name__}")
+        return loaded
 
 
 @dataclass(frozen=True)
@@ -240,6 +307,7 @@ class UnifiedControlAgent:
         activity_config: ActivityConfig | None = None,
         stream: str = "v4_control",
         shared_meta: Optional[MetaControlAgent] = None,
+        learning_core: Optional[LearningCore] = None,
     ) -> None:
         self.obs_dim = int(obs_dim)
         self.action_space: Tuple[int, ...] = tuple(int(a) for a in action_space)
@@ -274,6 +342,7 @@ class UnifiedControlAgent:
             enable_self_meta=self.config.enable_self_meta,
             shortcut_ports=("a_reflex",),
             shared_meta=shared_meta,
+            learning_core=learning_core,
         )
         self._ep_util_history: List[float] = []
         self._watched_promotions: List[Dict[str, Any]] = []
@@ -577,7 +646,7 @@ class UnifiedControlAgent:
             if self.lag > 0
             else None
         )
-        steps = self.lag + 3
+        steps = max(self.lag + 4, self.config.horizon)
         finals = []
         for a_const in (self.action_space[0], self.action_space[-1]):
             cur = base.copy()
@@ -595,7 +664,7 @@ class UnifiedControlAgent:
         max_div = float(np.max(div))
         if max_div <= 1e-6:
             return
-        mask = (div >= 0.03 * max_div).astype(np.float64)
+        mask = (div >= 0.002 * max_div).astype(np.float64)
         if float(np.sum(mask)) < 1.0:
             return
         self._ctrl_mask = mask
@@ -885,3 +954,19 @@ class UnifiedControlAgent:
             "system2_steps": ep_s2,
             "control_cost": ep_cost,
         }
+
+    def save(self, path: str | os.PathLike[str]) -> Path:
+        """Persist this closed-loop control agent as a versioned JSON checkpoint."""
+        from .checkpoint import save_checkpoint
+
+        return save_checkpoint(self, path)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> "UnifiedControlAgent":
+        """Load a saved ``UnifiedControlAgent`` checkpoint for seamless resume."""
+        from .checkpoint import load_checkpoint
+
+        loaded = load_checkpoint(path)
+        if not isinstance(loaded, cls):
+            raise TypeError(f"Checkpoint at {path} is {type(loaded).__name__}, expected {cls.__name__}")
+        return loaded

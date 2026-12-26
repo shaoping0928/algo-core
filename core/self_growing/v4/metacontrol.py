@@ -11,9 +11,12 @@ hardcoded ``if novelty > threshold`` heuristic governs the grown decision.
 """
 from __future__ import annotations
 
+from collections import Counter
 import copy
 from dataclasses import dataclass, replace
 from math import copysign, exp, isfinite, log1p, sqrt, tanh
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -52,7 +55,28 @@ class MetaControlConfig:
     symlog_scale: float = 0.20
     credit_window: int = 4
     credit_decay: float = 0.70
+    steady_state_gate: bool = False
+    steady_sign_acc: float = 0.80
+    wake_surprise_streak: int = 4
     seed: int = 0
+
+
+def _meta_frame_quadrant(frame: Any) -> str:
+    """Partition a ``meta_voc`` history frame into unlabeled or one of four behavioral quadrants."""
+    if "meta_voc" not in frame.targets:
+        return "unlabeled"
+    y = float(frame.targets["meta_voc"])
+    nv = frame.node_values
+    err = float(nv.get("int_err_ratio", 0.0))
+    tail = float(nv.get("int_tail_err", 0.0))
+    fail = float(nv.get("int_fail_streak", 0.0))
+    if y > 0.0:
+        if err < 0.35 and tail >= 0.55:
+            return "pos_tail"
+        return "pos_novel"
+    if fail >= 0.75 and err > 0.25:
+        return "neg_noise"
+    return "neg_fam"
 
 
 def _scale_voc(v: float, scale: float, clip: float) -> float:
@@ -189,9 +213,24 @@ class InternalStateMonitor:
         else:
             self._unproductive_streak += 1.0
 
+    def has_bimodal_tail_residual(self) -> bool:
+        """Detect structured heavy-tail residuals (mostly mastered, localized high-error subset)."""
+        if len(self._settled_errs) < 16 or not self.agent.graph.active_nodes(self.port):
+            return False
+        base_err = max(float(self.agent.graph.port_base_err_ema.get(self.port, 1.0)), 0.05)
+        arr = np.asarray(self._settled_errs[-32:], dtype=np.float64)
+        low_frac = float(np.mean(arr <= 0.20 * base_err))
+        obs = self.observe()
+        return bool(
+            low_frac >= 0.25
+            and obs["int_tail_err"] >= 0.85
+            and obs["int_tail_err"] >= 2.0 * max(obs["int_err_ratio"], 0.10)
+        )
+
     def record_rest(self, decay: float = 0.35) -> None:
         """Refractory cooldown during rest blocks so prior fatigue can subside."""
-        self._unproductive_streak = max(0.0, self._unproductive_streak - float(decay))
+        eff_decay = max(float(decay), 0.70) if self.has_bimodal_tail_residual() else float(decay)
+        self._unproductive_streak = max(0.0, self._unproductive_streak - eff_decay)
 
 
 class MetaControlAgent:
@@ -223,13 +262,38 @@ class MetaControlAgent:
         self.meta_agent.editor.non_temporal_ports.add("meta_voc")
         self.meta_agent.editor.balanced_sign_ports.add("meta_voc")
         self._pending_bursts: Dict[str, List[Tuple[Dict[str, float], float]]] = {}
+        self._probe_bursts: Dict[str, List[Tuple[Dict[str, float], float]]] = {}
         self.settled_count: int = 0
         self.pos_count: int = 0
         self.neg_count: int = 0
+        self.noise_neg_count: int = 0
+        self._meta_sign_hits: List[float] = []
+        self._meta_surprise_streak: int = 0
+        self._in_steady_state: bool = False
+        self.meta_edits_suppressed: int = 0
+        self.meta_edits_woken: int = 0
+
+    def _evict_for_capacity(self) -> None:
+        """Preserve labeled 4-quadrant diversity by evicting unlabeled frames first, else dominant quadrant."""
+        hist = self.meta_agent.graph.history
+        cap = self.meta_agent.graph.max_history
+        if len(hist) < cap or cap < 8:
+            return
+        for idx_h, frame_h in enumerate(hist):
+            if "meta_voc" not in frame_h.targets:
+                del hist[idx_h]
+                return
+        counts = Counter(_meta_frame_quadrant(f) for f in hist)
+        dominant_q = max(counts.items(), key=lambda kv: kv[1])[0]
+        for idx_h, frame_h in enumerate(hist):
+            if _meta_frame_quadrant(frame_h) == dominant_q:
+                del hist[idx_h]
+                return
 
     def reset_bursts(self) -> None:
         """Clear transient per-port bursts before reusing this controller on a new task."""
         self._pending_bursts.clear()
+        self._probe_bursts.clear()
 
     def decide(
         self,
@@ -283,22 +347,39 @@ class MetaControlAgent:
                 self.pos_count += 1
             elif scaled < 0.0:
                 self.neg_count += 1
-            hist = self.meta_agent.graph.history
-            cap = self.meta_agent.graph.max_history
-            if len(hist) >= cap and cap >= 8:
-                if "meta_voc" in hist[0].targets and hist[0].targets["meta_voc"] > 0.0:
-                    n_pos = sum(1 for f in hist if f.targets.get("meta_voc", 0.0) > 0.0)
-                    n_neg = len(hist) - n_pos
-                    if n_neg > 2 * n_pos:
-                        for idx_h, frame_h in enumerate(hist):
-                            if frame_h.targets.get("meta_voc", 0.0) <= 0.0:
-                                del hist[idx_h]
-                                break
+                nv = meta_frozen.node_values
+                if float(nv.get("int_fail_streak", 0.0)) >= 0.75 and float(nv.get("int_err_ratio", 0.0)) > 0.25:
+                    self.noise_neg_count += 1
+            self._evict_for_capacity()
+
+            eff_allow_edits = bool(allow_meta_edits)
+            if self.config.steady_state_gate and self.meta_agent.graph.consolidated_nodes("meta_voc"):
+                pred_voc = float(meta_frozen.formal_preds["meta_voc"])
+                sign_ok = (pred_voc > 0.0) == (scaled > 0.0)
+                self._meta_sign_hits.append(1.0 if sign_ok else 0.0)
+                if len(self._meta_sign_hits) > 16:
+                    del self._meta_sign_hits[: len(self._meta_sign_hits) - 16]
+                self._meta_surprise_streak = 0 if sign_ok else self._meta_surprise_streak + 1
+                steady_now = (
+                    self.pos_count >= 4
+                    and self.neg_count >= 4
+                    and len(self._meta_sign_hits) >= 10
+                    and (sum(self._meta_sign_hits) / len(self._meta_sign_hits)) >= self.config.steady_sign_acc
+                    and self._meta_surprise_streak < self.config.wake_surprise_streak
+                )
+                if self._in_steady_state and not steady_now:
+                    self.meta_edits_woken += 1
+                self._in_steady_state = steady_now
+                if eff_allow_edits and steady_now:
+                    eff_allow_edits = False
+                    self.meta_edits_suppressed += 1
+
             return self.meta_agent.settle(
                 meta_frozen,
                 {"meta_voc": scaled},
-                allow_edits=allow_meta_edits,
+                allow_edits=eff_allow_edits,
             )
+        self._evict_for_capacity()
         return self.meta_agent.settle(meta_frozen, {}, allow_edits=False)
 
     def _settle_burst_with_royalty(
@@ -326,6 +407,20 @@ class MetaControlAgent:
         burst.clear()
         return reports
 
+    def record_probe_pending(
+        self,
+        int_obs: Mapping[str, float],
+        *,
+        edit_cost: float,
+        burst_key: str = "default",
+    ) -> None:
+        """Track a probe window with an in-flight shadow: credit only if promoted, expire silently otherwise."""
+        pburst = self._probe_bursts.setdefault(burst_key, [])
+        pburst.append(({k: float(int_obs[k]) for k in INTERNAL_FEATURE_NAMES}, float(edit_cost)))
+        win = max(1, int(self.config.credit_window))
+        if len(pburst) > win:
+            del pburst[: len(pburst) - win]
+
     def record_delayed_think(
         self,
         int_obs: Mapping[str, float],
@@ -342,7 +437,15 @@ class MetaControlAgent:
         reports: List[Dict[str, Any]] = []
 
         if royalty_gain > 0.0:
-            return self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits)
+            pburst = self._probe_bursts.get(burst_key, [])
+            if pburst:
+                reports.extend(
+                    self._settle_burst_with_royalty(pburst, royalty_gain, allow_meta_edits=allow_meta_edits)
+                )
+            reports.extend(
+                self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits)
+            )
+            return reports
         if is_mastered:
             return self._settle_burst_with_royalty(burst, 0.0, allow_meta_edits=allow_meta_edits)
         win = max(1, int(self.config.credit_window))
@@ -369,10 +472,14 @@ class MetaControlAgent:
         """Retroactively credit a delayed promotion to an earlier ``burst_key`` think burst."""
         if royalty_gain <= 0.0:
             return []
+        reports: List[Dict[str, Any]] = []
+        pburst = self._probe_bursts.get(burst_key, [])
+        if pburst:
+            reports.extend(self._settle_burst_with_royalty(pburst, royalty_gain, allow_meta_edits=allow_meta_edits))
         burst = self._pending_bursts.get(burst_key, [])
-        if not burst:
-            return []
-        return self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits)
+        if burst:
+            reports.extend(self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits))
+        return reports
 
     def flush_pending_burst(
         self,
@@ -418,9 +525,23 @@ class MetaControlAgent:
         """Create an isolated deep copy for frozen evaluation and causal ablation."""
         cloned = copy.deepcopy(self)
         cloned._pending_bursts = {}
+        cloned._probe_bursts = {}
         cloned.config = replace(self.config, seed=self.config.seed + seed_offset)
         cloned.rng = np.random.default_rng(cloned.config.seed + 10007)
         return cloned
+
+    def save(self, path: str | os.PathLike[str]) -> Path:
+        """Persist this meta-controller as a versioned JSON checkpoint."""
+        from .checkpoint import save_checkpoint
+
+        return save_checkpoint(self, path)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> "MetaControlAgent":
+        """Load a saved ``MetaControlAgent`` (or extract one from a full agent checkpoint)."""
+        from .checkpoint import load_meta_checkpoint
+
+        return load_meta_checkpoint(path)
 
 
 _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
@@ -481,6 +602,7 @@ def audit_meta_rules(meta: MetaControlAgent) -> Dict[str, Any]:
     voc_noise = vocs["noise_exhausted"]
     causal_nov_gt_fam = bool(voc_nov > 0.0 and voc_fam < voc_nov and voc_fam <= 0.05)
     causal_nov_gt_noise = bool(voc_nov > voc_noise)
+    healthy_4quad = bool(causal_nov_gt_fam and voc_noise < 0.0 and voc_nov > voc_noise)
     return {
         "has_rules": True,
         "voc_familiar": round(voc_fam, 4),
@@ -490,6 +612,7 @@ def audit_meta_rules(meta: MetaControlAgent) -> Dict[str, Any]:
         "causal_novel_gt_familiar": causal_nov_gt_fam,
         "causal_novel_gt_noise": causal_nov_gt_noise,
         "healthy_sign": causal_nov_gt_fam,
+        "healthy_4quad": healthy_4quad,
     }
 
 
@@ -505,6 +628,7 @@ class SelfPlasticityConfig:
     min_meta_history: int = 16
     meta_shadow_trials: int = 4
     meta_consolidate_uses: int = 8
+    steady_state_gate: bool = True
     seed: int = 0
 
 
@@ -534,6 +658,7 @@ class SelfPlasticityController:
                     meta_shadow_trials=self.config.meta_shadow_trials,
                     meta_consolidate_uses=self.config.meta_consolidate_uses,
                     credit_decay=0.90,
+                    steady_state_gate=self.config.steady_state_gate,
                     seed=self.config.seed,
                 )
             )
@@ -577,9 +702,15 @@ class SelfPlasticityController:
             self.meta.settle_decision(meta_frozen, did_think=False, realized_voc=None, allow_meta_edits=False)
             pred_voc = float(meta_frozen.formal_preds["meta_voc"])
             if pred_voc <= 0.0:
-                if (not mon.is_converged()) and self.rng.random() < self.config.probe_eps:
-                    self._win_is_probe[port] = True
-                    return 0.75
+                if (not mon.is_converged()) and self.config.probe_eps > 0.0:
+                    eff_eps = (
+                        min(0.35, max(self.config.probe_eps, 0.25))
+                        if mon.has_bimodal_tail_residual()
+                        else self.config.probe_eps
+                    )
+                    if self.rng.random() < eff_eps:
+                        self._win_is_probe[port] = True
+                        return 0.75
                 return 0.0
             return float(0.25 + 0.75 * tanh(float(np.clip(pred_voc, 0.0, 10.0)) / 1.25))
         if mon.is_converged():
@@ -692,11 +823,14 @@ class SelfPlasticityController:
                     if total_royalty > 0.0:
                         should_settle = True
                     elif is_probe:
+                        if has_pending_shadow:
+                            self.meta.record_probe_pending(win_obs, edit_cost=eff_edit_cost, burst_key=port)
+                        else:
+                            self.skipped_confirmed_probes += 1
                         should_settle = False
-                        self.skipped_confirmed_probes += 1
                     elif (
                         win_obs["int_fail_streak"] >= 1.25
-                        and self.meta.neg_count > max(24, 2 * self.meta.pos_count + 16)
+                        and self.meta.noise_neg_count >= max(16, self.meta.pos_count)
                         and self.rng.random() >= 0.15
                     ):
                         should_settle = False
@@ -751,6 +885,14 @@ class SelfPlasticityController:
             "skipped_zero_work": self.skipped_zero_work_windows,
             "skipped_confirmed_probes": self.skipped_confirmed_probes,
             "throttled_saturated_negatives": self.throttled_saturated_negatives,
+            "meta_steady": self.meta._in_steady_state,
+            "meta_edits_suppressed": self.meta.meta_edits_suppressed,
+            "meta_edits_woken": self.meta.meta_edits_woken,
+            "meta_sign_acc": (
+                round(sum(self.meta._meta_sign_hits) / len(self.meta._meta_sign_hits), 3)
+                if self.meta._meta_sign_hits
+                else None
+            ),
             "idle_frac": round(self.idle_steps / tot, 3),
             "local_frac": round(self.local_steps / tot, 3),
             "deep_frac": round(self.deep_steps / tot, 3),

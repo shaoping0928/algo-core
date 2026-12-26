@@ -199,6 +199,36 @@ class UnifiedKernel:
             else:
                 nd.faults += 1
 
+        # 2b. Evaluate any dormant upstream assemblies referenced by current shadow nodes
+        needed_dormant: set[str] = set()
+        stack = [d for nd in self.graph.shadow_nodes().values() for d in nd.deps]
+        seen_dep: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen_dep:
+                continue
+            seen_dep.add(cur)
+            dep_nd = self.graph.nodes.get(cur)
+            if dep_nd is None:
+                continue
+            if dep_nd.status == "dormant":
+                needed_dormant.add(cur)
+            if dep_nd.is_active or dep_nd.status == "dormant":
+                stack.extend(dep_nd.deps)
+        if needed_dormant:
+            for nid in self.graph.readable_neural_order():
+                if nid not in needed_dormant or nid in node_map:
+                    continue
+                nd = self.graph.nodes[nid]
+                if not self.graph.all_deps_available(nd, node_map):
+                    continue
+                val, run = self.graph.evaluate_node_forward(nd, node_map, trace=False)
+                eval_cost += run.cost * self.config.tape_step_cost
+                if val is not None:
+                    node_map[nid] = val
+                else:
+                    nd.faults += 1
+
         # 3. Evaluate SHADOW Tape nodes
         shadow_preds_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         shadow_costs_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
@@ -819,18 +849,63 @@ class UnifiedKernel:
                         0.03 * self.graph.port_abs_target_ema[port],
                     )
                     rel_ok = mean_serr <= mean_rerr * (1.0 - self.config.min_shadow_rel_err_drop)
-                    lcb_ok = lcb_ug > 0.0 and win_rate >= self.config.min_shadow_win_rate
+                    gain_arr = np.asarray(nd.shadow_gains, dtype=np.float64)
+                    tie_tol = 0.01
+                    active_mask = np.abs(gain_arr) > tie_tol
+                    n_active = int(np.sum(active_mask))
+                    active_win_rate = float(np.mean(gain_arr[active_mask] > 0.0)) if n_active > 0 else 0.0
+                    harm_rate = float(np.mean(gain_arr < -tie_tol))
+                    local_specialist_ok = (
+                        lcb_ug > 0.0
+                        and n_active >= 3
+                        and active_win_rate >= 0.75
+                        and harm_rate <= 0.15
+                    )
+                    lcb_ok = (
+                        (lcb_ug > 0.0 and win_rate >= self.config.min_shadow_win_rate)
+                        or local_specialist_ok
+                    )
                     # Also allow promotion when F2 cost savings strictly dominate at equal accuracy!
                     cost_saved = ref_cost - (nd.shadow_cost_sum / nd.shadow_trials)
                     accuracy_close = mean_serr <= mean_rerr + 0.05
                     shortcut_win = cost_saved > 0.02 and accuracy_close and mean_ug > 0.0
-                    deps_alive = all(
-                        d in self.graph.input_names
-                        or (d in self.graph.nodes and self.graph.nodes[d].is_active)
-                        for d in nd.deps
-                    )
+                    def _all_deps_viable(deps: Sequence[str], visiting: set[str] | None = None) -> bool:
+                        vis = visiting if visiting is not None else set()
+                        for d in deps:
+                            if d in self.graph.input_names:
+                                continue
+                            dep_nd = self.graph.nodes.get(d)
+                            if dep_nd is None or (not dep_nd.is_active and dep_nd.status != "dormant"):
+                                return False
+                            if d in vis:
+                                return False
+                            vis.add(d)
+                            if not _all_deps_viable(dep_nd.deps, vis):
+                                vis.remove(d)
+                                return False
+                            vis.remove(d)
+                        return True
+
+                    deps_alive = _all_deps_viable(nd.deps)
 
                     if deps_alive and ((mean_ug >= scale_floor and rel_ok and lcb_ok) or shortcut_win):
+                        # Wake any dormant upstream neural assemblies required by this promoted node
+                        wake_stack = list(nd.deps)
+                        wake_seen: set[str] = set()
+                        while wake_stack:
+                            did = wake_stack.pop()
+                            if did in wake_seen:
+                                continue
+                            wake_seen.add(did)
+                            d_nd = self.graph.nodes.get(did)
+                            if d_nd is None:
+                                continue
+                            if d_nd.status == "dormant":
+                                d_nd.status = "consolidated"
+                                d_nd.bad_streak = 0
+                                d_nd.wake_count += 1
+                                woken.append(did)
+                            wake_stack.extend(d_nd.deps)
                         nd.status = "provisional"
                         nd.recent_err_ema = mean_serr
                         nd.recent_errs = [mean_serr] * 4
@@ -857,6 +932,15 @@ class UnifiedKernel:
                                 "expr": nd.display(),
                             },
                         )
+                    elif (
+                        deps_alive
+                        and nd.shadow_trials < self.config.min_shadow_trials * 2
+                        and mean_ug > 0.0
+                        and harm_rate <= 0.15
+                        and n_active < 3
+                    ):
+                        # Non-regressive local specialist hasn't hit enough rare active-slice samples yet: keep observing
+                        continue
                     else:
                         rejected.append(nid)
                         edit_outcomes.append((nd.edit_kind, port, -0.02))

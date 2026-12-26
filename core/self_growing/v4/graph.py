@@ -318,6 +318,45 @@ class UnifiedGraph:
         self._topo_cache = order
         return list(order)
 
+    def readable_neural_order(self) -> List[str]:
+        """Return all viable active + dormant node_ids in dependency-first topological order."""
+        readable = {nid: n for nid, n in self.nodes.items() if n.is_active or n.status == "dormant"}
+        viable_cache: Dict[str, bool] = {}
+
+        def _is_viable(nid: str, visiting: set[str]) -> bool:
+            if nid in viable_cache:
+                return viable_cache[nid]
+            if nid in visiting:
+                return False
+            nd = readable.get(nid)
+            if nd is None:
+                return False
+            visiting.add(nid)
+            ok = all(
+                d in self.input_names or (d in readable and _is_viable(d, visiting))
+                for d in nd.deps
+            )
+            visiting.remove(nid)
+            viable_cache[nid] = ok
+            return ok
+
+        order: List[str] = []
+        state: Dict[str, int] = {}
+
+        def dfs(nid: str) -> None:
+            if state.get(nid, 0) != 0 or not _is_viable(nid, set()):
+                return
+            state[nid] = 1
+            for d in readable[nid].deps:
+                if d in readable:
+                    dfs(d)
+            state[nid] = 2
+            order.append(nid)
+
+        for nid in sorted(readable):
+            dfs(nid)
+        return order
+
     def all_deps_available(self, node: GraphNode, node_map: Mapping[str, float]) -> bool:
         for d in node.deps:
             if d not in node_map:
