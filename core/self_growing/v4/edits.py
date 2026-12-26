@@ -29,6 +29,8 @@ import numpy as np
 from ..operators import ExprNode, default_atomic_seed
 from ..program import RuleProgram
 from ..tape import Tape, instruction
+from .activity import ActivityField
+from .fit_history import select_fit_history
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .kernel import UnifiedKernel
 from .memory import EpisodicMemoryBank, WritePolicy
@@ -295,6 +297,16 @@ def _build_wire_prev_program(
     c_state = cell(init_state)
     c_out = cell(init_state)
 
+    def _fb_u() -> Optional[int]:
+        if drive_expr is None:
+            return None
+        # Input port variables are reloaded automatically by RuleProgram.run(feedback=True);
+        # compound ExprNodes (e.g. mul(x0, x1), sq(x0)) must be recomputed after ``split``
+        # because forward Tape writes do not persist across F1 freeze!
+        if drive_expr.kind == "var":
+            return c_u
+        return _compile_inline_expr(drive_expr, data, words, ports)
+
     if law == "add_accum":
         if c_u is not None:
             words.append(instruction("add", c_out, c_state, c_u))
@@ -309,8 +321,9 @@ def _build_wire_prev_program(
         else:
             words.append(instruction("copy", c_out, c_state))
         split = len(words)
-        if c_u is not None:
-            words.append(instruction("sub", c_state, c_actual, c_u))
+        c_u_fb = _fb_u()
+        if c_u_fb is not None:
+            words.append(instruction("sub", c_state, c_actual, c_u_fb))
         else:
             words.append(instruction("copy", c_state, c_actual))
         label = f"prev(S)+{drive_label} [S<-y-u]"
@@ -321,10 +334,12 @@ def _build_wire_prev_program(
         c_guard = cell(0.0)
         words.append(instruction("mul", c_out, c_state, c_u))
         split = len(words)
+        c_u_fb = _fb_u()
+        assert c_u_fb is not None
         # Native Tape when=GUARD zero-division guard: update S <- actual / u only if |u| > eps
-        words.append(instruction("abs", c_abs_u, c_u))
+        words.append(instruction("abs", c_abs_u, c_u_fb))
         words.append(instruction("lt", c_guard, c_eps, c_abs_u))
-        words.append(instruction("div", c_state, c_actual, c_u, when=c_guard))
+        words.append(instruction("div", c_state, c_actual, c_u_fb, when=c_guard))
         label = f"prev(S)*{drive_label} [guard:S<-y/u]"
     elif law == "add_delta":
         c_vel = cell(init_vel)
@@ -336,8 +351,9 @@ def _build_wire_prev_program(
         else:
             words.append(instruction("copy", c_out, c_s_pred))
         split = len(words)
-        if c_u is not None:
-            words.append(instruction("sub", c_s_new, c_actual, c_u))
+        c_u_fb = _fb_u()
+        if c_u_fb is not None:
+            words.append(instruction("sub", c_s_new, c_actual, c_u_fb))
         else:
             words.append(instruction("copy", c_s_new, c_actual))
         words.append(instruction("sub", c_vel, c_s_new, c_state))
@@ -467,13 +483,26 @@ class AtomicGraphEditor:
         *,
         min_history: int = 20,
         min_rel_val_gain: float = 0.12,
+        activity: Optional[ActivityField] = None,
     ) -> None:
         self.graph = graph
         self.kernel = kernel
         self.scheduler = scheduler
+        self.activity = activity
         self.min_history = int(min_history)
         self.min_rel_val_gain = float(min_rel_val_gain)
         self.forbidden_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
+        # Ports whose settled frames are NOT consecutive time steps (e.g. post-episode hazard):
+        # stateful ``wire_prev`` is meaningless there.
+        self.non_temporal_ports: set[str] = set()
+        # Uncontrollable inputs (external clocks) excluded from regression terms on a port but
+        # still usable as read-only conditional gates in ``branch``.
+        self.gate_only_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
+
+    def _fit_history(self, port: str) -> Sequence[HistoryFrame]:
+        if self.activity is not None and self.activity.config.adaptive_history:
+            return select_fit_history(self.graph.history, port)
+        return self.graph.history
 
     def _allowed_sources(
         self,
@@ -483,12 +512,14 @@ class AtomicGraphEditor:
         exclude_same_port_stateful: bool = False,
     ) -> List[str]:
         forb = self.forbidden_inputs_by_port.get(port, ())
+        gate_only = set(self.gate_only_inputs_by_port.get(port, ()))
         if exclude_same_port:
             blocked = set(self.graph.active_nodes(port).keys())
         elif exclude_same_port_stateful:
             blocked = {nid for nid, nd in self.graph.active_nodes(port).items() if nd.stateful}
         else:
             blocked = set()
+        blocked |= gate_only
         return [
             s
             for s in self.graph.available_source_names()
@@ -602,7 +633,7 @@ class AtomicGraphEditor:
         use_stride = bool(same_port_active) or as_shortcut
         max_r = 96 if use_stride else 72
         mat, y, r, _ = _build_history_matrices(
-            self.graph.history, port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+            self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
         )
         n = len(y)
         if n < max(self.min_history, 28) or not mat:
@@ -625,11 +656,17 @@ class AtomicGraphEditor:
         best_spec: Optional[Tuple[ExprNode, float, float]] = None
         trials = 0
 
-        def consider(expr: ExprNode, arr: Optional[np.ndarray]) -> None:
+        field = None if as_shortcut else self.activity
+        seeds: Dict[ExprNode, np.ndarray] = {}
+
+        def consider(expr: ExprNode, arr: Optional[np.ndarray], *, rehearsed: bool = False) -> None:
             nonlocal best_tr_mae, best_spec, trials
             if arr is None:
                 return
-            trials += 1
+            if not rehearsed:
+                trials += 1
+                if field is not None:
+                    seeds[expr] = arr
             s, b, mae = _fit_affine_1d(arr, y_tr)
             if mae + 1e-4 * expr.size() < best_tr_mae:
                 best_tr_mae = mae + 1e-4 * expr.size()
@@ -707,11 +744,19 @@ class AtomicGraphEditor:
                             best_tr_mae = mae2 + 1e-4 * e_lin.size()
                             best_spec = (e_lin, 1.0, b)
 
+        # Rehearsal buys more train-only trials. Exactly one winner sees the holdout.
+        initial_best = best_spec
+        search_ref = None
+        if field is not None and best_tr_mae > 1e-3:
+            candidates, search_ref = field.expand(port, seeds, mat_tr, y_tr, r_tr, _eval_expr_batch, self.kernel)
+            for expr, arr in candidates:
+                consider(expr, arr, rehearsed=True)
+
         if best_spec is None:
             self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind, target=port)
             return None
         expr, s, b = best_spec
-        return self._register_stateless_candidate(
+        node = self._register_stateless_candidate(
             port,
             edit_kind,
             expr,
@@ -724,6 +769,9 @@ class AtomicGraphEditor:
             allow_tie_for_shortcut=as_shortcut,
             trials_used=trials,
         )
+        if field is not None and node is not None and search_ref is not None and best_spec is not initial_best:
+            field.pending[node.node_id] = (node, search_ref)
+        return node
 
     def _fit_branch_leaf(
         self,
@@ -756,12 +804,16 @@ class AtomicGraphEditor:
         edit_kind = "shortcut" if as_shortcut else "branch"
         same_port_active = set(self.graph.active_nodes(port).keys())
         sources = self._allowed_sources(port, exclude_same_port=True)
+        # Uncontrollable external clocks are still valid read-only gate variables
+        for g_nm in self.gate_only_inputs_by_port.get(port, ()):
+            if g_nm in self.graph.input_names and g_nm not in sources:
+                sources.append(g_nm)
         # When a port has no active model yet (cold start or just demoted after a regime shift),
         # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
         use_stride = bool(same_port_active) or as_shortcut
         max_r = 96 if use_stride else 72
         mat, y, r, _ = _build_history_matrices(
-            self.graph.history, port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
+            self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
         )
         n = len(y)
         if n < max(self.min_history, 28) or not mat:
@@ -852,7 +904,7 @@ class AtomicGraphEditor:
         same_port_stateful = {nid for nid, nd in self.graph.active_nodes(port).items() if nd.stateful}
         sources = self._allowed_sources(port, exclude_same_port=False, exclude_same_port_stateful=True)
         mat, y, r, valid_frames = _build_history_matrices(
-            self.graph.history, port, sources, graph=self.graph, max_rows=96, stride=False
+            self._fit_history(port), port, sources, graph=self.graph, max_rows=96, stride=False
         )
         n = len(valid_frames)
         if n < self.min_history or not mat:
@@ -994,7 +1046,7 @@ class AtomicGraphEditor:
         same_port_active = set(self.graph.active_nodes(port).keys())
         sources = self._allowed_sources(port, exclude_same_port=True)
         mat, y, r, _ = _build_history_matrices(
-            self.graph.history, port, sources, graph=self.graph, max_rows=96, stride=True
+            self._fit_history(port), port, sources, graph=self.graph, max_rows=96, stride=True
         )
         n = len(y)
         if n < self.min_history or not mat:
@@ -1059,12 +1111,12 @@ class AtomicGraphEditor:
         ``always_novel`` for one-shot formula-free tables), payload kind, and match radius
         strictly via causal replay on ``tr`` followed by ONE zero-peeking check on ``va``.
         """
-        if len(self.graph.memory.shadow_policies(port)) >= 1 or len(self.graph.memory.active_policies(port)) >= 1:
+        if self.graph.memory.max_slots <= 0 or len(self.graph.memory.shadow_policies(port)) >= 1 or len(self.graph.memory.active_policies(port)) >= 1:
             return None
         same_port_active = set(self.graph.active_nodes(port).keys())
         sources = self._allowed_sources(port, exclude_same_port=True)
         mat, y, r, valid = _build_history_matrices(
-            self.graph.history, port, sources, graph=self.graph, max_rows=128, stride=False
+            self._fit_history(port), port, sources, graph=self.graph, max_rows=128, stride=False
         )
         n = len(valid)
         if n < max(self.min_history, 24) or not mat:
@@ -1225,6 +1277,12 @@ class AtomicGraphEditor:
         va_lcb = va_mean - 0.8 * va_se
         if va_lcb <= 0.0 or va_mean < 0.10 or va_wr < 0.70 or float(np.sum(va_arr)) <= va_wcost * 0.5:
             return None
+        # Guard: a case table must not replace smooth continuous dynamics (large residual spread
+        # on held-out frames means lookup is only a coarse patch, not real recall).
+        if p_kind == "actual":
+            y_va_arr = np.asarray([float(f.targets[port]) for f in va_frames], dtype=np.float64)
+            if va_mean < 0.35 * max(float(np.std(y_va_arr)), 0.1) and not has_rule:
+                return None
 
         pid = self.graph.memory.allocate_policy_id()
         origin = self.kernel.charge_cost(
@@ -1273,16 +1331,30 @@ class AtomicGraphEditor:
         port: str,
         *,
         is_shortcut_port: bool = False,
+        force_think: bool = False,
     ) -> Tuple[str, Optional[GraphNode | WritePolicy]]:
         """Let the self-learned ``EditScheduler`` decide ``idle`` vs an atomic edit for ``port``."""
         if len(self.graph.history) < self.min_history:
             return "idle", None
         if not is_shortcut_port and len(self.graph.shadow_nodes(port)) >= self.kernel.config.max_shadow_per_port:
             return "idle", None
-        if not is_shortcut_port and self.graph.port_err_ema[port] <= 1e-4:
-            return "idle", None
+        if not force_think:
+            if not is_shortcut_port and self.graph.port_err_ema[port] <= 1e-4:
+                return "idle", None
+            # Immediately idle once the last 3 settled frames are already exact (avoids wasting trials
+            # while the slow 0.88 EMA catches up).
+            if not is_shortcut_port:
+                tail_res = [abs(f.residuals[port]) for f in self.graph.history[-3:] if port in f.residuals]
+                if len(tail_res) == 3 and max(tail_res) <= 1e-3:
+                    return "idle", None
 
-        allowed = ("idle", "shortcut") if is_shortcut_port else _EDIT_ACTIONS
+        allowed = ("idle", "shortcut") if is_shortcut_port else tuple(
+            a for a in _EDIT_ACTIONS if not (a == "wire_prev" and port in self.non_temporal_ports)
+        )
+        if force_think:
+            allowed = tuple(a for a in allowed if a != "idle")
+            if not allowed:
+                return "idle", None
         action = self.scheduler.choose_action(port, allowed_actions=allowed)
         if action == "idle":
             self.scheduler.update(port, "idle", 0.0)

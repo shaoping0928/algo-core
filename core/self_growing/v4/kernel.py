@@ -100,8 +100,10 @@ class UnifiedKernel:
         config: UnifiedKernelConfig | None = None,
         *,
         stream: str = "v4_unified",
+        use_shadow_evidence: bool = False,
     ) -> None:
         self.graph = graph
+        self.use_shadow_evidence = use_shadow_evidence
         self.config = config if config is not None else UnifiedKernelConfig()
         self.ledger = ProvenanceLedger(
             stream=stream,
@@ -111,6 +113,8 @@ class UnifiedKernel:
         self.step_clock: int = 0
         self.total_cost_spent: float = 0.0
         self._pending: Optional[FrozenStep] = None
+        # Tracks remaining steps of low-cost dormant wakeup priority when a regime shift hits
+        self.dormant_wait_steps: Dict[str, int] = {t: 0 for t in self.graph.target_names}
 
     def ensure_ready(self) -> None:
         if self._pending is not None:
@@ -328,6 +332,16 @@ class UnifiedKernel:
         port = nd.target_port
         recent = [f for f in self.graph.history[-24:] if port in f.targets and nid in f.node_values]
         if len(recent) < 4:
+            # A just-promoted node has *no* live rows yet. Until the first
+            # four arrive, use its conservative paired advantage, never its
+            # training score or excitation. Don't revive stale evidence on wakeup.
+            if (self.use_shadow_evidence and nd.status == "provisional"
+                    and nd.live_uses < 4 and not nd.wake_count
+                    and nd.shadow_trials >= self.config.min_shadow_trials):
+                _, lcb, _ = _lcb_and_winrate(
+                    nd.shadow_gains, z=self.config.lcb_z + (0.25 if nd.edit_kind == "branch" else 0.0)
+                )
+                return max(0.0, lcb)
             return max(nd.live_gain_sum, 0.0)
         other_active = [k for k in self.graph.active_nodes(port) if k != nid]
         y = np.asarray([f.targets[port] for f in recent], dtype=np.float64)
@@ -353,14 +367,33 @@ class UnifiedKernel:
     def _enforce_homeostasis(self) -> List[str]:
         """F5: Enforce per-port & global caps using counterfactual marginal delta + royalty."""
         removed: List[str] = []
+        # Cascade-clean zombie active nodes whose upstream dependencies are no longer active
+        evaluable: set[str] = set(self.graph.input_names)
+        for nid in self.graph.active_topological_order():
+            nd = self.graph.nodes[nid]
+            if all(d in evaluable for d in nd.deps):
+                evaluable.add(nid)
+            else:
+                self._demote_or_hibernate(nd)
+                removed.append(nid)
+        if removed:
+            self.graph.invalidate_topo()
         refs = self._active_upstream_refs()
 
-        def sort_key(n: GraphNode) -> Tuple[int, int, float, float, int]:
-            # Protect load-bearing upstream deps & consolidated nodes with positive counterfactual delta
+        def sort_key(n: GraphNode) -> Tuple[int, int, float, float, float, int]:
+            # Protect load-bearing upstream deps & consolidated nodes with positive counterfactual delta;
+            # break ties by lower robust_err so freshly woken healthy capabilities beat failing incumbents!
             is_dep = 1 if n.node_id in refs else 0
             delta = self._counterfactual_marginal_delta(n.node_id)
             is_cons = 1 if n.status == "consolidated" else 0
-            return (is_dep, 1 if delta > 0.01 else 0, round(delta, 4), n.total_value + 0.1 * is_cons, n.created_step)
+            return (
+                is_dep,
+                1 if delta > 0.01 else 0,
+                round(delta, 4),
+                n.total_value + 0.1 * is_cons,
+                -n.robust_err,
+                n.created_step,
+            )
 
         for port in self.graph.target_names:
             act = list(self.graph.active_nodes(port).values())
@@ -393,7 +426,7 @@ class UnifiedKernel:
         dormant = self.graph.dormant_nodes(port)
         if not dormant:
             return []
-        recent = [f for f in self.graph.history[-12:] if port in f.targets]
+        recent = [f for f in self.graph.history[-6:] if port in f.targets]
         if len(recent) < 5:
             return []
 
@@ -481,6 +514,11 @@ class UnifiedKernel:
         nd.bad_streak = 0
         nd.recent_errs = [best_mae] * 4
         nd.recent_err_ema = best_mae
+        # Start a fresh live accounting window on wakeup so pre-dormancy regime-shift losses
+        # do not cause immediate re-demotion or eviction in _enforce_homeostasis!
+        nd.live_uses = 0
+        nd.live_gain_sum = 0.0
+        nd.live_cost_sum = 0.0
         nd.live_window_gains = []
         nd.wake_count += 1
         self.graph.port_err_ema[port] = best_mae
@@ -585,7 +623,7 @@ class UnifiedKernel:
             # Demote/evaporate if live hits are persistently harmful or unpaid past 2x grace
             if pol.live_hits >= 6:
                 mean_g, _, wr = _lcb_and_winrate(pol.live_gains[-12:], z=0.8)
-                if mean_g < -0.05 and wr < 0.35:
+                if mean_g <= -1e-5 and wr < 0.35:
                     if pol.status == "consolidated":
                         pol.status = "dormant"
                     else:
@@ -644,6 +682,11 @@ class UnifiedKernel:
             ref_err = float(external_ref_errs[port]) if (external_ref_errs and port in external_ref_errs) else abs(y - rpred)
             ref_cost = float(external_ref_costs[port]) if (external_ref_costs and port in external_ref_costs) else frozen.chosen_costs[port]
             ref_util = -ref_err - self.config.cost_weight * ref_cost
+
+            # Trigger dormant-wakeup grace window immediately on sudden regime-shift spike
+            if self.graph.dormant_nodes(port) and ferr > max(0.15, 1.8 * self.graph.port_err_ema[port]):
+                if self.dormant_wait_steps[port] == 0:
+                    self.dormant_wait_steps[port] = 5
 
             # 1. Update ALL active Tape nodes on this port
             chosen_nid = frozen.chosen_nodes[port]
@@ -706,16 +749,21 @@ class UnifiedKernel:
 
                 # Robust degradation detection (immune to 1-step jumps, fast on real regime shifts!)
                 if nid not in upstream_refs and nd.live_uses >= self.config.demote_min_uses:
-                    step_bad = err_v > max(base_err_ema, 0.05) * 1.10 and nd.robust_err > max(base_err_ema, 0.05) * 1.12
+                    step_bad = err_v > max(base_err_ema, 0.05) * 1.05 and nd.robust_err > max(base_err_ema, 0.05) * 1.06
                     nd.bad_streak = (nd.bad_streak + 1) if step_bad else 0
+                    # Trigger dormant-wakeup grace window if dormant nodes exist and active rule is failing
+                    if step_bad and self.graph.dormant_nodes(port) and self.dormant_wait_steps[port] == 0:
+                        self.dormant_wait_steps[port] = 5
                     win_fail = False
                     if len(nd.live_window_gains) >= 10:
                         _, _, w_wr = _lcb_and_winrate(nd.live_window_gains[-10:], z=0.5)
-                        win_fail = w_wr < 0.30 and float(np.mean(nd.live_window_gains[-10:])) < -0.05
+                        win_fail = w_wr < 0.38 and float(np.mean(nd.live_window_gains[-10:])) < -0.01
                     net_negative = nd.live_gain_sum < -0.4 * max(base_err_ema, 0.25) * nd.live_uses * 0.15
                     if nd.bad_streak >= 4 or win_fail or net_negative:
                         self._demote_or_hibernate(nd)
                         demoted.append(nid)
+                        if self.graph.dormant_nodes(port):
+                            self.dormant_wait_steps[port] = max(self.dormant_wait_steps[port], 5)
                         self.graph.invalidate_topo()
 
             # 2. Update ALL shadow Tape nodes (F4 statistical LCB + win-rate gate!)
@@ -754,12 +802,19 @@ class UnifiedKernel:
                     cost_saved = ref_cost - (nd.shadow_cost_sum / nd.shadow_trials)
                     accuracy_close = mean_serr <= mean_rerr + 0.05
                     shortcut_win = cost_saved > 0.02 and accuracy_close and mean_ug > 0.0
+                    deps_alive = all(
+                        d in self.graph.input_names
+                        or (d in self.graph.nodes and self.graph.nodes[d].is_active)
+                        for d in nd.deps
+                    )
 
-                    if (mean_ug >= scale_floor and rel_ok and lcb_ok) or shortcut_win:
+                    if deps_alive and ((mean_ug >= scale_floor and rel_ok and lcb_ok) or shortcut_win):
                         nd.status = "provisional"
                         nd.recent_err_ema = mean_serr
                         nd.recent_errs = [mean_serr] * 4
-                        nd.recent_util_ema = -mean_serr - self.config.cost_weight * nd.mean_tape_cost
+                        nd.recent_util_ema = -mean_serr - self.config.cost_weight * nd.mean_f2_cost(
+                            self.config.tape_step_cost
+                        )
                         self._propagate_royalty(nd, max(mean_ug, 0.05))
                         self.graph.invalidate_topo()
                         promoted.append(nid)
@@ -814,12 +869,17 @@ class UnifiedKernel:
 
         # 5. Low-cost dormant capability wakeup when any settled port lacks an active node or has high error
         for port in settled_targets:
+            if self.dormant_wait_steps[port] > 0:
+                self.dormant_wait_steps[port] -= 1
             if self.graph.dormant_nodes(port):
                 needs_help = (not self.graph.active_nodes(port)) or (
                     self.graph.port_err_ema[port] > max(self.graph.port_base_err_ema[port] * 0.45, 0.15)
                 )
                 if needs_help:
-                    woken.extend(self.try_wake_dormant(port))
+                    just_woken = self.try_wake_dormant(port)
+                    woken.extend(just_woken)
+                    if just_woken:
+                        self.dormant_wait_steps[port] = 0
 
         return {
             "step": step,

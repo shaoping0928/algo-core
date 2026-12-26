@@ -111,6 +111,14 @@ class GraphNode:
             return self.shadow_cost_sum / self.shadow_trials
         return float(max(1, self.program.split))
 
+    def mean_f2_cost(self, tape_step_cost: float) -> float:
+        """Return mean per-step F2 cost already scaled by ``tape_step_cost``."""
+        if self.live_uses > 0:
+            return self.live_cost_sum / self.live_uses
+        if self.shadow_trials > 0:
+            return self.shadow_cost_sum / self.shadow_trials
+        return float(max(1, self.program.split)) * float(tape_step_cost)
+
     @property
     def total_value(self) -> float:
         """Combined direct + F3 upstream royalty utility used by F5 homeostasis."""

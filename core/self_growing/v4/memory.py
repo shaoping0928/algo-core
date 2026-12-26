@@ -230,6 +230,8 @@ class EpisodicMemoryBank:
         step: int,
     ) -> Tuple[Optional[MemoryCase], float]:
         """Execute ``mem_write(key, val, gate)`` AFTER outcome arrives, returning ``(case, write_cost)``."""
+        if self.max_slots <= 0:
+            return None, 0.0
         q = self._extract_key(node_map, policy.key_names)
         if q is None:
             return None, 0.0
@@ -339,11 +341,15 @@ class EpisodicMemoryBank:
                 # Dormant consolidated policy cases hibernate at 0 active rent
                 continue
             c.rent_paid += self.rent_per_step
+            if c.credit > 0.0:
+                # Gentle credit decay lets obsolete cases (e.g. superseded by a compressed rule)
+                # naturally lose balance and evaporate via F2 rent, while recurring landmarks stay alive!
+                c.credit *= 0.95
             total_rent += self.rent_per_step
             age = step - c.created_step
             idle_age = step - c.last_hit_step
-            # Beyond grace window: if case never paid back its rent (or caused net harm), evaporate!
-            if (age >= self.grace_steps and c.balance < 0.0) or (c.hits >= 2 and c.net_gain_sum < -0.05) or (idle_age >= self.grace_steps * 2 and c.balance <= 0.0):
+            # Beyond grace window: if case never paid back its rent (or credit decayed below rent), evaporate!
+            if (age >= self.grace_steps and c.balance <= 0.0) or (c.hits >= 2 and c.net_gain_sum < -0.05) or (idle_age >= self.grace_steps * 2 and c.balance <= 0.0):
                 self.cases.pop(cid, None)
                 evaporated.append(cid)
         return total_rent, evaporated
