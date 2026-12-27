@@ -88,13 +88,11 @@ def _frozen_task_maes(
     out: Dict[str, float] = {}
     all_errs: List[float] = []
     for tid in (0, 1, 2):
-        clone = copy.deepcopy(ag)
         errs: List[float] = []
         for x in eval_xs:
             vec, y = _encode_sample(x, tid, encoding)
-            fr = clone.predict(vec)
+            fr = ag.preview(vec)
             errs.append(abs(y - float(fr.formal_preds["y"])))
-            clone.settle(fr, y, allow_edits=False)
         m = round(float(mean(errs)), 4)
         out[f"T{tid}"] = m
         all_errs.extend(errs)

@@ -23,6 +23,7 @@ from .learning_core import (
     compute_edit_context,
 )
 from .memory import EpisodicMemoryBank, MemoryCase, MemoryReadHit, WritePolicy
+from .passive import PassiveConfig, PassiveField, PassiveTrace, PassiveTrial
 from .metacontrol import (
     INTERNAL_FEATURE_NAMES,
     InternalStateMonitor,
@@ -55,6 +56,10 @@ __all__ = [
     "ContextualMetaStrategy",
     "MemoryCase",
     "MemoryReadHit",
+    "PassiveConfig",
+    "PassiveField",
+    "PassiveTrace",
+    "PassiveTrial",
     "MetaControlAgent",
     "MetaControlConfig",
     "SelfPlasticityConfig",

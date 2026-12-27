@@ -1,11 +1,16 @@
 """Unit tests for F1-causal self-monitoring and self-grown Tape meta-control."""
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 
-from core.self_growing.v4 import UnifiedSelfGrowingAgent
+from core.self_growing.operators import ExprNode
+from core.self_growing.program import RuleProgram
+from core.self_growing.v4 import SelfPlasticityConfig, UnifiedSelfGrowingAgent
+from core.self_growing.v4.graph import GraphNode
 from core.self_growing.v4.metacontrol import (
     INTERNAL_FEATURE_NAMES,
     InternalStateMonitor,
@@ -17,6 +22,108 @@ from probes.self_growing.v4_metacontrol_validation import _run_track2_block, run
 
 
 class TestMetaControl(unittest.TestCase):
+    def test_next_window_keeps_decision_inputs_through_subsequent_settle(self) -> None:
+        ag = UnifiedSelfGrowingAgent(
+            ["x"], ("y",), enable_self_meta=True,
+            plasticity_config=SelfPlasticityConfig(window_steps=1, probe_eps=0.0),
+        )
+        ctrl = ag.plasticity_ctrl
+        assert ctrl is not None
+        ag.settle(ag.predict([0.0]), 0.0)
+        obs = ctrl.monitors["y"].observe([0.0])
+        self.assertEqual(ctrl._win_obs["y"], obs)
+        self.assertEqual(ctrl.meta.meta_agent.kernel.step_clock, 0)
+        ctrl.record_task_feedback("y", 0.5)
+        ag.settle(ag.predict([500.0]), 500.0)
+        self.assertEqual(ctrl.meta._replay_frames[-1][0], obs)
+        self.assertEqual(ctrl.meta.meta_agent.kernel.step_clock, 1)
+        self.assertNotEqual(ctrl._win_obs["y"], obs)
+
+    def test_delayed_forecast_survives_save_and_only_original_rules_get_credit(self) -> None:
+        meta = MetaControlAgent()
+        ag = meta.meta_agent
+
+        def install(nid: str, status: str) -> None:
+            expr = ExprNode("var", "int_novelty")
+            prog = RuleProgram.compile(expr, limit=64)
+            ref = ag.kernel.charge_cost(0.0, phase="edit", kind="compose", target="meta_voc")
+            ag.graph.register_node(GraphNode(
+                node_id=nid, target_port="meta_voc", program=prog, image=prog.tape,
+                deps=("int_novelty",), edit_kind="compose", origin_ref=ref,
+                canonical_key=nid, expr_tree=expr, status=status,
+            ))
+
+        install("first", "consolidated")
+        obs = {"int_novelty": 0.8}
+        prediction = meta.start_window("y", obs)
+        self.assertAlmostEqual(prediction, 0.8)
+        key = meta._open_decisions["y"]
+        meta.record_delayed_think(obs, edit_cost=0.4, royalty_gain=0.0, burst_key="y")
+        obs["int_novelty"] = 0.0
+        ag.graph.nodes["first"].status = "archived"
+        install("later", "consolidated")
+        install("shadow", "shadow")
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = meta.save(Path(td) / "meta.json")
+            restored = MetaControlAgent.load(ckpt)
+        for candidate in (meta, restored):
+            agent = candidate.meta_agent
+            before = agent.kernel.total_cost_spent
+            rep, = candidate.credit_pending_burst(1.0, allow_meta_edits=False, burst_key="y")
+            target = _scale_voc(1.0 - 0.25 * 0.4, 0.25, 3.0)
+            self.assertEqual(rep["chosen_nodes"]["meta_voc"], "first")
+            self.assertAlmostEqual(rep["residuals"]["meta_voc"], target - prediction)
+            self.assertAlmostEqual(candidate._replay_frames[-1][0]["int_novelty"], 0.8)
+            self.assertEqual(agent.graph.nodes["shadow"].shadow_trials, 0)
+            self.assertEqual(agent.graph.nodes["later"].live_uses, 0)
+            self.assertEqual(agent.kernel.total_cost_spent, before)
+            self.assertEqual(agent.kernel.step_clock, 1)
+            with self.assertRaises(RuntimeError):
+                agent.kernel.resume_delayed(key)
+
+    def test_expired_and_flushed_costs_keep_their_own_observations(self) -> None:
+        for win in (3, 5):
+            meta = MetaControlAgent(MetaControlConfig(credit_window=win))
+            for i in range(3):
+                meta.record_delayed_think(
+                    {"int_novelty": 0.1 * i, "int_fail_streak": float(i == 2)},
+                    edit_cost=0.4 * (i + 1), royalty_gain=0.0,
+                )
+            self.assertEqual(meta.settled_count, int(win == 3))
+            meta.flush_exhausted_bursts()
+            self.assertEqual(meta.settled_count, 3)
+            for i, (obs, target) in enumerate(meta._replay_frames):
+                self.assertAlmostEqual(obs["int_novelty"], 0.1 * i)
+                self.assertEqual(obs["int_fail_streak"], float(i == 2))
+                self.assertAlmostEqual(target, _scale_voc(-0.1 * (i + 1), 0.25, 3.0))
+            self.assertFalse(meta.meta_agent.kernel._deferred)
+
+    def test_skipped_and_expired_probes_release_receipts(self) -> None:
+        meta = MetaControlAgent(MetaControlConfig(credit_window=3))
+        for _ in range(10):
+            meta.record_probe_pending({}, edit_cost=0.1)
+            meta.record_delayed_think({}, edit_cost=0.1, royalty_gain=0.0)
+            meta.start_window("other", {})
+        self.assertEqual(len(meta.meta_agent.kernel._deferred), 3 + 2 + 1)
+        self.assertFalse(meta.clone_frozen().meta_agent.kernel._deferred)
+        meta.reset_bursts()
+        self.assertFalse(meta.meta_agent.kernel._deferred)
+
+    def test_decision_target_uses_net_cost_and_retains_credit_amplitude(self) -> None:
+        meta = MetaControlAgent(MetaControlConfig(
+            decision_target=True, credit_decay=0.5, cost_weight=0.25,
+        ))
+        for _ in range(2):
+            meta.record_delayed_think({}, edit_cost=1.0, royalty_gain=0.0)
+        reports = meta.record_delayed_think({}, edit_cost=1.0, royalty_gain=0.8)
+        for rep, expected in zip(reports, (-0.05, 0.15, 0.55), strict=True):
+            self.assertAlmostEqual(rep["realized_voc"], expected)
+            self.assertEqual(np.sign(rep["target_voc"]), np.sign(expected))
+            self.assertLessEqual(abs(rep["target_voc"]), 1.0)
+        self.assertLess(reports[1]["target_voc"], reports[2]["target_voc"])
+        flat, = meta.record_delayed_think({}, edit_cost=1.0, royalty_gain=0.25)
+        self.assertEqual(flat["target_voc"], 0.0)
+
     def test_f1_causality_and_unsettled_fast_steps_do_not_leak(self) -> None:
         meta = MetaControlAgent(MetaControlConfig(seed=11))
         obs = {k: 0.25 for k in INTERNAL_FEATURE_NAMES}

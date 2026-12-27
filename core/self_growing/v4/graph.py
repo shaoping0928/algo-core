@@ -74,6 +74,9 @@ class GraphNode:
     bad_streak: int = 0
     created_step: int = 0
     faults: int = 0
+    # One pair per real prediction, including shadows and unselected alternatives.
+    # Keep separate from live_uses (authority) and recent_errs (regime changes).
+    selection_losses: List[Tuple[float, float]] = field(default_factory=list)
 
     @property
     def is_active(self) -> bool:
@@ -143,6 +146,8 @@ class HistoryFrame:
     node_values: Dict[str, float]
     targets: Dict[str, float]
     residuals: Dict[str, float]
+    # Immutable computations attempted before the corresponding outcome arrived.
+    responses: Dict[str, Tuple[ExprNode, ...]] = field(default_factory=dict)
 
 
 class UnifiedGraph:
@@ -429,6 +434,7 @@ class UnifiedGraph:
         node_values: Dict[str, float],
         targets: Dict[str, float],
         residuals: Dict[str, float],
+        responses: Optional[Mapping[str, Tuple[ExprNode, ...]]] = None,
     ) -> None:
         self.history.append(
             HistoryFrame(
@@ -436,6 +442,7 @@ class UnifiedGraph:
                 node_values=dict(node_values),
                 targets=dict(targets),
                 residuals=dict(residuals),
+                responses=dict(responses or {}),
             )
         )
         if len(self.history) > self.max_history:

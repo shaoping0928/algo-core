@@ -172,6 +172,51 @@ class TestV4Checkpoint(unittest.TestCase):
                 ag.save(ckpt)
             self.assertFalse(ckpt.exists())
 
+    def test_checkpoint_preserves_distinct_shared_meta_and_learning_core_meta(self) -> None:
+        from core.self_growing.v4 import LearningCore, MetaControlConfig
+
+        shared_meta = MetaControlAgent(MetaControlConfig(seed=3))
+        shared_meta.settled_count = 3
+        lc_meta = MetaControlAgent(MetaControlConfig(seed=9))
+        lc_meta.settled_count = 9
+        core = LearningCore(meta=lc_meta)
+
+        ag = UnifiedSelfGrowingAgent(
+            ["x0", "x1"],
+            ("y",),
+            enable_self_meta=True,
+            shared_meta=shared_meta,
+            learning_core=core,
+            seed=3,
+        )
+        self.assertIsNot(ag.plasticity_ctrl.meta, ag.learning_core.meta)
+
+        ag_shared = UnifiedSelfGrowingAgent(
+            ["x0", "x1"],
+            ("y",),
+            enable_self_meta=True,
+            shared_meta=shared_meta,
+            learning_core=LearningCore(meta=shared_meta),
+            seed=3,
+        )
+        self.assertIs(ag_shared.plasticity_ctrl.meta, ag_shared.learning_core.meta)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "distinct.json"
+            p2 = Path(tmp) / "shared.json"
+            ag.save(p1)
+            ag_shared.save(p2)
+
+            ag2 = UnifiedSelfGrowingAgent.load(p1)
+            assert ag2.plasticity_ctrl is not None and ag2.learning_core is not None
+            self.assertIsNot(ag2.plasticity_ctrl.meta, ag2.learning_core.meta)
+            self.assertEqual(ag2.plasticity_ctrl.meta.settled_count, 3)
+            self.assertEqual(ag2.learning_core.meta.settled_count, 9)
+
+            ag_shared2 = UnifiedSelfGrowingAgent.load(p2)
+            assert ag_shared2.plasticity_ctrl is not None and ag_shared2.learning_core is not None
+            self.assertIs(ag_shared2.plasticity_ctrl.meta, ag_shared2.learning_core.meta)
+
 
 if __name__ == "__main__":
     unittest.main()

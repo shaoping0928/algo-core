@@ -3,7 +3,8 @@
 Supports full round-trip persistence and seamless resume of:
   - ``MetaControlAgent`` (grown ``Tape`` meta-rules, 4-quadrant slow history, steady-state gate, RNG)
   - ``UnifiedSelfGrowingAgent`` (unified DAG, ``Tape`` bytecodes + stateful ``image``s,
-    ``EpisodicMemoryBank``, ``EditScheduler``, ``ActivityField``, ``SelfPlasticityController``)
+    ``EpisodicMemoryBank``, ``EditScheduler``, ``ActivityField``, ``PassiveField`` and deferred forecasts,
+    ``SelfPlasticityController``)
   - ``UnifiedControlAgent`` (embedded unified agent, System-1/System-2 utility EMAs,
     control mask, online scale trackers, F5 episode ratchet history, RNG)
 
@@ -30,7 +31,7 @@ from ..tape import Tape
 from .activity import ActivityConfig, ActivityField, _Site
 from .edits import AtomicGraphEditor, EditScheduler, _ArmStats
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
-from .kernel import UnifiedKernel, UnifiedKernelConfig
+from .kernel import UnifiedKernel, UnifiedKernelConfig, _DeferredPrediction
 from .learning_core import ContextualMetaStrategy, LearningCore, LiftedMotifBank
 from .memory import EpisodicMemoryBank, MemoryCase, WritePolicy
 from .metacontrol import (
@@ -42,6 +43,7 @@ from .metacontrol import (
     SelfPlasticityController,
     audit_meta_rules,
 )
+from .passive import PassiveConfig, PassiveField, PassiveSite, PassiveTrace, PassiveTrial
 
 if TYPE_CHECKING:
     from .agent import UnifiedControlAgent, UnifiedControlConfig, UnifiedSelfGrowingAgent
@@ -213,6 +215,7 @@ def _enc_node(nd: GraphNode) -> Dict[str, Any]:
         "recent_err_ema": float(nd.recent_err_ema),
         "recent_util_ema": float(nd.recent_util_ema),
         "recent_errs": [float(v) for v in nd.recent_errs],
+        "selection_losses": [[float(loss), float(base)] for loss, base in nd.selection_losses],
         "live_window_gains": [float(v) for v in nd.live_window_gains],
         "consolidated_windows": int(nd.consolidated_windows),
         "wake_count": int(nd.wake_count),
@@ -251,6 +254,7 @@ def _dec_node(data: Mapping[str, Any]) -> GraphNode:
         recent_err_ema=float(data["recent_err_ema"]),
         recent_util_ema=float(data["recent_util_ema"]),
         recent_errs=[float(v) for v in data.get("recent_errs", ())],
+        selection_losses=[(float(loss), float(base)) for loss, base in data.get("selection_losses", ())],
         live_window_gains=[float(v) for v in data.get("live_window_gains", ())],
         consolidated_windows=int(data["consolidated_windows"]),
         wake_count=int(data["wake_count"]),
@@ -401,6 +405,8 @@ def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
                 "node_values": {k: float(v) for k, v in f.node_values.items()},
                 "targets": {k: float(v) for k, v in f.targets.items()},
                 "residuals": {k: float(v) for k, v in f.residuals.items()},
+                **({"responses": {k: [_enc_expr(e) for e in exprs] for k, exprs in f.responses.items()}}
+                   if f.responses else {}),
             }
             for f in graph.history
         ],
@@ -432,6 +438,8 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
                 node_values={str(k): float(v) for k, v in fd["node_values"].items()},
                 targets={str(k): float(v) for k, v in fd["targets"].items()},
                 residuals={str(k): float(v) for k, v in fd["residuals"].items()},
+                responses={str(k): tuple(_dec_expr(e) for e in exprs)
+                           for k, exprs in fd.get("responses", {}).items()},
             )
         )
     return g
@@ -523,12 +531,44 @@ def _dec_ledger(data: Mapping[str, Any]) -> ProvenanceLedger:
     return led
 
 
+def _enc_deferred(record: _DeferredPrediction) -> Dict[str, Any]:
+    fields = asdict(record)
+    if record.passive is None:
+        del fields["passive"]
+    return fields
+
+
+def _dec_passive_fields(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Restore the expression nested by asdict in a site or frozen trial."""
+    expr = _dec_expr(data["expr"])
+    if expr is None:
+        raise ValueError("Passive checkpoint entry requires an expression")
+    return {**data, "expr": expr}
+
+
+def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
+    fields = dict(record)
+    for name in ("node_values", "active", "shadows"):
+        fields[name] = tuple(tuple(row) for row in fields[name])
+    trace = fields.get("passive")
+    if trace is not None:
+        # Use just the trials frozen before the label, even if sites have since changed.
+        fields["passive"] = PassiveTrace(
+            trials=tuple(PassiveTrial(**_dec_passive_fields(t)) for t in trace["trials"]),
+            cost=float(trace["cost"]),
+            attempts=int(trace["attempts"]),
+        )
+    return _DeferredPrediction(**fields)
+
+
 def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Sequence[OperationRef] = ()) -> Dict[str, Any]:
     kernel.ensure_ready()
     return {
         "config": asdict(kernel.config),
         "use_shadow_evidence": bool(kernel.use_shadow_evidence),
         "step_clock": int(kernel.step_clock),
+        "_next_deferred_id": kernel._next_deferred_id,
+        "_deferred": [[key, _enc_deferred(fr)] for key, fr in kernel._deferred.items()],
         "total_cost_spent": float(kernel.total_cost_spent),
         "dormant_wait_steps": {str(k): int(v) for k, v in kernel.dormant_wait_steps.items()},
         "ledger": _enc_ledger(kernel.ledger, keep_from=keep_from, extra_roots=extra_roots),
@@ -546,6 +586,9 @@ def _dec_kernel(data: Mapping[str, Any], graph: UnifiedGraph) -> UnifiedKernel:
     )
     kernel.ledger = led
     kernel.step_clock = int(data["step_clock"])
+    kernel._next_deferred_id = int(data.get("_next_deferred_id", 0))
+    for key, record in data.get("_deferred", ()):
+        kernel._deferred[int(key)] = _dec_deferred(record)
     kernel.total_cost_spent = float(data["total_cost_spent"])
     kernel.dormant_wait_steps = {str(k): int(v) for k, v in data["dormant_wait_steps"].items()}
     return kernel
@@ -660,33 +703,69 @@ def _dec_activity(data: Optional[Mapping[str, Any]], graph_nodes: Mapping[str, G
     return field
 
 
+def _enc_passive(field: PassiveField) -> Dict[str, Any]:
+    # Preserve site iteration order. Each expression determines its own tuple key.
+    return {
+        "config": asdict(field.config),
+        "sites": {
+            port: [asdict(site) for site in pool.values()]
+            for port, pool in field.sites.items()
+        },
+        "counters": dict(field.counters),
+    }
+
+
+def _apply_passive_state(ag: "UnifiedSelfGrowingAgent", data: Mapping[str, Any]) -> None:
+    ag.enable_passive(PassiveConfig(**data["config"]))
+    field = ag.passive
+    assert field is not None
+    for port, entries in data["sites"].items():
+        pool = {}
+        for entry in entries:
+            site = PassiveSite(**_dec_passive_fields(entry))
+            pool[site.expr.canonical_key()] = site
+        field.sites[port] = pool
+    field.counters.update(data["counters"])
+
+
 def _enc_editor(editor: AtomicGraphEditor) -> Dict[str, Any]:
     return {
         "min_history": int(editor.min_history),
         "min_rel_val_gain": float(editor.min_rel_val_gain),
+        "conditional_gates": bool(editor.conditional_gates),
+        "reuse_branches": bool(editor.reuse_branches),
         "forbidden_inputs_by_port": {k: list(v) for k, v in editor.forbidden_inputs_by_port.items()},
         "non_temporal_ports": sorted(editor.non_temporal_ports),
         "balanced_sign_ports": sorted(editor.balanced_sign_ports),
+        "isolate_target_ports": bool(editor.isolate_target_ports),
         "gate_only_inputs_by_port": {k: list(v) for k, v in editor.gate_only_inputs_by_port.items()},
         "pending_motifs": {str(k): str(v) for k, v in editor.pending_motifs.items()},
-        "pending_action_contexts": [
-            [[str(p), str(act)], [float(x) for x in ctx.tolist()]]
-            for (p, act), ctx in editor.pending_action_contexts.items()
-        ],
+        "pending_chunk_motifs": {str(k): list(v) for k, v in editor.pending_chunk_motifs.items()},
+        "pending_entity_contexts": {
+            str(eid): [float(x) for x in ctx.tolist()]
+            for eid, ctx in editor.pending_entity_contexts.items()
+        },
     }
 
 
 def _apply_editor_state(editor: AtomicGraphEditor, data: Mapping[str, Any]) -> None:
     editor.min_history = int(data["min_history"])
     editor.min_rel_val_gain = float(data["min_rel_val_gain"])
+    editor.conditional_gates = bool(data.get("conditional_gates", True))
+    editor.reuse_branches = bool(data.get("reuse_branches", True))
     editor.forbidden_inputs_by_port = {str(k): tuple(str(x) for x in v) for k, v in data["forbidden_inputs_by_port"].items()}
     editor.non_temporal_ports = {str(x) for x in data["non_temporal_ports"]}
     editor.balanced_sign_ports = {str(x) for x in data["balanced_sign_ports"]}
+    editor.isolate_target_ports = bool(data.get("isolate_target_ports", False))
     editor.gate_only_inputs_by_port = {str(k): tuple(str(x) for x in v) for k, v in data["gate_only_inputs_by_port"].items()}
     editor.pending_motifs = {str(k): str(v) for k, v in data.get("pending_motifs", {}).items()}
-    editor.pending_action_contexts = {
-        (str(pair[0]), str(pair[1])): np.asarray(vec, dtype=np.float64)
-        for pair, vec in data.get("pending_action_contexts", ())
+    editor.pending_chunk_motifs = {
+        str(k): tuple(str(m) for m in v)
+        for k, v in data.get("pending_chunk_motifs", {}).items()
+    }
+    editor.pending_entity_contexts = {
+        str(eid): np.asarray(vec, dtype=np.float64)
+        for eid, vec in data.get("pending_entity_contexts", {}).items()
     }
 
 
@@ -719,17 +798,18 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
         "config": asdict(meta.config),
         "rng": _enc_rng(meta.rng),
         "meta_agent": _enc_streaming_agent(meta.meta_agent),
+        "_open_decisions": dict(meta._open_decisions),
         "_pending_bursts": [
             [
                 str(bk),
-                [[{str(k): float(v) for k, v in obs.items()}, float(cost)] for obs, cost in items],
+                [[dict(obs), float(cost), key] for obs, cost, key in items],
             ]
             for bk, items in meta._pending_bursts.items()
         ],
         "_probe_bursts": [
             [
                 str(bk),
-                [[{str(k): float(v) for k, v in obs.items()}, float(cost)] for obs, cost in items],
+                [[dict(obs), float(cost), key] for obs, cost, key in items],
             ]
             for bk, items in meta._probe_bursts.items()
         ],
@@ -737,11 +817,16 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
         "pos_count": int(meta.pos_count),
         "neg_count": int(meta.neg_count),
         "noise_neg_count": int(meta.noise_neg_count),
+        "fam_neg_count": int(meta.fam_neg_count),
         "_meta_sign_hits": [float(v) for v in meta._meta_sign_hits],
         "_meta_surprise_streak": int(meta._meta_surprise_streak),
         "_in_steady_state": bool(meta._in_steady_state),
         "meta_edits_suppressed": int(meta.meta_edits_suppressed),
         "meta_edits_woken": int(meta.meta_edits_woken),
+        "_replay_frames": [
+            [{str(k): float(v) for k, v in obs.items()}, float(y)]
+            for obs, y in meta._replay_frames
+        ],
     }
 
 
@@ -750,23 +835,36 @@ def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
     meta = MetaControlAgent(cfg)
     meta.rng = _dec_rng(data["rng"])
     meta.meta_agent = _dec_streaming_agent(data["meta_agent"])
+    meta._open_decisions = {str(p): int(key) for p, key in data.get("_open_decisions", {}).items()}
+
+    def decode_burst(items):
+        return [
+            ({str(k): float(v) for k, v in obs.items()}, float(cost), ref[0] if ref else None)
+            for obs, cost, *ref in items
+        ]
+
     meta._pending_bursts = {
-        str(bk): [({str(k): float(v) for k, v in obs.items()}, float(cost)) for obs, cost in items]
+        str(bk): decode_burst(items)
         for bk, items in data.get("_pending_bursts", ())
     }
     meta._probe_bursts = {
-        str(bk): [({str(k): float(v) for k, v in obs.items()}, float(cost)) for obs, cost in items]
+        str(bk): decode_burst(items)
         for bk, items in data.get("_probe_bursts", ())
     }
     meta.settled_count = int(data["settled_count"])
     meta.pos_count = int(data["pos_count"])
     meta.neg_count = int(data["neg_count"])
     meta.noise_neg_count = int(data.get("noise_neg_count", 0))
+    meta.fam_neg_count = int(data.get("fam_neg_count", 0))
     meta._meta_sign_hits = [float(v) for v in data.get("_meta_sign_hits", ())]
     meta._meta_surprise_streak = int(data.get("_meta_surprise_streak", 0))
     meta._in_steady_state = bool(data.get("_in_steady_state", False))
     meta.meta_edits_suppressed = int(data.get("meta_edits_suppressed", 0))
     meta.meta_edits_woken = int(data.get("meta_edits_woken", 0))
+    meta._replay_frames = [
+        ({str(k): float(v) for k, v in obs.items()}, float(y))
+        for obs, y in data.get("_replay_frames", ())
+    ]
     return meta
 
 
@@ -851,7 +949,7 @@ def _enc_streaming_agent(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
     if ag.activity is not None:
         extra_roots.extend(sref for _, sref in ag.activity.pending.values())
         extra_roots.extend(nd.origin_ref for nd, _ in ag.activity.pending.values())
-    return {
+    data = {
         "graph": _enc_graph(ag.graph),
         "kernel": _enc_kernel(ag.kernel, keep_from=keep_from, extra_roots=extra_roots),
         "scheduler": _enc_scheduler(ag.scheduler),
@@ -861,16 +959,29 @@ def _enc_streaming_agent(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
         "edit_history": [[int(st), str(p), str(act)] for st, p, act in ag.edit_history],
         "plasticity_ctrl": _enc_plasticity(ag.plasticity_ctrl, keep_from=keep_from),
         "learning_core": (
-            {
-                "strategy": ag.learning_core.strategy.to_dict(),
-                "motifs": ag.learning_core.motifs.to_dict(),
-                "tasks_trained": int(ag.learning_core.tasks_trained),
-                "has_own_meta": ag.plasticity_ctrl is None,
-                "meta": _enc_meta_control(ag.learning_core.meta) if ag.plasticity_ctrl is None else None,
-            }
+            _enc_learning_core_entry(ag)
             if ag.learning_core is not None
             else None
         ),
+    }
+    if ag.passive is not None:
+        data["passive"] = _enc_passive(ag.passive)
+    return data
+
+
+def _enc_learning_core_entry(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
+    assert ag.learning_core is not None
+    shares_meta = (
+        ag.plasticity_ctrl is not None
+        and ag.learning_core.meta is ag.plasticity_ctrl.meta
+    )
+    return {
+        "strategy": ag.learning_core.strategy.to_dict(),
+        "motifs": ag.learning_core.motifs.to_dict(),
+        "tasks_trained": int(ag.learning_core.tasks_trained),
+        "shares_plasticity_meta": bool(shares_meta),
+        "has_own_meta": bool(not shares_meta),
+        "meta": None if shares_meta else _enc_meta_control(ag.learning_core.meta),
     }
 
 
@@ -897,9 +1008,12 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
     ag.plasticity_ctrl = _dec_plasticity(data.get("plasticity_ctrl"), ag)
     lc_d = data.get("learning_core")
     if lc_d is not None:
+        shares_meta = lc_d.get("shares_plasticity_meta")
+        if shares_meta is None:
+            shares_meta = (not bool(lc_d.get("has_own_meta", False))) and (lc_d.get("meta") is None)
         meta_obj = (
             ag.plasticity_ctrl.meta
-            if ag.plasticity_ctrl is not None
+            if (shares_meta and ag.plasticity_ctrl is not None)
             else _dec_meta_control(lc_d["meta"])
         )
         ag.learning_core = LearningCore(
@@ -912,6 +1026,8 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
         ag.editor.motif_bank = ag.learning_core.motifs
     else:
         ag.learning_core = None
+    if data.get("passive") is not None:
+        _apply_passive_state(ag, data["passive"])
     return ag
 
 
@@ -947,6 +1063,9 @@ def _enc_control_agent(ctrl: "UnifiedControlAgent") -> Dict[str, Any]:
         "_pain_pos_settled": int(ctrl._pain_pos_settled),
         "_pain_zero_settled": int(ctrl._pain_zero_settled),
         "_episodes_seen": int(ctrl._episodes_seen),
+        "_feedback_origin": ctrl._feedback_origin,
+        "_learn_reward": bool(ctrl._learn_reward),
+        "_reward_scale": float(ctrl._reward_scale),
         "_s2_pain_ema": float(ctrl._s2_pain_ema),
         "_s2_cost_ema": float(ctrl._s2_cost_ema),
         "_s2_uses": int(ctrl._s2_uses),
@@ -992,6 +1111,9 @@ def _dec_control_agent(data: Mapping[str, Any]) -> "UnifiedControlAgent":
     ctrl._pain_pos_settled = int(data["_pain_pos_settled"])
     ctrl._pain_zero_settled = int(data["_pain_zero_settled"])
     ctrl._episodes_seen = int(data["_episodes_seen"])
+    ctrl._feedback_origin = data.get("_feedback_origin")
+    ctrl._learn_reward = bool(data.get("_learn_reward", False))
+    ctrl._reward_scale = float(data.get("_reward_scale", 0.0))
     ctrl._s2_pain_ema = float(data["_s2_pain_ema"])
     ctrl._s2_cost_ema = float(data["_s2_cost_ema"])
     ctrl._s2_uses = int(data["_s2_uses"])
@@ -1025,6 +1147,8 @@ def _build_learned_summary(obj: Any) -> Dict[str, Any]:
             "total_cost_spent": round(float(ag.kernel.total_cost_spent), 4),
             "graph": ag.graph.summary(),
         }
+        if ag.passive is not None:
+            out["passive"] = ag.passive.summary()
         if ag.plasticity_ctrl is not None:
             out["self_meta"] = {
                 "meta_rules": ag.plasticity_ctrl.meta.active_meta_rules(),

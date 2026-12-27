@@ -6,13 +6,13 @@ serve BOTH:
      e.g., 1 target ``("y",)`` or multiple coupled targets ``("dx0", "dx1", "pain")``
      that natively share active grown nodes inside the same DAG.
   2. Closed-loop control (``UnifiedControlAgent``):
-     - State deltas ``dx0..dx_{D-1}``, ``pain``, and direct reflex ``a_reflex``
+      - State deltas ``dx0..dx_{D-1}``, ``pain``, ``dopamine`` and direct reflex ``a_reflex``
        ALL live as ports inside ONE ``UnifiedGraph``!
      - Multi-step lookahead rollout (System-2) runs directly over the graph's own
        active ``dx_j`` and ``pain`` Tape nodes and pays real F2 compute cost.
      - Direct reflex Tape nodes on ``a_reflex`` (System-1) are distilled via the
        exact same ``shortcut`` atomic edit and compete against System-2 rollout
-       strictly under ONE unified utility law: ``-pain - cost_weight * f2_cost``.
+        under a shared utility law combining environmental feedback and F2 cost.
      - There is ZERO hardcoded System-1/System-2 switching heuristic!
 """
 from __future__ import annotations
@@ -35,6 +35,7 @@ from .kernel import FrozenStep, UnifiedKernel, UnifiedKernelConfig
 from .learning_core import LearningCore, compute_edit_context
 from .memory import EpisodicMemoryBank
 from .metacontrol import MetaControlAgent, SelfPlasticityConfig, SelfPlasticityController
+from .passive import PassiveConfig, PassiveField
 
 
 _ATOMICS = default_atomic_seed()
@@ -50,6 +51,7 @@ class UnifiedSelfGrowingAgent:
         *,
         kernel_config: UnifiedKernelConfig | None = None,
         activity_config: ActivityConfig | None = None,
+        passive_config: PassiveConfig | None = None,
         max_history: int = 128,
         min_history: int = 20,
         memory_max_slots: int = 48,
@@ -98,6 +100,21 @@ class UnifiedSelfGrowingAgent:
             if enable_self_meta
             else None
         )
+        self.enable_passive(passive_config)
+        # A caller-owned, potentially shared meta learner keeps its own configuration.
+        if passive_config is not None and self.plasticity_ctrl is not None and eff_shared_meta is None:
+            self.plasticity_ctrl.meta.meta_agent.enable_passive(passive_config)
+
+    @property
+    def passive(self) -> Optional[PassiveField]:
+        return self.kernel.passive
+
+    def enable_passive(self, config: Optional[PassiveConfig]) -> None:
+        """Attach a private response field to this stream, or disable it between runs."""
+        self.kernel.ensure_ready()
+        if self.passive is not None and self.kernel._deferred:
+            raise RuntimeError("Cannot replace a response field with outstanding forecasts")
+        self.kernel.passive = PassiveField(config, self.editor) if config is not None else None
 
     def _obs_to_map(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> Dict[str, float]:
         if isinstance(obs, Mapping):
@@ -108,6 +125,15 @@ class UnifiedSelfGrowingAgent:
     def predict(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> FrozenStep:
         """F1: Freeze predictions for ALL ports in the unified graph before outcome arrives."""
         return self.kernel.freeze(self._obs_to_map(obs))
+
+    def preview(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> FrozenStep:
+        """Read independent predictions without opening a pending step or advancing time."""
+        return self.kernel.freeze(self._obs_to_map(obs), read_only=True)
+
+    def advance(self, frozen: FrozenStep, targets: Mapping[str, float] | float) -> Dict[str, Any]:
+        """Advance a sequence using revealed observations, keeping learned knowledge frozen."""
+        tmap = dict(targets) if isinstance(targets, Mapping) else {self.graph.target_names[0]: float(targets)}
+        return self.kernel.advance(frozen, tmap)
 
     def settle(
         self,
@@ -140,39 +166,53 @@ class UnifiedSelfGrowingAgent:
                     self.activity.feedback(nid, outcome == "promoted", self.kernel)
 
         # Feed real F4 promotion / rejection outcomes back into EditScheduler & LearningCore!
-        for edit_kind, port, reward in rep["edit_outcomes"]:
+        outcome_records = rep.get("edit_outcome_records")
+        if outcome_records is None:
+            outcome_records = [(None, ek, p, r) for ek, p, r in rep["edit_outcomes"]]
+        promoted_set = set(rep.get("promoted", ()))
+        for entity_id, edit_kind, port, reward in outcome_records:
             deps: Tuple[str, ...] = ()
-            for nid in rep["promoted"]:
-                nd = self.graph.nodes.get(nid)
-                if nd is not None and nd.target_port == port and nd.edit_kind == edit_kind:
+            if entity_id is not None and entity_id in promoted_set:
+                nd = self.graph.nodes.get(entity_id)
+                if nd is not None:
                     deps = nd.deps
-                    break
             self.scheduler.update(port, edit_kind, reward, deps=deps)
-            if self.learning_core is not None and port not in self.shortcut_ports:
-                ctx = self.editor.pending_action_contexts.get((port, edit_kind))
+            if self.learning_core is not None and port not in self.shortcut_ports and entity_id is not None:
+                ctx = self.editor.pending_entity_contexts.pop(entity_id, None)
                 if ctx is not None:
                     self.learning_core.strategy.update(edit_kind, ctx, reward)
 
         if self.learning_core is not None:
             for nid in rep.get("promoted", ()):
                 mid = self.editor.pending_motifs.pop(nid, None)
+                chunk_mids = self.editor.pending_chunk_motifs.pop(nid, ())
                 nd = self.graph.nodes.get(nid)
+                gain = nd.mean_shadow_util_gain if nd is not None else 0.05
                 if mid is not None:
-                    gain = nd.mean_shadow_util_gain if nd is not None else 0.05
                     self.learning_core.motifs.record_outcome(mid, True, gain)
+                for cmid in chunk_mids:
+                    self.learning_core.motifs.record_outcome(
+                        cmid, True, gain * self.kernel.config.royalty_share
+                    )
                 if (
                     nd is not None
                     and not nd.stateful
                     and nd.target_port not in self.shortcut_ports
                     and nd.target_port not in self.editor.balanced_sign_ports
                     and nd.shadow_trials > 0
-                    and nd.mean_shadow_err < 0.15
+                    and nd.mean_shadow_err < 0.08
+                    and nd.mean_shadow_util_gain >= 0.10
                 ):
                     self.learning_core.motifs.harvest_from_expr(nd.expr_tree)
             for nid in rep.get("rejected", ()):
                 mid = self.editor.pending_motifs.pop(nid, None)
+                chunk_mids = self.editor.pending_chunk_motifs.pop(nid, ())
                 if mid is not None:
                     self.learning_core.motifs.record_outcome(mid, False, -0.02)
+                for cmid in chunk_mids:
+                    self.learning_core.motifs.record_outcome(
+                        cmid, False, -0.02 * self.kernel.config.royalty_share
+                    )
             for nid in rep.get("consolidated", ()):
                 nd = self.graph.nodes.get(nid)
                 if (
@@ -182,6 +222,17 @@ class UnifiedSelfGrowingAgent:
                     and nd.target_port not in self.editor.balanced_sign_ports
                 ):
                     self.learning_core.motifs.harvest_from_expr(nd.expr_tree)
+
+        if self.editor.pending_entity_contexts:
+            live_entities = set(self.graph.nodes.keys()) | set(self.graph.memory.policies.keys())
+            for stale_id in [k for k in self.editor.pending_entity_contexts if k not in live_entities]:
+                self.editor.pending_entity_contexts.pop(stale_id, None)
+        if self.editor.pending_motifs:
+            for stale_id in [k for k in self.editor.pending_motifs if k not in self.graph.nodes]:
+                self.editor.pending_motifs.pop(stale_id, None)
+        if self.editor.pending_chunk_motifs:
+            for stale_id in [k for k in self.editor.pending_chunk_motifs if k not in self.graph.nodes]:
+                self.editor.pending_chunk_motifs.pop(stale_id, None)
 
         edits_taken: Dict[str, str] = {}
         woken_ports = {
@@ -207,9 +258,10 @@ class UnifiedSelfGrowingAgent:
                     continue
                 u_plast: Optional[float] = None
                 mon = None
-                if self.plasticity_ctrl is not None and port in self.plasticity_ctrl.monitors:
+                ctrl_active = self.plasticity_ctrl is not None and port in self.plasticity_ctrl.monitors
+                if ctrl_active:
                     mon = self.plasticity_ctrl.monitors[port]
-                    u_plast = self.plasticity_ctrl.on_settle(port, x_vec, frozen, rep)
+                    u_plast = self.plasticity_ctrl.begin_step(port, x_vec, frozen, rep)
                 edit_ctx = (
                     compute_edit_context(self.graph, port, mon)
                     if self.learning_core is not None and port not in self.shortcut_ports
@@ -222,6 +274,8 @@ class UnifiedSelfGrowingAgent:
                     plasticity=u_plast,
                     edit_context=edit_ctx,
                 )
+                if ctrl_active:
+                    self.plasticity_ctrl.finish_step(port, x_vec)
                 edits_taken[port] = act
                 if proposed is not None:
                     self.edit_history.append((frozen.step, port, act))
@@ -234,6 +288,7 @@ class UnifiedSelfGrowingAgent:
         return {
             "graph": self.graph.summary(),
             **({"activity": self.activity.summary()} if self.activity is not None else {}),
+            **({"passive": self.passive.summary()} if self.passive is not None else {}),
             **({"self_meta": self.plasticity_ctrl.summary()} if self.plasticity_ctrl is not None else {}),
             "total_cost": round(self.kernel.total_cost_spent, 4),
             "scheduler_probs": {
@@ -280,6 +335,7 @@ class UnifiedControlConfig:
     explore_eps: float = 0.08
     enable_self_meta: bool = False
     seed: int = 0
+    dopamine_weight: float = 1.0  # Converts positive feedback to pain units.
 
 
 class UnifiedControlAgent:
@@ -287,14 +343,15 @@ class UnifiedControlAgent:
 
     Ports inside the single unified graph:
       - Inputs: ``s0..s_{D-1}``, optional ``pa0..pa_{lag-1}``, ``a``
-      - Targets: ``dx0..dx_{D-1}`` (next-state deltas), ``pain`` (immediate risk),
+      - Targets: ``dx0..dx_{D-1}`` (next-state deltas), ``pain`` (arrival hazard),
+        ``dopamine`` (current state/action reward),
         ``a_reflex`` (direct cheap System-1 policy distilled from surviving System-2 actions).
 
     System-1 (direct Tape reflex) vs System-2 (vectorized multi-step rollout over the graph's
     own grown ``dx_j``, ``pain`` Tape nodes, AND cultivated trap memory) compete under ONE
     unified empirical utility:
 
-        mode_utility = -pain_ema - reflex_cost_weight * f2_cost_ema
+        mode_utility = -net_loss_ema - reflex_cost_weight * f2_cost_ema
     """
 
     def __init__(
@@ -305,6 +362,7 @@ class UnifiedControlAgent:
         config: UnifiedControlConfig | None = None,
         kernel_config: UnifiedKernelConfig | None = None,
         activity_config: ActivityConfig | None = None,
+        passive_config: PassiveConfig | None = None,
         stream: str = "v4_control",
         shared_meta: Optional[MetaControlAgent] = None,
         learning_core: Optional[LearningCore] = None,
@@ -312,6 +370,8 @@ class UnifiedControlAgent:
         self.obs_dim = int(obs_dim)
         self.action_space: Tuple[int, ...] = tuple(int(a) for a in action_space)
         self.config = config if config is not None else UnifiedControlConfig()
+        if not isfinite(self.config.dopamine_weight) or self.config.dopamine_weight < 0.0:
+            raise ValueError("dopamine_weight must be finite and nonnegative")
         self.rng = np.random.default_rng(self.config.seed)
         self.lag = max(0, int(self.config.lag))
 
@@ -320,7 +380,7 @@ class UnifiedControlAgent:
             *(f"pa{k}" for k in range(self.lag)),
             "a",
         ]
-        target_names = [*(f"dx{i}" for i in range(self.obs_dim)), "pain", "a_reflex"]
+        target_names = [*(f"dx{i}" for i in range(self.obs_dim)), "pain", "a_reflex", "dopamine"]
         kcfg = kernel_config if kernel_config is not None else UnifiedKernelConfig(
             max_active_nodes=max(18, 2 * self.obs_dim + 10),
             max_active_per_port=4,
@@ -334,6 +394,7 @@ class UnifiedControlAgent:
             target_names,
             kernel_config=kcfg,
             activity_config=activity_config,
+            passive_config=passive_config,
             max_history=360,
             min_history=24,
             memory_max_slots=self.config.memory_max_slots,
@@ -383,8 +444,11 @@ class UnifiedControlAgent:
         self._pain_pos_settled: int = 0
         self._pain_zero_settled: int = 0
         self._episodes_seen: int = 0
+        self._feedback_origin: Optional[float] = None
+        self._learn_reward = False
+        self._reward_scale = 0.0
 
-        # Unified F2-cost-vs-pain utility trackers: System-2 rollout vs per-node System-1 Tape reflexes
+        # The *_pain_ema checkpoint fields hold net loss when reward is informative.
         self._s2_pain_ema: float = 0.15
         self._s2_cost_ema: float = 0.08
         self._s2_uses: int = 0
@@ -402,14 +466,14 @@ class UnifiedControlAgent:
         return obs_map
 
     def _select_rollout_nodes(self) -> Tuple[List[str], List[str], Dict[str, str]]:
-        """Choose best active incumbent per ``dx_j`` / ``pain``; return (dx_chain, pain_chain, chosen).
+        """Choose each port's incumbent under the kernel's usual evidence and cost policy.
 
         ``dx_chain`` evaluates on the CURRENT state + action; ``pain_chain`` is evaluated on the
         RESULTING state ``ns`` (hazard is indexed by the state where pain actually occurs).
         """
         graph = self.agent.graph
         chosen_by_port: Dict[str, str] = {}
-        best_score: Dict[str, float] = {}
+        candidates: Dict[str, Dict[str, Tuple[float, float]]] = {}
         evaluable: set[str] = set(graph.input_names)
         for nid in graph.active_topological_order():
             nd = graph.nodes[nid]
@@ -418,13 +482,13 @@ class UnifiedControlAgent:
             evaluable.add(nid)
             if nd.target_port == "a_reflex":
                 continue
-            sc = -nd.robust_err - self.agent.kernel.config.cost_weight * nd.mean_f2_cost(
-                self.agent.kernel.config.tape_step_cost
-            )
-            prev = best_score.get(nd.target_port)
-            if prev is None or sc > prev:
-                best_score[nd.target_port] = sc
-                chosen_by_port[nd.target_port] = nid
+            # Selection uses error evidence and execution cost before seeing a rollout row.
+            cost = nd.mean_f2_cost(self.agent.kernel.config.tape_step_cost)
+            candidates.setdefault(nd.target_port, {})[nid] = (0.0, cost)
+        for port, options in candidates.items():
+            _, winner, _ = self.agent.kernel._select_port_incumbent(port, options, graph.port_mean[port])
+            if winner is not None:
+                chosen_by_port[port] = winner
 
         def closure(roots: List[str]) -> List[str]:
             needed: set = set(roots)
@@ -440,7 +504,7 @@ class UnifiedControlAgent:
                         stack.append(d)
             return [nid for nid in graph.active_topological_order() if nid in needed]
 
-        dx_roots = [nid for port, nid in chosen_by_port.items() if port.startswith("dx")]
+        dx_roots = [nid for port, nid in chosen_by_port.items() if port.startswith("dx") or port == "dopamine"]
         pain_roots = [chosen_by_port["pain"]] if "pain" in chosen_by_port else []
         return closure(dx_roots), closure(pain_roots), chosen_by_port
 
@@ -480,6 +544,8 @@ class UnifiedControlAgent:
         a_vec: np.ndarray,
         dx_chain: List[str],
         chosen: Dict[str, str],
+        *,
+        reward_out: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, float]:
         B = cur.shape[0]
         mat: Dict[str, np.ndarray] = {f"s{i}": cur[:, i] for i in range(self.obs_dim)}
@@ -488,6 +554,14 @@ class UnifiedControlAgent:
                 mat[f"pa{k}"] = q_buf[:, k]
         mat["a"] = a_vec
         row_f2_cost = self._eval_chain_batch(mat, dx_chain, B)
+        if reward_out is not None:
+            # Reward is predicted on the same pre-action frame as the dynamics.
+            base = mat.get(chosen.get("dopamine", ""), None)
+            if base is None:
+                base = np.full(B, self.agent.graph.port_mean["dopamine"], dtype=np.float64)
+            reward, _ = self._eval_memory_port_batch("dopamine", mat, base)
+            # Don't let extrapolated polynomial rewards dominate known hazards.
+            np.clip(reward, -self._reward_scale, self._reward_scale, out=reward_out)
         nxt = np.empty_like(cur)
         for i in range(self.obs_dim):
             nid_p = chosen.get(f"dx{i}")
@@ -504,12 +578,21 @@ class UnifiedControlAgent:
         base_pain: np.ndarray,
     ) -> Tuple[np.ndarray, bool]:
         """Vectorized ``mem_read`` for all active ``pain`` policies across B rolled-out states."""
-        pols = self.agent.graph.memory.active_policies("pain")
+        values, hit = self._eval_memory_port_batch("pain", batch_mat, base_pain)
+        return np.clip(values, 0.0, 2.0), hit
+
+    def _eval_memory_port_batch(
+        self,
+        port: str,
+        batch_mat: Mapping[str, np.ndarray],
+        base: np.ndarray,
+    ) -> Tuple[np.ndarray, bool]:
+        pols = self.agent.graph.memory.active_policies(port)
         if not pols:
-            return base_pain, False
-        B = len(base_pain)
+            return base, False
+        B = len(base)
         best_dist = np.full(B, float("inf"), dtype=np.float64)
-        out_pain = base_pain.copy()
+        out = base.copy()
         has_cases = False
         for pid, pol in pols.items():
             cases = self.agent.graph.memory.cases_for_policy(pid)
@@ -529,10 +612,10 @@ class UnifiedControlAgent:
                 best_dist[hit_mask] = min_d[hit_mask]
                 matched_vals = c_vals[min_idx[hit_mask]]
                 if pol.payload_kind == "residual":
-                    out_pain[hit_mask] = base_pain[hit_mask] + matched_vals
+                    out[hit_mask] = base[hit_mask] + matched_vals
                 else:
-                    out_pain[hit_mask] = matched_vals
-        return np.clip(out_pain, 0.0, 2.0), has_cases
+                    out[hit_mask] = matched_vals
+        return out, has_cases
 
     def _eval_system1_reflex(self, state_vec: np.ndarray, pending: Sequence[int]) -> Tuple[Optional[int], Optional[str], float]:
         """Evaluate the best active direct Tape node on port ``a_reflex`` (System-1)."""
@@ -541,9 +624,7 @@ class UnifiedControlAgent:
             return None, None, 0.0
         node_map = self._build_obs_map(state_vec, pending, action=0)
         step_units = 0
-        best_nid: Optional[str] = None
-        best_err = float("inf")
-        best_val: Optional[float] = None
+        candidates: Dict[str, Tuple[float, float]] = {}
 
         for nid in self.agent.graph.active_topological_order():
             nd = self.agent.graph.nodes[nid]
@@ -556,13 +637,12 @@ class UnifiedControlAgent:
             if val is not None:
                 node_map[nid] = val
                 if nd.target_port == "a_reflex":
-                    ek = nd.robust_err
-                    if ek < best_err:
-                        best_err = ek
-                        best_nid = nid
-                        best_val = val
+                    candidates[nid] = (val, run.cost * self.agent.kernel.config.tape_step_cost)
 
-        if best_val is None or best_nid is None:
+        best_val, best_nid, _ = self.agent.kernel._select_port_incumbent(
+            "a_reflex", candidates, self.agent.graph.port_mean["a_reflex"]
+        )
+        if best_nid is None:
             return None, None, step_units * self.agent.kernel.config.tape_step_cost
         chosen_a = min(self.action_space, key=lambda a: abs(float(a) - best_val))
         return int(chosen_a), best_nid, step_units * self.agent.kernel.config.tape_step_cost
@@ -581,6 +661,10 @@ class UnifiedControlAgent:
         dx_chain, pain_chain, chosen = self._select_rollout_nodes()
         has_pain_node = "pain" in chosen
         has_pain_mem = bool(self.agent.graph.memory.active_policies("pain"))
+        has_reward = self._learn_reward and (
+            "dopamine" in chosen or bool(self.agent.graph.memory.active_policies("dopamine"))
+        )
+        reward = np.zeros(B, dtype=np.float64) if has_reward else None
         obs_std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-2))
 
         cum_risk = np.zeros(B, dtype=np.float64)
@@ -589,7 +673,9 @@ class UnifiedControlAgent:
         pre_lag_disc = 0.25 if self.lag > 0 else 1.0
 
         for step_i in range(H):
-            nxt, c_dx = self._step_dynamics_batch(cur, q_buf, seq_arr[:, step_i], dx_chain, chosen)
+            nxt, c_dx = self._step_dynamics_batch(
+                cur, q_buf, seq_arr[:, step_i], dx_chain, chosen, reward_out=reward
+            )
             total_cost += c_dx
 
             # Hazard & trap memory are functions of the RESULTING state ns
@@ -606,8 +692,10 @@ class UnifiedControlAgent:
             # Small normalized controllable-state tiebreaker (never dominates a real hazard signal)
             z = (nxt - self._obs_mean[None, :]) / obs_std[None, :]
             norm_sq = np.mean((z * self._ctrl_mask[None, :]) ** 2, axis=1)
-            coef = 0.002 if (has_pain_node or has_pain_mem) else 0.02
+            coef = 0.002 if (has_pain_node or has_pain_mem or has_reward) else 0.02
             step_risk = pain_vec + coef * norm_sq
+            if reward is not None:
+                step_risk -= self.config.dopamine_weight * reward
 
             w = pre_lag_disc if step_i < self.lag else disc
             cum_risk += w * step_risk
@@ -706,16 +794,19 @@ class UnifiedControlAgent:
         if s1_action is not None and s1_nid is not None:
             u1 = self._s1_utility(s1_nid)
             u2 = self._s2_utility()
-            prefer_s1 = (self._s1_uses.get(s1_nid, 0) < 4) or (u1 >= u2)
+            # An untested shortcut may earn trials in training only.
+            prefer_s1 = train if self._s1_uses.get(s1_nid, 0) < 4 else (u1 >= u2)
             if prefer_s1 and not (train and float(self.rng.random()) < 0.08):
                 self.agent.kernel.charge_cost(s1_cost, phase="control", kind="system1_reflex", target=s1_nid)
-                self.system1_steps += 1
+                if train:
+                    self.system1_steps += 1
                 return s1_action, "system1", s1_cost, s1_nid
 
         # Otherwise run vectorized System-2 multi-step rollout and charge its real F2 Tape cost!
         s2_action, s2_cost = self._plan_system2_rollout(state_vec, pending)
         self.agent.kernel.charge_cost(s2_cost, phase="control", kind="system2_rollout", target="a")
-        self.system2_steps += 1
+        if train:
+            self.system2_steps += 1
         return s2_action, "system2", s2_cost, None
 
     def _finish_episode(self, ep_next_states: List[np.ndarray], ep_pains: List[float]) -> None:
@@ -787,11 +878,17 @@ class UnifiedControlAgent:
         self.agent.graph.invalidate_topo()
         return best_nd.node_id
 
-    def _on_episode_end_ratchet(self, ep_steps: int, max_steps: int, ep_pain: float) -> None:
+    def _on_episode_end_ratchet(
+        self, ep_steps: int, max_steps: int, ep_pain: float, ep_dopamine: float = 0.0
+    ) -> None:
         """Task-level F5 ratchet: demote harmful newly promoted nodes and feed delta back."""
         if not self.config.enable_self_meta:
             return
-        ep_util = float(ep_steps) / float(max(max_steps, 1)) - 0.5 * float(ep_pain)
+        if self._learn_reward:
+            # Finishing sooner can be valuable; use the observed net return.
+            ep_util = (self.config.dopamine_weight * ep_dopamine - ep_pain) / max(ep_steps, 1)
+        else:
+            ep_util = float(ep_steps) / float(max(max_steps, 1)) - 0.5 * float(ep_pain)
         self._ep_util_history.append(ep_util)
         if len(self._ep_util_history) > 20:
             del self._ep_util_history[: len(self._ep_util_history) - 20]
@@ -820,15 +917,49 @@ class UnifiedControlAgent:
                     self.agent.plasticity_ctrl.record_task_feedback(port, max(delta, 0.0))
         self._watched_promotions = kept
 
+    def _observe_feedback(self, pain: float, dopamine: float) -> None:
+        """Activate a second readout when reward carries information beyond hazard.
+
+        For complementary signals (reward + pain constant), ranking by lower pain
+        already ranks by higher reward. Learn an independent model as soon as
+        that redundancy breaks. Old checkpoints can still run with pain alone.
+        """
+        if self.config.dopamine_weight == 0.0 or "dopamine" not in self.agent.graph.target_names:
+            return
+        self._reward_scale = max(self._reward_scale, abs(dopamine))
+        total = dopamine + pain
+        if self._feedback_origin is None:
+            self._feedback_origin = total
+        if self._reward_scale > 0.0 and abs(total - self._feedback_origin) > 1e-10:
+            self._learn_reward = True
+
     def run_episode(self, env: Any, *, max_steps: int = 120, train: bool = True) -> Dict[str, Any]:
+        """Train in the world or evaluate with fixed knowledge and episode-local registers.
+
+        Evaluation still pays real computation costs. No training budgets, validation
+        trials, rule credit, demonstrations or mode estimates are updated.
+        """
+        self.agent.kernel.ensure_ready()
+        if train:
+            return self._run_episode(env, max_steps, train=True)
+        saved = [(nd, nd.image, nd.faults) for nd in self.agent.graph.nodes.values()]
+        try:
+            return self._run_episode(env, max_steps, train=False)
+        finally:
+            for nd, image, faults in saved:
+                nd.image, nd.faults = image, faults
+
+    def _run_episode(self, env: Any, max_steps: int, *, train: bool) -> Dict[str, Any]:
         s = np.asarray(env.reset(), dtype=np.float64).reshape(-1)
         pending: Deque[int] = deque([0] * self.lag, maxlen=max(self.lag, 1))
         ep_pain = 0.0
+        ep_dopamine = 0.0
         ep_s1 = 0
         ep_s2 = 0
         ep_cost = 0.0
         ep_next_states: List[np.ndarray] = []
         ep_pains: List[float] = []
+        steps = 0
 
         for step_idx in range(max_steps):
             if train:
@@ -851,23 +982,32 @@ class UnifiedControlAgent:
             ns_raw, sig, done = env.step(action)
             ns = np.asarray(ns_raw, dtype=np.float64).reshape(-1)
             pain = float(getattr(sig, "pain", 0.0))
+            dopamine = float(getattr(sig, "dopamine", 0.0))
+            if not (isfinite(dopamine) and isfinite(pain)):
+                self.agent.advance(frozen, {})
+                raise ValueError("environment feedback must be finite")
             ep_pain += pain
-            ep_next_states.append(ns.copy())
-            ep_pains.append(pain)
+            ep_dopamine += dopamine
+            steps += 1
+            if train:
+                self._observe_feedback(pain, dopamine)
+                ep_next_states.append(ns.copy())
+                ep_pains.append(pain)
+            net_loss = pain - self.config.dopamine_weight * dopamine if self._learn_reward else pain
 
-            # Update unified System-1 / System-2 utility tracker strictly from observed pain & F2 cost!
-            if mode == "system2":
+            # Compare modes in the same units as rollout, after genuine feedback.
+            if train and mode == "system2":
                 self._s2_uses += 1
                 alpha = 0.15 if self._s2_uses >= 6 else 0.35
-                self._s2_pain_ema = (1.0 - alpha) * self._s2_pain_ema + alpha * pain
+                self._s2_pain_ema = (1.0 - alpha) * self._s2_pain_ema + alpha * net_loss
                 self._s2_cost_ema = (1.0 - alpha) * self._s2_cost_ema + alpha * act_cost
-            elif mode == "system1" and s1_nid is not None:
+            elif train and mode == "system1" and s1_nid is not None:
                 u = self._s1_uses.get(s1_nid, 0) + 1
                 self._s1_uses[s1_nid] = u
                 alpha = 0.25 if u >= 4 else 0.45
                 prev_p = self._s1_pain_ema.get(s1_nid, 0.0)
                 prev_c = self._s1_cost_ema.get(s1_nid, act_cost)
-                self._s1_pain_ema[s1_nid] = (1.0 - alpha) * prev_p + alpha * pain
+                self._s1_pain_ema[s1_nid] = (1.0 - alpha) * prev_p + alpha * net_loss
                 self._s1_cost_ema[s1_nid] = (1.0 - alpha) * prev_c + alpha * act_cost
                 if u >= 4 and self._s1_pain_ema[s1_nid] > 0.18:
                     nd = self.agent.graph.nodes.get(s1_nid)
@@ -898,21 +1038,29 @@ class UnifiedControlAgent:
                 if not is_jump:
                     targets[f"dx{i}"] = float(raw_dx[i])
 
-            # 2. Direct shortcut reflex target ``a_reflex`` from surviving System-2 actions
+            # Predict reward at the transition where it was observed, including
+            # the action and delay queue. Hazard labels remain separate.
+            if self._learn_reward:
+                targets["dopamine"] = dopamine
+
+            # 2. Direct shortcut reflex target from nonnegative System-2 outcomes.
             ext_costs: Dict[str, float] = {}
             ext_errs: Dict[str, float] = {}
-            if mode == "system2" and pain == 0.0:
+            if mode == "system2" and net_loss <= 0.0:
                 targets["a_reflex"] = float(action)
                 ext_costs["a_reflex"] = act_cost
                 ext_errs["a_reflex"] = 0.0
 
-            settle_rep = self.agent.settle(
-                frozen,
-                targets,
-                allow_edits=(train and (step_idx % 3 == 0 or done or pain > 0.0)),
-                external_ref_costs=ext_costs if ext_costs else None,
-                external_ref_errs=ext_errs if ext_errs else None,
-            )
+            if train:
+                settle_rep = self.agent.settle(
+                    frozen,
+                    targets,
+                    allow_edits=(step_idx % 3 == 0 or done or net_loss > 0.0),
+                    external_ref_costs=ext_costs if ext_costs else None,
+                    external_ref_errs=ext_errs if ext_errs else None,
+                )
+            else:
+                settle_rep = self.agent.advance(frozen, targets)
             if train and self.config.enable_self_meta and settle_rep.get("promoted"):
                 baseline_u = float(np.mean(self._ep_util_history[-5:])) if self._ep_util_history else 0.0
                 for nid in settle_rep["promoted"]:
@@ -930,26 +1078,19 @@ class UnifiedControlAgent:
 
             if self.lag > 0:
                 pending.append(int(action))
-            self.total_steps += 1
+            if train:
+                self.total_steps += 1
             s = ns
             if done:
-                if train:
-                    self._finish_episode(ep_next_states, ep_pains)
-                    self._on_episode_end_ratchet(step_idx + 1, max_steps, ep_pain)
-                return {
-                    "steps": step_idx + 1,
-                    "pain": ep_pain,
-                    "system1_steps": ep_s1,
-                    "system2_steps": ep_s2,
-                    "control_cost": ep_cost,
-                }
+                break
 
         if train:
             self._finish_episode(ep_next_states, ep_pains)
-            self._on_episode_end_ratchet(max_steps, max_steps, ep_pain)
+            self._on_episode_end_ratchet(steps, max_steps, ep_pain, ep_dopamine)
         return {
-            "steps": max_steps,
+            "steps": steps,
             "pain": ep_pain,
+            "dopamine": ep_dopamine,
             "system1_steps": ep_s1,
             "system2_steps": ep_s2,
             "control_cost": ep_cost,

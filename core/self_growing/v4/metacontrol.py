@@ -34,7 +34,12 @@ INTERNAL_FEATURE_NAMES: Tuple[str, ...] = (
     "int_fail_streak",
     "int_has_active",
     "int_tail_err",
+    "int_acc_rate",
+    "int_conf_gap",
 )
+
+# Original observation, actual cost, single-use F1 receipt for a delayed label.
+_ThinkWindow = Tuple[Dict[str, float], float, Optional[int]]
 
 
 @dataclass(frozen=True)
@@ -52,31 +57,38 @@ class MetaControlConfig:
     block_edit_steps: int = 5
     royalty_horizon: float = 40.0
     voc_clip: float = 3.0
-    symlog_scale: float = 0.20
+    symlog_scale: float = 0.25
     credit_window: int = 4
     credit_decay: float = 0.70
     steady_state_gate: bool = False
     steady_sign_acc: float = 0.80
     wake_surprise_streak: int = 4
     seed: int = 0
+    # Older checkpoints and raw VOC experiments retain their original symlog units.
+    decision_target: bool = False
+
+
+def _classify_meta_quadrant(obs: Mapping[str, float], y: float) -> str:
+    """Partition an internal observation + VOC label into one of four behavioral quadrants."""
+    err = float(obs.get("int_err_ratio", 0.0))
+    tail = float(obs.get("int_tail_err", 0.0))
+    fail = float(obs.get("int_fail_streak", 0.0))
+    acc = float(obs.get("int_acc_rate", 0.0))
+    gap = float(obs.get("int_conf_gap", 0.0))
+    if y > 0.0:
+        if (err < 0.35 and tail >= 0.55) or (err < 0.55 and acc >= 0.35 and (tail >= 0.70 or gap >= 0.70)):
+            return "pos_tail"
+        return "pos_novel"
+    if fail >= 0.75 and (err > 0.25 or tail >= 0.70 or gap >= 0.70):
+        return "neg_noise"
+    return "neg_fam"
 
 
 def _meta_frame_quadrant(frame: Any) -> str:
     """Partition a ``meta_voc`` history frame into unlabeled or one of four behavioral quadrants."""
     if "meta_voc" not in frame.targets:
         return "unlabeled"
-    y = float(frame.targets["meta_voc"])
-    nv = frame.node_values
-    err = float(nv.get("int_err_ratio", 0.0))
-    tail = float(nv.get("int_tail_err", 0.0))
-    fail = float(nv.get("int_fail_streak", 0.0))
-    if y > 0.0:
-        if err < 0.35 and tail >= 0.55:
-            return "pos_tail"
-        return "pos_novel"
-    if fail >= 0.75 and err > 0.25:
-        return "neg_noise"
-    return "neg_fam"
+    return _classify_meta_quadrant(frame.node_values, float(frame.targets["meta_voc"]))
 
 
 def _scale_voc(v: float, scale: float, clip: float) -> float:
@@ -134,11 +146,20 @@ class InternalStateMonitor:
         int_has_active = 1.0 if graph.active_nodes(self.port) else 0.0
         if len(self._settled_errs) < 5:
             int_tail_err = int_err_ratio
+            int_acc_rate = 0.0
+            int_conf_gap = 0.0
         else:
-            tail_buf = sorted(self._settled_errs[-32:])
+            arr_e = np.asarray(self._settled_errs[-32:], dtype=np.float64)
+            tail_buf = np.sort(arr_e)
             k_worst = max(1, len(tail_buf) // 10)
             tail_mean = float(np.mean(tail_buf[-k_worst:]))
             int_tail_err = float(min(max(tail_mean / base_err, 0.0), 3.0))
+            int_acc_rate = float(np.mean(arr_e <= 0.20 * base_err))
+            med_ratio = float(np.median(arr_e)) / base_err
+            recent4_ratio = float(np.mean(self._settled_errs[-4:])) / base_err
+            int_conf_gap = float(
+                min(max(max(0.0, int_tail_err - med_ratio), max(0.0, recent4_ratio - med_ratio)), 2.0)
+            )
 
         return {
             "int_err_ratio": int_err_ratio,
@@ -148,6 +169,8 @@ class InternalStateMonitor:
             "int_fail_streak": int_fail_streak,
             "int_has_active": int_has_active,
             "int_tail_err": int_tail_err,
+            "int_acc_rate": int_acc_rate,
+            "int_conf_gap": int_conf_gap,
         }
 
     def record_step(
@@ -190,6 +213,15 @@ class InternalStateMonitor:
                         self._familiar_obs.append(xv)
                         if len(self._familiar_obs) > self.max_familiar:
                             self._familiar_obs.pop(0)
+        elif x_vec is not None and ferr_f > 0.40 * base_err and self._familiar_obs:
+            xv = np.asarray(x_vec, dtype=np.float64).ravel()
+            if np.all(np.isfinite(xv)):
+                scale = max(sqrt(float(max(len(xv), 1))), 1.0)
+                fam = np.asarray(self._familiar_obs, dtype=np.float64)
+                dists = np.linalg.norm(fam - xv[None, :], axis=1)
+                idx_min = int(np.argmin(dists))
+                if float(dists[idx_min]) < 0.35 * scale:
+                    self._familiar_obs.pop(idx_min)
 
         # Mastery requires BOTH routine mean accuracy AND >= 5 samples with low worst-10% tail error
         if len(self._settled_errs) >= 5:
@@ -206,12 +238,12 @@ class InternalStateMonitor:
             obs["int_err_ratio"] <= 0.15 and obs["int_tail_err"] <= 0.45
         )
 
-    def record_think_outcome(self, succeeded: bool) -> None:
+    def record_think_outcome(self, succeeded: bool, *, penalty: float = 1.0) -> None:
         """Track whether a divergent think episode actually produced useful capability."""
         if succeeded:
             self._unproductive_streak = 0.0
         else:
-            self._unproductive_streak += 1.0
+            self._unproductive_streak += float(penalty)
 
     def has_bimodal_tail_residual(self) -> bool:
         """Detect structured heavy-tail residuals (mostly mastered, localized high-error subset)."""
@@ -261,17 +293,83 @@ class MetaControlAgent:
         )
         self.meta_agent.editor.non_temporal_ports.add("meta_voc")
         self.meta_agent.editor.balanced_sign_ports.add("meta_voc")
-        self._pending_bursts: Dict[str, List[Tuple[Dict[str, float], float]]] = {}
-        self._probe_bursts: Dict[str, List[Tuple[Dict[str, float], float]]] = {}
+        self._open_decisions: Dict[str, int] = {}
+        self._pending_bursts: Dict[str, List[_ThinkWindow]] = {}
+        self._probe_bursts: Dict[str, List[_ThinkWindow]] = {}
         self.settled_count: int = 0
         self.pos_count: int = 0
         self.neg_count: int = 0
         self.noise_neg_count: int = 0
+        self.fam_neg_count: int = 0
         self._meta_sign_hits: List[float] = []
         self._meta_surprise_streak: int = 0
         self._in_steady_state: bool = False
         self.meta_edits_suppressed: int = 0
         self.meta_edits_woken: int = 0
+        self._replay_frames: List[Tuple[Dict[str, float], float]] = []
+
+    def _record_replay_frame(self, obs: Mapping[str, float], scaled_y: float) -> None:
+        """Retain bounded 4-quadrant replay frames from continuous experience without task labels."""
+        clean_obs = {k: float(obs.get(k, 0.0)) for k in INTERNAL_FEATURE_NAMES}
+        y = float(scaled_y)
+
+        q_new = _classify_meta_quadrant(clean_obs, y)
+        same_q = [i for i, (fo, fv) in enumerate(self._replay_frames) if _classify_meta_quadrant(fo, fv) == q_new]
+        if len(same_q) >= 16:
+            del self._replay_frames[same_q[0]]
+        self._replay_frames.append((clean_obs, y))
+        if len(self._replay_frames) > 64:
+            counts = Counter(_classify_meta_quadrant(fo, fv) for fo, fv in self._replay_frames)
+            dom_q = max(counts.items(), key=lambda kv: kv[1])[0]
+            for idx_r, (fo, fv) in enumerate(self._replay_frames):
+                if _classify_meta_quadrant(fo, fv) == dom_q:
+                    del self._replay_frames[idx_r]
+                    break
+
+    def _eval_node_on_replay(self, nid: str) -> Optional[Tuple[float, float]]:
+        """Evaluate ``nid`` (pure read-only) on continuous multi-quadrant replay memory."""
+        graph = self.meta_agent.graph
+        if nid not in graph.nodes or not self._replay_frames:
+            return None
+        order: List[str] = []
+        seen: set[str] = set()
+
+        def _collect(cur: str) -> bool:
+            if cur in graph.input_names:
+                return True
+            if cur in seen:
+                return True
+            nd = graph.nodes.get(cur)
+            if nd is None or nd.status == "archived":
+                return False
+            for d in nd.deps:
+                if not _collect(d):
+                    return False
+            seen.add(cur)
+            order.append(cur)
+            return True
+
+        if not _collect(nid):
+            return None
+        errs: List[float] = []
+        hits = 0
+        for obs, y in self._replay_frames:
+            nmap = dict(obs)
+            ok = True
+            for cur_id in order:
+                nd = graph.nodes[cur_id]
+                val, _ = graph.evaluate_node_forward(nd, nmap, trace=False)
+                if val is None or not isfinite(val):
+                    ok = False
+                    break
+                nmap[cur_id] = float(val)
+            if not ok or nid not in nmap:
+                return None
+            pred = float(nmap[nid])
+            errs.append(abs(y - pred))
+            if (pred > 0.0) == (y > 0.0):
+                hits += 1
+        return float(np.mean(errs)), float(hits) / float(len(self._replay_frames))
 
     def _evict_for_capacity(self) -> None:
         """Preserve labeled 4-quadrant diversity by evicting unlabeled frames first, else dominant quadrant."""
@@ -292,8 +390,37 @@ class MetaControlAgent:
 
     def reset_bursts(self) -> None:
         """Clear transient per-port bursts before reusing this controller on a new task."""
+        for key in self._open_decisions.values():
+            self.meta_agent.kernel.discard_deferred(key)
+        self._open_decisions.clear()
+        for queues in (self._pending_bursts, self._probe_bursts):
+            for burst in queues.values():
+                for _, _, key in burst:
+                    if key is not None:
+                        self.meta_agent.kernel.discard_deferred(key)
         self._pending_bursts.clear()
         self._probe_bursts.clear()
+
+    def start_window(self, port: str, obs: Mapping[str, float]) -> float:
+        """Commit to the forecast that will actually govern this window."""
+        previous = self._open_decisions.pop(port, None)
+        if previous is not None:  # Idle or skipped window with no label
+            self.meta_agent.kernel.discard_deferred(previous)
+        frozen = self.meta_agent.predict(obs)
+        self._open_decisions[port] = self.meta_agent.kernel.defer(frozen)
+        return float(frozen.formal_preds["meta_voc"])
+
+    def _take_window(self, port: str, obs: Mapping[str, float], cost: float) -> _ThinkWindow:
+        # Standalone callers can record costs directly without a plasticity controller.
+        if port not in self._open_decisions:
+            self.start_window(port, obs)
+        return ({k: float(obs.get(k, 0.0)) for k in INTERNAL_FEATURE_NAMES}, float(cost),
+                self._open_decisions.pop(port))
+
+    def _resume_window(self, obs: Mapping[str, float], key: Optional[int]) -> FrozenStep:
+        if key is None:  # Legacy checkpoint contains only the observation and cost.
+            return self.meta_agent.predict(obs)
+        return self.meta_agent.kernel.resume_delayed(key)
 
     def decide(
         self,
@@ -342,14 +469,22 @@ class MetaControlAgent:
         """Settle observed VOC when think executed; omit label when fast skipped observation."""
         if did_think and realized_voc is not None and isfinite(float(realized_voc)):
             scaled = _scale_voc(float(realized_voc), self.config.symlog_scale, self.config.voc_clip)
+            if self.config.decision_target and self.config.voc_clip > 0.0:
+                # This policy decides both whether to spend and how much to spend.
+                # Give equal weight to the net payoff's sign and bounded magnitude.
+                # Evaluate both only after discounting and charging the actual cost.
+                scaled = 0.5 * (float(np.sign(realized_voc)) + scaled / self.config.voc_clip)
             self.settled_count += 1
+            nv = meta_frozen.node_values
+            q_cur = _classify_meta_quadrant(nv, scaled)
             if scaled > 0.0:
                 self.pos_count += 1
             elif scaled < 0.0:
                 self.neg_count += 1
-                nv = meta_frozen.node_values
-                if float(nv.get("int_fail_streak", 0.0)) >= 0.75 and float(nv.get("int_err_ratio", 0.0)) > 0.25:
+                if q_cur == "neg_noise":
                     self.noise_neg_count += 1
+                else:
+                    self.fam_neg_count += 1
             self._evict_for_capacity()
 
             eff_allow_edits = bool(allow_meta_edits)
@@ -370,21 +505,71 @@ class MetaControlAgent:
                 if self._in_steady_state and not steady_now:
                     self.meta_edits_woken += 1
                 self._in_steady_state = steady_now
-                if eff_allow_edits and steady_now:
+                # Direct F1 surprise on localized tail/conf_gap overrides steady suppression
+                tail_surprise = q_cur == "pos_tail" and pred_voc <= 0.0
+                if tail_surprise and eff_allow_edits:
+                    self.meta_edits_woken += 1
+                elif eff_allow_edits and steady_now:
                     eff_allow_edits = False
                     self.meta_edits_suppressed += 1
 
-            return self.meta_agent.settle(
+            prev_cons = list(self.meta_agent.graph.consolidated_nodes("meta_voc").keys())
+            rep = self.meta_agent.settle(
                 meta_frozen,
                 {"meta_voc": scaled},
                 allow_edits=eff_allow_edits,
             )
+            rep["realized_voc"] = float(realized_voc)
+            rep["predicted_voc"] = float(meta_frozen.formal_preds["meta_voc"])
+            rep["target_voc"] = scaled
+            self._record_replay_frame(meta_frozen.node_values, scaled)
+            if prev_cons and len(self._replay_frames) >= 16:
+                graph = self.meta_agent.graph
+                surv_stats: List[Tuple[float, float]] = []
+                for cid in prev_cons:
+                    if cid in graph.active_nodes("meta_voc"):
+                        st = self._eval_node_on_replay(cid)
+                        if st is not None:
+                            surv_stats.append(st)
+                if surv_stats:
+                    best_cons_mae = min(s[0] for s in surv_stats)
+                    best_cons_sign = max(s[1] for s in surv_stats)
+                    changed_topo = False
+                    if best_cons_sign >= 0.72:
+                        for pnid in rep.get("promoted", ()):
+                            pnd = graph.nodes.get(pnid)
+                            if pnd is None or not pnd.is_active:
+                                continue
+                            pst = self._eval_node_on_replay(pnid)
+                            if pst is None or pst[1] < best_cons_sign - 0.08 or pst[0] > best_cons_mae * 1.25 + 0.10:
+                                pnd.status = "archived"
+                                changed_topo = True
+                    best_active_sign = best_cons_sign
+                    for aid in graph.active_nodes("meta_voc"):
+                        ast = self._eval_node_on_replay(aid)
+                        if ast is not None and ast[1] > best_active_sign:
+                            best_active_sign = ast[1]
+                    for dnid in rep.get("demoted", ()):
+                        if dnid not in prev_cons:
+                            continue
+                        dnd = graph.nodes.get(dnid)
+                        if dnd is None or dnd.status != "dormant":
+                            continue
+                        dst = self._eval_node_on_replay(dnid)
+                        if dst is not None and dst[1] >= 0.78 and dst[1] > best_active_sign:
+                            dnd.status = "consolidated"
+                            dnd.bad_streak = 0
+                            best_active_sign = dst[1]
+                            changed_topo = True
+                    if changed_topo:
+                        graph.invalidate_topo()
+            return rep
         self._evict_for_capacity()
         return self.meta_agent.settle(meta_frozen, {}, allow_edits=False)
 
     def _settle_burst_with_royalty(
         self,
-        burst: List[Tuple[Dict[str, float], float]],
+        burst: List[_ThinkWindow],
         royalty_gain: float,
         *,
         allow_meta_edits: bool,
@@ -392,10 +577,10 @@ class MetaControlAgent:
         """Backflow ``royalty_gain`` over ``burst`` in chronological order and clear it."""
         reports: List[Dict[str, Any]] = []
         m = len(burst)
-        for idx, (obs_j, cost_j) in enumerate(burst):
+        for idx, (obs_j, cost_j, key) in enumerate(burst):
             age = m - 1 - idx
             share = float(royalty_gain) * (float(self.config.credit_decay) ** age)
-            fr = self.meta_agent.predict(obs_j)
+            fr = self._resume_window(obs_j, key)
             reports.append(
                 self.settle_decision(
                     fr,
@@ -416,10 +601,12 @@ class MetaControlAgent:
     ) -> None:
         """Track a probe window with an in-flight shadow: credit only if promoted, expire silently otherwise."""
         pburst = self._probe_bursts.setdefault(burst_key, [])
-        pburst.append(({k: float(int_obs[k]) for k in INTERNAL_FEATURE_NAMES}, float(edit_cost)))
+        pburst.append(self._take_window(burst_key, int_obs, edit_cost))
         win = max(1, int(self.config.credit_window))
-        if len(pburst) > win:
-            del pburst[: len(pburst) - win]
+        while len(pburst) > win:
+            _, _, key = pburst.pop(0)
+            if key is not None:
+                self.meta_agent.kernel.discard_deferred(key)
 
     def record_delayed_think(
         self,
@@ -433,7 +620,7 @@ class MetaControlAgent:
     ) -> List[Dict[str, Any]]:
         """Accumulate a think burst and backflow F3 royalty causally within ``burst_key``."""
         burst = self._pending_bursts.setdefault(burst_key, [])
-        burst.append(({k: float(int_obs[k]) for k in INTERNAL_FEATURE_NAMES}, float(edit_cost)))
+        burst.append(self._take_window(burst_key, int_obs, edit_cost))
         reports: List[Dict[str, Any]] = []
 
         if royalty_gain > 0.0:
@@ -449,9 +636,14 @@ class MetaControlAgent:
         if is_mastered:
             return self._settle_burst_with_royalty(burst, 0.0, allow_meta_edits=allow_meta_edits)
         win = max(1, int(self.config.credit_window))
+        exhausted = float(int_obs.get("int_fail_streak", 0.0)) >= 0.75
         while len(burst) >= win:
-            obs_old, cost_old = burst.pop(0)
-            fr = self.meta_agent.predict(obs_old)
+            obs_old, cost_old, key = burst.pop(0)
+            if not exhausted:
+                if key is not None:
+                    self.meta_agent.kernel.discard_deferred(key)
+                continue
+            fr = self._resume_window(obs_old, key)
             reports.append(
                 self.settle_decision(
                     fr,
@@ -460,6 +652,35 @@ class MetaControlAgent:
                     allow_meta_edits=allow_meta_edits,
                 )
             )
+        return reports
+
+    def flush_exhausted_bursts(
+        self,
+        *,
+        min_fail_streak: float = 0.75,
+        allow_meta_edits: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Settle unresolved high-fail-streak tail bursts as negative VOC before switching tasks."""
+        reports: List[Dict[str, Any]] = []
+        for k in list(self._pending_bursts.keys()):
+            burst = self._pending_bursts.get(k, [])
+            if not burst:
+                continue
+            latest_obs = burst[-1][0]
+            if float(latest_obs.get("int_fail_streak", 0.0)) < float(min_fail_streak):
+                continue
+            while burst:
+                obs_j, cost_j, key = burst.pop(0)
+                # Exhaustion determines when to settle, never which inputs to learn from.
+                fr = self._resume_window(obs_j, key)
+                reports.append(
+                    self.settle_decision(
+                        fr,
+                        did_think=True,
+                        realized_voc=-float(self.config.cost_weight) * cost_j,
+                        allow_meta_edits=allow_meta_edits,
+                    )
+                )
         return reports
 
     def credit_pending_burst(
@@ -493,8 +714,8 @@ class MetaControlAgent:
         for k in keys:
             burst = self._pending_bursts.get(k, [])
             while burst:
-                obs_old, cost_old = burst.pop(0)
-                fr = self.meta_agent.predict(obs_old)
+                obs_old, cost_old, key = burst.pop(0)
+                fr = self._resume_window(obs_old, key)
                 reports.append(
                     self.settle_decision(
                         fr,
@@ -524,8 +745,7 @@ class MetaControlAgent:
     def clone_frozen(self, seed_offset: int = 0) -> "MetaControlAgent":
         """Create an isolated deep copy for frozen evaluation and causal ablation."""
         cloned = copy.deepcopy(self)
-        cloned._pending_bursts = {}
-        cloned._probe_bursts = {}
+        cloned.reset_bursts()
         cloned.config = replace(self.config, seed=self.config.seed + seed_offset)
         cloned.rng = np.random.default_rng(cloned.config.seed + 10007)
         return cloned
@@ -553,6 +773,8 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_fail_streak": 0.00,
         "int_has_active": 1.00,
         "int_tail_err": 0.05,
+        "int_acc_rate": 0.95,
+        "int_conf_gap": 0.03,
     },
     "novel_unsolved": {
         "int_err_ratio": 1.00,
@@ -562,6 +784,8 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_fail_streak": 0.00,
         "int_has_active": 0.00,
         "int_tail_err": 1.40,
+        "int_acc_rate": 0.05,
+        "int_conf_gap": 0.40,
     },
     "tail_unsolved": {
         "int_err_ratio": 0.15,
@@ -571,6 +795,19 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_fail_streak": 0.00,
         "int_has_active": 1.00,
         "int_tail_err": 1.80,
+        "int_acc_rate": 0.70,
+        "int_conf_gap": 1.65,
+    },
+    "mid_unconverged": {
+        "int_err_ratio": 0.45,
+        "int_surprise": 1.00,
+        "int_disagreement": 0.25,
+        "int_novelty": 0.25,
+        "int_fail_streak": 0.00,
+        "int_has_active": 1.00,
+        "int_tail_err": 0.75,
+        "int_acc_rate": 0.30,
+        "int_conf_gap": 0.45,
     },
     "noise_exhausted": {
         "int_err_ratio": 1.00,
@@ -580,6 +817,8 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_fail_streak": 1.50,
         "int_has_active": 0.00,
         "int_tail_err": 1.20,
+        "int_acc_rate": 0.12,
+        "int_conf_gap": 0.45,
     },
 }
 
@@ -599,6 +838,7 @@ def audit_meta_rules(meta: MetaControlAgent) -> Dict[str, Any]:
     voc_fam = vocs["familiar_converged"]
     voc_nov = vocs["novel_unsolved"]
     voc_tail = vocs["tail_unsolved"]
+    voc_mid = vocs["mid_unconverged"]
     voc_noise = vocs["noise_exhausted"]
     causal_nov_gt_fam = bool(voc_nov > 0.0 and voc_fam < voc_nov and voc_fam <= 0.05)
     causal_nov_gt_noise = bool(voc_nov > voc_noise)
@@ -608,11 +848,13 @@ def audit_meta_rules(meta: MetaControlAgent) -> Dict[str, Any]:
         "voc_familiar": round(voc_fam, 4),
         "voc_novel": round(voc_nov, 4),
         "voc_tail": round(voc_tail, 4),
+        "voc_mid": round(voc_mid, 4),
         "voc_noise": round(voc_noise, 4),
         "causal_novel_gt_familiar": causal_nov_gt_fam,
         "causal_novel_gt_noise": causal_nov_gt_noise,
         "healthy_sign": causal_nov_gt_fam,
         "healthy_4quad": healthy_4quad,
+        "healthy_all": bool(healthy_4quad and voc_mid > 0.0 and voc_tail > 0.0),
     }
 
 
@@ -622,8 +864,9 @@ class SelfPlasticityConfig:
 
     window_steps: int = 6
     cost_weight: float = 0.50
-    royalty_horizon: float = 40.0
-    task_value_weight: float = 25.0
+    royalty_horizon: float = 7.0
+    window_think_rent: float = 0.12
+    task_value_weight: float = 2.0
     probe_eps: float = 0.08
     min_meta_history: int = 16
     meta_shadow_trials: int = 4
@@ -646,6 +889,7 @@ class SelfPlasticityController:
         self.config = config or SelfPlasticityConfig()
         self.rng = np.random.default_rng(self.config.seed + 4242)
         if shared_meta is not None:
+            shared_meta.flush_exhausted_bursts(allow_meta_edits=False)
             shared_meta.reset_bursts()
             self.meta = shared_meta
         else:
@@ -653,10 +897,12 @@ class SelfPlasticityController:
                 MetaControlConfig(
                     cost_weight=self.config.cost_weight,
                     royalty_horizon=self.config.royalty_horizon,
+                    voc_clip=2.0,
                     probe_eps=self.config.probe_eps,
                     min_meta_history=self.config.min_meta_history,
                     meta_shadow_trials=self.config.meta_shadow_trials,
                     meta_consolidate_uses=self.config.meta_consolidate_uses,
+                    credit_window=6,
                     credit_decay=0.90,
                     steady_state_gate=self.config.steady_state_gate,
                     seed=self.config.seed,
@@ -697,10 +943,9 @@ class SelfPlasticityController:
     def _next_plasticity(self, port: str, int_obs: Mapping[str, float]) -> float:
         mon = self.monitors[port]
         self._win_is_probe[port] = False
+        self._win_obs[port] = dict(int_obs)
+        pred_voc = self.meta.start_window(port, int_obs)
         if self.meta.meta_agent.graph.active_nodes("meta_voc"):
-            meta_frozen = self.meta.meta_agent.predict(int_obs)
-            self.meta.settle_decision(meta_frozen, did_think=False, realized_voc=None, allow_meta_edits=False)
-            pred_voc = float(meta_frozen.formal_preds["meta_voc"])
             if pred_voc <= 0.0:
                 if (not mon.is_converged()) and self.config.probe_eps > 0.0:
                     eff_eps = (
@@ -718,21 +963,24 @@ class SelfPlasticityController:
         return 0.45 if self.rng.random() < 0.45 else 0.85
 
     def record_task_feedback(self, port: str, delta_task_util: float) -> None:
-        """Attribute real closed-loop episode utility deltas back to ``port``."""
+        """Attribute bounded dimensionless closed-loop episode utility deltas back to ``port``."""
         if port in self._win_task_bonus:
-            self._win_task_bonus[port] += float(delta_task_util) * self.config.task_value_weight
+            updated = self._win_task_bonus[port] + float(delta_task_util) * self.config.task_value_weight
+            self._win_task_bonus[port] = float(np.clip(updated, -0.5, 1.0))
 
-    def on_settle(
+    def begin_step(
         self,
         port: str,
         x_vec: Optional[Sequence[float] | np.ndarray],
         frozen: FrozenStep,
         settle_report: Mapping[str, Any],
     ) -> float:
-        """Record settled step, settle delayed VOC at window end, and return continuous plasticity."""
+        """Capture window-start F1 state and accumulate step outcome before port edits run."""
         mon = self.monitors[port]
         if self._win_steps[port] == 0:
-            self._win_obs[port] = mon.observe(x_vec)
+            if self._win_obs[port] is None:  # Bootstrap before any previous window exists.
+                self._win_obs[port] = mon.observe(x_vec)
+                self.meta.start_window(port, self._win_obs[port])
             self._win_ledger_start[port] = len(self.agent.kernel.ledger.ordered_refs)
 
         for item in settle_report.get("promoted", ()):
@@ -748,6 +996,15 @@ class SelfPlasticityController:
                 self._win_rejected[port] = True
 
         mon.record_step(x_vec, frozen, settle_report)
+        return self.plasticity[port]
+
+    def finish_step(
+        self,
+        port: str,
+        x_vec: Optional[Sequence[float] | np.ndarray],
+    ) -> None:
+        """Advance reflection window AFTER current-step edits and settle delayed VOC if closed."""
+        mon = self.monitors[port]
         self._win_steps[port] += 1
         u = self.plasticity[port]
 
@@ -765,6 +1022,7 @@ class SelfPlasticityController:
                     if ref in recs and ref.lane == "edit" and recs[ref].target == port
                 )
             )
+            base_err = max(float(self.agent.graph.port_base_err_ema.get(port, 1.0)), 0.05)
             royalty_gain = 0.0
             new_nids = (set(self.agent.graph.active_nodes(port).keys()) | self._win_promoted_nids[port]) - self._credited_nids
             for nid in new_nids:
@@ -779,7 +1037,8 @@ class SelfPlasticityController:
                     mg = nd.mean_shadow_util_gain
                 else:
                     mg = 0.0
-                royalty_gain += max(0.0, mg) * self.config.royalty_horizon
+                rel_mg = min(max(mg / base_err, 0.0), 1.5)
+                royalty_gain += rel_mg * self.config.royalty_horizon
 
             new_pids = (set(self.agent.graph.memory.active_policies(port).keys()) | self._win_promoted_pids[port]) - self._credited_pids
             for pid in new_pids:
@@ -794,7 +1053,8 @@ class SelfPlasticityController:
                     mg = float(np.mean(pol.shadow_gains))
                 else:
                     mg = 0.0
-                royalty_gain += max(0.0, mg) * self.config.royalty_horizon
+                rel_mg = min(max(mg / base_err, 0.0), 1.5)
+                royalty_gain += rel_mg * self.config.royalty_horizon
 
             self._win_promoted_nids[port].clear()
             self._win_promoted_pids[port].clear()
@@ -802,24 +1062,38 @@ class SelfPlasticityController:
             if u >= 0.20:
                 task_bonus = self._win_task_bonus[port]
                 self._win_task_bonus[port] = 0.0
+                actually_worked = (edit_cost > 1e-9) or (royalty_gain > 0.0) or (abs(task_bonus) > 1e-9)
                 if task_bonus >= 0.0:
                     total_royalty = royalty_gain + task_bonus
-                    eff_edit_cost = edit_cost
+                    eff_edit_cost = edit_cost + self.config.window_think_rent
                 else:
                     total_royalty = royalty_gain
-                    eff_edit_cost = edit_cost + (-task_bonus) / max(self.config.cost_weight, 1e-6)
+                    eff_edit_cost = (
+                        edit_cost
+                        + self.config.window_think_rent
+                        + (-task_bonus) / max(self.config.cost_weight, 1e-6)
+                    )
 
-                actually_worked = (eff_edit_cost > 1e-9) or (total_royalty > 0.0)
                 if actually_worked:
                     has_pending_shadow = bool(
                         self.agent.graph.shadow_nodes(port) or self.agent.graph.memory.shadow_policies(port)
                     )
+                    # Strict F1 causality: use decision-time window-start observation and mastery status!
+                    win_obs = self._win_obs[port] or mon.observe(x_vec)
                     if total_royalty > 0.0:
                         mon.record_think_outcome(True)
                     elif was_rejected or (not has_pending_shadow):
-                        mon.record_think_outcome(False)
+                        partial_mastery = (
+                            win_obs.get("int_acc_rate", 0.0) >= 0.25
+                            and win_obs.get("int_conf_gap", 0.0) >= 0.70
+                        )
+                        mon.record_think_outcome(False, penalty=(0.25 if partial_mastery else 1.0))
 
-                    win_obs = self._win_obs[port] or mon.observe(x_vec)
+                    is_mast = bool(
+                        win_obs.get("int_has_active", 0.0) >= 0.5
+                        and win_obs.get("int_err_ratio", 1.0) <= 0.15
+                        and win_obs.get("int_tail_err", 1.0) <= 0.45
+                    )
                     if total_royalty > 0.0:
                         should_settle = True
                     elif is_probe:
@@ -830,7 +1104,14 @@ class SelfPlasticityController:
                         should_settle = False
                     elif (
                         win_obs["int_fail_streak"] >= 1.25
-                        and self.meta.noise_neg_count >= max(16, self.meta.pos_count)
+                        and self.meta.noise_neg_count >= max(24, 2 * self.meta.pos_count)
+                        and self.rng.random() >= 0.15
+                    ):
+                        should_settle = False
+                        self.throttled_saturated_negatives += 1
+                    elif (
+                        is_mast
+                        and self.meta.fam_neg_count >= max(24, 2 * self.meta.pos_count)
                         and self.rng.random() >= 0.15
                     ):
                         should_settle = False
@@ -843,7 +1124,7 @@ class SelfPlasticityController:
                             win_obs,
                             edit_cost=eff_edit_cost,
                             royalty_gain=total_royalty,
-                            is_mastered=mon.is_converged(),
+                            is_mastered=is_mast,
                             allow_meta_edits=True,
                             burst_key=port,
                         )
@@ -863,7 +1144,7 @@ class SelfPlasticityController:
             next_obs = mon.observe(x_vec)
             self.plasticity[port] = self._next_plasticity(port, next_obs)
             self._win_steps[port] = 0
-            self._win_obs[port] = None
+            self._win_ledger_start[port] = len(self.agent.kernel.ledger.ordered_refs)
 
         if u < 0.20:
             self.idle_steps += 1
@@ -871,6 +1152,17 @@ class SelfPlasticityController:
             self.local_steps += 1
         else:
             self.deep_steps += 1
+
+    def on_settle(
+        self,
+        port: str,
+        x_vec: Optional[Sequence[float] | np.ndarray],
+        frozen: FrozenStep,
+        settle_report: Mapping[str, Any],
+    ) -> float:
+        """Record settled step, settle delayed VOC at window end, and return continuous plasticity."""
+        u = self.begin_step(port, x_vec, frozen, settle_report)
+        self.finish_step(port, x_vec)
         return u
 
     def summary(self) -> Dict[str, Any]:

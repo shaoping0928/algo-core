@@ -31,6 +31,7 @@ from ..operators import ExprNode, default_atomic_seed
 from ..program import RuleProgram
 from ..tape import Tape, instruction
 from .activity import ActivityField
+from .branch_routing import screen_partitions, supported_assignment
 from .fit_history import select_fit_history
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .kernel import UnifiedKernel
@@ -82,21 +83,39 @@ def _fit_affine_1d(x: np.ndarray, y: np.ndarray) -> Tuple[float, float, float]:
     return float(s), float(b), float(np.mean(np.abs(y - pred)))
 
 
-def _fit_linear_2d(u: np.ndarray, v: np.ndarray, y: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
+def _fit_linear_2d(
+    u: np.ndarray,
+    v: np.ndarray,
+    y: np.ndarray,
+    *,
+    ridge: float = 1e-6,
+    max_abs_w: float = 1e4,
+) -> Optional[Tuple[float, float, float, float]]:
     """Fit ``w1 * u + w2 * v + b ≈ y`` via 3x3 ridge-stabilized OLS on training slice."""
+    if ridge >= 1e-2 and (float(np.var(u)) < 5e-4 or float(np.var(v)) < 5e-4):
+        return None
     X = np.column_stack([u, v, np.ones_like(u)])
     try:
-        xtx = X.T @ X + 1e-6 * np.eye(3)
+        reg = max(1e-6, float(ridge))
+        xtx = X.T @ X + np.diag([reg, reg, 1e-6])
         w = np.linalg.solve(xtx, X.T @ y)
     except np.linalg.LinAlgError:
         return None
-    if not np.all(np.isfinite(w)) or np.max(np.abs(w)) > 1e4:
+    if not np.all(np.isfinite(w)) or float(np.max(np.abs(w[:2]))) > max_abs_w or abs(float(w[2])) > 1e4:
         return None
     w1, w2, b = float(w[0]), float(w[1]), float(w[2])
     if abs(w1) < 1e-3 or abs(w2) < 1e-3:
         return None
     pred = w1 * u + w2 * v + b
     return w1, w2, b, float(np.mean(np.abs(y - pred)))
+
+
+def _max_const_abs(expr: ExprNode) -> float:
+    if expr.kind == "const":
+        return abs(float(expr.value))
+    if expr.kind == "call" and expr.args:
+        return max(_max_const_abs(a) for a in expr.args)
+    return 0.0
 
 
 def _make_affine_expr(base: ExprNode, scale: float, bias: float) -> ExprNode:
@@ -255,6 +274,7 @@ def _split_balanced_sign(
     r: np.ndarray,
     *,
     max_rows: int = 96,
+    validation_only: Optional[Mapping[str, np.ndarray]] = None,
 ) -> Optional[
     Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray, Dict[str, np.ndarray], np.ndarray]
 ]:
@@ -307,11 +327,14 @@ def _split_balanced_sign(
 
     tr_idx = np.sort(np.concatenate((pos_tr, neg_tr)))
     va_idx = np.sort(np.concatenate((pos_va, neg_va)))
+    mat_va = {k: v[va_idx] for k, v in mat.items()}
+    if validation_only:
+        mat_va.update({k: v[va_idx] for k, v in validation_only.items()})
     return (
         {k: v[tr_idx] for k, v in mat.items()},
         y[tr_idx],
         r[tr_idx],
-        {k: v[va_idx] for k, v in mat.items()},
+        mat_va,
         y[va_idx],
     )
 
@@ -597,6 +620,32 @@ class EditScheduler:
 # The 5 General Atomic Graph Edits
 # ---------------------------------------------------------------------------
 
+def _matching_chunk_motifs(
+    expr: ExprNode,
+    chunk_seeds: Sequence[Tuple[ExprNode, np.ndarray, str]],
+    exclude_mid: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """Return unique motif IDs of any chunk expressions embedded inside ``expr``."""
+    if not chunk_seeds:
+        return ()
+    subkeys: set[Any] = set()
+    stack = [expr]
+    while stack:
+        cur = stack.pop()
+        subkeys.add(cur.canonical_key())
+        if cur.kind == "call":
+            stack.extend(cur.args)
+    seen: set[str] = set()
+    out: List[str] = []
+    for chunk_expr, _, mid in chunk_seeds:
+        if exclude_mid is not None and mid == exclude_mid:
+            continue
+        if mid not in seen and chunk_expr.canonical_key() in subkeys:
+            seen.add(mid)
+            out.append(mid)
+    return tuple(out)
+
+
 class AtomicGraphEditor:
     """Executes the 5 domain-free atomic graph edits under F2 cost accounting and 0-peeking validation."""
 
@@ -616,6 +665,8 @@ class AtomicGraphEditor:
         self.activity = activity
         self.min_history = int(min_history)
         self.min_rel_val_gain = float(min_rel_val_gain)
+        self.conditional_gates = True
+        self.reuse_branches = True
         self.forbidden_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
         # Ports whose settled frames are NOT consecutive time steps (e.g. post-episode hazard):
         # stateful ``wire_prev`` is meaningless there.
@@ -623,12 +674,16 @@ class AtomicGraphEditor:
         # Ports predicting conditional expected sign/value (e.g. meta_voc) where online data
         # arrives in mono-class temporal bursts and requires balanced stratified train/val splits.
         self.balanced_sign_ports: set[str] = set()
+        # Block cross-target-port dependencies (e.g., independent action ports on ContextualMetaStrategy).
+        self.isolate_target_ports: bool = False
         # Uncontrollable inputs (external clocks) excluded from regression terms on a port but
         # still usable as read-only conditional gates in ``branch``.
         self.gate_only_inputs_by_port: Dict[str, Tuple[str, ...]] = {}
         self.motif_bank: Optional["LiftedMotifBank"] = None
         self.pending_motifs: Dict[str, str] = {}
-        self.pending_action_contexts: Dict[Tuple[str, str], np.ndarray] = {}
+        self.pending_chunk_motifs: Dict[str, Tuple[str, ...]] = {}
+        self.pending_entity_contexts: Dict[str, np.ndarray] = {}
+        self._last_motif_seeds: List[Tuple[ExprNode, np.ndarray, str]] = []
 
     def _try_lifted_motifs(
         self,
@@ -638,8 +693,10 @@ class AtomicGraphEditor:
         *,
         max_motifs: int = 6,
         max_total_trials: int = 96,
+        motifs_override: Optional[Sequence[Any]] = None,
     ) -> Tuple[Optional[Tuple[ExprNode, float, float]], float, int, Optional[str]]:
         """Instantiate top de-identified structural motifs onto current ranked sources."""
+        self._last_motif_seeds = []
         if self.motif_bank is None or not self.motif_bank.motifs or not top_src:
             return None, float("inf"), 0, None
 
@@ -663,9 +720,14 @@ class AtomicGraphEditor:
         best_motif_id: Optional[str] = None
         best_2ary_vars: Optional[Tuple[str, str]] = None
         best_2ary_mae = float("inf")
+        chunk_records: Dict[str, Tuple[ExprNode, np.ndarray, str, float]] = {}
         trials = 0
 
-        for motif in self.motif_bank.top_motifs(limit=max_motifs):
+        selected = list(motifs_override) if motifs_override is not None else self.motif_bank.top_motifs(limit=max_motifs)
+        if not selected:
+            return None, float("inf"), 0, None
+        per_motif_cap = max(8, max_total_trials // max(len(selected), 1))
+        for motif in selected:
             if trials >= max_total_trials:
                 break
             pool_n = min(len(top_src), 8) if motif.arity == 2 else (5 if motif.arity == 3 else 4)
@@ -674,7 +736,6 @@ class AtomicGraphEditor:
                 continue
             seen_ck: set[Any] = set()
             motif_trials = 0
-            per_motif_cap = 28 if motif.arity == 2 else 24
             var_tuples: List[Tuple[str, ...]] = []
             if motif.arity == 3 and best_2ary_vars is not None:
                 u2, v2 = best_2ary_vars
@@ -697,6 +758,10 @@ class AtomicGraphEditor:
                 trials += 1
                 motif_trials += 1
                 s, b, mae = _fit_affine_1d(arr, y_tr)
+                inst_ck = inst.canonical_key()
+                prev_rec = chunk_records.get(inst_ck)
+                if prev_rec is None or mae < prev_rec[3]:
+                    chunk_records[inst_ck] = (inst, arr, motif.motif_id, mae)
                 if motif.arity == 2 and mae < best_2ary_mae:
                     best_2ary_mae = mae
                     best_2ary_vars = (str(vars_tuple[0]), str(vars_tuple[1]))
@@ -704,7 +769,7 @@ class AtomicGraphEditor:
                     best_mae = mae
                     best_spec = (inst, s, b)
                     best_motif_id = motif.motif_id
-                if inst.kind == "call" and inst.value in ("add", "sub") and len(inst.args) == 2:
+                if trials < max_total_trials and inst.kind == "call" and inst.value in ("add", "sub") and len(inst.args) == 2:
                     a0 = _eval_expr_batch(inst.args[0], mat_tr)
                     a1 = _eval_expr_batch(inst.args[1], mat_tr)
                     if a0 is not None and a1 is not None:
@@ -724,6 +789,34 @@ class AtomicGraphEditor:
                                 )
                                 best_spec = (e_lin, 1.0, b2)
                                 best_motif_id = motif.motif_id
+
+        top_chunks = sorted(chunk_records.values(), key=lambda r: r[3])[:2]
+        self._last_motif_seeds = [(inst, arr, mid) for inst, arr, mid, _ in top_chunks]
+        for inst, arr, mid, _ in top_chunks:
+            if trials >= max_total_trials:
+                break
+            used_vars = inst.referenced_vars()
+            for v_nm in top_src[:4]:
+                if trials >= max_total_trials:
+                    break
+                if v_nm in used_vars or v_nm not in mat_tr:
+                    continue
+                lin2 = _fit_linear_2d(arr, mat_tr[v_nm], y_tr)
+                if lin2 is not None:
+                    w1, w2, b2, mae2 = lin2
+                    trials += 1
+                    if mae2 + 0.002 < best_mae:
+                        best_mae = mae2
+                        e_lin = ExprNode(
+                            "call",
+                            "add",
+                            (
+                                ExprNode("call", "mul", (ExprNode("const", round(w1, 5)), inst)),
+                                ExprNode("call", "mul", (ExprNode("const", round(w2, 5)), ExprNode("var", v_nm))),
+                            ),
+                        )
+                        best_spec = (e_lin, 1.0, b2)
+                        best_motif_id = mid
         return best_spec, best_mae, trials, best_motif_id
 
     def _fit_history(self, port: str) -> Sequence[HistoryFrame]:
@@ -741,7 +834,15 @@ class AtomicGraphEditor:
     ) -> List[str]:
         forb = self.forbidden_inputs_by_port.get(port, ())
         gate_only = set(self.gate_only_inputs_by_port.get(port, ()))
-        if exclude_same_port:
+        if self.isolate_target_ports and exclude_same_port:
+            blocked = set(self.graph.active_nodes().keys())
+        elif self.isolate_target_ports and exclude_same_port_stateful:
+            blocked = {
+                nid
+                for nid, nd in self.graph.active_nodes().items()
+                if nd.target_port != port or nd.stateful
+            }
+        elif exclude_same_port:
             blocked = set(self.graph.active_nodes(port).keys())
         elif exclude_same_port_stateful:
             blocked = {nid for nid, nd in self.graph.active_nodes(port).items() if nd.stateful}
@@ -780,6 +881,44 @@ class AtomicGraphEditor:
                     break
         return out
 
+    def _validation_only(
+        self,
+        port: str,
+        frames: Sequence[HistoryFrame],
+        sources: Mapping[str, np.ndarray],
+    ) -> Dict[str, np.ndarray]:
+        """Keep every available incumbent in the comparison, outside candidate wiring.
+
+        A newly promoted stateless node can be replayed on earlier inputs. A stateful
+        node must use its own recorded prediction, never the present register image.
+        """
+        missing = [nid for nid in self.graph.active_nodes(port) if nid not in sources]
+        if not missing:
+            return {}
+        # Replay only the required stateless ancestry. Intermediate results belong
+        # to this comparison and must never become inputs in a later edit.
+        order = self.graph.active_topological_order()
+        needed = set(missing)
+        for nid in reversed(order):
+            nd = self.graph.nodes[nid]
+            if nid in needed and not nd.stateful:
+                needed.update(nd.deps)
+        replay = [self.graph.nodes[nid] for nid in order if nid in needed and not self.graph.nodes[nid].stateful]
+        columns = {nid: np.full(len(frames), np.nan) for nid in missing}
+        for i, frame in enumerate(frames):
+            values = frame.node_values
+            for nd in replay:
+                if nd.node_id not in values and self.graph.all_deps_available(nd, values):
+                    val, _ = self.graph.evaluate_node_forward(nd, values, trace=False)
+                    if val is not None:
+                        if values is frame.node_values:
+                            values = dict(values)
+                        values[nd.node_id] = val
+            for nid in missing:
+                if nid in values:
+                    columns[nid][i] = values[nid]
+        return columns
+
     def _current_va_ref_mae(
         self,
         port: str,
@@ -795,7 +934,7 @@ class AtomicGraphEditor:
             return ref_mae
         # Use recorded node_values from va frames if available (works for BOTH stateless & stateful!)
         for nid in act_nodes:
-            if nid in mat_va:
+            if nid in mat_va and np.all(np.isfinite(mat_va[nid])):
                 mae_n = float(np.mean(np.abs(y_va - mat_va[nid])))
                 if mae_n < ref_mae:
                     ref_mae = mae_n
@@ -815,6 +954,8 @@ class AtomicGraphEditor:
         *,
         allow_tie_for_shortcut: bool = False,
         trials_used: int = 1,
+        extra_min_rel_gain: float = 0.0,
+        routing: Optional[Dict[str, Any]] = None,
     ) -> Optional[GraphNode]:
         """Single zero-peeking holdout check + compile to native Tape + register F4 shadow."""
         self.kernel.charge_cost(
@@ -822,7 +963,7 @@ class AtomicGraphEditor:
             phase="edit",
             kind=edit_kind,
             target=port,
-            details={"trials": trials_used},
+            details={"trials": trials_used, **(routing or {})},
         )
         arr_va = _eval_expr_batch(expr, mat_va)
         if arr_va is None:
@@ -835,7 +976,10 @@ class AtomicGraphEditor:
             if va_mae > max(0.35, ref_mae * 1.05):
                 return None
         else:
-            if va_mae > ref_mae * (1.0 - self.min_rel_val_gain):
+            if port in self.balanced_sign_ports and (abs(scale) > 15.0 or _max_const_abs(expr) > 15.0):
+                return None
+            eff_min_rel = max(self.min_rel_val_gain, float(extra_min_rel_gain))
+            if va_mae > ref_mae * (1.0 - eff_min_rel):
                 return None
             if ref_mae - va_mae < 1e-3:
                 return None
@@ -856,7 +1000,8 @@ class AtomicGraphEditor:
             phase="edit",
             kind=f"propose_{edit_kind}",
             target=nid,
-            details={"port": port, "expr": expr.format(), "va_mae": round(va_mae, 4)},
+            details={"port": port, "expr": expr.format(), "va_mae": round(va_mae, 4),
+                     **(routing or {})},
         )
         node = GraphNode(
             node_id=nid,
@@ -909,7 +1054,7 @@ class AtomicGraphEditor:
         # When a port has no active model yet (cold start or just demoted after a regime shift),
         # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
         if port in self.balanced_sign_ports:
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port),
                 port,
                 sources,
@@ -919,14 +1064,16 @@ class AtomicGraphEditor:
             )
             if len(y) < max(self.min_history, 16) or not mat:
                 return None
-            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            bal = _split_balanced_sign(
+                mat, y, r, max_rows=96, validation_only=self._validation_only(port, valid, mat)
+            )
             if bal is None:
                 return None
             mat_tr, y_tr, r_tr, mat_va, y_va = bal
         else:
             use_stride = bool(same_port_active) or as_shortcut
             max_r = 96 if use_stride else 72
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
             )
             n = len(y)
@@ -938,6 +1085,7 @@ class AtomicGraphEditor:
 
             mat_tr = {k: v[:split] for k, v in mat.items()}
             mat_va = {k: v[split:] for k, v in mat.items()}
+            mat_va.update(self._validation_only(port, valid[split:], mat))
             y_tr, y_va = y[:split], y[split:]
             r_tr = r[:split]
             if focus_tail:
@@ -948,9 +1096,51 @@ class AtomicGraphEditor:
         if not top_src:
             return None
 
+        trials = 0
+        motif_src = (
+            _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=9)
+            if (not as_shortcut and self.motif_bank is not None and self.motif_bank.motifs)
+            else []
+        )
+        if motif_src and self.motif_bank is not None:
+            cons_motifs = self.motif_bank.consolidated_motifs(limit=4)
+            if cons_motifs:
+                cm_spec, cm_mae, cm_trials, cm_id = self._try_lifted_motifs(
+                    mat_tr,
+                    y_tr,
+                    motif_src,
+                    max_motifs=4,
+                    max_total_trials=40,
+                    motifs_override=cons_motifs,
+                )
+                trials += cm_trials
+                base_tr_mae = float(np.mean(np.abs(y_tr - float(np.mean(y_tr)))))
+                if (
+                    cm_spec is not None
+                    and cm_id is not None
+                    and cm_mae < min(0.08 * max(base_tr_mae, 0.1), 0.35 * base_tr_mae)
+                ):
+                    cm_expr, cm_s, cm_b = cm_spec
+                    fast_node = self._register_stateless_candidate(
+                        port,
+                        edit_kind,
+                        cm_expr,
+                        cm_s,
+                        cm_b,
+                        mat_tr,
+                        y_tr,
+                        mat_va,
+                        y_va,
+                        allow_tie_for_shortcut=as_shortcut,
+                        trials_used=trials,
+                        extra_min_rel_gain=0.12,
+                    )
+                    if fast_node is not None:
+                        self.pending_motifs[fast_node.node_id] = cm_id
+                    return fast_node
+
         best_tr_mae = float("inf")
         best_spec: Optional[Tuple[ExprNode, float, float]] = None
-        trials = 0
 
         field = None if as_shortcut else self.activity
         seeds: Dict[ExprNode, np.ndarray] = {}
@@ -964,8 +1154,13 @@ class AtomicGraphEditor:
                 if field is not None:
                     seeds[expr] = arr
             s, b, mae = _fit_affine_1d(arr, y_tr)
-            if mae + 1e-4 * expr.size() < best_tr_mae:
-                best_tr_mae = mae + 1e-4 * expr.size()
+            pen = (0.004 if rehearsed else 1e-4) * expr.size()
+            if mae + pen < best_tr_mae:
+                if rehearsed and best_spec is not None:
+                    atomic_raw = max(0.0, best_tr_mae - 1e-4 * best_spec[0].size())
+                    if mae >= atomic_raw * 0.95:
+                        return
+                best_tr_mae = mae + pen
                 best_spec = (expr, s, b)
 
         # 1. Unary atomic ops over top sources
@@ -1042,19 +1237,27 @@ class AtomicGraphEditor:
 
         # Candidate-level lifted structural motifs from previous proven circuits
         win_motif_id: Optional[str] = None
-        if not as_shortcut and self.motif_bank is not None and self.motif_bank.motifs:
-            motif_src = _rank_sources(
-                mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=9
-            )
+        injected_chunks: List[Tuple[ExprNode, np.ndarray, str]] = []
+        if motif_src and self.motif_bank is not None and self.motif_bank.motifs:
             m_spec, _, m_trials, m_id = self._try_lifted_motifs(mat_tr, y_tr, motif_src)
             trials += m_trials
+            if field is not None and self._last_motif_seeds:
+                injected_chunks = list(self._last_motif_seeds)
+                for chunk_expr, chunk_arr, _ in injected_chunks:
+                    seeds[chunk_expr] = chunk_arr
             if m_spec is not None and m_id is not None:
                 m_expr, m_s, m_b = m_spec
                 m_arr = _eval_expr_batch(m_expr, mat_tr)
                 if m_arr is not None:
                     mae_m = float(np.mean(np.abs(y_tr - (m_s * m_arr + m_b))))
-                    if mae_m + 1e-4 * m_expr.size() < best_tr_mae:
-                        best_tr_mae = mae_m + 1e-4 * m_expr.size()
+                    atomic_raw_mae = (
+                        max(0.0, best_tr_mae - 1e-4 * best_spec[0].size())
+                        if best_spec is not None
+                        else float("inf")
+                    )
+                    margin_ok = best_spec is None or mae_m < atomic_raw_mae * 0.92
+                    if margin_ok and mae_m + 0.004 * m_expr.size() < best_tr_mae:
+                        best_tr_mae = mae_m + 0.004 * m_expr.size()
                         best_spec = m_spec
                         win_motif_id = m_id
 
@@ -1076,6 +1279,8 @@ class AtomicGraphEditor:
             self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind, target=port)
             return None
         expr, s, b = best_spec
+        is_rehearsed = field is not None and search_ref is not None and best_spec is not initial_best
+        is_motif = win_motif_id is not None and (field is None or best_spec is initial_best)
         node = self._register_stateless_candidate(
             port,
             edit_kind,
@@ -1088,11 +1293,17 @@ class AtomicGraphEditor:
             y_va,
             allow_tie_for_shortcut=as_shortcut,
             trials_used=trials,
+            extra_min_rel_gain=(0.22 if is_rehearsed else (0.12 if is_motif else 0.0)),
         )
-        if node is not None and win_motif_id is not None and best_spec == (expr, s, b):
-            if field is None or best_spec is initial_best:
-                self.pending_motifs[node.node_id] = win_motif_id
-        if field is not None and node is not None and search_ref is not None and best_spec is not initial_best:
+        if node is not None and is_motif and win_motif_id is not None:
+            self.pending_motifs[node.node_id] = win_motif_id
+        if node is not None and is_rehearsed and injected_chunks:
+            chunk_mids = _matching_chunk_motifs(
+                expr, injected_chunks, exclude_mid=self.pending_motifs.get(node.node_id)
+            )
+            if chunk_mids:
+                self.pending_chunk_motifs[node.node_id] = chunk_mids
+        if node is not None and is_rehearsed:
             field.pending[node.node_id] = (node, search_ref)
         return node
 
@@ -1101,6 +1312,9 @@ class AtomicGraphEditor:
         sub_mat: Mapping[str, np.ndarray],
         sub_y: np.ndarray,
         cand_names: Sequence[str],
+        *,
+        ridge_2d: float = 1e-4,
+        max_abs_w: float = 1e4,
     ) -> Tuple[ExprNode, float, int]:
         """Fit the simplest accurate leaf expression on one side of a conditional branch."""
         best_mae = float(np.mean(np.abs(sub_y - float(np.mean(sub_y)))))
@@ -1142,7 +1356,7 @@ class AtomicGraphEditor:
                         if mae < best_mae * 0.88 and (best_mae - mae) >= 0.015:
                             best_mae = mae
                             best_expr = _make_affine_expr(e_mul, s, b)
-                    lin2 = _fit_linear_2d(u_arr, v_arr, sub_y)
+                    lin2 = _fit_linear_2d(u_arr, v_arr, sub_y, ridge=ridge_2d, max_abs_w=max_abs_w)
                     if lin2 is not None:
                         w1, w2, b, mae2 = lin2
                         trials += 1
@@ -1332,7 +1546,7 @@ class AtomicGraphEditor:
                     (ExprNode("call", "lt", (ExprNode("var", g_nm), ExprNode("const", tr_val))), lt_mask)
                 )
                 cand_conds.append(
-                    (ExprNode("call", "gt", (ExprNode("var", g_nm), ExprNode("const", tr_val))), ~lt_mask)
+                    (ExprNode("call", "gt", (ExprNode("var", g_nm), ExprNode("const", tr_val))), g_arr > tr_val)
                 )
 
             c_center = round(float(np.median(g_high)), 5)
@@ -1410,6 +1624,103 @@ class AtomicGraphEditor:
 
         return best_patch_expr, best_patch_mae, trials, best_ref
 
+    def _response_branch(
+        self, port: str, frames: Sequence[HistoryFrame], leaves: Mapping[str, np.ndarray],
+        y: np.ndarray, min_side: int,
+    ) -> Tuple[Optional[ExprNode], float, int]:
+        """Replay computations that actually fired in the fit prefix, even weak forecasts.
+
+        Never consult the live passive pool: later validation events may have
+        changed its membership or priorities. Recheck permissions at replay time.
+        """
+        field = self.kernel.passive
+        if field is None:
+            return None, float("inf"), 0
+        cfg = field.config
+        trials = 0
+        seen = set()
+        blocked = self.gate_only_inputs_by_port.get(port, ())
+        usable = {n: col for n, col in leaves.items() if not self.graph.depends_on_any(n, blocked)}
+        pool = {ExprNode("var", n): col for n, col in usable.items()}
+        for frame in reversed(frames[-cfg.history_span:]):
+            for expr in frame.responses.get(port, ()):
+                if trials >= cfg.capacity:
+                    break
+                key = expr.canonical_key()
+                if key in seen or not all(n in usable for n in expr.referenced_vars()):
+                    continue
+                seen.add(key)
+                trials += 1
+                col = _eval_expr_batch(expr, usable)
+                if col is not None:
+                    pool[expr] = col
+        if len(pool) == len(usable):
+            return None, float("inf"), trials
+        choice, work = screen_partitions(pool, pool, y, min_side)
+        if choice is None or all(e.kind == "var" for e in (choice.gate, choice.left, choice.right)):
+            return None, float("inf"), trials + work
+        if not supported_assignment(pool[choice.gate] < choice.threshold, pool[choice.left],
+                                    pool[choice.right], y, min_side):
+            return None, float("inf"), trials + work
+        cond = ExprNode("call", "lt", (choice.gate, ExprNode("const", choice.threshold)))
+        expr = ExprNode("call", "select", (cond, choice.left, choice.right))
+        return expr, choice.mae, trials + work
+
+    def _reuse_branch(
+        self, port: str, mat: Mapping[str, np.ndarray], y: np.ndarray,
+        fitted: Optional[ExprNode], min_side: int,
+    ) -> Tuple[Optional[GraphNode], int]:
+        """Try a different assignment of proven leaves without recalibrating them.
+
+        Compare the emitted programs on the same recent *training* rows. Require
+        evidence for both sides. Old and new assignments own separate credit.
+        """
+        parents = []
+        for name in mat:
+            node = self.graph.nodes.get(name)
+            if (node is None or node.target_port != port or node.stateful
+                    or node.status not in ("consolidated", "dormant")):
+                continue
+            tree = node.expr_tree
+            if tree is None or tree.kind != "call" or tree.value != "select":
+                continue
+            if not all(n in mat for n in tree.referenced_vars()):
+                continue
+            gates = self.gate_only_inputs_by_port.get(port, ())
+            if any(self.graph.depends_on_any(n, gates)
+                   for leaf in tree.args[1:] for n in leaf.referenced_vars()):
+                continue
+            parents.append(node)
+        if not parents:
+            return None, 0
+        span = max(self.min_history, 4 * min_side)
+        recent = {k: v[-span:] for k, v in mat.items()}
+        target = y[-span:]
+        incumbent = _eval_expr_batch(fitted, recent) if fitted is not None else None
+        best = float(np.mean(np.abs(incumbent - target))) if incumbent is not None else float("inf")
+        trials = int(fitted is not None)
+        winner = None
+        for node in parents:
+            cond, a, b = node.expr_tree.args
+            trials += 1
+            gate = _eval_expr_batch(cond, recent)
+            if gate is None:
+                continue
+            left = gate > 0.5
+            if min(left.sum(), (~left).sum()) < min_side:
+                continue
+            trials += 1
+            arr = _eval_expr_batch(ExprNode("call", "select", (cond, b, a)), recent)
+            if arr is None:
+                continue
+            loss = np.abs(node.scale * arr + node.bias - target)
+            old = np.abs(recent[node.node_id] - target)
+            if (loss.mean() < best and loss[left].sum() < old[left].sum()
+                    and loss[~left].sum() < old[~left].sum()):
+                best = float(loss.mean())
+                winner = node
+        return winner, trials
+
     def _edit_branch(
         self,
         port: str,
@@ -1441,12 +1752,14 @@ class AtomicGraphEditor:
         # Uncontrollable external clocks are still valid read-only gate variables
         gate_only = set(self.gate_only_inputs_by_port.get(port, ()))
         for g_nm in gate_only:
-            if g_nm in self.graph.input_names and g_nm not in sources:
+            if (g_nm in self.graph.input_names and g_nm not in sources
+                    and g_nm not in self.forbidden_inputs_by_port.get(port, ())):
                 sources.append(g_nm)
         # When a port has no active model yet (cold start or just demoted after a regime shift),
         # focus on the FRESH tail frames so stale pre-shift data doesn't block recovery!
+        fit_frames: Sequence[HistoryFrame] = ()
         if port in self.balanced_sign_ports:
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port),
                 port,
                 sources,
@@ -1456,14 +1769,16 @@ class AtomicGraphEditor:
             )
             if len(y) < max(self.min_history, 16) or not mat:
                 return None
-            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            bal = _split_balanced_sign(
+                mat, y, r, max_rows=96, validation_only=self._validation_only(port, valid, mat)
+            )
             if bal is None:
                 return None
             mat_tr, y_tr, r_tr, mat_va, y_va = bal
         else:
             use_stride = bool(same_port_active) or as_shortcut
             max_r = 96 if use_stride else 72
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port), port, sources, graph=self.graph, max_rows=max_r, stride=use_stride
             )
             n = len(y)
@@ -1475,34 +1790,43 @@ class AtomicGraphEditor:
 
             mat_tr = {k: v[:split] for k, v in mat.items()}
             mat_va = {k: v[split:] for k, v in mat.items()}
+            mat_va.update(self._validation_only(port, valid[split:], mat))
+            fit_frames = valid[:split]
             y_tr, y_va = y[:split], y[split:]
             r_tr = r[:split]
             if focus_tail:
                 mat_tr, y_tr, r_tr = _balance_tail_training_slice(mat_tr, y_tr, r_tr)
 
         active_other = [nid for nid in self.graph.readable_neural_order() if nid in sources]
-        leaf_mat_tr = {k: v for k, v in mat_tr.items() if k not in gate_only} if gate_only else mat_tr
-        leaf_active_other = [nid for nid in active_other if nid not in gate_only] if gate_only else active_other
+        leaf_mat_tr = ({k: v for k, v in mat_tr.items() if not self.graph.depends_on_any(k, gate_only)}
+                       if gate_only else mat_tr)
+        leaf_active_other = [nid for nid in active_other if nid in leaf_mat_tr]
         top_src = _rank_sources(
             leaf_mat_tr, y_tr, r_tr, leaf_active_other, self.scheduler.node_salience, top_k=6
         )
+        min_side = 4 if port in self.balanced_sign_ports else 5
+        trials = 0
+        gate_cands = list(top_src[:5])
+        routing: Dict[str, Any] = {}
+        if self.conditional_gates and len(leaf_mat_tr) > 5:
+            choice, trials = screen_partitions(leaf_mat_tr, leaf_mat_tr, y_tr, min_side)
+            routing["screen_trials"] = trials
+            if choice is not None:
+                routing["suggested_gate"] = choice.gate
+                if choice.gate not in gate_cands:
+                    gate_cands = [choice.gate, *gate_cands[:4]]
+        routing["priority_gates"] = list(gate_cands)
         # Also include low-cardinality / switching external inputs (like binary action ``a``)
         # and explicit gate-only variables (uncontrollable external clocks) as candidate gates
-        gate_cands = list(top_src[:5])
         for g_nm in self.gate_only_inputs_by_port.get(port, ()):
             if g_nm in mat_tr and g_nm not in gate_cands:
                 gate_cands.append(g_nm)
         for nm in self.graph.input_names:
             if nm in mat_tr and nm not in gate_cands and len(np.unique(np.round(mat_tr[nm], 3))) <= 4:
                 gate_cands.append(nm)
-        if not gate_cands:
-            return None
-
-        min_side = 4 if port in self.balanced_sign_ports else 5
         best_tr_mae = float("inf")
         best_expr: Optional[ExprNode] = None
         best_split: Optional[Tuple[Any, ...]] = None
-        trials = 0
 
         for g_nm in gate_cands:
             g_arr = mat_tr[g_nm]
@@ -1516,6 +1840,7 @@ class AtomicGraphEditor:
                 thresholds.extend([float(np.quantile(g_arr, 0.30)), float(np.quantile(g_arr, 0.70))])
             seen_t: List[float] = []
             for tau in thresholds:
+                tau = round(tau, 5)
                 if any(abs(tau - prev) < 1e-3 for prev in seen_t):
                     continue
                 seen_t.append(tau)
@@ -1534,13 +1859,15 @@ class AtomicGraphEditor:
                 r_cands = _rank_sources(
                     r_mat, r_y, r_y, leaf_active_other, self.scheduler.node_salience, top_k=4
                 )
-                l_expr, l_mae, t1 = self._fit_branch_leaf(l_mat, l_y, l_cands)
-                r_expr, r_mae, t2 = self._fit_branch_leaf(r_mat, r_y, r_cands)
+                bal_ridge = 0.05 if port in self.balanced_sign_ports else 1e-4
+                bal_cap = 12.0 if port in self.balanced_sign_ports else 1e4
+                l_expr, l_mae, t1 = self._fit_branch_leaf(l_mat, l_y, l_cands, ridge_2d=bal_ridge, max_abs_w=bal_cap)
+                r_expr, r_mae, t2 = self._fit_branch_leaf(r_mat, r_y, r_cands, ridge_2d=bal_ridge, max_abs_w=bal_cap)
                 trials += t1 + t2
                 comb_mae = (nl * l_mae + nr * r_mae) / float(nl + nr)
                 if comb_mae < best_tr_mae:
                     best_tr_mae = comb_mae
-                    cond = ExprNode("call", "lt", (ExprNode("var", g_nm), ExprNode("const", round(tau, 5))))
+                    cond = ExprNode("call", "lt", (ExprNode("var", g_nm), ExprNode("const", tau)))
                     best_expr = ExprNode("call", "select", (cond, l_expr, r_expr))
                     best_split = (cond, l_mat, l_y, l_cands, l_expr, l_mae, r_mat, r_y, r_cands, r_expr, r_mae)
 
@@ -1571,21 +1898,42 @@ class AtomicGraphEditor:
                 best_expr = p_expr
                 branch_search_ref = p_ref
 
+        scale, bias = 1.0, 0.0
+        if allow_reusable and self.conditional_gates and self.kernel.passive is not None:
+            response, error, work = self._response_branch(port, fit_frames, leaf_mat_tr, y_tr, min_side)
+            trials += work
+            routing["response_trials"] = work
+            if response is not None and error < best_tr_mae:
+                best_expr = response
+                routing["response_branch"] = True
+                branch_search_ref = None
+        if allow_reusable and self.reuse_branches:
+            parent, extra = self._reuse_branch(port, mat_tr, y_tr, best_expr, min_side)
+            trials += extra
+            if parent is not None:
+                cond, a, b = parent.expr_tree.args
+                best_expr = ExprNode("call", "select", (cond, b, a))
+                scale, bias = parent.scale, parent.bias
+                routing["rebound_from"] = parent.node_id
+                routing.pop("response_branch", None)
+                branch_search_ref = None
         if best_expr is None:
-            self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind, target=port)
+            self.kernel.charge_cost(trials * self.kernel.config.trial_cost, phase="edit", kind=edit_kind,
+                                    target=port, details={"trials": trials, **routing})
             return None
         node = self._register_stateless_candidate(
             port,
             edit_kind,
             best_expr,
-            1.0,
-            0.0,
+            scale,
+            bias,
             mat_tr,
             y_tr,
             mat_va,
             y_va,
             allow_tie_for_shortcut=as_shortcut,
             trials_used=trials,
+            routing=routing,
         )
         if node is not None and branch_search_ref is not None and self.activity is not None:
             self.activity.pending[node.node_id] = (node, branch_search_ref)
@@ -1615,6 +1963,7 @@ class AtomicGraphEditor:
         va_frames = valid_frames[split:]
         mat_tr = {k: v[:split] for k, v in mat.items()}
         mat_va = {k: v[split:] for k, v in mat.items()}
+        mat_va.update(self._validation_only(port, va_frames, mat))
         y_tr, y_va = y[:split], y[split:]
         r_tr = r[:split]
 
@@ -1760,7 +2109,7 @@ class AtomicGraphEditor:
         if use_synaptic_ref and inc.node_id not in sources:
             sources.append(inc.node_id)
         if port in self.balanced_sign_ports:
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port),
                 port,
                 sources,
@@ -1770,12 +2119,14 @@ class AtomicGraphEditor:
             )
             if len(y) < max(self.min_history, 16) or not mat:
                 return None
-            bal = _split_balanced_sign(mat, y, r, max_rows=96)
+            bal = _split_balanced_sign(
+                mat, y, r, max_rows=96, validation_only=self._validation_only(port, valid, mat)
+            )
             if bal is None:
                 return None
             mat_tr, y_tr, _, mat_va, y_va = bal
         else:
-            mat, y, r, _ = _build_history_matrices(
+            mat, y, r, valid = _build_history_matrices(
                 self._fit_history(port), port, sources, graph=self.graph, max_rows=96, stride=True
             )
             n = len(y)
@@ -1786,6 +2137,7 @@ class AtomicGraphEditor:
                 return None
             mat_tr = {k: v[:split] for k, v in mat.items()}
             mat_va = {k: v[split:] for k, v in mat.items()}
+            mat_va.update(self._validation_only(port, valid[split:], mat))
             y_tr, y_va = y[:split], y[split:]
 
         base_tr = _eval_expr_batch(inc.expr_tree, mat_tr)
@@ -1823,6 +2175,32 @@ class AtomicGraphEditor:
         res_seeds: Dict[ExprNode, np.ndarray] = {}
         best_res_mae = float(np.mean(np.abs(res_tr)))
         best_res_spec: Optional[Tuple[ExprNode, float, float]] = None
+        win_tune_motif: Optional[str] = None
+        fast_tune_hit = False
+
+        if allow_reusable and self.motif_bank is not None and self.motif_bank.motifs:
+            cons_tune = self.motif_bank.consolidated_motifs(limit=3)
+            if cons_tune:
+                cm_spec, cm_mae, cm_trials, cm_id = self._try_lifted_motifs(
+                    rank_mat,
+                    res_tr,
+                    top_src,
+                    max_motifs=3,
+                    max_total_trials=32,
+                    motifs_override=cons_tune,
+                )
+                trials += cm_trials
+                if (
+                    cm_spec is not None
+                    and cm_id is not None
+                    and inc_expr_cal.size() + cm_spec[0].size() <= 40
+                    and cm_mae < min(0.08 * max(best_res_mae, 0.1), 0.35 * best_res_mae)
+                    and abs(cm_spec[1]) >= 1e-3
+                ):
+                    best_res_mae = cm_mae
+                    best_res_spec = cm_spec
+                    win_tune_motif = cm_id
+                    fast_tune_hit = True
 
         def _try_res(expr_cand: ExprNode, arr_cand: Optional[np.ndarray], *, rehearsed: bool = False) -> None:
             nonlocal trials, best_res_mae, best_res_spec
@@ -1839,42 +2217,54 @@ class AtomicGraphEditor:
                 best_res_mae = mae_z
                 best_res_spec = (expr_cand, sz, bz)
 
-        for z_nm in top_src:
-            z = ExprNode("var", z_nm)
-            _try_res(z, rank_mat.get(z_nm))
-            for uop in ("sq", "abs"):
-                ze = ExprNode("call", uop, (z,))
-                _try_res(ze, _eval_expr_batch(ze, rank_mat))
+        injected_tune_chunks: List[Tuple[ExprNode, np.ndarray, str]] = []
+        if not fast_tune_hit:
+            for z_nm in top_src:
+                z = ExprNode("var", z_nm)
+                _try_res(z, rank_mat.get(z_nm))
+                for uop in ("sq", "abs"):
+                    ze = ExprNode("call", uop, (z,))
+                    _try_res(ze, _eval_expr_batch(ze, rank_mat))
 
-        if allow_reusable:
-            p6 = pair_cands[:6]
-            for i in range(len(p6)):
-                u = ExprNode("var", p6[i])
-                for j in range(i + 1, len(p6)):
-                    e = ExprNode("call", "mul", (u, ExprNode("var", p6[j])))
-                    _try_res(e, _eval_expr_batch(e, rank_mat))
-            for u_nm in pair_cands[:4]:
-                u = ExprNode("var", u_nm)
-                for v_nm in top_src[:3]:
-                    if v_nm == u_nm:
-                        continue
-                    v = ExprNode("var", v_nm)
-                    for uop in ("sq", "abs"):
-                        e = ExprNode("call", "mul", (u, ExprNode("call", uop, (v,))))
+            if allow_reusable:
+                p6 = pair_cands[:6]
+                for i in range(len(p6)):
+                    u = ExprNode("var", p6[i])
+                    for j in range(i + 1, len(p6)):
+                        e = ExprNode("call", "mul", (u, ExprNode("var", p6[j])))
                         _try_res(e, _eval_expr_batch(e, rank_mat))
+                for u_nm in pair_cands[:4]:
+                    u = ExprNode("var", u_nm)
+                    for v_nm in top_src[:3]:
+                        if v_nm == u_nm:
+                            continue
+                        v = ExprNode("var", v_nm)
+                        for uop in ("sq", "abs"):
+                            e = ExprNode("call", "mul", (u, ExprNode("call", uop, (v,))))
+                            _try_res(e, _eval_expr_batch(e, rank_mat))
 
-        win_tune_motif: Optional[str] = None
-        if allow_reusable and self.motif_bank is not None and self.motif_bank.motifs:
-            m_spec, m_mae, m_trials, m_id = self._try_lifted_motifs(
-                rank_mat, res_tr, top_src, max_motifs=5, max_total_trials=48
-            )
-            trials += m_trials
-            if m_spec is not None and m_id is not None:
-                m_expr, m_s, m_b = m_spec
-                if inc_expr_cal.size() + m_expr.size() <= 40 and m_mae + 1e-3 < best_res_mae and abs(m_s) >= 1e-3:
-                    best_res_mae = m_mae
-                    best_res_spec = (m_expr, m_s, m_b)
-                    win_tune_motif = m_id
+            if allow_reusable and self.motif_bank is not None and self.motif_bank.motifs:
+                m_spec, m_mae, m_trials, m_id = self._try_lifted_motifs(
+                    rank_mat, res_tr, top_src, max_motifs=5, max_total_trials=48
+                )
+                trials += m_trials
+                if self.activity is not None and self._last_motif_seeds:
+                    injected_tune_chunks = list(self._last_motif_seeds)
+                    for chunk_expr, chunk_arr, _ in injected_tune_chunks:
+                        res_seeds[chunk_expr] = chunk_arr
+                if m_spec is not None and m_id is not None:
+                    m_expr, m_s, m_b = m_spec
+                    margin_ok = best_res_spec is None or m_mae < best_res_mae * 0.92
+                    if (
+                        inc_expr_cal.size() + m_expr.size() <= 40
+                        and margin_ok
+                        and m_mae + 0.004 * m_expr.size() < best_res_mae
+                        and m_mae + 1e-3 < best_res_mae
+                        and abs(m_s) >= 1e-3
+                    ):
+                        best_res_mae = m_mae
+                        best_res_spec = (m_expr, m_s, m_b)
+                        win_tune_motif = m_id
 
         search_ref = None
         initial_res = best_res_spec
@@ -1892,12 +2282,23 @@ class AtomicGraphEditor:
             for ec, earr in cands:
                 _try_res(ec, earr, rehearsed=True)
 
+        # Carry provenance only from the winning branch. An excellent residual
+        # fit can still lose to recalibration of the incumbent alone.
+        chosen_residual = None
         if best_res_spec is not None and best_res_mae + 1e-3 < best_tr_mae:
             z_expr, sz, bz = best_res_spec
+            chosen_residual = z_expr
             comb = ExprNode("call", "add", (inc_expr_cal, _make_affine_expr(z_expr, sz, bz)))
             best_spec = (comb, 1.0, 0.0)
 
         expr, s, b = best_spec
+        is_rehearsed_tune = (
+            chosen_residual is not None and field is not None
+            and search_ref is not None and best_res_spec is not initial_res
+        )
+        is_motif_tune = (
+            chosen_residual is not None and win_tune_motif is not None and best_res_spec is initial_res
+        )
         node = self._register_stateless_candidate(
             port,
             "tune",
@@ -1909,10 +2310,17 @@ class AtomicGraphEditor:
             mat_va,
             y_va,
             trials_used=trials,
+            extra_min_rel_gain=(0.22 if is_rehearsed_tune else (0.12 if is_motif_tune else 0.0)),
         )
-        if node is not None and win_tune_motif is not None and best_res_spec is not None and best_res_spec is initial_res:
+        if node is not None and is_motif_tune and win_tune_motif is not None:
             self.pending_motifs[node.node_id] = win_tune_motif
-        if field is not None and node is not None and search_ref is not None and best_res_spec is not initial_res:
+        if node is not None and is_rehearsed_tune and injected_tune_chunks:
+            chunk_mids = _matching_chunk_motifs(
+                chosen_residual, injected_tune_chunks, exclude_mid=self.pending_motifs.get(node.node_id)
+            )
+            if chunk_mids:
+                self.pending_chunk_motifs[node.node_id] = chunk_mids
+        if node is not None and is_rehearsed_tune:
             field.pending[node.node_id] = (node, search_ref)
         return node
 
@@ -2204,6 +2612,10 @@ class AtomicGraphEditor:
             ):
                 mem_pol = self._edit_cultivate_memory(port, sparse_surprise=True)
                 if mem_pol is not None:
+                    if self.scheduler.meta_strategy is not None and edit_context is not None:
+                        self.pending_entity_contexts[mem_pol.policy_id] = np.asarray(
+                            edit_context, dtype=np.float64
+                        ).copy()
                     return "cultivate_memory", mem_pol
 
             allowed = ("idle", "shortcut") if is_shortcut_port else tuple(
@@ -2236,7 +2648,8 @@ class AtomicGraphEditor:
                 # Small negative F2-cost signal for local port throttling only (do not pollute cross-task meta_strategy)
                 self.scheduler.update(port, action, -0.015)
             elif self.scheduler.meta_strategy is not None and edit_context is not None and not is_shortcut_port:
-                self.pending_action_contexts[(port, action)] = np.asarray(edit_context, dtype=np.float64).copy()
+                eid = proposed.node_id if hasattr(proposed, "node_id") else proposed.policy_id
+                self.pending_entity_contexts[eid] = np.asarray(edit_context, dtype=np.float64).copy()
             return action, proposed
         finally:
             if orig_act_cfg is not None and self.activity is not None:
