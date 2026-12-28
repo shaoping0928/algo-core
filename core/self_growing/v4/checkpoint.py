@@ -32,6 +32,7 @@ from .activity import ActivityConfig, ActivityField, _Site
 from .edits import AtomicGraphEditor, EditScheduler, _ArmStats
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .kernel import UnifiedKernel, UnifiedKernelConfig, _DeferredPrediction
+from .rule_experience import RuleFact, RuleRun
 from .learning_core import ContextualMetaStrategy, LearningCore, LiftedMotifBank
 from .memory import EpisodicMemoryBank, MemoryCase, WritePolicy
 from .metacontrol import (
@@ -407,6 +408,7 @@ def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
                 "origin_step": f.origin_step,
                 "event_kind": f.event_kind,
                 "signals": f.signals,
+                **({"rules": [asdict(r) for r in f.rules]} if f.rules else {}),
                 "node_values": {k: float(v) for k, v in f.node_values.items()},
                 "targets": {k: float(v) for k, v in f.targets.items()},
                 "residuals": {k: float(v) for k, v in f.residuals.items()},
@@ -444,6 +446,7 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
                 origin_step=fd.get("origin_step"),
                 event_kind=str(fd.get("event_kind", "frame")),
                 signals=dict(fd.get("signals", {})),
+                rules=tuple(RuleFact.decode(r) for r in fd.get("rules", ())),
                 node_values={str(k): float(v) for k, v in fd["node_values"].items()},
                 targets={str(k): float(v) for k, v in fd["targets"].items()},
                 residuals={str(k): float(v) for k, v in fd["residuals"].items()},
@@ -547,6 +550,9 @@ def _dec_ledger(data: Mapping[str, Any]) -> ProvenanceLedger:
 
 def _enc_deferred(record: _DeferredPrediction) -> Dict[str, Any]:
     fields = asdict(record)
+    for key in ("rule_runs", "credit_runs", "alternatives", "local_changes"):
+        if not fields[key]:
+            del fields[key]
     if record.passive is None:
         del fields["passive"]
     return fields
@@ -562,7 +568,13 @@ def _dec_passive_fields(data: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
     fields = dict(record)
+    for key in ("rule_runs", "credit_runs"):
+        fields[key] = tuple(RuleRun.decode(r) for r in fields.get(key, ()))
+    for key in ("alternatives", "local_changes"):
+        fields[key] = tuple(tuple(r) for r in fields.get(key, ()))
     fields["study_forecasts"] = tuple(tuple(r) for r in fields.get("study_forecasts", ()))
+    fields["versions"] = tuple(tuple(r) for r in fields.get("versions", ()))
+    fields["readout_changes"] = tuple(tuple(r) for r in fields.get("readout_changes", ()))
     for name in ("node_values", "active", "shadows"):
         fields[name] = tuple(tuple(row) for row in fields[name])
     fields["unavailable_shadows"] = tuple(fields.get("unavailable_shadows", ()))
@@ -581,11 +593,27 @@ def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
 
 def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Sequence[OperationRef] = ()) -> Dict[str, Any]:
     kernel.ensure_ready()
+    config = asdict(kernel.config)
+    # Preserve the serialized identity of previously frozen learning cores.
+    if not config["enable_split_recombination"]:
+        del config["enable_split_recombination"]
+    if not config["enable_rule_experience"]:
+        del config["enable_rule_experience"]
+    for key in ("enable_path_credit", "enable_local_evidence", "enable_resource_feedback",
+                "enable_capsules", "enable_capacity_shadow", "enable_long_credit"):
+        if not config[key]:
+            del config[key]
     return {
-        "config": asdict(kernel.config),
+        "config": config,
         "use_shadow_evidence": bool(kernel.use_shadow_evidence),
         "step_clock": int(kernel.step_clock),
         "_next_deferred_id": kernel._next_deferred_id,
+        **({"origin_credit": kernel.origin_credit.export()} if kernel.origin_credit is not None else {}),
+        **({"research": kernel.research.export()} if kernel.research is not None else {}),
+        **({"contribution": kernel.contribution.summary()} if kernel.contribution else {}),
+        **({"paired_readout": kernel.paired_readout.export()} if kernel.paired_readout is not None else {}),
+        **({"fair_review": kernel.fair_review.export()} if kernel.fair_review is not None else {}),
+        **({"capacity_review": kernel.capacity_review.export()} if kernel.capacity_review is not None else {}),
         "_deferred": [[key, _enc_deferred(fr)] for key, fr in kernel._deferred.items()],
         "total_cost_spent": float(kernel.total_cost_spent),
         "dormant_wait_steps": {str(k): int(v) for k, v in kernel.dormant_wait_steps.items()},
@@ -608,7 +636,21 @@ def _dec_kernel(data: Mapping[str, Any], graph: UnifiedGraph) -> UnifiedKernel:
     for key, record in data.get("_deferred", ()):
         kernel._deferred[int(key)] = _dec_deferred(record)
     kernel.total_cost_spent = float(data["total_cost_spent"])
+    if kernel.research is not None and "research" in data:
+        kernel.research.restore(data["research"])
+    if kernel.contribution is not None:
+        kernel.contribution.stats.update(data.get("contribution", {}))
     kernel.dormant_wait_steps = {str(k): int(v) for k, v in data["dormant_wait_steps"].items()}
+    if kernel.paired_readout is not None and "paired_readout" in data:
+        kernel.paired_readout.restore(data["paired_readout"])
+    if kernel.fair_review is not None and "fair_review" in data:
+        kernel.fair_review.restore(data["fair_review"])
+    if kernel.capacity_review is not None and "capacity_review" in data:
+        kernel.capacity_review.restore(data["capacity_review"])
+    if "origin_credit" in data:
+        from .origin_credit import OriginCredit
+        kernel.origin_credit = OriginCredit()
+        kernel.origin_credit.restore(data["origin_credit"])
     return kernel
 
 
@@ -623,6 +665,7 @@ def _enc_scheduler(sched: EditScheduler) -> Dict[str, Any]:
             for (p, a), st in sched.arms.items()
         ],
         "node_salience": [[str(k), float(v)] for k, v in sched.node_salience.items()],
+        **({"resources": sched.resources.export()} if sched.resources is not None else {}),
     }
 
 
@@ -633,6 +676,10 @@ def _dec_scheduler(data: Mapping[str, Any]) -> EditScheduler:
         temperature=float(data["temperature"]),
     )
     sched.rng = _dec_rng(data["rng"])
+    if "resources" in data:
+        from .resource_policy import ResourcePolicy
+        sched.resources = ResourcePolicy(data["resources"]["capacity"])
+        sched.resources.restore(data["resources"])
     for p, a, pulls, rema in data.get("arms", ()):
         sched.arms[(str(p), str(a))] = _ArmStats(pulls=int(pulls), reward_ema=float(rema))
     for k, v in data.get("node_salience", ()):
@@ -835,6 +882,7 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
         "meta_agent": _enc_streaming_agent(meta.meta_agent),
         "_open_decisions": dict(meta._open_decisions),
         "_window_clock": dict(meta._window_clock),
+        **({"_long_keys": sorted(meta._long_keys)} if getattr(meta, "_long_keys", None) else {}),
         "_probe_sources": [[key, born, sorted(ids)] for key, (born, ids) in meta._probe_sources.items()],
         "_pending_bursts": [
             [
@@ -887,6 +935,7 @@ def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
         graph.invalidate_topo()
     meta._open_decisions = {str(p): int(key) for p, key in data.get("_open_decisions", {}).items()}
     meta._window_clock = {str(p): int(i) for p, i in data.get("_window_clock", {}).items()}
+    meta._long_keys = set(data.get("_long_keys", ()))
     meta._probe_sources = {
         int(key): (int(born), set(ids)) for key, born, ids in data.get("_probe_sources", ())
     }
@@ -1035,6 +1084,8 @@ def _enc_streaming_agent(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
         }
     if ag.passive is not None:
         data["passive"] = _enc_passive(ag.passive)
+    if ag.long_credit is not None:
+        data["long_credit"] = ag.long_credit.to_dict()
     return data
 
 
@@ -1060,6 +1111,10 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
     ag = UnifiedSelfGrowingAgent.__new__(UnifiedSelfGrowingAgent)
     ag.graph = _dec_graph(data["graph"])
     ag.kernel = _dec_kernel(data["kernel"], ag.graph)
+    ag.long_credit = None
+    if ag.kernel.config.enable_long_credit:
+        from .long_credit import LongCreditBook
+        ag.long_credit = LongCreditBook.from_dict(data["long_credit"])
     ag.scheduler = _dec_scheduler(data["scheduler"])
     ag.activity = _dec_activity(data.get("activity"), ag.graph.nodes)
     ed_d = data["editor"]
@@ -1102,7 +1157,8 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
 
         record = data["regulation"]
         policy = InternalPolicy(ag, 0, model=_dec_streaming_agent(record["model"]),
-                                enable_paired_study="paired_study" in record)
+                                enable_paired_study="paired_study" in record,
+                                enable_candidate_review="retention" in record.get("paired_study", {}))
         if policy.study is not None:
             policy.study.restore(record["paired_study"])
         policy.rng = _dec_rng(record["rng"])

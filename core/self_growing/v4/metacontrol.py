@@ -326,6 +326,7 @@ class MetaControlAgent:
         self.meta_agent.editor.non_temporal_ports.add("meta_voc")
         self.meta_agent.editor.balanced_sign_ports.add("meta_voc")
         self._open_decisions: Dict[str, int] = {}
+        self._long_keys: set[int] = set()
         self._pending_bursts: Dict[str, List[_ThinkWindow]] = {}
         self._probe_bursts: Dict[str, List[_ThinkWindow]] = {}
         self._window_clock: Dict[str, int] = {}
@@ -424,6 +425,9 @@ class MetaControlAgent:
 
     def reset_bursts(self) -> None:
         """Clear transient per-port bursts before reusing this controller on a new task."""
+        for key in self._long_keys:
+            self.meta_agent.kernel.discard_deferred(key)
+        self._long_keys.clear()
         for key in self._open_decisions.values():
             self.meta_agent.kernel.discard_deferred(key)
         self._open_decisions.clear()
@@ -1048,6 +1052,13 @@ class SelfPlasticityController:
                         if mon.has_bimodal_tail_residual()
                         else self.config.probe_eps
                     )
+                    book = self.agent.long_credit
+                    if (book is not None and port not in book.tested_ports
+                            and not book.windows.get(port) and not int_obs["int_has_active"]):
+                        # An inherited prediction of no value has not yet had
+                        # a local trial. Reuse the existing cold-start budget
+                        # until real work is in flight. Idle is never a label.
+                        eff_eps = max(eff_eps, self.meta.config.cold_start_prob)
                     if self.rng.random() < eff_eps:
                         self._win_is_probe[port] = True
                         return 0.75
@@ -1132,15 +1143,22 @@ class SelfPlasticityController:
                     if ref in recs and ref.lane == "edit" and recs[ref].target == port
                 )
             )
+            if self.agent.long_credit is not None:
+                self.agent.long_credit.finish_window(self, port, edit_cost, allow_meta_edits)
+                self._win_promoted_nids[port].clear()
+                self._win_promoted_pids[port].clear()
+                self._advance_control(port, mon, x_vec)
+                self._record_plasticity(u)
+                return
             base_err = max(float(self.agent.graph.port_base_err_ema.get(port, 1.0)), 0.05)
             gains: Dict[str, float] = {}
             new_nids = (set(self.agent.graph.active_nodes(port).keys()) | self._win_promoted_nids[port]) - self._credited_nids
             for nid in new_nids:
                 self._credited_nids.add(nid)
-                self.total_promotions_credited += 1
                 nd = self.agent.graph.nodes.get(nid)
-                if nd is None:
+                if nd is None or nd.origin_ref.lane == "review":
                     continue
+                self.total_promotions_credited += 1
                 if nd.live_uses > 0:
                     mg = nd.live_gain_sum / nd.live_uses
                 elif nd.shadow_trials > 0:
@@ -1153,10 +1171,10 @@ class SelfPlasticityController:
             new_pids = (set(self.agent.graph.memory.active_policies(port).keys()) | self._win_promoted_pids[port]) - self._credited_pids
             for pid in new_pids:
                 self._credited_pids.add(pid)
-                self.total_promotions_credited += 1
                 pol = self.agent.graph.memory.policies.get(pid)
-                if pol is None:
+                if pol is None or pol.origin_ref.lane == "review":
                     continue
+                self.total_promotions_credited += 1
                 if pol.live_gains:
                     mg = float(np.mean(pol.live_gains))
                 elif pol.shadow_gains:
@@ -1169,6 +1187,8 @@ class SelfPlasticityController:
             self._win_promoted_nids[port].clear()
             self._win_promoted_pids[port].clear()
             pending = set(self.agent.graph.shadow_nodes(port)) | set(self.agent.graph.memory.shadow_policies(port))
+            if self.agent.kernel.retention is not None:
+                pending.difference_update(self.agent.kernel.retention.pending)
             proposed = self._win_proposed[port]
             owned = self._probe_owned[port]
             probe_gains = {eid: gains.pop(eid) for eid in sorted(owned.intersection(gains))}
@@ -1276,11 +1296,15 @@ class SelfPlasticityController:
                 else:
                     mon.record_rest()
 
-            next_obs = mon.observe(x_vec)
-            self.plasticity[port] = self._next_plasticity(port, next_obs)
-            self._win_steps[port] = 0
-            self._win_ledger_start[port] = len(self.agent.kernel.ledger.ordered_refs)
+            self._advance_control(port, mon, x_vec)
+        self._record_plasticity(u)
 
+    def _advance_control(self, port, mon, x_vec):
+        self.plasticity[port] = self._next_plasticity(port, mon.observe(x_vec))
+        self._win_steps[port] = 0
+        self._win_ledger_start[port] = len(self.agent.kernel.ledger.ordered_refs)
+
+    def _record_plasticity(self, u):
         if u < 0.20:
             self.idle_steps += 1
         elif u < 0.65:

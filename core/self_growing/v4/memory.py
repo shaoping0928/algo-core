@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import isfinite, sqrt
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -105,6 +105,32 @@ class MemoryReadHit:
     read_cost: float
 
 
+@dataclass(frozen=True, slots=True)
+class _ReplayQuery:
+    index: int
+    key: np.ndarray
+    distances: list[float]
+    origins: dict[str, int]
+
+
+class ReplayKeys:
+    """Key geometry shared by trials over one bounded, settled training slice."""
+
+    def __init__(self, columns: Sequence[np.ndarray], scale: np.ndarray) -> None:
+        self.keys = np.column_stack(columns).astype(np.float64, copy=False)
+        # Same operation order as the live lookup. Only earlier rows can own slots.
+        inv_scale = 1.0 / np.maximum(scale, 1e-4)
+        diff = (self.keys[:, None, :] - self.keys[None, :, :]) * inv_scale
+        matrix = np.sqrt(np.mean(diff * diff, axis=2))
+        self.distances = [row[:i].tolist() for i, row in enumerate(matrix)]
+
+    def __iter__(self) -> Iterator[_ReplayQuery]:
+        # Case ids start over in each simulated bank. Never share their mapping.
+        origins: dict[str, int] = {}
+        for i, key in enumerate(self.keys):
+            yield _ReplayQuery(i, key, self.distances[i], origins)
+
+
 class EpisodicMemoryBank:
     """Rent-constrained associative case store with cross-time F3 provenance royalty."""
 
@@ -184,27 +210,43 @@ class EpisodicMemoryBank:
             vals.append(v)
         return np.asarray(vals, dtype=np.float64)
 
+    def _match(
+        self, policy: WritePolicy, key: np.ndarray, replay: Optional[_ReplayQuery], *, writing: bool
+    ) -> Tuple[Optional[MemoryCase], float]:
+        radius = policy.match_radius * 0.85 if writing else policy.match_radius
+        best, best_dist = None, float("inf")
+        if replay is None:
+            inv_scale = 1.0 / np.maximum(policy.key_scale, 1e-4)
+        for case in self.cases.values():
+            if case.policy_id != policy.policy_id:
+                continue
+            if replay is None:
+                diff = (key - case.key_vec) * inv_scale
+                dist = float(np.sqrt(np.mean(diff * diff)))
+            else:
+                dist = replay.distances[replay.origins[case.case_id]]
+            # Writes refresh the first match. Reads prefer the nearest, with
+            # insertion order breaking ties. These differ for overlapping radii.
+            if dist <= radius:
+                if writing:
+                    return case, dist
+                if dist < best_dist:
+                    best, best_dist = case, dist
+        return best, best_dist
+
     def read_for_policy(
         self,
         policy: WritePolicy,
         node_map: Mapping[str, float],
         base_pred: float,
+        *,
+        _replay: Optional[_ReplayQuery] = None,
     ) -> Optional[MemoryReadHit]:
         """Execute ``mem_read(query)`` for one policy strictly BEFORE outcome arrives (F1)."""
-        q = self._extract_key(node_map, policy.key_names)
+        q = self._extract_key(node_map, policy.key_names) if _replay is None else _replay.key
         if q is None:
             return None
-        best_case: Optional[MemoryCase] = None
-        best_dist = float("inf")
-        inv_scale = 1.0 / np.maximum(policy.key_scale, 1e-4)
-        for c in self.cases.values():
-            if c.policy_id != policy.policy_id:
-                continue
-            diff = (q - c.key_vec) * inv_scale
-            dist = float(np.sqrt(np.mean(diff * diff)))
-            if dist <= policy.match_radius and dist < best_dist:
-                best_dist = dist
-                best_case = c
+        best_case, best_dist = self._match(policy, q, _replay, writing=False)
         if best_case is None:
             return None
         pred = (base_pred + best_case.value) if policy.payload_kind == "residual" else best_case.value
@@ -228,11 +270,12 @@ class EpisodicMemoryBank:
         actual_y: float,
         base_pred: float,
         step: int,
+        _replay: Optional[_ReplayQuery] = None,
     ) -> Tuple[Optional[MemoryCase], float]:
         """Execute ``mem_write(key, val, gate)`` AFTER outcome arrives, returning ``(case, write_cost)``."""
         if self.max_slots <= 0:
             return None, 0.0
-        q = self._extract_key(node_map, policy.key_names)
+        q = self._extract_key(node_map, policy.key_names) if _replay is None else _replay.key
         if q is None:
             return None, 0.0
         res = float(actual_y - base_pred)
@@ -246,21 +289,16 @@ class EpisodicMemoryBank:
                 return None, 0.0
 
         # Check if an existing case for this policy already matches this key
-        inv_scale = 1.0 / np.maximum(policy.key_scale, 1e-4)
-        for c in self.cases.values():
-            if c.policy_id != policy.policy_id:
-                continue
-            diff = (q - c.key_vec) * inv_scale
-            dist = float(np.sqrt(np.mean(diff * diff)))
-            if dist <= policy.match_radius * 0.85:
-                # Refresh value smoothly if payload changed meaningfully (zero duplicate slot bloat!)
-                if abs(c.value - payload) > 1e-3:
-                    c.value = 0.35 * c.value + 0.65 * payload
-                    c.last_hit_step = step
-                    policy.writes_made += 1
-                    policy.write_cost_paid += self.write_cost * 0.5
-                    return c, self.write_cost * 0.5
-                return None, 0.0
+        c, _ = self._match(policy, q, _replay, writing=True)
+        if c is not None:
+            # Refresh the payload, never the key or its original replay row.
+            if abs(c.value - payload) > 1e-3:
+                c.value = 0.35 * c.value + 0.65 * payload
+                c.last_hit_step = step
+                policy.writes_made += 1
+                policy.write_cost_paid += self.write_cost * 0.5
+                return c, self.write_cost * 0.5
+            return None, 0.0
 
         # Allocate new case slot (evicting lowest balance case if at max_slots)
         if len(self.cases) >= self.max_slots:
@@ -268,6 +306,10 @@ class EpisodicMemoryBank:
                 self.cases.values(),
                 key=lambda c: (c.balance, c.hits, c.last_hit_step),
             )
+            if policy.status == "shadow" and policy.origin_ref.lane == "review":
+                victims = [case for case in victims if case.policy_id == policy.policy_id]
+                if not victims:
+                    return None, 0.0
             victim = victims[0]
             # Never evict a high-credit active case for an unproven shadow write
             if policy.status == "shadow" and victim.balance > 0.05:
@@ -289,6 +331,8 @@ class EpisodicMemoryBank:
             rent_paid=0.0,
         )
         self.cases[cid] = case
+        if _replay is not None:
+            _replay.origins[cid] = _replay.index
         policy.writes_made += 1
         policy.write_cost_paid += self.write_cost
         return case, self.write_cost

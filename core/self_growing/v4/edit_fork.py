@@ -15,6 +15,8 @@ def _scheduler_view(source: EditScheduler) -> EditScheduler:
     scheduler.rng = deepcopy(source.rng)
     scheduler.arms = {key: copy(arm) for key, arm in source.arms.items()}
     scheduler.node_salience = source.node_salience.copy()
+    if source.resources is not None:
+        scheduler.resources = source.resources.preview()
     if source.meta_strategy is not None:
         # predict_scores is a forward-only read. Its lazy topological cache
         # must belong to the fork too. Never freeze or settle a strategy pull.
@@ -40,6 +42,7 @@ def _fork(editor: AtomicGraphEditor, port: str) -> AtomicGraphEditor:
     kernel = UnifiedKernel(graph, source.config, stream=source.ledger.stream + "/edit_fork",
                            use_shadow_evidence=source.use_shadow_evidence)
     kernel.step_clock = source.step_clock
+    kernel.research = None  # no real operation is issued in a hypothetical fork
     activity = copy(editor.activity)
     if activity is not None:
         activity.rng = deepcopy(activity.rng)

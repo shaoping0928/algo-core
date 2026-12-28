@@ -103,7 +103,10 @@ class ActivityField:
         if issued is None:
             return
         node, search_ref = issued
-        assert node.expr_tree is not None and node.shadow_trials > 0
+        # A packed Tape no longer has the original expression's external
+        # dependencies. Never pay obsolete paths or unavailable predictions.
+        if node.expr_tree is None or not node.shadow_trials:
+            return
         pool = self.sites.setdefault(node.target_port, {})
         # No positive reward for an unconfirmed win, no fabricated losses for mere uncertainty.
         scale = max(node.shadow_ref_err_sum + node.shadow_err_sum, 1e-8)

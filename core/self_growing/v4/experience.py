@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
+from .rule_experience import PathStats
 
 if TYPE_CHECKING:
     from .graph import HistoryFrame
@@ -21,6 +22,7 @@ class Block:
     mean: dict[str, float]
     left: int | None = None
     right: int | None = None
+    rules: tuple[PathStats, ...] = ()
 
 
 class ExperienceTree:
@@ -37,7 +39,8 @@ class ExperienceTree:
             values["abs_error"] = abs(values["error"])
             for name, value in frame.signals.items():
                 values["signal." + name] = value
-            node = Block(frame.step, frame.step, 1, values)
+            rules = tuple(PathStats.of(fact) for fact in frame.rules if fact.run.port == port)
+            node = Block(frame.step, frame.step, 1, values, rules=rules)
             levels = self.levels.setdefault(port, [])
             self.counts[port] = self.counts.get(port, 0) + 1
             index = self.counts[port]
@@ -56,13 +59,34 @@ class ExperienceTree:
                 # unavailable at this scale, rather than a negative observation.
                 summary = {k: previous.mean[k] * .5 + v * .5
                            for k, v in node.mean.items() if k in previous.mean}
+                # A permanent all-time map of every retired version would grow
+                # without bound. Keep sparse identities only up to the raw horizon.
+                rules = (PathStats.combine((*previous.rules, *node.rules))
+                         if node.count * 2 <= self.capacity and (previous.rules or node.rules) else ())
                 node = Block(previous.first, node.last, node.count * 2, summary,
-                             previous.last, node.last)
+                             previous.last, node.last, rules)
                 index >>= 1
                 depth += 1
 
     def latest(self, port: str) -> tuple[Block, ...]:
         return tuple(row[next(reversed(row))] for row in self.levels.get(port, ()) if row)
+
+    def rule_window(self, port: str, count: int | None = None) -> tuple[PathStats, ...]:
+        """Exact disjoint cover of recent port facts. Adjacent steps need not be consecutive."""
+        levels = self.levels.get(port)
+        if not levels:
+            return ()
+        end = min(len(levels[0]), self.capacity, self.capacity if count is None else max(0, count))
+        if not end:
+            return ()
+        keys = tuple(levels[0])[-end:]
+        pieces = []
+        while end:
+            last = keys[end - 1]
+            block = next(row[last] for row in reversed(levels[:end.bit_length()]) if last in row)
+            pieces.extend(block.rules)
+            end -= block.count
+        return PathStats.combine(pieces)
 
     def children(self, port: str, node: Block) -> tuple[Block | None, Block | None]:
         depth = node.count.bit_length() - 1
@@ -73,12 +97,20 @@ class ExperienceTree:
         return row.get(node.left), row.get(node.right)
 
     def export(self) -> dict:
+        def encode(block):
+            fields = asdict(block)
+            if not block.rules:
+                fields.pop("rules")
+            return fields
+
         return {"counts": dict(self.counts), "levels": {
-            port: [[asdict(block) for block in row.values()] for row in levels]
+            port: [[encode(block) for block in row.values()] for row in levels]
             for port, levels in self.levels.items()
         }}
 
     def restore(self, data: dict) -> None:
         self.counts = dict(data["counts"])
-        self.levels = {port: [{b["last"]: Block(**b) for b in row} for row in levels]
+        def decode(b):
+            return Block(**{**b, "rules": tuple(PathStats.decode(x) for x in b.get("rules", ()))})
+        self.levels = {port: [{b["last"]: decode(b) for b in row} for row in levels]
                        for port, levels in data["levels"].items()}

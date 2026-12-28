@@ -70,6 +70,8 @@ class Comparison:
     n: int = 0
     delta: float = 0.
     cost_delta: float = 0.
+    source: dict | None = None
+    advantages: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -121,8 +123,11 @@ class Evidence:
 class PairedStudy:
     """At most one private edit per step and a bounded set of detached trials."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, *, enable_candidate_review=False):
+        from .candidate_retention import CandidateRetention
+
         self.owner = owner
+        self.retention = CandidateRetention(owner) if enable_candidate_review else None
         self.stats = {}
         self.axes = {}
         self.pending = {}
@@ -201,6 +206,15 @@ class PairedStudy:
         direction = 1 if other[axis] > live[axis] else -1
         trial = Comparison(port, axis, direction, estimate, switched, 0., cost,
                            other=_private(proposal, banks[0] if banks else None))
+        if self.retention is not None and proposal is not None:
+            from .candidate_retention import discovery_source
+
+            deps = proposal.deps if isinstance(proposal, GraphNode) else proposal.key_names
+            versions = {d: k.graph.nodes[d].created_step for d in deps if d in k.graph.nodes}
+            trial.source = discovery_source(
+                k, port, action, other, kind="review", axis=axis, fork_id=self.stats.get("forks", 0),
+                dependency_versions=versions, switched=switched, discovery_cost=cost,
+            )
         self._attempt = trial, action
         ev = self.axes[port, axis]
         ev.attempts += 1
@@ -277,7 +291,7 @@ class PairedStudy:
                         cost += _feedback(self.owner.kernel, candidate, frozen, observed[p], rule)
         return cost
 
-    def observe(self, frozen, targets):
+    def observe(self, frozen, targets, *, allow_edits=True):
         k = self.owner.kernel
         work = 0.
         for key, p, a, b, ca, cb, rule in frozen.study_forecasts:
@@ -297,6 +311,9 @@ class PairedStudy:
             trial.n += 1
             trial.delta += k._selection_loss(p, y, a) - k._selection_loss(p, y, b)
             trial.cost_delta += ca + fa - cb - fb
+            if trial.source is not None:
+                trial.advantages.append(k._selection_loss(p, y, frozen.formal_preds[p])
+                                        - k._selection_loss(p, y, b))
             if trial.n >= k.config.min_shadow_trials:
                 ev.measured += 1
                 self._add("measured")
@@ -307,6 +324,11 @@ class PairedStudy:
                     if trial.delta > 0.:
                         self._add("other_only_won")
                 self._settle(trial)
+                if allow_edits and self.retention is not None:
+                    if k.fair_review is not None:
+                        k.fair_review.private(k, self.retention, trial)
+                    else:
+                        self.retention.offer(trial)
                 del self.pending[key]
         self._add("feedback_cost", work)
         return work
@@ -346,6 +368,7 @@ class PairedStudy:
 
     def summary(self):
         return dict(self.stats, pending=len(self.pending), last=self.last, examples=self.examples,
+                    **({"retention": self.retention.summary()} if self.retention else {}),
                     axes=[dict(port=p, axis=a, **{k: v for k, v in vars(ev).items()
                                                 if k not in ("checks", "gains")},
                                estimate=ev.estimate(self.owner.kernel.config),
@@ -362,20 +385,25 @@ class PairedStudy:
                 return {"node": _enc_node(candidate)}
             return {"bank": _enc_memory(candidate)}
 
-        return dict(stats=self.stats, last=self.last, serial=self.serial, last_step=self.last_step,
+        return deepcopy(dict(stats=self.stats, last=self.last, serial=self.serial, last_step=self.last_step,
                     cursor=self._cursor, examples=self.examples,
+                    **({"retention": self.retention.export()} if self.retention else {}),
                     axes=[[p, a, vars(ev)] for (p, a), ev in self.axes.items()],
                     pending=[[key, dict(vars(t), live=encode(t.live), other=encode(t.other))]
-                             for key, t in self.pending.items()])
+                             for key, t in self.pending.items()]))
 
     def restore(self, data):
         from .checkpoint import _dec_memory, _dec_node
+
+        data = deepcopy(data)
 
         def decode(row):
             if row is None:
                 return None
             return _dec_node(row["node"]) if "node" in row else _dec_memory(row["bank"])
 
+        if self.retention is not None:
+            self.retention.restore(data["retention"])
         self.stats = dict(data["stats"])
         self.last = dict(data["last"])
         self.serial = data["serial"]

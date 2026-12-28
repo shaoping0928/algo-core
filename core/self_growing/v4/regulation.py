@@ -43,7 +43,8 @@ class Review:
 class InternalPolicy:
     """Bounded self-observation. Only the outer learner owns one such graph."""
 
-    def __init__(self, owner: UnifiedSelfGrowingAgent, seed: int, *, model=None, enable_paired_study=True):
+    def __init__(self, owner: UnifiedSelfGrowingAgent, seed: int, *, model=None,
+                 enable_paired_study=True, enable_candidate_review=False):
         from .paired_study import PairedStudy
         from .agent import UnifiedSelfGrowingAgent
         from .kernel import UnifiedKernelConfig
@@ -66,7 +67,9 @@ class InternalPolicy:
         self.last = {}
         owner.editor.control_provider = self.control
         owner.editor.on_proposal = self.proposed
-        self.study = PairedStudy(owner) if enable_paired_study and owner.activity is not None else None
+        self.study = None
+        if enable_paired_study and owner.activity is not None:
+            self.study = PairedStudy(owner, enable_candidate_review=enable_candidate_review)
         if owner.activity is not None:
             owner.editor.on_attempt = self.attempted
 
@@ -279,17 +282,18 @@ class InternalPolicy:
         kernel = self.model.kernel
         before = kernel.total_cost_spent
         measured = report.get("validation_gains", {})
-        for entity, _, port, _ in report.get("edit_outcome_records", ()):
+        delayed = self.owner.long_credit
+        for entity, _, port, reward in report.get("long_credit_records", report.get("edit_outcome_records", ())):
             if entity not in self.pending:
                 continue
             key, plan, cost = self.pending.pop(entity)
-            if entity not in measured:
+            if delayed is None and entity not in measured:
                 kernel.discard_deferred(key)
                 continue
-            gain = measured[entity] - self.owner.kernel.config.cost_weight * cost
+            gain = (measured[entity] if delayed is None else reward) - self.owner.kernel.config.cost_weight * cost
             self.model.settle(kernel.resume_delayed(key), {"study": gain}, allow_edits=allow_edits)
             self._count("settled_plan")
-            if gain > 0. and entity in report["promoted"]:
+            if gain > 0. and (delayed is not None or entity in report["promoted"]):
                 self.plans[port] = plan
         for key in tuple(self.verified):
             nd = self.model.graph.nodes.get(key[0])
@@ -298,6 +302,8 @@ class InternalPolicy:
         # When a dependency vanished no result can legitimately be attributed.
         g = self.owner.graph
         for entity in list(self.pending):
+            if delayed is not None and entity in delayed.pending:
+                continue
             candidate = g.nodes.get(entity) or g.memory.policies.get(entity)
             if candidate is None or candidate.status != "shadow":
                 kernel.discard_deferred(self.pending.pop(entity)[0])

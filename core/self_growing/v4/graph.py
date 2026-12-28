@@ -29,6 +29,7 @@ from ..program import RuleProgram
 from ..tape import Run, Tape
 from .memory import EpisodicMemoryBank
 from .experience import ExperienceTree
+from .rule_experience import RuleFact
 
 
 _ACTIVE_STATES = ("provisional", "consolidated", "active")  # "active" kept as compat alias
@@ -152,6 +153,7 @@ class HistoryFrame:
     origin_step: Optional[int] = None
     event_kind: str = "frame"
     signals: Dict[str, float] = field(default_factory=dict)
+    rules: Tuple[RuleFact, ...] = ()
 
 
 class UnifiedGraph:
@@ -256,7 +258,8 @@ class UnifiedGraph:
 
     def has_canonical(self, target_port: str, canonical_key: str) -> bool:
         for n in self.nodes.values():
-            if n.status in ("shadow", *_ACTIVE_STATES) and n.target_port == target_port and n.canonical_key == canonical_key:
+            if (n.status in ("shadow", *_ACTIVE_STATES) and n.target_port == target_port
+                    and (n.canonical_key == canonical_key or n.canonical_key.startswith(canonical_key + "|capsule="))):
                 return True
         return False
 
@@ -449,6 +452,7 @@ class UnifiedGraph:
         responses: Optional[Mapping[str, Tuple[ExprNode, ...]]] = None,
         *, origin_step: Optional[int] = None, event_kind: str = "frame",
         signals: Optional[Mapping[str, float]] = None,
+        rules: Sequence[RuleFact] = (),
     ) -> None:
         self.history.append(
             HistoryFrame(
@@ -457,7 +461,7 @@ class UnifiedGraph:
                 targets=dict(targets),
                 residuals=dict(residuals),
                 responses=dict(responses or {}), origin_step=origin_step,
-                event_kind=event_kind, signals=dict(signals or {}),
+                event_kind=event_kind, signals=dict(signals or {}), rules=tuple(rules),
             )
         )
         self.experience.append(self.history[-1])
