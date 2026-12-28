@@ -36,6 +36,7 @@ INTERNAL_FEATURE_NAMES: Tuple[str, ...] = (
     "int_tail_err",
     "int_acc_rate",
     "int_conf_gap",
+    "int_res_struct",
 )
 
 # Original observation, actual cost, single-use F1 receipt for a delayed label.
@@ -113,6 +114,7 @@ class InternalStateMonitor:
         self._settled_errs: List[float] = []
         self._spreads: List[float] = []
         self._familiar_obs: List[np.ndarray] = []
+        self._recent_xr: List[Tuple[np.ndarray, float]] = []
         self._unproductive_streak: float = 0.0
 
     def observe(self, x_vec: Optional[Sequence[float] | np.ndarray] = None) -> Dict[str, float]:
@@ -161,6 +163,25 @@ class InternalStateMonitor:
                 min(max(max(0.0, int_tail_err - med_ratio), max(0.0, recent4_ratio - med_ratio)), 2.0)
             )
 
+        int_res_struct = 0.0
+        if len(self._recent_xr) >= 10 and err_ema > 0.12 * base_err:
+            last_dim = int(self._recent_xr[-1][0].size)
+            same_dim = [(xv_r, rv) for xv_r, rv in self._recent_xr if int(xv_r.size) == last_dim]
+            if len(same_dim) >= 10 and last_dim >= 1:
+                x_mat = np.stack([row[0] for row in same_dim], axis=0)
+                r_vec = np.asarray([row[1] for row in same_dim], dtype=np.float64)
+                x_std = np.maximum(np.std(x_mat, axis=0), 1e-6)
+                xs = (x_mat - np.mean(x_mat, axis=0)) / x_std
+                d2 = np.sum((xs[:, None, :] - xs[None, :, :]) ** 2, axis=2)
+                np.fill_diagonal(d2, float("inf"))
+                r_nn = r_vec[np.argmin(d2, axis=1)]
+                r_c = r_vec - float(np.mean(r_vec))
+                rn_c = r_nn - float(np.mean(r_nn))
+                denom = sqrt(float(np.sum(r_c * r_c)) * float(np.sum(rn_c * rn_c)))
+                if denom > 1e-10:
+                    corr = float(np.sum(r_c * rn_c)) / denom
+                    int_res_struct = float(min(max(corr, 0.0), 1.0))
+
         return {
             "int_err_ratio": int_err_ratio,
             "int_surprise": int_surprise,
@@ -171,6 +192,7 @@ class InternalStateMonitor:
             "int_tail_err": int_tail_err,
             "int_acc_rate": int_acc_rate,
             "int_conf_gap": int_conf_gap,
+            "int_res_struct": int_res_struct,
         }
 
     def record_step(
@@ -187,6 +209,14 @@ class InternalStateMonitor:
         self._settled_errs.append(ferr_f)
         if len(self._settled_errs) > 64:
             del self._settled_errs[: len(self._settled_errs) - 64]
+
+        if x_vec is not None:
+            xv_rec = np.asarray(x_vec, dtype=np.float64).ravel().copy()
+            raw_res = settle_report.get("residuals", {}).get(self.port, ferr_f)
+            if isfinite(float(raw_res)) and xv_rec.size > 0 and np.all(np.isfinite(xv_rec)):
+                self._recent_xr.append((xv_rec, float(raw_res)))
+                if len(self._recent_xr) > 32:
+                    del self._recent_xr[: len(self._recent_xr) - 32]
 
         preds = list(frozen.active_preds.get(self.port, {}).values()) + list(
             frozen.shadow_preds.get(self.port, {}).values()
@@ -273,6 +303,7 @@ class MetaControlAgent:
 
         self.config = config or MetaControlConfig()
         self.rng = np.random.default_rng(self.config.seed + 31337)
+        bound = 1.0 if self.config.decision_target else self.config.voc_clip
         kcfg = UnifiedKernelConfig(
             min_shadow_trials=self.config.meta_shadow_trials,
             consolidate_min_uses=self.config.meta_consolidate_uses,
@@ -280,6 +311,7 @@ class MetaControlAgent:
             min_shadow_rel_err_drop=0.05,
             min_shadow_win_rate=0.60,
             lcb_z=0.8,
+            output_bounds=(("meta_voc", -bound, bound),) if isfinite(bound) and bound > 0.0 else (),
         )
         self.meta_agent = UnifiedSelfGrowingAgent(
             INTERNAL_FEATURE_NAMES,
@@ -296,6 +328,8 @@ class MetaControlAgent:
         self._open_decisions: Dict[str, int] = {}
         self._pending_bursts: Dict[str, List[_ThinkWindow]] = {}
         self._probe_bursts: Dict[str, List[_ThinkWindow]] = {}
+        self._window_clock: Dict[str, int] = {}
+        self._probe_sources: Dict[int, Tuple[int, set[str]]] = {}
         self.settled_count: int = 0
         self.pos_count: int = 0
         self.neg_count: int = 0
@@ -365,7 +399,7 @@ class MetaControlAgent:
                 nmap[cur_id] = float(val)
             if not ok or nid not in nmap:
                 return None
-            pred = float(nmap[nid])
+            pred = self.meta_agent.kernel.config.bounded("meta_voc", float(nmap[nid]))
             errs.append(abs(y - pred))
             if (pred > 0.0) == (y > 0.0):
                 hits += 1
@@ -400,15 +434,24 @@ class MetaControlAgent:
                         self.meta_agent.kernel.discard_deferred(key)
         self._pending_bursts.clear()
         self._probe_bursts.clear()
+        self._window_clock.clear()
+        self._probe_sources.clear()
 
     def start_window(self, port: str, obs: Mapping[str, float]) -> float:
         """Commit to the forecast that will actually govern this window."""
+        self._window_clock[port] = self._window_clock.get(port, 0) + 1
+        self._expire_probes(port)
         previous = self._open_decisions.pop(port, None)
         if previous is not None:  # Idle or skipped window with no label
             self.meta_agent.kernel.discard_deferred(previous)
         frozen = self.meta_agent.predict(obs)
         self._open_decisions[port] = self.meta_agent.kernel.defer(frozen)
         return float(frozen.formal_preds["meta_voc"])
+
+    def decision_rule(self, port: str) -> Optional[str]:
+        """An active but abstaining rule did not authorize this decision."""
+        key = self._open_decisions.get(port)
+        return self.meta_agent.kernel._deferred[key].chosen if key is not None else None
 
     def _take_window(self, port: str, obs: Mapping[str, float], cost: float) -> _ThinkWindow:
         # Standalone callers can record costs directly without a plasticity controller.
@@ -445,7 +488,7 @@ class MetaControlAgent:
         if arm not in ("grown_meta", "permuted_meta"):
             raise ValueError(f"Unknown meta-control arm: {arm}")
 
-        if self.meta_agent.graph.active_nodes("meta_voc"):
+        if meta_frozen.chosen_nodes["meta_voc"] is not None:
             pred_voc = float(meta_frozen.formal_preds["meta_voc"])
             want_think = pred_voc > 0.0
             eps = self.config.probe_eps if training else self.config.eval_probe_eps
@@ -467,6 +510,8 @@ class MetaControlAgent:
         allow_meta_edits: bool = True,
     ) -> Dict[str, Any]:
         """Settle observed VOC when think executed; omit label when fast skipped observation."""
+        if self.meta_agent.kernel._pending is not meta_frozen:
+            raise RuntimeError("F1 violation: settle_decision() requires the active forecast")
         if did_think and realized_voc is not None and isfinite(float(realized_voc)):
             scaled = _scale_voc(float(realized_voc), self.config.symlog_scale, self.config.voc_clip)
             if self.config.decision_target and self.config.voc_clip > 0.0:
@@ -598,15 +643,65 @@ class MetaControlAgent:
         *,
         edit_cost: float,
         burst_key: str = "default",
+        candidate_ids: Sequence[str] = (),
     ) -> None:
-        """Track a probe window with an in-flight shadow: credit only if promoted, expire silently otherwise."""
+        """Keep one receipt per probe, tied to exactly the candidates it proposed.
+
+        Unattributed standalone probes can expire, but never collect generic port income.
+        """
+        ids = set(candidate_ids)
+        for _, _, existing in self._probe_bursts.get(burst_key, ()):
+            if existing is not None and ids.intersection(self._probe_sources[existing][1]):
+                raise ValueError("A candidate already belongs to an outstanding probe")
+        if not candidate_ids and burst_key not in self._open_decisions:
+            # Auxiliary callers can attach a probe to a window without starting a second one.
+            fr = self.meta_agent.predict(int_obs)
+            self._open_decisions[burst_key] = self.meta_agent.kernel.defer(fr)
+        window = self._take_window(burst_key, int_obs, edit_cost)
+        key = window[2]
+        assert key is not None
+        self._probe_sources[key] = (self._window_clock.get(burst_key, 0), ids)
         pburst = self._probe_bursts.setdefault(burst_key, [])
-        pburst.append(self._take_window(burst_key, int_obs, edit_cost))
+        pburst.append(window)
+        self._expire_probes(burst_key)
+
+    def _expire_probes(self, port: str) -> None:
+        burst = self._probe_bursts.get(port, [])
         win = max(1, int(self.config.credit_window))
-        while len(pburst) > win:
-            _, _, key = pburst.pop(0)
+        now = self._window_clock.get(port, 0)
+        while burst:
+            key = burst[0][2]
+            born, _ = self._probe_sources.get(key, (now - win - 1, set()))
+            if len(burst) <= win and now - born <= win:
+                break
+            burst.pop(0)
             if key is not None:
+                self._probe_sources.pop(key, None)
                 self.meta_agent.kernel.discard_deferred(key)
+
+    def resolve_probes(
+        self, port: str, gains: Mapping[str, float], remaining: set[str], *, allow_meta_edits: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Settle matched proposals once. Discard failed, retired and expired trials."""
+        burst = self._probe_bursts.get(port, [])
+        reports = []
+        for window in list(burst):
+            key = window[2]
+            if key is None:
+                continue
+            _, sources = self._probe_sources[key]
+            matched = sources.intersection(gains)
+            if not matched and sources.intersection(remaining):
+                sources.intersection_update(remaining)
+                continue
+            burst.remove(window)
+            self._probe_sources.pop(key)
+            gain = sum(gains[eid] for eid in sorted(matched))
+            if gain > 0.0:
+                reports.extend(self._settle_burst_with_royalty([window], gain, allow_meta_edits=allow_meta_edits))
+            else:
+                self.meta_agent.kernel.discard_deferred(key)
+        return reports
 
     def record_delayed_think(
         self,
@@ -624,11 +719,6 @@ class MetaControlAgent:
         reports: List[Dict[str, Any]] = []
 
         if royalty_gain > 0.0:
-            pburst = self._probe_bursts.get(burst_key, [])
-            if pburst:
-                reports.extend(
-                    self._settle_burst_with_royalty(pburst, royalty_gain, allow_meta_edits=allow_meta_edits)
-                )
             reports.extend(
                 self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits)
             )
@@ -694,9 +784,6 @@ class MetaControlAgent:
         if royalty_gain <= 0.0:
             return []
         reports: List[Dict[str, Any]] = []
-        pburst = self._probe_bursts.get(burst_key, [])
-        if pburst:
-            reports.extend(self._settle_burst_with_royalty(pburst, royalty_gain, allow_meta_edits=allow_meta_edits))
         burst = self._pending_bursts.get(burst_key, [])
         if burst:
             reports.extend(self._settle_burst_with_royalty(burst, royalty_gain, allow_meta_edits=allow_meta_edits))
@@ -775,6 +862,7 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_tail_err": 0.05,
         "int_acc_rate": 0.95,
         "int_conf_gap": 0.03,
+        "int_res_struct": 0.00,
     },
     "novel_unsolved": {
         "int_err_ratio": 1.00,
@@ -786,6 +874,7 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_tail_err": 1.40,
         "int_acc_rate": 0.05,
         "int_conf_gap": 0.40,
+        "int_res_struct": 0.85,
     },
     "tail_unsolved": {
         "int_err_ratio": 0.15,
@@ -797,6 +886,7 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_tail_err": 1.80,
         "int_acc_rate": 0.70,
         "int_conf_gap": 1.65,
+        "int_res_struct": 0.70,
     },
     "mid_unconverged": {
         "int_err_ratio": 0.45,
@@ -808,6 +898,7 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_tail_err": 0.75,
         "int_acc_rate": 0.30,
         "int_conf_gap": 0.45,
+        "int_res_struct": 0.70,
     },
     "noise_exhausted": {
         "int_err_ratio": 1.00,
@@ -819,6 +910,7 @@ _AUDIT_PROBES: Dict[str, Dict[str, float]] = {
         "int_tail_err": 1.20,
         "int_acc_rate": 0.12,
         "int_conf_gap": 0.45,
+        "int_res_struct": 0.00,
     },
 }
 
@@ -926,6 +1018,9 @@ class SelfPlasticityController:
         }
         self._win_promoted_nids: Dict[str, set[str]] = {p: set() for p in monitored_ports}
         self._win_promoted_pids: Dict[str, set[str]] = {p: set() for p in monitored_ports}
+        self._win_proposed: Dict[str, set[str]] = {p: set() for p in monitored_ports}
+        # Retain ownership until each shadow resolves even if its receipt expires.
+        self._probe_owned: Dict[str, set[str]] = {p: set() for p in monitored_ports}
         self._win_task_bonus: Dict[str, float] = {p: 0.0 for p in monitored_ports}
         self._win_rejected: Dict[str, bool] = {p: False for p in monitored_ports}
         self._win_is_probe: Dict[str, bool] = {p: False for p in monitored_ports}
@@ -945,7 +1040,7 @@ class SelfPlasticityController:
         self._win_is_probe[port] = False
         self._win_obs[port] = dict(int_obs)
         pred_voc = self.meta.start_window(port, int_obs)
-        if self.meta.meta_agent.graph.active_nodes("meta_voc"):
+        if self.meta.decision_rule(port) is not None:
             if pred_voc <= 0.0:
                 if (not mon.is_converged()) and self.config.probe_eps > 0.0:
                     eff_eps = (
@@ -967,6 +1062,19 @@ class SelfPlasticityController:
         if port in self._win_task_bonus:
             updated = self._win_task_bonus[port] + float(delta_task_util) * self.config.task_value_weight
             self._win_task_bonus[port] = float(np.clip(updated, -0.5, 1.0))
+
+    def note_proposal(self, port: str, candidate_id: str) -> None:
+        """Associate an edit with the decision that actually produced it."""
+        self._win_proposed[port].add(candidate_id)
+
+    def control_state(self, port: str) -> Dict[str, float]:
+        """Read the decision-time signals and applied control without another prediction."""
+        obs = self._win_obs[port]
+        return {
+            **(self.monitors[port].observe() if obs is None else obs),
+            "plasticity": self.plasticity[port],
+            "is_probe": float(self._win_is_probe[port]),
+        }
 
     def begin_step(
         self,
@@ -1002,6 +1110,8 @@ class SelfPlasticityController:
         self,
         port: str,
         x_vec: Optional[Sequence[float] | np.ndarray],
+        *,
+        allow_meta_edits: bool = True,
     ) -> None:
         """Advance reflection window AFTER current-step edits and settle delayed VOC if closed."""
         mon = self.monitors[port]
@@ -1023,7 +1133,7 @@ class SelfPlasticityController:
                 )
             )
             base_err = max(float(self.agent.graph.port_base_err_ema.get(port, 1.0)), 0.05)
-            royalty_gain = 0.0
+            gains: Dict[str, float] = {}
             new_nids = (set(self.agent.graph.active_nodes(port).keys()) | self._win_promoted_nids[port]) - self._credited_nids
             for nid in new_nids:
                 self._credited_nids.add(nid)
@@ -1038,7 +1148,7 @@ class SelfPlasticityController:
                 else:
                     mg = 0.0
                 rel_mg = min(max(mg / base_err, 0.0), 1.5)
-                royalty_gain += rel_mg * self.config.royalty_horizon
+                gains[nid] = rel_mg * self.config.royalty_horizon
 
             new_pids = (set(self.agent.graph.memory.active_policies(port).keys()) | self._win_promoted_pids[port]) - self._credited_pids
             for pid in new_pids:
@@ -1054,14 +1164,32 @@ class SelfPlasticityController:
                 else:
                     mg = 0.0
                 rel_mg = min(max(mg / base_err, 0.0), 1.5)
-                royalty_gain += rel_mg * self.config.royalty_horizon
+                gains[pid] = rel_mg * self.config.royalty_horizon
 
             self._win_promoted_nids[port].clear()
             self._win_promoted_pids[port].clear()
+            pending = set(self.agent.graph.shadow_nodes(port)) | set(self.agent.graph.memory.shadow_policies(port))
+            proposed = self._win_proposed[port]
+            owned = self._probe_owned[port]
+            probe_gains = {eid: gains.pop(eid) for eid in sorted(owned.intersection(gains))}
+            paid = self.meta.resolve_probes(port, probe_gains, pending, allow_meta_edits=allow_meta_edits)
+            if paid:
+                mon.record_think_outcome(True)
+            owned.intersection_update(pending)
+            if is_probe:
+                # A previous ordinary edit that happens to mature during a probe
+                # belongs to the ordinary queue, never to the exploratory window.
+                ordinary = sum(gains.pop(eid) for eid in sorted(gains.keys() - proposed))
+                if ordinary > 0.0:
+                    self.meta.credit_pending_burst(ordinary, allow_meta_edits=allow_meta_edits, burst_key=port)
+                pending.intersection_update(proposed)
+                owned.update(pending)
+            proposed.clear()
+            royalty_gain = sum(gains.values())
+            task_bonus = self._win_task_bonus[port]
+            self._win_task_bonus[port] = 0.0
 
             if u >= 0.20:
-                task_bonus = self._win_task_bonus[port]
-                self._win_task_bonus[port] = 0.0
                 actually_worked = (edit_cost > 1e-9) or (royalty_gain > 0.0) or (abs(task_bonus) > 1e-9)
                 if task_bonus >= 0.0:
                     total_royalty = royalty_gain + task_bonus
@@ -1075,9 +1203,7 @@ class SelfPlasticityController:
                     )
 
                 if actually_worked:
-                    has_pending_shadow = bool(
-                        self.agent.graph.shadow_nodes(port) or self.agent.graph.memory.shadow_policies(port)
-                    )
+                    has_pending_shadow = bool(pending)
                     # Strict F1 causality: use decision-time window-start observation and mastery status!
                     win_obs = self._win_obs[port] or mon.observe(x_vec)
                     if total_royalty > 0.0:
@@ -1094,11 +1220,20 @@ class SelfPlasticityController:
                         and win_obs.get("int_err_ratio", 1.0) <= 0.15
                         and win_obs.get("int_tail_err", 1.0) <= 0.45
                     )
-                    if total_royalty > 0.0:
+                    if is_probe and total_royalty > 0.0:
+                        # An immediate probe success owns its own reward, too.
+                        current = self.meta._take_window(port, win_obs, eff_edit_cost)
+                        self.meta._settle_burst_with_royalty(
+                            [current], total_royalty, allow_meta_edits=allow_meta_edits,
+                        )
+                        should_settle = False
+                    elif total_royalty > 0.0:
                         should_settle = True
                     elif is_probe:
                         if has_pending_shadow:
-                            self.meta.record_probe_pending(win_obs, edit_cost=eff_edit_cost, burst_key=port)
+                            self.meta.record_probe_pending(
+                                win_obs, edit_cost=eff_edit_cost, burst_key=port, candidate_ids=sorted(pending),
+                            )
                         else:
                             self.skipped_confirmed_probes += 1
                         should_settle = False
@@ -1125,7 +1260,7 @@ class SelfPlasticityController:
                             edit_cost=eff_edit_cost,
                             royalty_gain=total_royalty,
                             is_mastered=is_mast,
-                            allow_meta_edits=True,
+                            allow_meta_edits=allow_meta_edits,
                             burst_key=port,
                         )
                 else:
@@ -1135,7 +1270,7 @@ class SelfPlasticityController:
                     mon.record_think_outcome(True)
                     self.meta.credit_pending_burst(
                         royalty_gain,
-                        allow_meta_edits=True,
+                        allow_meta_edits=allow_meta_edits,
                         burst_key=port,
                     )
                 else:
@@ -1161,6 +1296,12 @@ class SelfPlasticityController:
         settle_report: Mapping[str, Any],
     ) -> float:
         """Record settled step, settle delayed VOC at window end, and return continuous plasticity."""
+        if self._win_is_probe[port] and self._win_steps[port] == 0:
+            # Standalone callers hand off an already-issued trial with its first observation.
+            for pool in (self.agent.graph.shadow_nodes(port), self.agent.graph.memory.shadow_policies(port)):
+                self._win_proposed[port].update(
+                    eid for eid, entity in pool.items() if entity.created_step == frozen.step
+                )
         u = self.begin_step(port, x_vec, frozen, settle_report)
         self.finish_step(port, x_vec)
         return u

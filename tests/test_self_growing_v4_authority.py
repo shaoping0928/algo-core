@@ -115,3 +115,61 @@ class TestForecastAuthority(unittest.TestCase):
         self.assertAlmostEqual(p.live_gains[-1], expected)
         self.assertEqual(p.status, "dormant")
         self.assertIsNone(ag.preview([1.0]).chosen_memory_hits["y"])
+
+    def test_probability_port_edits_align_with_brier_and_ridge(self):
+        ag = UnifiedSelfGrowingAgent(["x0", "x1"], ("y",), kernel_config=UnifiedKernelConfig(probability_ports=("y",)), min_history=16, seed=17)
+        rng = np.random.default_rng(17)
+        # Noisy binary probability target p(y=1|x) = 0.1 + 0.8 * (x0 > 0)
+        for _ in range(48):
+            x = rng.uniform(-1.0, 1.0, size=2)
+            p = 0.85 if x[0] > 0.0 else 0.10
+            y = 1.0 if rng.random() < p else 0.0
+            ag.settle(ag.predict(x), y, allow_edits=False)
+
+        cand = ag.editor._edit_compose("y")
+        self.assertIsNotNone(cand)
+        assert cand is not None
+        self.assertLessEqual(abs(cand.scale), 5.0)
+        self.assertIn("x0", cand.deps)
+        # The noisy first window has positive average gain but a negative
+        # paired Brier lower bound. Require more *future* evidence in this case.
+        for i in range(3 * ag.kernel.config.min_shadow_trials):
+            x = rng.uniform(-1.0, 1.0, size=2)
+            p = 0.85 if x[0] > 0.0 else 0.10
+            y = 1.0 if rng.random() < p else 0.0
+            frozen = ag.predict(x)
+            pred = frozen.shadow_preds["y"][cand.node_id]
+            ag.settle(frozen, y, allow_edits=False)
+            self.assertAlmostEqual(cand.selection_losses[-1][0], (y - pred) ** 2)
+            if i + 1 == ag.kernel.config.min_shadow_trials:
+                self.assertIn(cand.node_id, ag.graph.shadow_nodes("y"))
+                self.assertFalse(ag.graph.active_nodes("y"))
+            if cand.is_active:
+                break
+        self.assertIn(cand.node_id, ag.graph.active_nodes("y"))
+        gains = np.asarray(cand.shadow_gains)
+        self.assertGreater(gains.mean() - gains.std(ddof=1) / np.sqrt(len(gains)), 0.)
+
+    def test_wire_prev_static_ablation_rejects_iid_shortcuts(self):
+        # Static i.i.d. arithmetic stream must NOT promote prev(S)*a or prev(S)*x0
+        ag_static = UnifiedSelfGrowingAgent(["a", "b"], ("y",), min_history=16, seed=23)
+        rng = np.random.default_rng(23)
+        for _ in range(40):
+            a = float(rng.integers(1, 8))
+            b = float(rng.integers(1, 8))
+            ag_static.settle(ag_static.predict([a, b]), a * b, allow_edits=False)
+        # Static ablation prevents stateful wiring when a*b explains y statically
+        node_static = ag_static.editor._edit_wire_prev("y")
+        self.assertIsNone(node_static)
+
+        # Genuine slow drift + stateless drive MUST still be accepted by _edit_wire_prev
+        ag_drift = UnifiedSelfGrowingAgent(["x0", "x1"], ("y",), min_history=16, seed=29)
+        bias = 0.0
+        for t in range(48):
+            x = rng.uniform(-1.0, 1.0, size=2)
+            bias += 0.25
+            ag_drift.settle(ag_drift.predict(x), float(x[0] + bias), allow_edits=False)
+        node_drift = ag_drift.editor._edit_wire_prev("y")
+        self.assertIsNotNone(node_drift)
+        assert node_drift is not None
+        self.assertTrue(node_drift.stateful)

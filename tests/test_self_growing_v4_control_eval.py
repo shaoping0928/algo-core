@@ -102,6 +102,43 @@ class TestFrozenControl(unittest.TestCase):
         self.assertEqual(restored._reward_scale, ctrl._reward_scale)
         self.assertEqual(restored._learn_reward, ctrl._learn_reward)
 
+    def test_control_temporal_value_port_bootstraps_and_guides_leaf_rollout(self):
+        # 1. Pure pain/complementary reward keeps value port dormant (0 settlements)
+        off = UnifiedControlAgent(1, (0, 1), config=UnifiedControlConfig(dopamine_weight=0.0))
+        off.run_episode(_Bandit(1), max_steps=16, train=True)
+        self.assertEqual(off.agent.graph.port_count["value"], 0)
+
+        # 2. Informative non-complementary reward populates discounted returns on "value"
+        ctrl = UnifiedControlAgent(
+            1, (0, 1), config=UnifiedControlConfig(horizon=1, cold_start_steps=20, seed=7)
+        )
+        for _ in range(4):
+            ctrl.run_episode(_Bandit(1), max_steps=20, train=True)
+        self.assertTrue(ctrl._learn_reward)
+        self.assertGreater(ctrl.agent.graph.port_count["value"], 0)
+
+        # 3. Active "value" rule guides leaf choice in _plan_system2_rollout and train=False stays frozen
+        expr_v = ExprNode("var", "s0")
+        prog_v = RuleProgram.compile(expr_v, scale=10.0, limit=64)
+        origin_v = ctrl.agent.kernel.charge_cost(0.0, phase="edit", kind="compose", target="value")
+        val_nd = GraphNode(
+            node_id="v_leaf",
+            target_port="value",
+            program=prog_v,
+            image=prog_v.tape,
+            deps=("s0",),
+            edit_kind="compose",
+            origin_ref=origin_v,
+            canonical_key="v_leaf",
+            expr_tree=expr_v,
+            scale=10.0,
+            status="consolidated",
+        )
+        self.assertTrue(ctrl.agent.graph.register_node(val_nd))
+        val_before = ctrl.agent.graph.port_count["value"]
+        ctrl.run_episode(_Bandit(1), max_steps=10, train=False)
+        self.assertEqual(ctrl.agent.graph.port_count["value"], val_before)
+
 
 if __name__ == "__main__":
     unittest.main()

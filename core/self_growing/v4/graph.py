@@ -28,6 +28,7 @@ from ..operators import ExprNode
 from ..program import RuleProgram
 from ..tape import Run, Tape
 from .memory import EpisodicMemoryBank
+from .experience import ExperienceTree
 
 
 _ACTIVE_STATES = ("provisional", "consolidated", "active")  # "active" kept as compat alias
@@ -148,6 +149,9 @@ class HistoryFrame:
     residuals: Dict[str, float]
     # Immutable computations attempted before the corresponding outcome arrived.
     responses: Dict[str, Tuple[ExprNode, ...]] = field(default_factory=dict)
+    origin_step: Optional[int] = None
+    event_kind: str = "frame"
+    signals: Dict[str, float] = field(default_factory=dict)
 
 
 class UnifiedGraph:
@@ -184,6 +188,14 @@ class UnifiedGraph:
         self.port_abs_target_ema: Dict[str, float] = {t: 1.0 for t in self.target_names}
 
         self.history: List[HistoryFrame] = []
+        # Optional for interleaved, non-temporal one-target streams. Keep a
+        # single chronological window, without starving slow feedback ports.
+        self.balance_history = False
+        self.experience = ExperienceTree(self.max_history)
+
+    def recall_frame(self, step: int) -> Optional[HistoryFrame]:
+        """Resolve an experience pointer only while the raw frame is retained."""
+        return next((f for f in reversed(self.history) if f.step == step), None)
 
     def allocate_node_id(self) -> str:
         nid = f"n{self._next_node_num}"
@@ -435,6 +447,8 @@ class UnifiedGraph:
         targets: Dict[str, float],
         residuals: Dict[str, float],
         responses: Optional[Mapping[str, Tuple[ExprNode, ...]]] = None,
+        *, origin_step: Optional[int] = None, event_kind: str = "frame",
+        signals: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.history.append(
             HistoryFrame(
@@ -442,11 +456,22 @@ class UnifiedGraph:
                 node_values=dict(node_values),
                 targets=dict(targets),
                 residuals=dict(residuals),
-                responses=dict(responses or {}),
+                responses=dict(responses or {}), origin_step=origin_step,
+                event_kind=event_kind, signals=dict(signals or {}),
             )
         )
+        self.experience.append(self.history[-1])
         if len(self.history) > self.max_history:
-            del self.history[: len(self.history) - self.max_history]
+            if self.balance_history and all(len(f.targets) == 1 for f in self.history):
+                # Ties evict the oldest row. The total storage limit is unchanged.
+                support = {}
+                for f in self.history:
+                    port = next(iter(f.targets))
+                    support[port] = support.get(port, 0) + 1
+                most = max(support, key=support.get)
+                del self.history[next(i for i, f in enumerate(self.history) if most in f.targets)]
+            else:
+                del self.history[: len(self.history) - self.max_history]
 
     def summary(self) -> Dict[str, Any]:
         active = self.active_nodes()

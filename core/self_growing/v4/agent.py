@@ -13,13 +13,12 @@ serve BOTH:
      - Direct reflex Tape nodes on ``a_reflex`` (System-1) are distilled via the
        exact same ``shortcut`` atomic edit and compete against System-2 rollout
         under a shared utility law combining environmental feedback and F2 cost.
-     - There is ZERO hardcoded System-1/System-2 switching heuristic!
+     - A bounded bootstrap planner remains available during cold start.
 """
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from itertools import product
 from math import isfinite
 import os
 from pathlib import Path
@@ -32,6 +31,7 @@ from .activity import ActivityConfig, ActivityField
 from .edits import AtomicGraphEditor, EditScheduler
 from .graph import UnifiedGraph
 from .kernel import FrozenStep, UnifiedKernel, UnifiedKernelConfig
+from .regulation import InternalPolicy
 from .learning_core import LearningCore, compute_edit_context
 from .memory import EpisodicMemoryBank
 from .metacontrol import MetaControlAgent, SelfPlasticityConfig, SelfPlasticityController
@@ -58,6 +58,8 @@ class UnifiedSelfGrowingAgent:
         seed: int = 0,
         stream: str = "v4_unified",
         enable_self_meta: bool = False,
+        enable_regulation: Optional[bool] = None,
+        enable_paired_study: bool = True,
         plasticity_config: SelfPlasticityConfig | None = None,
         shortcut_ports: Sequence[str] = (),
         shared_meta: Optional[MetaControlAgent] = None,
@@ -101,6 +103,10 @@ class UnifiedSelfGrowingAgent:
             else None
         )
         self.enable_passive(passive_config)
+        if enable_regulation is None:
+            enable_regulation = enable_self_meta
+        if enable_regulation:
+            self.kernel.regulation = InternalPolicy(self, seed, enable_paired_study=enable_paired_study)
         # A caller-owned, potentially shared meta learner keeps its own configuration.
         if passive_config is not None and self.plasticity_ctrl is not None and eff_shared_meta is None:
             self.plasticity_ctrl.meta.meta_agent.enable_passive(passive_config)
@@ -156,6 +162,7 @@ class UnifiedSelfGrowingAgent:
             tmap,
             external_ref_costs=external_ref_costs,
             external_ref_errs=external_ref_errs,
+            allow_internal_edits=allow_edits,
         )
 
         if self.activity is not None:
@@ -164,6 +171,12 @@ class UnifiedSelfGrowingAgent:
             for outcome in ("promoted", "rejected"):
                 for nid in rep[outcome]:
                     self.activity.feedback(nid, outcome == "promoted", self.kernel)
+
+        if self.kernel.regulation is not None:
+            work = self.kernel.regulation.feedback(rep, allow_edits=allow_edits)
+            self.kernel.total_cost_spent += work
+            rep["eval_cost"] += work
+            rep["total_cost"] = self.kernel.total_cost_spent
 
         # Feed real F4 promotion / rejection outcomes back into EditScheduler & LearningCore!
         outcome_records = rep.get("edit_outcome_records")
@@ -179,8 +192,19 @@ class UnifiedSelfGrowingAgent:
             self.scheduler.update(port, edit_kind, reward, deps=deps)
             if self.learning_core is not None and port not in self.shortcut_ports and entity_id is not None:
                 ctx = self.editor.pending_entity_contexts.pop(entity_id, None)
-                if ctx is not None:
+                receipt = self.editor.pending_strategy_receipts.pop(entity_id, None)
+                if ctx is not None and receipt is not None:
+                    self.learning_core.strategy.update(edit_kind, ctx, reward, receipt=receipt)
+                elif ctx is not None:
+                    # Direct examples supplied by a caller outside the proposal pipeline.
                     self.learning_core.strategy.update(edit_kind, ctx, reward)
+        if self.learning_core is not None:
+            for eid, key in list(self.editor.pending_strategy_receipts.items()):
+                candidate = self.graph.nodes.get(eid) or self.graph.memory.policies.get(eid)
+                if candidate is None or candidate.status != "shadow":
+                    self.learning_core.strategy.discard_proposal(key)
+                    self.editor.pending_strategy_receipts.pop(eid)
+                    self.editor.pending_entity_contexts.pop(eid, None)
 
         if self.learning_core is not None:
             for nid in rep.get("promoted", ()):
@@ -235,12 +259,14 @@ class UnifiedSelfGrowingAgent:
                 self.editor.pending_chunk_motifs.pop(stale_id, None)
 
         edits_taken: Dict[str, str] = {}
+        if allow_edits and self.kernel.regulation is not None and self.kernel.regulation.study is not None:
+            self.kernel.regulation.study.start_step(rep["residuals"])
         woken_ports = {
             self.graph.nodes[nid].target_port
             for nid in rep.get("woken", ())
             if nid in self.graph.nodes
         }
-        if allow_edits:
+        if allow_edits or self.plasticity_ctrl is not None:
             x_vec = (
                 np.asarray([frozen.node_values.get(nm, 0.0) for nm in self.graph.input_names], dtype=np.float64)
                 if self.plasticity_ctrl is not None
@@ -250,18 +276,20 @@ class UnifiedSelfGrowingAgent:
             # just woke a dormant node or is within its 5-step dormant wakeup collection window!
             # Missing or invalid labels are not additional evidence for another search.
             for port in rep["residuals"]:
-                if port in woken_ports:
-                    edits_taken[port] = "woken"
-                    continue
-                if self.kernel.dormant_wait_steps.get(port, 0) > 0 and self.graph.dormant_nodes(port):
-                    edits_taken[port] = "wait_dormant"
-                    continue
                 u_plast: Optional[float] = None
                 mon = None
                 ctrl_active = self.plasticity_ctrl is not None and port in self.plasticity_ctrl.monitors
                 if ctrl_active:
                     mon = self.plasticity_ctrl.monitors[port]
                     u_plast = self.plasticity_ctrl.begin_step(port, x_vec, frozen, rep)
+                # The observation clock advances even when the edit budget is zero.
+                waiting = self.kernel.dormant_wait_steps.get(port, 0) > 0 and self.graph.dormant_nodes(port)
+                if not allow_edits or port in woken_ports or waiting:
+                    if allow_edits:
+                        edits_taken[port] = "woken" if port in woken_ports else "wait_dormant"
+                    if ctrl_active:
+                        self.plasticity_ctrl.finish_step(port, x_vec, allow_meta_edits=allow_edits)
+                    continue
                 edit_ctx = (
                     compute_edit_context(self.graph, port, mon)
                     if self.learning_core is not None and port not in self.shortcut_ports
@@ -274,6 +302,12 @@ class UnifiedSelfGrowingAgent:
                     plasticity=u_plast,
                     edit_context=edit_ctx,
                 )
+                if proposed is not None:
+                    eid = proposed.node_id if hasattr(proposed, "node_id") else proposed.policy_id
+                    if ctrl_active:
+                        self.plasticity_ctrl.note_proposal(port, eid)
+                    if edit_ctx is not None and eid in self.editor.pending_entity_contexts:
+                        self.editor.pending_strategy_receipts[eid] = self.learning_core.strategy.freeze_proposal(act, edit_ctx)
                 if ctrl_active:
                     self.plasticity_ctrl.finish_step(port, x_vec)
                 edits_taken[port] = act
@@ -288,6 +322,7 @@ class UnifiedSelfGrowingAgent:
         return {
             "graph": self.graph.summary(),
             **({"activity": self.activity.summary()} if self.activity is not None else {}),
+            **({"internal": dict(self.kernel.regulation.counts)} if self.kernel.regulation else {}),
             **({"passive": self.passive.summary()} if self.passive is not None else {}),
             **({"self_meta": self.plasticity_ctrl.summary()} if self.plasticity_ctrl is not None else {}),
             "total_cost": round(self.kernel.total_cost_spent, 4),
@@ -336,6 +371,30 @@ class UnifiedControlConfig:
     enable_self_meta: bool = False
     seed: int = 0
     dopamine_weight: float = 1.0  # Converts positive feedback to pain units.
+    enable_paired_study: bool = True
+
+
+@dataclass(frozen=True)
+class ControlForecast:
+    """Read-only result of a search, recorded before the environmental step."""
+
+    action: int
+    risk_by_action: Tuple[Tuple[int, float], ...]
+    cost: float
+    gap: float
+    used: Tuple[str, ...]
+    arrival_pain: float
+    leaf_value: Optional[float]
+    horizon: int
+
+
+class _RolloutState:
+    """Private scratch space for a batch of imagined trajectories."""
+
+    def __init__(self) -> None:
+        self.images: Dict[str, List[Any]] = {}
+        self.used: set[str] = set()
+        self.extra_cost = 0.0
 
 
 class UnifiedControlAgent:
@@ -370,6 +429,10 @@ class UnifiedControlAgent:
         self.obs_dim = int(obs_dim)
         self.action_space: Tuple[int, ...] = tuple(int(a) for a in action_space)
         self.config = config if config is not None else UnifiedControlConfig()
+        if not self.action_space or self.config.max_rollout_seqs < 1:
+            raise ValueError("control requires actions and a positive rollout budget")
+        if not 0.0 <= self.config.risk_discount <= 1.0:
+            raise ValueError("risk_discount must be between zero and one")
         if not isfinite(self.config.dopamine_weight) or self.config.dopamine_weight < 0.0:
             raise ValueError("dopamine_weight must be finite and nonnegative")
         self.rng = np.random.default_rng(self.config.seed)
@@ -380,7 +443,7 @@ class UnifiedControlAgent:
             *(f"pa{k}" for k in range(self.lag)),
             "a",
         ]
-        target_names = [*(f"dx{i}" for i in range(self.obs_dim)), "pain", "a_reflex", "dopamine"]
+        target_names = [*(f"dx{i}" for i in range(self.obs_dim)), "pain", "a_reflex", "dopamine", "value"]
         kcfg = kernel_config if kernel_config is not None else UnifiedKernelConfig(
             max_active_nodes=max(18, 2 * self.obs_dim + 10),
             max_active_per_port=4,
@@ -401,6 +464,7 @@ class UnifiedControlAgent:
             seed=self.config.seed,
             stream=stream,
             enable_self_meta=self.config.enable_self_meta,
+            enable_paired_study=self.config.enable_paired_study,
             shortcut_ports=("a_reflex",),
             shared_meta=shared_meta,
             learning_core=learning_core,
@@ -411,27 +475,32 @@ class UnifiedControlAgent:
         self.agent.shortcut_ports.add("a_reflex")
         # F1 causality: direct action policy ``a_reflex`` cannot read action ``a`` before ``a`` is chosen!
         self.agent.editor.forbidden_inputs_by_port["a_reflex"] = ("a",)
-        # Hazard is a function of the STATE where pain occurs, not of the action/lag queue;
-        # its settled frames are post-episode subsamples (non-consecutive) -> no wire_prev.
+        # Hazard & state value are functions of the STATE ns, not action/lag queue;
+        # settled frames are non-consecutive trajectory samples -> no wire_prev.
         self.agent.editor.forbidden_inputs_by_port["pain"] = ("a", *(f"pa{k}" for k in range(self.lag)))
         self.agent.editor.non_temporal_ports.add("pain")
+        self.agent.editor.forbidden_inputs_by_port["value"] = ("a", *(f"pa{k}" for k in range(self.lag)))
+        self.agent.editor.non_temporal_ports.add("value")
         self._ctrl_mask = np.ones(self.obs_dim, dtype=np.float64)
 
         self.total_steps: int = 0
-        if self.lag > 0:
-            eff_h = max(int(self.config.horizon), self.lag + 5)
-            d_depth = min(eff_h, 5)
-            tail = eff_h - d_depth
-            all_seqs = [
-                seq + (seq[-1],) * tail
-                for seq in product(self.action_space, repeat=d_depth)
-            ]
-        else:
-            all_seqs = list(product(self.action_space, repeat=max(1, self.config.horizon)))
-        if len(all_seqs) > self.config.max_rollout_seqs:
-            idx = np.linspace(0, len(all_seqs) - 1, self.config.max_rollout_seqs, dtype=int)
-            all_seqs = [all_seqs[int(i)] for i in idx]
-        self._action_seqs: Tuple[Tuple[int, ...], ...] = tuple(all_seqs)
+        self._reset_runtime_views()
+        eff_h = max(int(self.config.horizon), self.lag + 5 if self.lag else 1)
+        depth = min(eff_h, 5) if self.lag else eff_h
+        # Decode only budgeted mixed-radix indices, never materialize A**H trajectories.
+        size = len(self.action_space) ** depth
+        count = min(size, self.config.max_rollout_seqs)
+        choices = []
+        for i in range(count):
+            index = i * (size - 1) // max(count - 1, 1)
+            if count == 1 and size > 1:
+                index = self.action_space.index(self._tie_order[0]) * (size // len(self.action_space))
+            seq = []
+            for _ in range(depth):
+                index, j = divmod(index, len(self.action_space))
+                seq.append(self.action_space[j])
+            choices.append(tuple(reversed(seq)) + (seq[0],) * (eff_h - depth))
+        self._action_seqs = tuple(choices)
 
         # Online obs & delta scale trackers (task-agnostic jump filter & fallback normalizer)
         self._obs_count: int = 0
@@ -458,12 +527,50 @@ class UnifiedControlAgent:
         self.system1_steps: int = 0
         self.system2_steps: int = 0
 
+    def _reset_runtime_views(self) -> None:
+        self.last_plan: Optional[ControlForecast] = None
+        self.last_episode_trace: List[Dict[str, Any]] = []
+        # Stable, seeded tie preference. Evaluation never consumes the training RNG.
+        self._tie_order = tuple(int(a) for a in np.random.default_rng(self.config.seed).permutation(self.action_space))
+
     def _build_obs_map(self, state_vec: np.ndarray, pending: Sequence[int], action: Optional[int] = None) -> Dict[str, float]:
         obs_map: Dict[str, float] = {f"s{i}": float(state_vec[i]) for i in range(self.obs_dim)}
         for k in range(self.lag):
             obs_map[f"pa{k}"] = float(pending[k]) if k < len(pending) else 0.0
         obs_map["a"] = float(action) if action is not None else 0.0
         return obs_map
+
+    def _initial_pending(self, env: Any) -> Deque[int]:
+        """Use the public pending observation, including an outer adapter delay."""
+        queued: List[int] = []
+        if self.lag:
+            inner = getattr(env, "world", None)
+            read = getattr(env, "pending", None)
+            if not callable(read) and inner is not None:
+                read = getattr(inner, "pending", None)
+            if callable(read):
+                queued = [int(a) for a in read()]
+            # ConnectedWorld itself delays with its first available action.
+            default = getattr(env, "action_space", self.action_space)[0]
+            queued.extend([int(default)] * (self.lag - len(queued)))
+        return deque(queued, maxlen=max(self.lag, 1))
+
+    def _dependency_closure(self, roots: Sequence[str]) -> List[str]:
+        """Return active dependency closure of ``roots`` in graph topological order."""
+        graph = self.agent.graph
+        needed: set = set(roots)
+        stack = list(roots)
+        while stack:
+            cur = stack.pop()
+            nd = graph.nodes.get(cur)
+            if nd is None:
+                continue
+            for d in nd.deps:
+                if d in graph.nodes and graph.nodes[d].is_active and d not in needed:
+                    needed.add(d)
+                    stack.append(d)
+        return [nid for nid in graph.active_topological_order()
+                if nid in needed and self.agent.kernel.permitted(graph.nodes[nid])]
 
     def _select_rollout_nodes(self) -> Tuple[List[str], List[str], Dict[str, str]]:
         """Choose each port's incumbent under the kernel's usual evidence and cost policy.
@@ -477,10 +584,10 @@ class UnifiedControlAgent:
         evaluable: set[str] = set(graph.input_names)
         for nid in graph.active_topological_order():
             nd = graph.nodes[nid]
-            if not all(d in evaluable for d in nd.deps):
+            if not self.agent.kernel.permitted(nd) or not all(d in evaluable for d in nd.deps):
                 continue
             evaluable.add(nid)
-            if nd.target_port == "a_reflex":
+            if nd.target_port == "a_reflex" or (nd.target_port == "value" and nd.status != "consolidated"):
                 continue
             # Selection uses error evidence and execution cost before seeing a rollout row.
             cost = nd.mean_f2_cost(self.agent.kernel.config.tape_step_cost)
@@ -490,52 +597,90 @@ class UnifiedControlAgent:
             if winner is not None:
                 chosen_by_port[port] = winner
 
-        def closure(roots: List[str]) -> List[str]:
-            needed: set = set(roots)
-            stack = list(roots)
-            while stack:
-                cur = stack.pop()
-                nd = graph.nodes.get(cur)
-                if nd is None:
-                    continue
-                for d in nd.deps:
-                    if d in graph.nodes and graph.nodes[d].is_active and d not in needed:
-                        needed.add(d)
-                        stack.append(d)
-            return [nid for nid in graph.active_topological_order() if nid in needed]
-
         dx_roots = [nid for port, nid in chosen_by_port.items() if port.startswith("dx") or port == "dopamine"]
         pain_roots = [chosen_by_port["pain"]] if "pain" in chosen_by_port else []
-        return closure(dx_roots), closure(pain_roots), chosen_by_port
+        for pol in self.agent.kernel.readable_policies().values():
+            if pol.target_port.startswith("dx") or pol.target_port == "dopamine":
+                dx_roots.extend(pol.key_names)
+            elif pol.target_port == "pain":
+                pain_roots.extend(pol.key_names)
+        return self._dependency_closure(dx_roots), self._dependency_closure(pain_roots), chosen_by_port
 
-    def _eval_chain_batch(self, mat: Dict[str, np.ndarray], chain: List[str], B: int) -> float:
+    def _eval_chain_batch(
+        self, mat: Dict[str, np.ndarray], chain: List[str], B: int,
+        branch: Optional[_RolloutState] = None,
+    ) -> float:
         """Evaluate ``chain`` nodes in-place over a batch of B rows; return per-row F2 cost."""
         row_f2_cost = 0.0
         step_cost = self.agent.kernel.config.tape_step_cost
+        invalid: set[str] = set()
         for nid in chain:
             nd = self.agent.graph.nodes[nid]
             if not all(d in mat for d in nd.deps):
                 continue
             row_f2_cost += nd.mean_f2_cost(step_cost)
-            if not nd.stateful and nd.expr_tree is not None:
-                arr = nd.expr_tree.eval_batch(mat, atomic_ops=_ATOMICS, lifted_ops=None)
+            if not nd.stateful and nd.expr_tree is not None and invalid.isdisjoint(nd.deps):
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    arr = nd.expr_tree.eval_batch(mat, atomic_ops=_ATOMICS, lifted_ops=None)
                 if arr is not None:
                     vals = nd.scale * arr + nd.bias
-                    if np.all(np.isfinite(vals)):
-                        mat[nid] = np.clip(vals, -1e6, 1e6)
+                    if np.all(np.abs(vals) <= 1e9):
+                        mat[nid] = vals
                         continue
-            out_col = np.empty(B, dtype=np.float64)
-            ok = True
+            # A fault in one candidate must not change how all its siblings are scored.
+            out_col = np.full(B, np.nan, dtype=np.float64)
+            images = branch.images.setdefault(nid, [nd.image] * B) if branch is not None and nd.stateful else None
             for b in range(B):
-                row_map = {k: float(v[b]) for k, v in mat.items()}
-                val, _ = self.agent.graph.evaluate_node_forward(nd, row_map, trace=False)
-                if val is None:
-                    ok = False
-                    break
-                out_col[b] = val
-            if ok:
-                mat[nid] = out_col
+                row = {k: float(mat[k][b]) for k in nd.deps}
+                run = nd.program.run(row, image=images[b] if images is not None else nd.image, trace=False)
+                if run.status == "end":
+                    val = float(run.image.cells[nd.program.output])
+                    if isfinite(val) and abs(val) <= 1e9:
+                        out_col[b] = val
+            mat[nid] = out_col
+            if not np.all(np.isfinite(out_col)):
+                invalid.add(nid)
         return row_f2_cost
+
+    def _rollout_port(
+        self, port: str, chosen: Dict[str, str], mat: Dict[str, np.ndarray],
+        B: int, branch: Optional[_RolloutState],
+    ) -> np.ndarray:
+        """Use the same case readout as real prediction, with per-row fallback."""
+        nid = chosen.get(port)
+        pred = mat.get(nid) if nid is not None else None
+        mean = self.agent.graph.port_mean[port]
+        valid = None
+        if pred is None:
+            base = np.full(B, mean, dtype=np.float64)
+        else:
+            valid = np.isfinite(pred)
+            base = np.where(valid, pred, mean)
+        if self.agent.graph.memory.policies:
+            base, _ = self._eval_memory_port_batch(port, mat, base, branch=branch, rule_used=valid)
+        if branch is not None and nid is not None and valid is not None and np.any(valid):
+            branch.used.add(nid)
+        return base
+
+    def _advance_imagination(
+        self, branch: _RolloutState, mat: Dict[str, np.ndarray],
+        observed: Dict[str, np.ndarray],
+    ) -> None:
+        """Route predicted outcomes only to forked Tape images, with no live feedback."""
+        for nid, images in branch.images.items():
+            node = self.agent.graph.nodes[nid]
+            target = observed.get(node.target_port)
+            if target is None or nid not in mat:
+                continue
+            for b, image in enumerate(images):
+                if not isfinite(mat[nid][b]):
+                    continue
+                row = {k: float(mat[k][b]) for k in node.deps}
+                row["feedback.actual"] = float(target[b])
+                run = node.program.run(row, image=image, feedback=True, trace=False)
+                branch.extra_cost += run.cost * self.agent.kernel.config.tape_step_cost
+                if run.status == "end":
+                    images[b] = run.image
 
     def _step_dynamics_batch(
         self,
@@ -546,6 +691,8 @@ class UnifiedControlAgent:
         chosen: Dict[str, str],
         *,
         reward_out: Optional[np.ndarray] = None,
+        branch: Optional[_RolloutState] = None,
+        advance: bool = True,
     ) -> Tuple[np.ndarray, float]:
         B = cur.shape[0]
         mat: Dict[str, np.ndarray] = {f"s{i}": cur[:, i] for i in range(self.obs_dim)}
@@ -553,23 +700,22 @@ class UnifiedControlAgent:
             for k in range(self.lag):
                 mat[f"pa{k}"] = q_buf[:, k]
         mat["a"] = a_vec
-        row_f2_cost = self._eval_chain_batch(mat, dx_chain, B)
+        row_f2_cost = self._eval_chain_batch(mat, dx_chain, B, branch)
+        feedback: Dict[str, np.ndarray] = {}
         if reward_out is not None:
             # Reward is predicted on the same pre-action frame as the dynamics.
-            base = mat.get(chosen.get("dopamine", ""), None)
-            if base is None:
-                base = np.full(B, self.agent.graph.port_mean["dopamine"], dtype=np.float64)
-            reward, _ = self._eval_memory_port_batch("dopamine", mat, base)
+            reward = self._rollout_port("dopamine", chosen, mat, B, branch)
             # Don't let extrapolated polynomial rewards dominate known hazards.
             np.clip(reward, -self._reward_scale, self._reward_scale, out=reward_out)
+            feedback["dopamine"] = reward_out
         nxt = np.empty_like(cur)
         for i in range(self.obs_dim):
-            nid_p = chosen.get(f"dx{i}")
-            if nid_p is not None and nid_p in mat:
-                delta = mat[nid_p]
-            else:
-                delta = np.full(B, self.agent.graph.port_mean[f"dx{i}"], dtype=np.float64)
+            port = f"dx{i}"
+            delta = self._rollout_port(port, chosen, mat, B, branch)
+            feedback[port] = delta
             nxt[:, i] = np.clip(cur[:, i] + delta, -20.0, 20.0)
+        if branch is not None and advance and branch.images:
+            self._advance_imagination(branch, mat, feedback)
         return nxt, row_f2_cost * B
 
     def _eval_memory_pain_batch(
@@ -586,19 +732,25 @@ class UnifiedControlAgent:
         port: str,
         batch_mat: Mapping[str, np.ndarray],
         base: np.ndarray,
+        *,
+        branch: Optional[_RolloutState] = None,
+        rule_used: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, bool]:
-        pols = self.agent.graph.memory.active_policies(port)
+        pols = self.agent.kernel.readable_policies(port)
         if not pols:
             return base, False
         B = len(base)
         best_dist = np.full(B, float("inf"), dtype=np.float64)
         out = base.copy()
-        has_cases = False
-        for pid, pol in pols.items():
+        owners = np.full(B, -1, dtype=int)
+        for idx, (pid, pol) in enumerate(pols.items()):
+            if port == "value" and pol.status != "consolidated":
+                continue
+            if branch is not None:
+                branch.extra_cost += B * self.agent.graph.memory.read_cost
             cases = self.agent.graph.memory.cases_for_policy(pid)
             if not cases or any(nm not in batch_mat for nm in pol.key_names):
                 continue
-            has_cases = True
             q = np.column_stack([batch_mat[nm] for nm in pol.key_names])  # (B, K)
             c_keys = np.asarray([c.key_vec for c in cases], dtype=np.float64)  # (C, K)
             c_vals = np.asarray([c.value for c in cases], dtype=np.float64)    # (C,)
@@ -607,15 +759,22 @@ class UnifiedControlAgent:
             dists = np.sqrt(np.mean(diff * diff, axis=2))  # (B, C)
             min_idx = np.argmin(dists, axis=1)
             min_d = dists[np.arange(B), min_idx]
-            hit_mask = (min_d <= pol.match_radius) & (min_d < best_dist)
+            pred = c_vals[min_idx]
+            if pol.payload_kind == "residual":
+                pred = base + pred
+            hit_mask = (min_d <= pol.match_radius) & (min_d < best_dist) & (np.abs(pred) <= 1e7)
             if np.any(hit_mask):
                 best_dist[hit_mask] = min_d[hit_mask]
-                matched_vals = c_vals[min_idx[hit_mask]]
-                if pol.payload_kind == "residual":
-                    out[hit_mask] = base[hit_mask] + matched_vals
-                else:
-                    out[hit_mask] = matched_vals
-        return out, has_cases
+                out[hit_mask] = pred[hit_mask]
+                owners[hit_mask] = idx
+        for idx, (pid, pol) in enumerate(pols.items()):
+            mask = owners == idx
+            if np.any(mask):
+                if branch is not None:
+                    branch.used.add(pid)
+                if rule_used is not None and pol.payload_kind != "residual":
+                    rule_used[mask] = False
+        return out, bool(np.any(owners >= 0))
 
     def _eval_system1_reflex(self, state_vec: np.ndarray, pending: Sequence[int]) -> Tuple[Optional[int], Optional[str], float]:
         """Evaluate the best active direct Tape node on port ``a_reflex`` (System-1)."""
@@ -626,11 +785,11 @@ class UnifiedControlAgent:
         step_units = 0
         candidates: Dict[str, Tuple[float, float]] = {}
 
-        for nid in self.agent.graph.active_topological_order():
+        for nid in self._dependency_closure(list(act_reflex)):
             nd = self.agent.graph.nodes[nid]
             if not self.agent.graph.all_deps_available(nd, node_map):
                 continue
-            if nd.target_port == "a_reflex" and "a" in nd.deps:
+            if nd.target_port == "a_reflex" and self.agent.graph.depends_on_any(nid, ("a",)):
                 continue
             val, run = self.agent.graph.evaluate_node_forward(nd, node_map, trace=False)
             step_units += run.cost
@@ -653,17 +812,27 @@ class UnifiedControlAgent:
         H = len(self._action_seqs[0])
         seq_arr = np.asarray(self._action_seqs, dtype=np.float64)  # (B, H)
         cur = np.repeat(state_vec[None, :], B, axis=0)
+        queue = list(pending) + [self.action_space[0]] * max(self.lag - len(pending), 0)
         q_buf = (
-            np.repeat(np.asarray(pending, dtype=np.float64)[None, :], B, axis=0)
+            np.repeat(np.asarray(queue[:self.lag], dtype=np.float64)[None, :], B, axis=0)
             if self.lag > 0
             else None
         )
         dx_chain, pain_chain, chosen = self._select_rollout_nodes()
         has_pain_node = "pain" in chosen
-        has_pain_mem = bool(self.agent.graph.memory.active_policies("pain"))
+        has_pain_mem = bool(self.agent.kernel.readable_policies("pain"))
         has_reward = self._learn_reward and (
-            "dopamine" in chosen or bool(self.agent.graph.memory.active_policies("dopamine"))
+            "dopamine" in chosen or bool(self.agent.kernel.readable_policies("dopamine"))
         )
+        branch = _RolloutState()
+        nid_val = chosen.get("value") if self._learn_reward else None
+        value_roots = [nid_val] if nid_val is not None else []
+        if self._learn_reward:
+            for policy in self.agent.kernel.readable_policies("value").values():
+                if policy.status == "consolidated":
+                    value_roots.extend(policy.key_names)
+        use_leaf_value = bool(value_roots)
+        value_chain = self._dependency_closure(value_roots) if use_leaf_value else []
         reward = np.zeros(B, dtype=np.float64) if has_reward else None
         obs_std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-2))
 
@@ -671,28 +840,28 @@ class UnifiedControlAgent:
         total_cost = 0.0
         disc = 1.0
         pre_lag_disc = 0.25 if self.lag > 0 else 1.0
+        first_pain = None
+        v_leaf = None
 
         for step_i in range(H):
             nxt, c_dx = self._step_dynamics_batch(
-                cur, q_buf, seq_arr[:, step_i], dx_chain, chosen, reward_out=reward
+                cur, q_buf, seq_arr[:, step_i], dx_chain, chosen, reward_out=reward,
+                branch=branch, advance=step_i < H - 1,
             )
             total_cost += c_dx
 
             # Hazard & trap memory are functions of the RESULTING state ns
             nmat: Dict[str, np.ndarray] = {f"s{i}": nxt[:, i] for i in range(self.obs_dim)}
-            c_pain = self._eval_chain_batch(nmat, pain_chain, B)
+            c_pain = self._eval_chain_batch(nmat, pain_chain, B, branch)
             total_cost += c_pain * B
-            nid_pain = chosen.get("pain")
-            if nid_pain is not None and nid_pain in nmat:
-                base_pain = np.clip(nmat[nid_pain], 0.0, 2.0)
-            else:
-                base_pain = np.full(B, float(np.clip(self.agent.graph.port_mean["pain"], 0.0, 2.0)), dtype=np.float64)
-            pain_vec, _ = self._eval_memory_pain_batch(nmat, base_pain)
+            pain_vec = np.clip(self._rollout_port("pain", chosen, nmat, B, branch), 0.0, 2.0)
+            if step_i == 0:
+                first_pain = pain_vec
 
             # Small normalized controllable-state tiebreaker (never dominates a real hazard signal)
             z = (nxt - self._obs_mean[None, :]) / obs_std[None, :]
             norm_sq = np.mean((z * self._ctrl_mask[None, :]) ** 2, axis=1)
-            coef = 0.002 if (has_pain_node or has_pain_mem or has_reward) else 0.02
+            coef = 0.002 if (has_pain_node or has_pain_mem or has_reward or use_leaf_value) else 0.02
             step_risk = pain_vec + coef * norm_sq
             if reward is not None:
                 step_risk -= self.config.dopamine_weight * reward
@@ -700,7 +869,15 @@ class UnifiedControlAgent:
             w = pre_lag_disc if step_i < self.lag else disc
             cum_risk += w * step_risk
             if step_i >= self.lag:
-                disc *= 0.90
+                disc *= self.config.risk_discount
+            if use_leaf_value and step_i == H - 1:
+                leaf_missing = [nid for nid in value_chain if nid not in nmat]
+                if leaf_missing:
+                    c_val = self._eval_chain_batch(nmat, leaf_missing, B, branch)
+                    total_cost += c_val * B
+                v_lim = 20.0 * max(self._reward_scale, 1.0)
+                v_leaf = np.clip(self._rollout_port("value", chosen, nmat, B, branch), -v_lim, v_lim)
+                cum_risk -= disc * v_leaf
 
             cur = nxt
             if q_buf is not None:
@@ -708,23 +885,48 @@ class UnifiedControlAgent:
                     q_buf[:, :-1] = q_buf[:, 1:]
                 q_buf[:, -1] = seq_arr[:, step_i]
 
-        best_idx = int(np.argmin(cum_risk))
-        return int(seq_arr[best_idx, 0]), total_cost
+        total_cost += branch.extra_cost
+        # Compare distinct actions, not two continuations of the same action.
+        best_for_action: Dict[int, int] = {}
+        for b, seq in enumerate(self._action_seqs):
+            old = best_for_action.get(seq[0])
+            if old is None or cum_risk[b] < cum_risk[old]:
+                best_for_action[seq[0]] = b
+        offset = self._episodes_seen % len(self._tie_order)
+        order = self._tie_order[offset:] + self._tie_order[:offset]
+        ranked = sorted((a for a in order if a in best_for_action), key=lambda a: cum_risk[best_for_action[a]])
+        scores = tuple((a, float(cum_risk[best_for_action[a]])) for a in ranked)
+        action = ranked[0]
+        best_idx = best_for_action[action]
+        self.last_plan = ControlForecast(
+            action, scores, total_cost, scores[1][1] - scores[0][1] if len(scores) > 1 else 0.0,
+            tuple(sorted(branch.used)), float(first_pain[best_idx]),
+            float(v_leaf[best_idx]) if v_leaf is not None else None, H,
+        )
+        return action, total_cost
 
     def _update_controllable_inputs(self) -> None:
         """Graph-native controllability: which coordinates can actions actually move?
 
-        Rolls the grown dynamics under constant first-vs-last action from recent settled states;
+        Rolls the grown dynamics under each available action from recent settled states;
         coordinates with negligible divergence (external clocks) become gate-only for ``pain`` and
         are masked out of the state tiebreaker. Zero task knowledge.
         """
         graph = self.agent.graph
         if len(self.action_space) < 2:
             return
+        # Inferred restrictions expire with the evidence. Never change caller permissions.
+        inferred = self.agent.editor.inferred_gate_only
+        for port in ("pain", "value"):
+            inferred.pop(port, None)
         dx_chain, _, chosen = self._select_rollout_nodes()
-        if not any(p.startswith("dx") for p in chosen):
+        if not any(p.startswith("dx") for p in chosen) and not any(
+            pol.target_port.startswith("dx") for pol in self.agent.kernel.readable_policies().values()
+        ):
             return
-        frames = [f for f in graph.history[-48:] if all(f"s{i}" in f.node_values for i in range(self.obs_dim))]
+        frames = [f for f in graph.history[-48:] if f.event_kind == "frame" and all(
+            f"s{i}" in f.node_values for i in range(self.obs_dim)
+        )]
         if len(frames) < 8:
             return
         idx = np.linspace(0, len(frames) - 1, min(12, len(frames)), dtype=int)
@@ -736,19 +938,20 @@ class UnifiedControlAgent:
         )
         steps = max(self.lag + 4, self.config.horizon)
         finals = []
-        for a_const in (self.action_space[0], self.action_space[-1]):
+        for a_const in self.action_space:
             cur = base.copy()
             q = pend0.copy() if pend0 is not None else None
             av = np.full(len(idx), float(a_const), dtype=np.float64)
+            branch = _RolloutState()
             for _ in range(steps):
-                cur, _ = self._step_dynamics_batch(cur, q, av, dx_chain, chosen)
+                cur, _ = self._step_dynamics_batch(cur, q, av, dx_chain, chosen, branch=branch)
                 if q is not None:
                     if self.lag > 1:
                         q[:, :-1] = q[:, 1:]
                     q[:, -1] = av
             finals.append(cur)
         obs_std = np.sqrt(np.maximum(self._obs_m2 / max(self._obs_count, 1), 1e-2))
-        div = np.mean(np.abs(finals[0] - finals[1]), axis=0) / obs_std
+        div = np.mean(np.ptp(finals, axis=0), axis=0) / obs_std
         max_div = float(np.max(div))
         if max_div <= 1e-6:
             return
@@ -756,8 +959,14 @@ class UnifiedControlAgent:
         if float(np.sum(mask)) < 1.0:
             return
         self._ctrl_mask = mask
-        unctrl = tuple(f"s{i}" for i in range(self.obs_dim) if mask[i] < 0.5)
-        self.agent.editor.gate_only_inputs_by_port["pain"] = unctrl
+        # The planning tie-break only uses demonstrated influence. Forbidding
+        # a rule operand requires stronger evidence: a learned transition.
+        # A missing dx port predicts the same mean under every action by construction.
+        unctrl = tuple(f"s{i}" for i in range(self.obs_dim)
+                       if mask[i] < 0.5 and f"dx{i}" in chosen)
+        inferred["pain"] = unctrl
+        if "value" in self.agent.graph.target_names:
+            inferred["value"] = unctrl
 
     def _s2_utility(self) -> float:
         return -self._s2_pain_ema - self.config.reflex_cost_weight * self._s2_cost_ema
@@ -775,18 +984,8 @@ class UnifiedControlAgent:
         train: bool = True,
     ) -> Tuple[int, str, float, Optional[str]]:
         """Select action by letting System-1 (direct Tape) & System-2 (rollout) compete on unified utility."""
-        if train and self.total_steps < self.config.cold_start_steps:
-            # Diverse biased exploration during cold start explores both walls cleanly
-            if len(self.action_space) >= 2:
-                mode = self._episodes_seen % 3
-                if mode == 1:
-                    act = self.action_space[0] if self.rng.random() < 0.78 else self.action_space[-1]
-                    return int(act), "explore", 0.0, None
-                if mode == 2:
-                    act = self.action_space[-1] if self.rng.random() < 0.78 else self.action_space[0]
-                    return int(act), "explore", 0.0, None
-            return int(self.rng.choice(self.action_space)), "explore", 0.0, None
-        if train and float(self.rng.random()) < self.config.explore_eps:
+        self.last_plan = None
+        if train and (self.total_steps < self.config.cold_start_steps or float(self.rng.random()) < self.config.explore_eps):
             return int(self.rng.choice(self.action_space)), "explore", 0.0, None
 
         # Check if an active System-1 reflex exists in the unified graph
@@ -803,13 +1002,23 @@ class UnifiedControlAgent:
                 return s1_action, "system1", s1_cost, s1_nid
 
         # Otherwise run vectorized System-2 multi-step rollout and charge its real F2 Tape cost!
+        if s1_cost:
+            self.agent.kernel.charge_cost(s1_cost, phase="control", kind="system1_probe", target="a")
         s2_action, s2_cost = self._plan_system2_rollout(state_vec, pending)
         self.agent.kernel.charge_cost(s2_cost, phase="control", kind="system2_rollout", target="a")
         if train:
             self.system2_steps += 1
-        return s2_action, "system2", s2_cost, None
+        return s2_action, "system2", s2_cost + s1_cost, None
 
-    def _finish_episode(self, ep_next_states: List[np.ndarray], ep_pains: List[float]) -> None:
+    def _finish_episode(
+        self,
+        ep_next_states: List[np.ndarray],
+        ep_pains: List[float],
+        *,
+        ep_dopamines: Optional[List[float]] = None,
+        decisions: Optional[List[Dict[str, Any]]] = None,
+        terminated: bool = False,
+    ) -> None:
         """Settle post-episode discounted hazard indexed by the CAUSAL state ``ns`` where pain occurs.
 
         ``hazard[t] = max(pain[t], gamma * hazard[t+1])`` is the general return-to-go of terminal
@@ -840,46 +1049,99 @@ class UnifiedControlAgent:
             head = np.linspace(0, n - 9, 8, dtype=int).tolist()
             idxs = sorted(set(head + tail))
 
+        returns: Optional[np.ndarray] = None
+        if self._learn_reward and ep_dopamines is not None and "value" in self.agent.graph.target_names:
+            v_lim = 20.0 * max(self._reward_scale, 1.0)
+            running_v = 0.0
+            if not terminated:
+                pv = self.agent.preview(self._build_obs_map(ep_next_states[-1], (), action=0))
+                hit = pv.chosen_memory_hits["value"]
+                if hit is not None and self.agent.graph.memory.policies[hit.policy_id].status == "consolidated":
+                    running_v = float(np.clip(pv.formal_preds["value"], -v_lim, v_lim))
+                elif pv.chosen_nodes["value"] in self.agent.graph.consolidated_nodes("value"):
+                    running_v = float(np.clip(pv.rule_preds["value"], -v_lim, v_lim))
+            returns = np.zeros(n, dtype=np.float64)
+            for t in range(n - 1, -1, -1):
+                # The arrival state is AFTER transition t. Its value starts at t+1.
+                returns[t] = running_v
+                r_t = self.config.dopamine_weight * float(ep_dopamines[t]) - float(ep_pains[t])
+                running_v = r_t + gamma * running_v
+
+        if decisions is not None:
+            for t, decision in enumerate(decisions):
+                forecast = decision["plan"]
+                if forecast is None:
+                    continue
+                decision["arrival_error"] = float(hazards[t]) - forecast.arrival_pain
+                leaf = t + forecast.horizon - 1
+                if returns is not None and forecast.leaf_value is not None and leaf < n:
+                    decision["leaf_error"] = float(returns[leaf]) - forecast.leaf_value
+
+        learn_hazard = bool(idxs)
+        if not idxs and returns is not None:
+            idxs = np.linspace(0, n - 1, min(4, n), dtype=int).tolist()
         for j, t in enumerate(idxs):
+            step_targets = {"pain": float(hazards[t])} if learn_hazard else {}
+            # A truncated endpoint has no observed future. Do not validate on its own bootstrap.
+            if returns is not None and (t < n - 1 or terminated):
+                step_targets["value"] = float(returns[t])
+            if not step_targets:
+                continue
+            decision = decisions[t] if decisions is not None else None
+            signals = dict(decision["signals"]) if decision is not None else {}
+            if decision is not None:
+                for name in ("arrival_error", "leaf_error"):
+                    if name in decision:
+                        signals[name] = decision[name]
+            self.agent.kernel.set_event_context(
+                origin_step=decision["step"] if decision is not None else None,
+                event_kind="arrival", signals=signals,
+            )
             frozen = self.agent.predict(self._build_obs_map(ep_next_states[t], (), action=0))
-            self.agent.settle(
+            rep = self.agent.settle(
                 frozen,
-                {"pain": float(hazards[t])},
+                step_targets,
                 allow_edits=(j == len(idxs) - 1 or ep_pains[t] > 0.5),
             )
+            self._watch_promotions(rep)
+
         if self._episodes_seen % 5 == 0:
             self._update_controllable_inputs()
 
-    def _wake_best_dormant(self, port: str) -> Optional[str]:
+    def _watch_promotions(self, rep: Mapping[str, Any]) -> None:
+        """Both frame and delayed evidence can put a capability on probation."""
+        if not self.config.enable_self_meta or not rep.get("promoted"):
+            return
+        watched = {item["nid"] for item in self._watched_promotions}
+        for nid in rep["promoted"]:
+            entity = self.agent.graph.nodes.get(nid) or self.agent.graph.memory.policies.get(nid)
+            if entity is None or nid in watched or entity.target_port == "a_reflex":
+                continue
+            self._watched_promotions.append(dict(
+                nid=nid, port=entity.target_port, pre_util=0.0, eps_checked=0, ep_utils=[],
+            ))
+
+    def _wake_best_dormant(self, port: str, *, exclude: Optional[str] = None) -> Optional[str]:
         """Restore the highest-value dormant capability on ``port`` if present."""
-        dormant = self.agent.graph.dormant_nodes(port)
+        dormant = {k: n for k, n in self.agent.graph.dormant_nodes(port).items()
+                   if self.agent.kernel.may_restore(n)}
+        dormant.pop(exclude, None)
         if not dormant:
             return None
         best_nd = max(dormant.values(), key=lambda n: (n.total_value, -n.robust_err))
-        if any(
-            d in self.agent.graph.nodes and self.agent.graph.nodes[d].status == "archived"
-            for d in best_nd.deps
-        ):
-            return None
-        for d in best_nd.deps:
-            dep_nd = self.agent.graph.nodes.get(d)
-            if dep_nd is not None and dep_nd.status == "dormant":
-                dep_nd.status = "consolidated"
-                dep_nd.bad_streak = 0
-                dep_nd.wake_count += 1
-        best_nd.status = "consolidated"
-        best_nd.bad_streak = 0
-        best_nd.live_uses = 0
-        best_nd.live_gain_sum = 0.0
-        best_nd.live_cost_sum = 0.0
-        best_nd.live_window_gains = []
-        best_nd.wake_count += 1
+        stack = [best_nd]
+        while stack:
+            node = stack.pop()
+            if node.status == "dormant":
+                self.agent.kernel.reactivate(node)
+                stack.extend(self.agent.graph.nodes[d] for d in node.deps if d in self.agent.graph.nodes)
         self.agent.graph.port_err_ema[port] = best_nd.recent_err_ema
         self.agent.graph.invalidate_topo()
         return best_nd.node_id
 
     def _on_episode_end_ratchet(
-        self, ep_steps: int, max_steps: int, ep_pain: float, ep_dopamine: float = 0.0
+        self, ep_steps: int, max_steps: int, ep_pain: float, ep_dopamine: float = 0.0,
+        *, used: Optional[set[str]] = None,
     ) -> None:
         """Task-level F5 ratchet: demote harmful newly promoted nodes and feed delta back."""
         if not self.config.enable_self_meta:
@@ -895,9 +1157,18 @@ class UnifiedControlAgent:
 
         kept: List[Dict[str, Any]] = []
         for item in self._watched_promotions:
-            nd = self.agent.graph.nodes.get(item["nid"])
-            if nd is None or nd.status != "provisional":
+            nid = item["nid"]
+            nd = self.agent.graph.nodes.get(nid)
+            entity = nd or self.agent.graph.memory.policies.get(nid)
+            if entity is None or entity.status not in ("provisional", "consolidated", "active"):
                 continue
+            if used is not None:
+                if nid not in used:
+                    kept.append(item)
+                    continue
+                if item["eps_checked"] == 0:
+                    previous = self._ep_util_history[-6:-1]
+                    item["pre_util"] = float(np.mean(previous)) if previous else ep_util
             item["eps_checked"] += 1
             item["ep_utils"].append(ep_util)
             if item["eps_checked"] < 3:
@@ -906,9 +1177,15 @@ class UnifiedControlAgent:
             delta = float(np.mean(item["ep_utils"])) - float(item["pre_util"])
             port = str(item["port"])
             if delta < -0.12:
-                self.agent.kernel._demote_or_hibernate(nd)
-                self.agent.graph.invalidate_topo()
-                self._wake_best_dormant(port)
+                if nd is not None:
+                    self.agent.kernel._demote_or_hibernate(nd)
+                    self.agent.graph.invalidate_topo()
+                    self._wake_best_dormant(port, exclude=nid)
+                elif entity.status == "consolidated":
+                    entity.status = "dormant"
+                else:
+                    entity.status = "archived"
+                    self.agent.graph.memory.remove_policy_cases(nid)
                 self._ratchet_demotions.append((item["nid"], port, round(delta, 4)))
                 if self.agent.plasticity_ctrl is not None:
                     self.agent.plasticity_ctrl.record_task_feedback(port, delta)
@@ -940,18 +1217,22 @@ class UnifiedControlAgent:
         trials, rule credit, demonstrations or mode estimates are updated.
         """
         self.agent.kernel.ensure_ready()
-        if train:
-            return self._run_episode(env, max_steps, train=True)
-        saved = [(nd, nd.image, nd.faults) for nd in self.agent.graph.nodes.values()]
+        saved = [] if train else [(nd, nd.image, nd.faults) for nd in self.agent.graph.nodes.values()]
+        self.last_plan = None
+        self.last_episode_trace = []
         try:
-            return self._run_episode(env, max_steps, train=False)
+            return self._run_episode(env, max_steps, train=train)
         finally:
+            self.agent.kernel.cancel_pending()
             for nd, image, faults in saved:
                 nd.image, nd.faults = image, faults
 
     def _run_episode(self, env: Any, max_steps: int, *, train: bool) -> Dict[str, Any]:
         s = np.asarray(env.reset(), dtype=np.float64).reshape(-1)
-        pending: Deque[int] = deque([0] * self.lag, maxlen=max(self.lag, 1))
+        if s.size != self.obs_dim or not np.all(np.isfinite(s)):
+            raise ValueError("invalid initial environment observation")
+        pending = self._initial_pending(env)
+        used: set[str] = set()
         ep_pain = 0.0
         ep_dopamine = 0.0
         ep_s1 = 0
@@ -959,6 +1240,8 @@ class UnifiedControlAgent:
         ep_cost = 0.0
         ep_next_states: List[np.ndarray] = []
         ep_pains: List[float] = []
+        ep_dopamines: List[float] = []
+        terminated = False
         steps = 0
 
         for step_idx in range(max_steps):
@@ -977,15 +1260,37 @@ class UnifiedControlAgent:
                 ep_s2 += 1
 
             obs_map = self._build_obs_map(s, pend_list, action=action)
+            signals = {
+                "action": float(action), "cost": act_cost, "system1": float(mode == "system1"),
+                "system2": float(mode == "system2"), "explore": float(mode == "explore"),
+            }
+            plan = self.last_plan
+            if plan is not None:
+                used.update(plan.used)
+                signals.update(
+                    gap=plan.gap, best_risk=plan.risk_by_action[0][1], search_cost=plan.cost,
+                    branch_count=float(len(self._action_seqs)), horizon=float(plan.horizon),
+                    arrival_pain=plan.arrival_pain,
+                )
+                if plan.leaf_value is not None:
+                    signals["leaf_value"] = plan.leaf_value
+            elif s1_nid is not None:
+                used.update(self._dependency_closure([s1_nid]))
+            self.agent.kernel.set_event_context(signals=signals)
             frozen = self.agent.predict(obs_map)
 
             ns_raw, sig, done = env.step(action)
             ns = np.asarray(ns_raw, dtype=np.float64).reshape(-1)
+            if ns.size != self.obs_dim or not np.all(np.isfinite(ns)):
+                raise ValueError("invalid environment observation")
             pain = float(getattr(sig, "pain", 0.0))
             dopamine = float(getattr(sig, "dopamine", 0.0))
             if not (isfinite(dopamine) and isfinite(pain)):
-                self.agent.advance(frozen, {})
                 raise ValueError("environment feedback must be finite")
+            self.last_episode_trace.append(dict(
+                step=frozen.step, action=action, mode=mode, plan=plan, signals=signals,
+                predictions=dict(frozen.formal_preds), pain=pain, dopamine=dopamine,
+            ))
             ep_pain += pain
             ep_dopamine += dopamine
             steps += 1
@@ -993,6 +1298,7 @@ class UnifiedControlAgent:
                 self._observe_feedback(pain, dopamine)
                 ep_next_states.append(ns.copy())
                 ep_pains.append(pain)
+                ep_dopamines.append(dopamine)
             net_loss = pain - self.config.dopamine_weight * dopamine if self._learn_reward else pain
 
             # Compare modes in the same units as rollout, after genuine feedback.
@@ -1059,22 +1365,9 @@ class UnifiedControlAgent:
                     external_ref_costs=ext_costs if ext_costs else None,
                     external_ref_errs=ext_errs if ext_errs else None,
                 )
+                self._watch_promotions(settle_rep)
             else:
-                settle_rep = self.agent.advance(frozen, targets)
-            if train and self.config.enable_self_meta and settle_rep.get("promoted"):
-                baseline_u = float(np.mean(self._ep_util_history[-5:])) if self._ep_util_history else 0.0
-                for nid in settle_rep["promoted"]:
-                    nd = self.agent.graph.nodes.get(nid)
-                    if nd is not None and nd.status == "provisional" and nd.target_port != "a_reflex":
-                        self._watched_promotions.append(
-                            {
-                                "nid": nid,
-                                "port": nd.target_port,
-                                "pre_util": baseline_u,
-                                "eps_checked": 0,
-                                "ep_utils": [],
-                            }
-                        )
+                self.agent.advance(frozen, targets)
 
             if self.lag > 0:
                 pending.append(int(action))
@@ -1082,11 +1375,19 @@ class UnifiedControlAgent:
                 self.total_steps += 1
             s = ns
             if done:
+                # An explicit terminal event still counts on the very last allowed step.
+                terminated = not bool(getattr(sig, "truncated", False))
                 break
 
         if train:
-            self._finish_episode(ep_next_states, ep_pains)
-            self._on_episode_end_ratchet(steps, max_steps, ep_pain, ep_dopamine)
+            self._finish_episode(
+                ep_next_states,
+                ep_pains,
+                ep_dopamines=ep_dopamines,
+                decisions=self.last_episode_trace,
+                terminated=terminated,
+            )
+            self._on_episode_end_ratchet(steps, max_steps, ep_pain, ep_dopamine, used=used)
         return {
             "steps": steps,
             "pain": ep_pain,

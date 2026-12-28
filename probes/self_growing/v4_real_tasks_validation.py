@@ -17,7 +17,10 @@ unseen domains strictly using local real datasets / nonlinear physics:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import gzip
+import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -42,6 +45,7 @@ from core.legacy.env.flappy import Flappy
 from core.legacy.env.mountaincar_env import DelayedMountainCar
 from core.self_growing.v4 import (
     LearningCore,
+    PassiveConfig,
     SelfPlasticityConfig,
     UnifiedControlAgent,
     UnifiedControlConfig,
@@ -131,37 +135,59 @@ def _eval_ranking_metrics(
 ) -> Dict[str, float]:
     mrr10: List[float] = []
     rec1: List[float] = []
+    hit1: List[float] = []
+    constant_queries = 0
     ndcg5: List[float] = []
     all_labels: List[int] = []
     all_scores: List[float] = []
     for items in queries_scored:
+        if not items or any(not math.isfinite(sc) for sc, _ in items):
+            raise ValueError("expected non-empty queries with finite retrieval scores")
         ranked = sorted(items, key=lambda x: -x[0])
         for sc, y in ranked:
             all_scores.append(float(sc))
             all_labels.append(int(y))
-        rec1.append(1.0 if ranked and ranked[0][1] == 1 else 0.0)
+        n_rel = sum(y for _, y in items)
+        constant_queries += int(ranked[0][0] == ranked[-1][0])
+        # Expected metrics under uniformly random permutations WITHIN exact ties.
+        # For MRR, sample without replacement until the first positive in a block.
         rr = 0.0
-        for rank_idx, (_, y) in enumerate(ranked[:10], start=1):
-            if y == 1:
-                rr = 1.0 / float(rank_idx)
+        dcg = 0.0
+        offset, survival = 0, 1.0
+        for _, tied in groupby(ranked, key=lambda pair: pair[0]):
+            group = list(tied)
+            positives = sum(y for _, y in group)
+            share = positives / len(group)
+            if offset == 0:
+                hit1.append(share)
+                rec1.append(share / max(n_rel, 1))
+            for i in range(min(len(group), 10 - offset)):
+                rank = offset + i + 1
+                if rank <= 5:
+                    dcg += share / math.log2(rank + 1.0)
+                if survival > 0.0:
+                    hit = positives / (len(group) - i)
+                    rr += survival * hit / rank
+                    survival *= 1.0 - hit
+            offset += len(group)
+            if offset >= 10:
                 break
         mrr10.append(rr)
-        dcg = 0.0
-        for rank_idx, (_, y) in enumerate(ranked[:5], start=1):
-            if y == 1:
-                dcg += 1.0 / math.log2(rank_idx + 1.0)
-        n_rel = sum(y for _, y in items)
         idcg = sum(1.0 / math.log2(r + 1.0) for r in range(1, min(5, n_rel) + 1))
         ndcg5.append(dcg / max(idcg, 1e-8))
     return {
         "mrr_10": round(float(mean(mrr10)), 4),
+        "hit_1": round(float(mean(hit1)), 4),
         "recall_1": round(float(mean(rec1)), 4),
+        "constant_query_frac": round(constant_queries / len(queries_scored), 4),
         "ndcg_5": round(float(mean(ndcg5)), 4),
         "auroc": round(_auroc(all_labels, all_scores), 4),
     }
 
 
-def run_r1_dureader_rerank(base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11)) -> Dict[str, Any]:
+def run_r1_dureader_rerank(
+    base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11), *, enable_regulation: Optional[bool] = None
+) -> Dict[str, Any]:
     rows: List[Dict[str, Any]] = []
     with gzip.open(DU_READER_PATH, "rt", encoding="utf-8") as f:
         for line in f:
@@ -207,7 +233,7 @@ def run_r1_dureader_rerank(base_core: LearningCore, seeds: Tuple[int, ...] = (10
 
     lex_metrics = _eval_ranking_metrics(lex_scored)
 
-    arm_results: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
+    arm_results: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": [], "base_core_passive": []}
     for seed in seeds:
         rng = np.random.default_rng(700 + seed)
         # Build balanced 360-step stream strictly from train_q
@@ -234,14 +260,17 @@ def run_r1_dureader_rerank(base_core: LearningCore, seeds: Tuple[int, ...] = (10
             else:
                 stream_samples.append(neg_pool[int(rng.integers(0, len(neg_pool)))])
 
-        for arm in ("cold", "base_core"):
-            core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
+        for arm in ("cold", "base_core", "base_core_passive"):
+            core = base_core.clone(seed_offset=seed) if arm != "cold" else None
             ag = UnifiedSelfGrowingAgent(
                 feat_names,
                 ("y",),
                 max_history=200,
                 enable_self_meta=True,
+                enable_regulation=enable_regulation,
                 plasticity_config=SelfPlasticityConfig(seed=seed),
+                passive_config=PassiveConfig() if arm == "base_core_passive" else None,
+                kernel_config=UnifiedKernelConfig(probability_ports=("y",)),
                 seed=seed,
                 learning_core=core,
                 stream=f"r1_{arm}_{seed}",
@@ -265,17 +294,22 @@ def run_r1_dureader_rerank(base_core: LearningCore, seeds: Tuple[int, ...] = (10
             ]
             arm_results[arm].append({
                 **metrics,
+                "internal": dict(ag.kernel.regulation.counts) if ag.kernel.regulation else {},
                 "cost": round(float(ag.kernel.total_cost_spent), 3),
                 "idle_frac": round(ag.plasticity_ctrl.summary()["idle_frac"], 3) if ag.plasticity_ctrl else 0.0,
                 "rules": rules,
             })
 
+    measures = (*lex_metrics, "cost", "idle_frac")
     return {
         "train_queries": len(train_q),
         "test_queries": len(test_q),
+        "test_candidates": sum(map(len, test_packed)),
+        "multi_positive_queries": sum(sum(y for _, y in row) > 1 for row in test_packed),
+        "tie_handling": "expected_within_equal_scores",
         "lexical_baseline": lex_metrics,
-        "cold_mean": {k: round(float(mean(r[k] for r in arm_results["cold"])), 4) for k in ("mrr_10", "recall_1", "ndcg_5", "auroc", "cost", "idle_frac")},
-        "base_core_mean": {k: round(float(mean(r[k] for r in arm_results["base_core"])), 4) for k in ("mrr_10", "recall_1", "ndcg_5", "auroc", "cost", "idle_frac")},
+        **{f"{arm}_mean": {k: round(float(mean(r[k] for r in runs)), 4) for k in measures}
+           for arm, runs in arm_results.items()},
         "per_seed": arm_results,
     }
 
@@ -284,7 +318,9 @@ def run_r1_dureader_rerank(base_core: LearningCore, seeds: Tuple[int, ...] = (10
 # R2: Real Hidden-Operator Symbolic Induction (math_op)
 # ---------------------------------------------------------------------------
 
-def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11)) -> Dict[str, Any]:
+def run_r2_math_op_induction(
+    base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11), *, enable_regulation: Optional[bool] = None
+) -> Dict[str, Any]:
     by_op: Dict[str, List[Tuple[float, float, float]]] = defaultdict(list)
     with open(MATH_OP_PATH, "r", encoding="utf-8") as f:
         for line in f:
@@ -316,18 +352,20 @@ def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (
         y_mean = float(mean(y for _, _, y in tr_pairs))
         base_mae = float(mean(abs(y - y_mean) for _, _, y in te_pairs))
 
-        op_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
+        op_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": [], "base_core_passive": []}
         for seed in seeds:
             rng = np.random.default_rng(300 + seed + ord(op))
             order = [tr_pairs[int(rng.integers(0, len(tr_pairs)))] for _ in range(120)]
-            for arm in ("cold", "base_core"):
-                core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
+            for arm in ("cold", "base_core", "base_core_passive"):
+                core = base_core.clone(seed_offset=seed) if arm != "cold" else None
                 ag = UnifiedSelfGrowingAgent(
                     ["a", "b"],
                     ("y",),
                     max_history=150,
                     enable_self_meta=True,
+                    enable_regulation=enable_regulation,
                     plasticity_config=SelfPlasticityConfig(seed=seed),
+                    passive_config=PassiveConfig() if arm == "base_core_passive" else None,
                     seed=seed,
                     learning_core=core,
                     stream=f"r2_{op}_{arm}_{seed}",
@@ -353,11 +391,15 @@ def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (
             "mean_baseline_mae": round(base_mae, 4),
             "cold_mae": round(float(mean(r["test_mae"] for r in op_res["cold"])), 4),
             "base_core_mae": round(float(mean(r["test_mae"] for r in op_res["base_core"])), 4),
+            "base_core_passive_mae": round(float(mean(r["test_mae"] for r in op_res["base_core_passive"])), 4),
             "cold_exact": round(float(mean(r["exact_rate"] for r in op_res["cold"])), 4),
             "base_core_exact": round(float(mean(r["exact_rate"] for r in op_res["base_core"])), 4),
+            "base_core_passive_exact": round(float(mean(r["exact_rate"] for r in op_res["base_core_passive"])), 4),
             "base_core_cost": round(float(mean(r["cost"] for r in op_res["base_core"])), 3),
+            "base_core_passive_cost": round(float(mean(r["cost"] for r in op_res["base_core_passive"])), 3),
             "cold_cost": round(float(mean(r["cost"] for r in op_res["cold"])), 3),
             "sample_rules": op_res["base_core"][0]["rules"],
+            "sample_passive_rules": op_res["base_core_passive"][0]["rules"],
         }
 
     # Mixed 4-op interleaved stream with operator identity inputs
@@ -374,18 +416,20 @@ def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (
             mix_te.append((np.asarray([a, b, *oh], dtype=np.float64), y))
 
     mix_base_mae = float(mean(abs(y - mean(yy for _, yy in mix_tr)) for _, y in mix_te))
-    mix_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
+    mix_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": [], "base_core_passive": []}
     for seed in seeds:
         rng = np.random.default_rng(900 + seed)
         order = [mix_tr[int(rng.integers(0, len(mix_tr)))] for _ in range(280)]
-        for arm in ("cold", "base_core"):
-            core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
+        for arm in ("cold", "base_core", "base_core_passive"):
+            core = base_core.clone(seed_offset=seed) if arm != "cold" else None
             ag = UnifiedSelfGrowingAgent(
                 mix_in,
                 ("y",),
                 max_history=200,
                 enable_self_meta=True,
+                enable_regulation=enable_regulation,
                 plasticity_config=SelfPlasticityConfig(seed=seed),
+                passive_config=PassiveConfig() if arm == "base_core_passive" else None,
                 seed=seed,
                 learning_core=core,
                 stream=f"r2_mix_{arm}_{seed}",
@@ -398,6 +442,7 @@ def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (
                 errs.append(abs(float(fr.formal_preds["y"]) - y))
             mix_res[arm].append({
                 "test_mae": round(float(mean(errs)), 4),
+                "internal": dict(ag.kernel.regulation.counts) if ag.kernel.regulation else {},
                 "exact_rate": round(float(mean(1.0 if e <= 0.1 else 0.0 for e in errs)), 4),
                 "cost": round(float(ag.kernel.total_cost_spent), 3),
             })
@@ -411,9 +456,12 @@ def run_r2_math_op_induction(base_core: LearningCore, seeds: Tuple[int, ...] = (
             "mean_baseline_mae": round(mix_base_mae, 4),
             "cold_mae": round(float(mean(r["test_mae"] for r in mix_res["cold"])), 4),
             "base_core_mae": round(float(mean(r["test_mae"] for r in mix_res["base_core"])), 4),
+            "base_core_passive_mae": round(float(mean(r["test_mae"] for r in mix_res["base_core_passive"])), 4),
             "base_core_exact": round(float(mean(r["exact_rate"] for r in mix_res["base_core"])), 4),
+            "base_core_passive_exact": round(float(mean(r["exact_rate"] for r in mix_res["base_core_passive"])), 4),
             "cold_exact": round(float(mean(r["exact_rate"] for r in mix_res["cold"])), 4),
             "base_core_cost": round(float(mean(r["cost"] for r in mix_res["base_core"])), 3),
+            "base_core_passive_cost": round(float(mean(r["cost"] for r in mix_res["base_core_passive"])), 3),
             "cold_cost": round(float(mean(r["cost"] for r in mix_res["cold"])), 3),
         },
     }
@@ -449,7 +497,8 @@ def _calibration_metrics(labels: Sequence[int], raw_scores: Sequence[float]) -> 
 
 
 def run_r3_wiki_zhihu_calibration(
-    base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11), *, test_start: int = 17000
+    base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11), *, test_start: int = 17000,
+    enable_regulation: Optional[bool] = None,
 ) -> Dict[str, Any]:
     if test_start < 17000:
         raise ValueError("Test window overlaps the training prefix")
@@ -517,16 +566,18 @@ def run_r3_wiki_zhihu_calibration(
     emp_metrics = _calibration_metrics(test_labels, emp_scores)
 
     feat_names = ["order_n", "top1_p", "margin12", "log_cnt", "norm_ent", "hit_ema"]
-    arm_results: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
+    arm_results: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": [], "base_core_passive": []}
     for seed in seeds:
-        for arm in ("cold", "base_core"):
-            core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
+        for arm in ("cold", "base_core", "base_core_passive"):
+            core = base_core.clone(seed_offset=seed) if arm != "cold" else None
             ag = UnifiedSelfGrowingAgent(
                 feat_names,
                 ("y",),
                 max_history=200,
                 enable_self_meta=True,
+                enable_regulation=enable_regulation,
                 plasticity_config=SelfPlasticityConfig(seed=seed),
+                passive_config=PassiveConfig() if arm == "base_core_passive" else None,
                 seed=seed,
                 learning_core=core,
                 kernel_config=UnifiedKernelConfig(probability_ports=("y",)),
@@ -554,6 +605,7 @@ def run_r3_wiki_zhihu_calibration(
             m = _calibration_metrics(test_labels, preds)
             arm_results[arm].append({
                 **m,
+                "internal": dict(ag.kernel.regulation.counts) if ag.kernel.regulation else {},
                 "cost": round(float(train_cost), 3),
                 "eval_cost": round(float(ag.kernel.total_cost_spent - train_cost), 3),
                 "chosen": dict(chosen),
@@ -573,6 +625,7 @@ def run_r3_wiki_zhihu_calibration(
         "empirical_top1_baseline": emp_metrics,
         "cold_mean": {k: round(float(mean(r[k] for r in arm_results["cold"])), 4) for k in ("brier", "ece_10", "auroc", "cal_acc", "cost", "idle_frac")},
         "base_core_mean": {k: round(float(mean(r[k] for r in arm_results["base_core"])), 4) for k in ("brier", "ece_10", "auroc", "cal_acc", "cost", "idle_frac")},
+        "base_core_passive_mean": {k: round(float(mean(r[k] for r in arm_results["base_core_passive"])), 4) for k in ("brier", "ece_10", "auroc", "cal_acc", "cost", "idle_frac")},
         "per_seed": arm_results,
     }
 
@@ -581,13 +634,135 @@ def run_r3_wiki_zhihu_calibration(
 # R4: Unseen Real Nonlinear Physics Closed-Loop Control
 # ---------------------------------------------------------------------------
 
+def _core_snapshot(core: LearningCore) -> bytes:
+    """Send every worker the same immutable input, even under spawn."""
+    return json.dumps(core.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _r4a_worker(task: Tuple[str, int, bytes]) -> Tuple[str, int, Dict[str, Any]]:
+    arm, seed, snapshot = task
+    core = LearningCore.from_dict(json.loads(snapshot)).clone(seed_offset=seed) if arm != "cold" else None
+    ag = UnifiedControlAgent(
+        obs_dim=3,
+        action_space=(0, 1, 2),
+        config=UnifiedControlConfig(
+            horizon=7,
+            lag=1,
+            max_rollout_seqs=27,
+            cold_start_steps=60,
+            enable_self_meta=True,
+            seed=seed,
+        ),
+        stream=f"r4a_mc_{arm}_{seed}",
+        learning_core=core,
+        passive_config=PassiveConfig() if arm == "base_core_passive" else None,
+    )
+    for ep in range(25):
+        env_tr = connect_world(DelayedMountainCar(seed=100 * seed + ep, lag=1, cap=200, progress_weight=0.25))
+        ag.run_episode(env_tr, max_steps=200, train=True)
+
+    train_cost = ag.agent.kernel.total_cost_spent
+    goals, max_ps, steps_l, s1_c, s2_c = [], [], [], 0, 0
+    actions = Counter()
+    decision_gaps = []
+    leaf_uses = 0
+    for es in range(5000, 5010):
+        raw_ev = DelayedMountainCar(seed=es, lag=1, cap=200, progress_weight=0.25)
+        env_ev = connect_world(raw_ev)
+        orig_step = raw_ev.step
+        max_p = raw_ev.position
+
+        def _track_step(act, _orig=orig_step, _raw=raw_ev):
+            nonlocal max_p
+            res = _orig(act)
+            if _raw.position > max_p:
+                max_p = _raw.position
+            return res
+
+        raw_ev.step = _track_step  # type: ignore[method-assign]
+        out = ag.run_episode(env_ev, max_steps=200, train=False)
+        for event in ag.last_episode_trace:
+            actions[event["action"]] += 1
+            if event["plan"] is not None:
+                decision_gaps.append(event["plan"].gap)
+                leaf_uses += int(event["plan"].leaf_value is not None)
+        goals.append(int(raw_ev.passed > 0))
+        max_ps.append(float(max_p))
+        steps_l.append(int(out["steps"]))
+        s1_c += int(out.get("system1_steps", 0))
+        s2_c += int(out.get("system2_steps", 0))
+
+    return arm, seed, {
+        "seed": seed,
+        "action_counts": dict(actions),
+        "system2_ties": sum(gap == 0 for gap in decision_gaps),
+        "system2_mean_gap": mean(decision_gaps) if decision_gaps else None,
+        "leaf_uses": leaf_uses,
+        "train_cost": round(train_cost, 2),
+        "eval_cost": round(ag.agent.kernel.total_cost_spent - train_cost, 2),
+        "goal_rate": round(float(mean(goals)), 4),
+        "mean_max_pos": round(float(mean(max_ps)), 4),
+        "mean_steps": round(float(mean(steps_l)), 2),
+        "s1_ratio": round(float(s1_c) / max(s1_c + s2_c, 1), 3),
+        "cost": round(float(ag.agent.kernel.total_cost_spent), 2),
+    }
+
+
+def _r4b_worker(task: Tuple[str, int, bytes]) -> Tuple[str, int, Dict[str, Any]]:
+    arm, seed, snapshot = task
+    core = LearningCore.from_dict(json.loads(snapshot)).clone(seed_offset=seed) if arm != "cold" else None
+    ag = UnifiedControlAgent(
+        obs_dim=6,
+        action_space=(0, 1),
+        config=UnifiedControlConfig(
+            horizon=5,
+            lag=0,
+            max_rollout_seqs=32,
+            cold_start_steps=80,
+            enable_self_meta=True,
+            seed=seed,
+        ),
+        stream=f"r4b_fl_{arm}_{seed}",
+        learning_core=core,
+        passive_config=PassiveConfig() if arm == "base_core_passive" else None,
+    )
+    for ep in range(30):
+        raw_tr = Flappy(seed=200 * seed + ep, max_t=600, gravity=0.0018, flap=0.022, drag=0.05)
+        ag.run_episode(connect_world(raw_tr), max_steps=600, train=True)
+
+    train_cost = ag.agent.kernel.total_cost_spent
+    st_l, pp_l, s1_c, s2_c = [], [], 0, 0
+    for es in range(6000, 6010):
+        raw_ev = Flappy(seed=es, max_t=600, gravity=0.0018, flap=0.022, drag=0.05)
+        out = ag.run_episode(connect_world(raw_ev), max_steps=600, train=False)
+        st_l.append(int(out["steps"]))
+        pp_l.append(int(raw_ev.passed))
+        s1_c += int(out.get("system1_steps", 0))
+        s2_c += int(out.get("system2_steps", 0))
+
+    return arm, seed, {
+        "seed": seed,
+        "train_cost": round(train_cost, 2),
+        "eval_cost": round(ag.agent.kernel.total_cost_spent - train_cost, 2),
+        "mean_steps": round(float(mean(st_l)), 2),
+        "mean_pipes": round(float(mean(pp_l)), 2),
+        "max_pipes": int(max(pp_l)),
+        "s1_ratio": round(float(s1_c) / max(s1_c + s2_c, 1), 3),
+        "cost": round(float(ag.agent.kernel.total_cost_spent), 2),
+    }
+
+
 def run_r4_physics_control(base_core: LearningCore, seeds: Tuple[int, ...] = (10, 11)) -> Dict[str, Any]:
+    snapshot = _core_snapshot(base_core)
+    arms = ("cold", "base_core", "base_core_passive")
+
     # R4a: DelayedMountainCar (lag=1, 3 actions, sparse momentum goal)
     mc_random_goals: List[int] = []
     mc_random_pos: List[float] = []
     rng_rand = np.random.default_rng(77)
     for es in range(5000, 5010):
         env_r = DelayedMountainCar(seed=es, lag=1, cap=200, progress_weight=0.25)
+        env_r.reset()
         max_p = env_r.position
         for _ in range(200):
             _, _, done = env_r.step(int(rng_rand.integers(0, 3)))
@@ -598,106 +773,30 @@ def run_r4_physics_control(base_core: LearningCore, seeds: Tuple[int, ...] = (10
         mc_random_goals.append(int(env_r.passed > 0))
         mc_random_pos.append(float(max_p))
 
-    mc_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
-    for seed in seeds:
-        for arm in ("cold", "base_core"):
-            core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
-            ag = UnifiedControlAgent(
-                obs_dim=3,
-                action_space=(0, 1, 2),
-                config=UnifiedControlConfig(
-                    horizon=7,
-                    lag=1,
-                    max_rollout_seqs=27,
-                    cold_start_steps=60,
-                    enable_self_meta=True,
-                    seed=seed,
-                ),
-                stream=f"r4a_mc_{arm}_{seed}",
-                learning_core=core,
-            )
-            for ep in range(25):
-                env_tr = connect_world(DelayedMountainCar(seed=100 * seed + ep, lag=1, cap=200, progress_weight=0.25))
-                ag.run_episode(env_tr, max_steps=200, train=True)
-
-            goals, max_ps, steps_l, s1_c, s2_c = [], [], [], 0, 0
-            for es in range(5000, 5010):
-                raw_ev = DelayedMountainCar(seed=es, lag=1, cap=200, progress_weight=0.25)
-                env_ev = connect_world(raw_ev)
-                orig_step = raw_ev.step
-                max_p = raw_ev.position
-
-                def _track_step(act, _orig=orig_step, _raw=raw_ev):
-                    nonlocal max_p
-                    res = _orig(act)
-                    if _raw.position > max_p:
-                        max_p = _raw.position
-                    return res
-
-                raw_ev.step = _track_step  # type: ignore[method-assign]
-                out = ag.run_episode(env_ev, max_steps=200, train=False)
-                goals.append(int(raw_ev.passed > 0))
-                max_ps.append(float(max_p))
-                steps_l.append(int(out["steps"]))
-                s1_c += int(out.get("system1_steps", 0))
-                s2_c += int(out.get("system2_steps", 0))
-
-            mc_res[arm].append({
-                "goal_rate": round(float(mean(goals)), 4),
-                "mean_max_pos": round(float(mean(max_ps)), 4),
-                "mean_steps": round(float(mean(steps_l)), 2),
-                "s1_ratio": round(float(s1_c) / max(s1_c + s2_c, 1), 3),
-                "cost": round(float(ag.agent.kernel.total_cost_spent), 2),
-            })
-
     # R4b: Nonlinear quadratic-drag Flappy (unseen drag=0.05, gravity=0.0018, flap=0.022)
     fl_rand_steps: List[int] = []
     fl_rand_pipes: List[int] = []
     for es in range(6000, 6010):
         env_r = Flappy(seed=es, max_t=600, gravity=0.0018, flap=0.022, drag=0.05)
+        # The controller also resets after construction, consuming the next world RNG draws.
+        env_r.reset()
         while not env_r.dead:
             env_r.step(int(rng_rand.integers(0, 2)))
         fl_rand_steps.append(int(env_r.t))
         fl_rand_pipes.append(int(env_r.passed))
 
-    fl_res: Dict[str, List[Dict[str, Any]]] = {"cold": [], "base_core": []}
-    for seed in seeds:
-        for arm in ("cold", "base_core"):
-            core = base_core.clone(seed_offset=seed) if arm == "base_core" else None
-            ag = UnifiedControlAgent(
-                obs_dim=6,
-                action_space=(0, 1),
-                config=UnifiedControlConfig(
-                    horizon=5,
-                    lag=0,
-                    max_rollout_seqs=32,
-                    cold_start_steps=80,
-                    enable_self_meta=True,
-                    seed=seed,
-                ),
-                stream=f"r4b_fl_{arm}_{seed}",
-                learning_core=core,
-            )
-            for ep in range(30):
-                raw_tr = Flappy(seed=200 * seed + ep, max_t=600, gravity=0.0018, flap=0.022, drag=0.05)
-                ag.run_episode(connect_world(raw_tr), max_steps=600, train=True)
-
-            st_l, pp_l, s1_c, s2_c = [], [], 0, 0
-            for es in range(6000, 6010):
-                raw_ev = Flappy(seed=es, max_t=600, gravity=0.0018, flap=0.022, drag=0.05)
-                out = ag.run_episode(connect_world(raw_ev), max_steps=600, train=False)
-                st_l.append(int(out["steps"]))
-                pp_l.append(int(raw_ev.passed))
-                s1_c += int(out.get("system1_steps", 0))
-                s2_c += int(out.get("system2_steps", 0))
-
-            fl_res[arm].append({
-                "mean_steps": round(float(mean(st_l)), 2),
-                "mean_pipes": round(float(mean(pp_l)), 2),
-                "max_pipes": int(max(pp_l)),
-                "s1_ratio": round(float(s1_c) / max(s1_c + s2_c, 1), 3),
-                "cost": round(float(ag.agent.kernel.total_cost_spent), 2),
-            })
+    mc_res: Dict[str, List[Dict[str, Any]]] = {a: [] for a in arms}
+    fl_res: Dict[str, List[Dict[str, Any]]] = {a: [] for a in arms}
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        jobs = [(arm, seed, snapshot if arm != "cold" else b"") for seed in seeds for arm in arms]
+        mc_futs = [pool.submit(_r4a_worker, job) for job in jobs]
+        fl_futs = [pool.submit(_r4b_worker, job) for job in jobs]
+        for fut in mc_futs:
+            arm, _, res = fut.result()
+            mc_res[arm].append(res)
+        for fut in fl_futs:
+            arm, _, res = fut.result()
+            fl_res[arm].append(res)
 
     return {
         "r4a_delayed_mountaincar": {
@@ -707,6 +806,7 @@ def run_r4_physics_control(base_core: LearningCore, seeds: Tuple[int, ...] = (10
             },
             "cold_mean": {k: round(float(mean(r[k] for r in mc_res["cold"])), 4) for k in ("goal_rate", "mean_max_pos", "mean_steps", "s1_ratio", "cost")},
             "base_core_mean": {k: round(float(mean(r[k] for r in mc_res["base_core"])), 4) for k in ("goal_rate", "mean_max_pos", "mean_steps", "s1_ratio", "cost")},
+            "base_core_passive_mean": {k: round(float(mean(r[k] for r in mc_res["base_core_passive"])), 4) for k in ("goal_rate", "mean_max_pos", "mean_steps", "s1_ratio", "cost")},
             "per_seed": mc_res,
         },
         "r4b_nonlinear_drag_flappy": {
@@ -716,6 +816,7 @@ def run_r4_physics_control(base_core: LearningCore, seeds: Tuple[int, ...] = (10
             },
             "cold_mean": {k: round(float(mean(r[k] for r in fl_res["cold"])), 4) for k in ("mean_steps", "mean_pipes", "max_pipes", "s1_ratio", "cost")},
             "base_core_mean": {k: round(float(mean(r[k] for r in fl_res["base_core"])), 4) for k in ("mean_steps", "mean_pipes", "max_pipes", "s1_ratio", "cost")},
+            "base_core_passive_mean": {k: round(float(mean(r[k] for r in fl_res["base_core_passive"])), 4) for k in ("mean_steps", "mean_pipes", "max_pipes", "s1_ratio", "cost")},
             "per_seed": fl_res,
         },
     }
@@ -724,34 +825,50 @@ def run_r4_physics_control(base_core: LearningCore, seeds: Tuple[int, ...] = (10
 def main() -> None:
     t0 = time.time()
     base_core = _load_base_core()
+    fingerprint = hashlib.sha256(_core_snapshot(base_core)).hexdigest()
+    source_hashes = {
+        str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in [Path(__file__).resolve(), *sorted((ROOT / "core/self_growing").rglob("*.py"))]
+    }
+    seeds = (10, 11)
 
     print("=== R1: Real Chinese Retrieval Reranking (DuReader-Retrieval) ===", flush=True)
-    r1 = run_r1_dureader_rerank(base_core)
+    r1 = run_r1_dureader_rerank(base_core, seeds)
     print(f"  Lexical:   {r1['lexical_baseline']}", flush=True)
     print(f"  Cold:      {r1['cold_mean']}", flush=True)
     print(f"  Base Core: {r1['base_core_mean']}", flush=True)
+    print(f"  Core+Pass: {r1['base_core_passive_mean']}", flush=True)
 
     print("=== R2: Real Hidden-Operator Symbolic Induction (math_op) ===", flush=True)
-    r2 = run_r2_math_op_induction(base_core)
+    r2 = run_r2_math_op_induction(base_core, seeds)
     for op, rep in r2["per_operator"].items():
-        print(f"  Op {op!r}: base={rep['mean_baseline_mae']} cold={rep['cold_mae']} (ex={rep['cold_exact']}) core={rep['base_core_mae']} (ex={rep['base_core_exact']}) rules={rep['sample_rules']}", flush=True)
+        print(
+            f"  Op {op!r}: base={rep['mean_baseline_mae']} cold={rep['cold_mae']} (ex={rep['cold_exact']}) "
+            f"core={rep['base_core_mae']} (ex={rep['base_core_exact']}) "
+            f"core+pass={rep['base_core_passive_mae']} (ex={rep['base_core_passive_exact']}) rules={rep['sample_rules']}",
+            flush=True,
+        )
     print(f"  Mixed 4-op: {r2['mixed_4op']}", flush=True)
 
     print("=== R3: Real Chinese Text Confidence Calibration (wiki_zhihu) ===", flush=True)
-    r3 = run_r3_wiki_zhihu_calibration(base_core)
+    r3 = run_r3_wiki_zhihu_calibration(base_core, seeds)
     print(f"  Empirical: {r3['empirical_top1_baseline']}", flush=True)
     print(f"  Cold:      {r3['cold_mean']}", flush=True)
     print(f"  Base Core: {r3['base_core_mean']}", flush=True)
+    print(f"  Core+Pass: {r3['base_core_passive_mean']}", flush=True)
 
     print("=== R4: Real Nonlinear Physics Control (MountainCar + Drag-Flappy) ===", flush=True)
-    r4 = run_r4_physics_control(base_core)
-    print(f"  R4a MountainCar: rand={r4['r4a_delayed_mountaincar']['random_baseline']} cold={r4['r4a_delayed_mountaincar']['cold_mean']} core={r4['r4a_delayed_mountaincar']['base_core_mean']}", flush=True)
-    print(f"  R4b Drag-Flappy: rand={r4['r4b_nonlinear_drag_flappy']['random_baseline']} cold={r4['r4b_nonlinear_drag_flappy']['cold_mean']} core={r4['r4b_nonlinear_drag_flappy']['base_core_mean']}", flush=True)
+    r4 = run_r4_physics_control(base_core, seeds)
+    print(f"  R4a MountainCar: rand={r4['r4a_delayed_mountaincar']['random_baseline']} cold={r4['r4a_delayed_mountaincar']['cold_mean']} core={r4['r4a_delayed_mountaincar']['base_core_mean']} pass={r4['r4a_delayed_mountaincar']['base_core_passive_mean']}", flush=True)
+    print(f"  R4b Drag-Flappy: rand={r4['r4b_nonlinear_drag_flappy']['random_baseline']} cold={r4['r4b_nonlinear_drag_flappy']['cold_mean']} core={r4['r4b_nonlinear_drag_flappy']['base_core_mean']} pass={r4['r4b_nonlinear_drag_flappy']['base_core_passive_mean']}", flush=True)
 
     elapsed = round(time.time() - t0, 2)
     report = {
         "elapsed_s": elapsed,
         "base_core_path": str(BASE_CORE_PATH),
+        "base_core_payload_sha256": fingerprint,
+        "source_sha256": source_hashes,
+        "seeds": seeds,
         "r1_dureader_retrieval": r1,
         "r2_math_op": r2,
         "r3_wiki_zhihu_calibration": r3,

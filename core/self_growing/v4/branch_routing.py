@@ -6,7 +6,7 @@ authority, credit, or a second look at validation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, Mapping, TypeVar
+from typing import Callable, Generic, Mapping, TypeVar
 
 import numpy as np
 
@@ -23,10 +23,17 @@ class Partition(Generic[Key]):
     mae: float
 
 
+def port_losses(targets: np.ndarray, pred: np.ndarray | float, probabilistic: bool) -> np.ndarray:
+    """Vector equivalent of UnifiedKernel._selection_loss, including probability clipping."""
+    if probabilistic:
+        return np.square(targets - np.clip(pred, 0., 1.))
+    return np.abs(targets - pred)
+
+
 def supported_assignment(left: np.ndarray, a: np.ndarray, b: np.ndarray,
-                         targets: np.ndarray, min_side: int) -> bool:
+                         targets: np.ndarray, min_side: int, *, probabilistic: bool = False) -> bool:
     """A tie is an observed outcome, but cannot identify which route to use."""
-    advantage = np.abs(targets - b) - np.abs(targets - a)
+    advantage = port_losses(targets, b, probabilistic) - port_losses(targets, a, probabilistic)
     return (np.count_nonzero(advantage[left] > 1e-8) >= min_side
             and np.count_nonzero(advantage[~left] < -1e-8) >= min_side)
 
@@ -36,6 +43,9 @@ def screen_partitions(
     forecasts: Mapping[Key, np.ndarray],
     targets: np.ndarray,
     min_side: int,
+    *,
+    probabilistic: bool = False,
+    eligible: Callable[[Partition[Key]], bool] | None = None,
 ) -> tuple[Partition[Key] | None, int]:
     """Compare two unchanged values against the best single one on the same rows.
 
@@ -46,7 +56,7 @@ def screen_partitions(
     if len(targets) < 2 * min_side or len(forecasts) < 2 or not signals:
         return None, 0
     leaves = list(forecasts)
-    losses = np.abs(np.asarray(list(forecasts.values()), dtype=float) - targets)
+    losses = port_losses(targets, np.asarray(list(forecasts.values()), dtype=float), probabilistic)
     totals = losses.sum(axis=1)
     trials = len(leaves)
     if len(leaves) > 128:
@@ -55,7 +65,11 @@ def screen_partitions(
         losses = losses[keep]
     # Different ports can use very different units. Two poor forecasts can
     # improve on each other while both lose to an unconditional constant.
-    best_loss = min(float(totals.min()), float(np.abs(targets - np.median(targets)).sum()))
+    def constant_loss(y: np.ndarray) -> float:
+        center = np.mean(y) if probabilistic else np.median(y)
+        return float(port_losses(y, center, probabilistic).sum())
+
+    best_loss = min(float(totals.min()), constant_loss(targets))
     if best_loss == 0.0:
         return None, trials
 
@@ -75,20 +89,23 @@ def screen_partitions(
             left = mask[valid].astype(float) @ losses.T
             right = (~mask[valid]).astype(float) @ losses.T
             split = left.min(axis=1) + right.min(axis=1)
-            i = int(split.argmin())
-            if split[i] < best_loss:
+            # A low pooled loss can hide an unusable leaf. Reject *that*
+            # partition, keeping the next eligible one in contention.
+            for i in np.argsort(split, kind="stable"):
+                if split[i] >= best_loss:
+                    break
                 a, b = int(left[i].argmin()), int(right[i].argmin())
-                if a != b:
-                    best_loss = float(split[i])
-                    j = valid[i]
-                    best = Partition(batch[j], float(thresholds[j]), leaves[a], leaves[b],
-                                     best_loss / len(targets))
-    if best is not None:
-        left_mask = signals[best.gate] < best.threshold
-        for side, leaf in ((left_mask, best.left), (~left_mask, best.right)):
-            y = targets[side]
-            # Do not let an excellent fit on one side pay for an irrelevant
-            # forecast on the other. Exact constant branches remain eligible.
-            if np.abs(forecasts[leaf][side] - y).sum() > np.abs(y - np.median(y)).sum():
-                return None, trials
+                if a == b:
+                    continue
+                j = valid[i]
+                route = mask[j]
+                if (left[i, a] > constant_loss(targets[route])
+                        or right[i, b] > constant_loss(targets[~route])):
+                    continue
+                candidate = Partition(batch[j], float(thresholds[j]), leaves[a], leaves[b],
+                                      float(split[i]) / len(targets))
+                if eligible is not None and not eligible(candidate):
+                    continue
+                best_loss, best = float(split[i]), candidate
+                break
     return best, trials

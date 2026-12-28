@@ -268,6 +268,35 @@ class TestMetaControl(unittest.TestCase):
         self.assertEqual(len(meta.meta_agent.graph.history), before_len + 1)
         self.assertLess(meta.meta_agent.graph.history[-1].targets["meta_voc"], 0.0)
 
+    def test_int_res_struct_separates_hard_structure_from_pure_noise(self) -> None:
+        ag_hard = UnifiedSelfGrowingAgent(["x0", "x1"], ("y",), seed=31)
+        mon_hard = InternalStateMonitor(ag_hard, "y")
+        rng = np.random.default_rng(31)
+        for _ in range(30):
+            x = rng.uniform(-1.5, 1.5, size=2)
+            y = float(2.0 * abs(x[0] - x[1]) + 0.5 * x[0] * x[1])
+            fr = ag_hard.predict(x)
+            rep = ag_hard.settle(fr, y, allow_edits=False)
+            mon_hard.record_step(x, fr, rep)
+        obs_hard = mon_hard.observe(np.zeros(2))
+        self.assertGreater(obs_hard["int_res_struct"], 0.45)
+
+        ag_noise = UnifiedSelfGrowingAgent(["x0", "x1"], ("y",), seed=32)
+        mon_noise = InternalStateMonitor(ag_noise, "y")
+        for _ in range(30):
+            x = rng.uniform(-1.5, 1.5, size=2)
+            y = float(rng.normal(0.0, 1.0))
+            fr = ag_noise.predict(x)
+            rep = ag_noise.settle(fr, y, allow_edits=False)
+            mon_noise.record_step(x, fr, rep)
+        obs_noise = mon_noise.observe(np.zeros(2))
+        self.assertLess(obs_noise["int_res_struct"], 0.25)
+
+        # Mastered errors -> int_res_struct returns 0.0
+        ag_noise.graph.port_err_ema["y"] = 0.01
+        ag_noise.graph.port_base_err_ema["y"] = 1.0
+        self.assertEqual(mon_noise.observe(np.zeros(2))["int_res_struct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

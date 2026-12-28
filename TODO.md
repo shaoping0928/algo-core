@@ -6,6 +6,19 @@
 - 环境适配负责输入、动作与真实反馈。任务语义标签只用于独立评测和事后解释，不得回流给学习器。模拟分支不产生真实经验或信用。
 - 新机制优先用匿名变量、列换位和不同任务验证。单任务收益只作为该任务的证据。
 
+## V4 自生长系统 · 规则的生存与筛选
+
+[设计与验收](docs/self-growing/v4-resource-selection.md) · [同起点对照](docs/self-growing/v4-paired-study.md) · [内部控制](docs/self-growing/v4-internal-control.md)
+
+43 次仅备选方案提出候选且完成验证，其中 31 次短期胜出。实际发生的 78 次研究改选均只改变了费用，18 组主指标持平，训练计费增加 56.36%。下一轮分别评价候选自身和生成方法的长期贡献。
+
+- [ ] **P0**　有界保留私有候选，在后续新经历中重新验证，跟踪实际使用和净收益。
+- [ ] **P0**　区分计算依赖与发现来源，按事件和版本追踪长期分润，先只记账。
+- [ ] **P1**　在相同预算下检验按贡献分配组合、变异和探索机会的效果。
+- [ ] **P1**　分别验证休眠、恢复和物理回收，检查稀有能力保留、误唤醒和存储占用。
+
+## 前期工作索引
+
 > **当前主线（2026-12-24）**　[统一学习理论](docs/unified-learning-theory.md) · [架构审计](docs/unified-architecture-audit-2026-12-24.md) · [操作来源](docs/operation-provenance-2026-12-24.md) · [自主行动](docs/adaptive-runtime-2026-12-24.md) · [自主训练](docs/adaptive-training-2026-12-24.md) · [注意与决策](docs/attention-audit-2026-12-24.md) · [当前任务看板](docs/current-tasks.md)
 > **记忆读取**　[自我学习设计](docs/self-learning-design.md) · [节点偏差与记忆回查](docs/node-reasoning.md) · [读后感知](docs/node-sensing.md) · [首读决策与关联传播](docs/node-passive.md) · [下一轮验收](#下一轮验收)
 > **规则与反馈**　[自主评价与延迟收益](docs/feedback-timing-2026-12-23.md) · [内部决策、概念复用与信用回溯](docs/internal-operation-control-2026-12-22.md) · [从预测残差到新规则](docs/mechanism-diagnosis-l1-l2-2026-12-21.md#rule-birth)

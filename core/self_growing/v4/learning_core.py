@@ -308,7 +308,20 @@ class ContextualMetaStrategy:
             out[a] = float(np.clip(pred, -1.0, 1.0)) if isfinite(pred) else 0.0
         return out
 
-    def update(self, action: str, ctx: Sequence[float] | np.ndarray, reward: float) -> None:
+    def freeze_proposal(self, action: str, ctx: Sequence[float] | np.ndarray) -> int:
+        """Save the selected family's forecasts before any trial of the proposed edit."""
+        if action not in self.pulls:
+            raise ValueError(f"Unknown strategy action: {action}")
+        agent = self.strategy_agent
+        return agent.kernel.defer(agent.predict(ctx), port=action)
+
+    def discard_proposal(self, receipt: int) -> None:
+        self.strategy_agent.kernel.discard_deferred(receipt)
+
+    def update(
+        self, action: str, ctx: Sequence[float] | np.ndarray, reward: float, *, receipt: Optional[int] = None,
+    ) -> None:
+        """Consume a proposal-time forecast, or train on a directly supplied immediate example."""
         if action not in self.pulls:
             return
         x = np.asarray(ctx, dtype=np.float64).ravel()
@@ -317,6 +330,16 @@ class ContextualMetaStrategy:
         rew = float(reward)
         if not isfinite(rew):
             return
+        obs_map = {nm: float(x[i]) for i, nm in enumerate(EDIT_CONTEXT_NAMES)}
+        if receipt is None:
+            fr = self.strategy_agent.predict(obs_map)
+        else:
+            fr = self.strategy_agent.kernel.resume_delayed(receipt)
+            if action not in fr.formal_preds:
+                self.strategy_agent.advance(fr, {})
+                raise ValueError("Strategy receipt belongs to a different edit family")
+            obs_map = {nm: float(fr.node_values[nm]) for nm in EDIT_CONTEXT_NAMES}
+            x = np.asarray(list(obs_map.values()), dtype=np.float64)
         n_new = self.pulls.get(action, 0) + 1
         self.pulls[action] = n_new
         if rew > 0.0:
@@ -327,8 +350,6 @@ class ContextualMetaStrategy:
         ) + alpha_ctx * x
 
         target = float(np.clip(rew, -0.5, 1.5))
-        obs_map = {nm: float(x[i]) for i, nm in enumerate(EDIT_CONTEXT_NAMES)}
-        fr = self.strategy_agent.predict(obs_map)
         allow_edits = True
         if self.strategy_agent.graph.consolidated_nodes(action):
             pred = float(fr.formal_preds[action])
@@ -812,6 +833,10 @@ class LearningCore:
     def clone(self, seed_offset: int = 0) -> "LearningCore":
         cloned_meta = self.meta.clone_frozen(seed_offset=seed_offset)
         cloned_strategy = ContextualMetaStrategy.from_dict(self.strategy.to_dict())
+        # Transfer a learned strategy, never a former agent's in-flight edit trials.
+        kernel = cloned_strategy.strategy_agent.kernel
+        for key in list(kernel._deferred):
+            kernel.discard_deferred(key)
         cloned_motifs = LiftedMotifBank.from_dict(self.motifs.to_dict())
         return LearningCore(
             meta=cloned_meta,

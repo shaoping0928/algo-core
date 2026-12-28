@@ -390,8 +390,10 @@ def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
         "input_names": list(graph.input_names),
         "target_names": list(graph.target_names),
         "max_history": int(graph.max_history),
+        "balance_history": graph.balance_history,
         "ema_decay": float(graph.ema_decay),
         "_next_node_num": int(graph._next_node_num),
+        "experience": graph.experience.export(),
         "port_mean": {k: float(v) for k, v in graph.port_mean.items()},
         "port_count": {k: int(v) for k, v in graph.port_count.items()},
         "port_err_ema": {k: float(v) for k, v in graph.port_err_ema.items()},
@@ -402,6 +404,9 @@ def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
         "history": [
             {
                 "step": int(f.step),
+                "origin_step": f.origin_step,
+                "event_kind": f.event_kind,
+                "signals": f.signals,
                 "node_values": {k: float(v) for k, v in f.node_values.items()},
                 "targets": {k: float(v) for k, v in f.targets.items()},
                 "residuals": {k: float(v) for k, v in f.residuals.items()},
@@ -422,6 +427,7 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
         ema_decay=float(data["ema_decay"]),
         memory=mem,
     )
+    g.balance_history = bool(data.get("balance_history", False))
     g._next_node_num = int(data["_next_node_num"])
     g.port_mean = {str(k): float(v) for k, v in data["port_mean"].items()}
     g.port_count = {str(k): int(v) for k, v in data["port_count"].items()}
@@ -435,6 +441,9 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
         g.history.append(
             HistoryFrame(
                 step=int(fd["step"]),
+                origin_step=fd.get("origin_step"),
+                event_kind=str(fd.get("event_kind", "frame")),
+                signals=dict(fd.get("signals", {})),
                 node_values={str(k): float(v) for k, v in fd["node_values"].items()},
                 targets={str(k): float(v) for k, v in fd["targets"].items()},
                 residuals={str(k): float(v) for k, v in fd["residuals"].items()},
@@ -442,6 +451,11 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
                            for k, exprs in fd.get("responses", {}).items()},
             )
         )
+    if "experience" in data:
+        g.experience.restore(data["experience"])
+    else:
+        for frame in g.history:
+            g.experience.append(frame)
     return g
 
 
@@ -548,8 +562,12 @@ def _dec_passive_fields(data: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
     fields = dict(record)
+    fields["study_forecasts"] = tuple(tuple(r) for r in fields.get("study_forecasts", ()))
     for name in ("node_values", "active", "shadows"):
         fields[name] = tuple(tuple(row) for row in fields[name])
+    fields["unavailable_shadows"] = tuple(fields.get("unavailable_shadows", ()))
+    if fields.get("paired") is not None:
+        fields["paired"] = tuple(fields["paired"])
     trace = fields.get("passive")
     if trace is not None:
         # Use just the trials frozen before the label, even if sites have since changed.
@@ -711,6 +729,7 @@ def _enc_passive(field: PassiveField) -> Dict[str, Any]:
             port: [asdict(site) for site in pool.values()]
             for port, pool in field.sites.items()
         },
+        "fatigue": {str(k): int(v) for k, v in field.fatigue.items()},
         "counters": dict(field.counters),
     }
 
@@ -725,6 +744,7 @@ def _apply_passive_state(ag: "UnifiedSelfGrowingAgent", data: Mapping[str, Any])
             site = PassiveSite(**_dec_passive_fields(entry))
             pool[site.expr.canonical_key()] = site
         field.sites[port] = pool
+    field.fatigue = {str(k): int(v) for k, v in data.get("fatigue", {}).items()}
     field.counters.update(data["counters"])
 
 
@@ -738,6 +758,7 @@ def _enc_editor(editor: AtomicGraphEditor) -> Dict[str, Any]:
         "non_temporal_ports": sorted(editor.non_temporal_ports),
         "balanced_sign_ports": sorted(editor.balanced_sign_ports),
         "isolate_target_ports": bool(editor.isolate_target_ports),
+        "inferred_gate_only": {k: list(v) for k, v in editor.inferred_gate_only.items()},
         "gate_only_inputs_by_port": {k: list(v) for k, v in editor.gate_only_inputs_by_port.items()},
         "pending_motifs": {str(k): str(v) for k, v in editor.pending_motifs.items()},
         "pending_chunk_motifs": {str(k): list(v) for k, v in editor.pending_chunk_motifs.items()},
@@ -745,6 +766,7 @@ def _enc_editor(editor: AtomicGraphEditor) -> Dict[str, Any]:
             str(eid): [float(x) for x in ctx.tolist()]
             for eid, ctx in editor.pending_entity_contexts.items()
         },
+        "pending_strategy_receipts": dict(editor.pending_strategy_receipts),
     }
 
 
@@ -757,6 +779,7 @@ def _apply_editor_state(editor: AtomicGraphEditor, data: Mapping[str, Any]) -> N
     editor.non_temporal_ports = {str(x) for x in data["non_temporal_ports"]}
     editor.balanced_sign_ports = {str(x) for x in data["balanced_sign_ports"]}
     editor.isolate_target_ports = bool(data.get("isolate_target_ports", False))
+    editor.inferred_gate_only = {str(k): tuple(v) for k, v in data.get("inferred_gate_only", {}).items()}
     editor.gate_only_inputs_by_port = {str(k): tuple(str(x) for x in v) for k, v in data["gate_only_inputs_by_port"].items()}
     editor.pending_motifs = {str(k): str(v) for k, v in data.get("pending_motifs", {}).items()}
     editor.pending_chunk_motifs = {
@@ -767,6 +790,13 @@ def _apply_editor_state(editor: AtomicGraphEditor, data: Mapping[str, Any]) -> N
         str(eid): np.asarray(vec, dtype=np.float64)
         for eid, vec in data.get("pending_entity_contexts", {}).items()
     }
+    editor.pending_strategy_receipts = {
+        str(eid): int(key) for eid, key in data.get("pending_strategy_receipts", {}).items()
+    }
+    if "pending_strategy_receipts" not in data:
+        # Old checkpoints lack proposal-time forecasts. Keep local promotion
+        # evidence, but never score today's strategy against a pre-upgrade edit.
+        editor.pending_entity_contexts.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +810,7 @@ def _enc_monitor(mon: InternalStateMonitor) -> Dict[str, Any]:
         "_settled_errs": [float(v) for v in mon._settled_errs],
         "_spreads": [float(v) for v in mon._spreads],
         "_familiar_obs": [[float(x) for x in arr.tolist()] for arr in mon._familiar_obs],
+        "_recent_xr": [[[float(x) for x in arr.tolist()], float(r)] for arr, r in mon._recent_xr],
         "_unproductive_streak": float(mon._unproductive_streak),
     }
 
@@ -789,6 +820,10 @@ def _dec_monitor(data: Mapping[str, Any], agent: "UnifiedSelfGrowingAgent") -> I
     mon._settled_errs = [float(v) for v in data.get("_settled_errs", ())]
     mon._spreads = [float(v) for v in data.get("_spreads", ())]
     mon._familiar_obs = [np.asarray(row, dtype=np.float64) for row in data.get("_familiar_obs", ())]
+    mon._recent_xr = [
+        (np.asarray(pair[0], dtype=np.float64), float(pair[1]))
+        for pair in data.get("_recent_xr", ())
+    ]
     mon._unproductive_streak = float(data.get("_unproductive_streak", 0.0))
     return mon
 
@@ -799,6 +834,8 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
         "rng": _enc_rng(meta.rng),
         "meta_agent": _enc_streaming_agent(meta.meta_agent),
         "_open_decisions": dict(meta._open_decisions),
+        "_window_clock": dict(meta._window_clock),
+        "_probe_sources": [[key, born, sorted(ids)] for key, (born, ids) in meta._probe_sources.items()],
         "_pending_bursts": [
             [
                 str(bk),
@@ -831,11 +868,28 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
 
 
 def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
+    from dataclasses import replace
+
     cfg = MetaControlConfig(**data["config"])
     meta = MetaControlAgent(cfg)
     meta.rng = _dec_rng(data["rng"])
+    bounds = meta.meta_agent.kernel.config.output_bounds
     meta.meta_agent = _dec_streaming_agent(data["meta_agent"])
+    kernel = meta.meta_agent.kernel
+    if not kernel.config.output_bounds and bounds:
+        kernel.config = replace(kernel.config, output_bounds=bounds)
+    # Internal channels are append-only. Existing expressions use named inputs and
+    # retain their meaning. Historical rows stay sparse: an unseen signal is not zero.
+    graph = meta.meta_agent.graph
+    extra = tuple(name for name in INTERNAL_FEATURE_NAMES if name not in graph.input_names)
+    if extra:
+        graph.input_names += extra
+        graph.invalidate_topo()
     meta._open_decisions = {str(p): int(key) for p, key in data.get("_open_decisions", {}).items()}
+    meta._window_clock = {str(p): int(i) for p, i in data.get("_window_clock", {}).items()}
+    meta._probe_sources = {
+        int(key): (int(born), set(ids)) for key, born, ids in data.get("_probe_sources", ())
+    }
 
     def decode_burst(items):
         return [
@@ -851,6 +905,8 @@ def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
         str(bk): decode_burst(items)
         for bk, items in data.get("_probe_bursts", ())
     }
+    for port in meta._probe_bursts:
+        meta._expire_probes(port)
     meta.settled_count = int(data["settled_count"])
     meta.pos_count = int(data["pos_count"])
     meta.neg_count = int(data["neg_count"])
@@ -887,6 +943,8 @@ def _enc_plasticity(ctrl: Optional[SelfPlasticityController], *, keep_from: int 
         "_credited_pids": sorted(ctrl._credited_pids),
         "_win_promoted_nids": {str(p): sorted(s) for p, s in ctrl._win_promoted_nids.items()},
         "_win_promoted_pids": {str(p): sorted(s) for p, s in ctrl._win_promoted_pids.items()},
+        "_win_proposed": {p: sorted(s) for p, s in ctrl._win_proposed.items()},
+        "_probe_owned": {p: sorted(s) for p, s in ctrl._probe_owned.items()},
         "_win_task_bonus": {str(p): float(v) for p, v in ctrl._win_task_bonus.items()},
         "_win_rejected": {str(p): bool(v) for p, v in ctrl._win_rejected.items()},
         "_win_is_probe": {str(p): bool(v) for p, v in ctrl._win_is_probe.items()},
@@ -925,6 +983,8 @@ def _dec_plasticity(
     ctrl._credited_pids = {str(x) for x in data.get("_credited_pids", ())}
     ctrl._win_promoted_nids = {str(p): {str(x) for x in s} for p, s in data["_win_promoted_nids"].items()}
     ctrl._win_promoted_pids = {str(p): {str(x) for x in s} for p, s in data["_win_promoted_pids"].items()}
+    ctrl._win_proposed = {p: set(data.get("_win_proposed", {}).get(p, ())) for p in ctrl.monitors}
+    ctrl._probe_owned = {p: set(data.get("_probe_owned", {}).get(p, ())) for p in ctrl.monitors}
     ctrl._win_task_bonus = {str(p): float(v) for p, v in data["_win_task_bonus"].items()}
     ctrl._win_rejected = {str(p): bool(v) for p, v in data["_win_rejected"].items()}
     ctrl._win_is_probe = {str(p): bool(v) for p, v in data["_win_is_probe"].items()}
@@ -964,6 +1024,15 @@ def _enc_streaming_agent(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
             else None
         ),
     }
+    policy = ag.kernel.regulation
+    if policy is not None:
+        data["regulation"] = {
+            "model": _enc_streaming_agent(policy.model), "rng": _enc_rng(policy.rng),
+            "pending": policy.pending, "plans": policy.plans, "counts": policy.counts,
+            "verified": [[*key, value] for key, value in policy.verified.items()],
+            "evidence": policy.evidence, "last": policy.last,
+            **({"paired_study": policy.study.export()} if policy.study is not None else {}),
+        }
     if ag.passive is not None:
         data["passive"] = _enc_passive(ag.passive)
     return data
@@ -1028,6 +1097,20 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
         ag.learning_core = None
     if data.get("passive") is not None:
         _apply_passive_state(ag, data["passive"])
+    if "regulation" in data:
+        from .regulation import InternalPolicy
+
+        record = data["regulation"]
+        policy = InternalPolicy(ag, 0, model=_dec_streaming_agent(record["model"]),
+                                enable_paired_study="paired_study" in record)
+        if policy.study is not None:
+            policy.study.restore(record["paired_study"])
+        policy.rng = _dec_rng(record["rng"])
+        policy.pending = {nid: tuple(row) for nid, row in record["pending"].items()}
+        policy.verified = {(nid, op): gain for nid, op, gain in record["verified"]}
+        for field in ("plans", "counts", "evidence", "last"):
+            setattr(policy, field, dict(record[field]))
+        ag.kernel.regulation = policy
     return ag
 
 
@@ -1088,6 +1171,7 @@ def _dec_control_agent(data: Mapping[str, Any]) -> "UnifiedControlAgent":
     ctrl.rng = _dec_rng(data["rng"])
     ctrl.lag = int(data["lag"])
     ctrl.agent = _dec_streaming_agent(data["agent"])
+    ctrl._reset_runtime_views()
     ctrl._ep_util_history = [float(v) for v in data.get("_ep_util_history", ())]
     ctrl._watched_promotions = [
         {

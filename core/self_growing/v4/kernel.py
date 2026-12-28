@@ -20,9 +20,9 @@ v4.1 Additions (Retain ONLY Proven Capability):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite, sqrt
+from math import fsum, isfinite, sqrt
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -32,6 +32,7 @@ from ..ledger import ProvenanceLedger
 from .graph import GraphNode, UnifiedGraph
 from .memory import MemoryReadHit, WritePolicy
 from .passive import PassiveField, PassiveTrace
+from .regulation import InternalPolicy, Review
 
 
 def _lcb_and_winrate(gains: List[float], z: float = 1.0) -> Tuple[float, float, float]:
@@ -50,7 +51,7 @@ def _lcb_and_winrate(gains: List[float], z: float = 1.0) -> Tuple[float, float, 
 
 @dataclass(frozen=True)
 class UnifiedKernelConfig:
-    """Immutable physical laws of the v4.1 unified kernel."""
+    """Resource limits, scoring contract and bootstrap policies."""
 
     max_active_nodes: int = 16
     max_active_per_port: int = 4
@@ -71,9 +72,23 @@ class UnifiedKernelConfig:
     demote_min_uses: int = 8
     # Output contract for conditional probabilities. Other ports estimate scalars.
     probability_ports: Tuple[str, ...] = ()
+    output_bounds: Tuple[Tuple[str, float, float], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "probability_ports", tuple(self.probability_ports))
+        bounds = tuple((str(p), float(lo), float(hi)) for p, lo, hi in self.output_bounds)
+        if any(not (isfinite(lo) and isfinite(hi) and lo < hi) or p in self.probability_ports
+               for p, lo, hi in bounds) or len({p for p, _, _ in bounds}) != len(bounds):
+            raise ValueError("Invalid or duplicate output bounds")
+        object.__setattr__(self, "output_bounds", bounds)
+
+    def bounded(self, port: str, value: float) -> float:
+        if port in self.probability_ports:
+            return min(1., max(0., value))
+        for name, lo, hi in self.output_bounds:
+            if port == name:
+                return min(hi, max(lo, value))
+        return value
 
 
 @dataclass(frozen=True)
@@ -96,6 +111,10 @@ class FrozenStep:
     active_costs: Mapping[str, Mapping[str, float]]
     eval_cost_spent: float
     passive: Optional[PassiveTrace] = None
+    review: Optional[Review] = None
+    review_failed: bool = False
+    unavailable_shadows: Tuple[str, ...] = ()
+    study_forecasts: Tuple[Tuple, ...] = ()
 
 
 class UnifiedKernel:
@@ -123,8 +142,24 @@ class UnifiedKernel:
         self._deferred: Dict[int, _DeferredPrediction] = {}
         self._next_deferred_id = 0
         self.passive: Optional[PassiveField] = None
+        self.regulation: Optional[InternalPolicy] = None
+        self.permitted = lambda node: True
+        self._event_context = {}
         # Tracks remaining steps of low-cost dormant wakeup priority when a regime shift hits
         self.dormant_wait_steps: Dict[str, int] = {t: 0 for t in self.graph.target_names}
+
+    def set_event_context(self, *, origin_step=None, event_kind="frame", signals=None) -> None:
+        """Attach metadata to the next settlement, never to its prediction inputs."""
+        self.ensure_ready()
+        values = {str(k): float(v) for k, v in (signals or {}).items() if isfinite(float(v))}
+        self._event_context = dict(origin_step=origin_step, event_kind=event_kind, signals=values)
+
+    def cancel_pending(self) -> None:
+        """Abort after an environment fault without committing any feedback."""
+        self._pending = None
+        self._event_context = {}
+        if self.regulation is not None:
+            self.regulation.model.kernel.cancel_pending()
 
     def ensure_ready(self) -> None:
         if self._pending is not None:
@@ -151,10 +186,39 @@ class UnifiedKernel:
         )
         return rec.ref
 
+    def edit_cost_since(self, start: int) -> float:
+        """Sum one edit directly. Other lanes and lifetime rounding cannot leak into its label."""
+        ledger = self.ledger
+        return fsum(ledger.records[ref].cost for ref in ledger.ordered_refs[start:] if ref.lane == "edit")
+
+    def readable_policies(self, port: Optional[str] = None) -> Dict[str, WritePolicy]:
+        return {pid: p for pid, p in self.graph.memory.active_policies(port).items()
+                if self.permitted(p)}
+
+    def may_restore(self, node: GraphNode) -> bool:
+        """Re-check the full dependency chain, including cross-port restrictions."""
+        stack = [node]
+        seen = set()
+        while stack:
+            nd = stack.pop()
+            if nd.node_id in seen:
+                continue
+            seen.add(nd.node_id)
+            if not self.permitted(nd):
+                return False
+            for dep in nd.deps:
+                if dep in self.graph.input_names:
+                    continue
+                child = self.graph.nodes.get(dep)
+                if child is None or not (child.is_active or child.status == "dormant"):
+                    return False
+                stack.append(child)
+        return True
+
     def _selection_loss(self, port: str, y: float, pred: float) -> float:
         if port in self.config.probability_ports:
             return (y - min(1.0, max(0.0, pred))) ** 2
-        return abs(y - pred)
+        return abs(y - self.config.bounded(port, pred))
 
     def _record_selection_loss(self, node: GraphNode, y: float, pred: float, base: float) -> None:
         """Record predictions on the same fact, even for a rule without authority."""
@@ -181,8 +245,11 @@ class UnifiedKernel:
         avg = sum(losses) / n
         se = sqrt(sum((e - avg) ** 2 for e in losses) / (n * (n - 1))) if n > 1 else 0.0
         if not probabilistic and len(pairs) > 16:
-            # Old evidence should not indefinitely penalize a change of regime.
-            avg = (avg + node.robust_err) * 0.5
+            # Recent observations already appear in the full sample. Give
+            # the recent window one extra vote per fact, not half the mass
+            # regardless of how many long-run observations it competes with.
+            recent = len(node.recent_errs)
+            avg = (n * avg + recent * node.robust_err) / (n + recent)
         return avg + self.config.lcb_z * se
 
     def _select_port_incumbent(
@@ -239,7 +306,7 @@ class UnifiedKernel:
         # 2. Evaluate all ACTIVE (provisional + consolidated) nodes in DAG topological order
         for nid in self.graph.active_topological_order():
             nd = self.graph.nodes[nid]
-            if not self.graph.all_deps_available(nd, node_map):
+            if not self.graph.all_deps_available(nd, node_map) or not self.permitted(nd):
                 continue
             val, run = self.graph.evaluate_node_forward(nd, node_map, trace=False)
             c = run.cost * self.config.tape_step_cost
@@ -247,7 +314,7 @@ class UnifiedKernel:
             if val is not None:
                 node_map[nid] = val
                 if nd.target_port in active_preds_by_port:
-                    active_preds_by_port[nd.target_port][nid] = val
+                    active_preds_by_port[nd.target_port][nid] = self.config.bounded(nd.target_port, val)
                     active_costs_by_port[nd.target_port][nid] = c
             elif not read_only:
                 nd.faults += 1
@@ -273,7 +340,7 @@ class UnifiedKernel:
                 if nid not in needed_dormant or nid in node_map:
                     continue
                 nd = self.graph.nodes[nid]
-                if not self.graph.all_deps_available(nd, node_map):
+                if not self.graph.all_deps_available(nd, node_map) or not self.permitted(nd):
                     continue
                 val, run = self.graph.evaluate_node_forward(nd, node_map, trace=False)
                 eval_cost += run.cost * self.config.tape_step_cost
@@ -285,17 +352,19 @@ class UnifiedKernel:
         # 3. Evaluate SHADOW Tape nodes
         shadow_preds_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         shadow_costs_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
+        unavailable = []
         for nid, nd in list(self.graph.shadow_nodes().items()):
-            if not self.graph.all_deps_available(nd, node_map):
+            if not self.graph.all_deps_available(nd, node_map) or not self.permitted(nd):
+                unavailable.append(nid)
                 continue
             val, run = self.graph.evaluate_node_forward(nd, node_map, trace=False)
             c = run.cost * self.config.tape_step_cost
             eval_cost += c
             if val is not None and nd.target_port in shadow_preds_by_port:
-                shadow_preds_by_port[nd.target_port][nid] = val
+                shadow_preds_by_port[nd.target_port][nid] = self.config.bounded(nd.target_port, val)
                 shadow_costs_by_port[nd.target_port][nid] = c
-            elif val is None and not read_only:
-                nd.faults += 1
+            else:
+                unavailable.append(nid)
 
         # 4. Choose rule prediction + evaluate F1-frozen episodic memory reads per port
         rule_preds: Dict[str, float] = {}
@@ -314,12 +383,13 @@ class UnifiedKernel:
                 for nid in active_preds_by_port[port]
             }
             rpred, cnid, ccost = self._select_port_incumbent(port, cands, bpred)
+            rpred = self.config.bounded(port, rpred)
             rule_preds[port] = rpred
             chosen_nodes[port] = cnid
 
             # Active episodic memory policies read BEFORE outcome arrives (F1!)
             best_hit: Optional[MemoryReadHit] = None
-            for pol in self.graph.memory.active_policies(port).values():
+            for pol in self.readable_policies(port).values():
                 hit = self.graph.memory.read_for_policy(pol, node_map, rpred)
                 eval_cost += self.graph.memory.read_cost
                 if hit is not None:
@@ -327,7 +397,8 @@ class UnifiedKernel:
                         best_hit = hit
 
             if best_hit is not None:
-                formal_preds[port] = best_hit.predicted_value
+                p = best_hit.predicted_value
+                formal_preds[port] = self.config.bounded(port, p)
                 chosen_costs[port] = ccost + best_hit.read_cost
                 chosen_mem_hits[port] = best_hit
             else:
@@ -338,17 +409,36 @@ class UnifiedKernel:
             # Shadow memory policies also read in shadow mode (zero formal authority!)
             sh_hits: List[MemoryReadHit] = []
             for pol in self.graph.memory.shadow_policies(port).values():
+                if not self.permitted(pol):
+                    continue
                 hit = self.graph.memory.read_for_policy(pol, node_map, rpred)
                 eval_cost += self.graph.memory.read_cost
                 if hit is not None:
                     sh_hits.append(hit)
             shadow_mem_hits[port] = tuple(sh_hits)
 
+        review = None
+        review_failed = False
+        if self.regulation is not None:
+            review, work, review_failed = self.regulation.review(
+                node_map, rule_preds, baseline_preds, chosen_mem_hits, active_preds_by_port, active_costs_by_port,
+                read_only=read_only,
+            )
+            eval_cost += work
+            if review is not None and review.operation == "read" and review.vote is False:
+                # The unselected memory forecast remains on the private receipt.
+                formal_preds[review.port] = rule_preds[review.port]
+                chosen_mem_hits[review.port] = None
+
         passive = None
         if self.passive is not None:
             passive = self.passive.respond(node_map, chosen_mem_hits, shadow_mem_hits)
             eval_cost += passive.cost
+        study_forecasts = ()
         if not read_only:
+            if self.regulation is not None and self.regulation.study is not None:
+                study_forecasts, study_cost = self.regulation.study.freeze(node_map, formal_preds, rule_preds)
+                eval_cost += study_cost
             self.total_cost_spent += eval_cost
         frozen = FrozenStep(
             step=step,
@@ -374,7 +464,9 @@ class UnifiedKernel:
                 {p: MappingProxyType(d) for p, d in active_costs_by_port.items()}
             ),
             eval_cost_spent=eval_cost,
-            passive=passive,
+            study_forecasts=study_forecasts,
+            passive=passive, review=review, review_failed=review_failed,
+            unavailable_shadows=tuple(unavailable),
         )
         if not read_only:
             self._pending = frozen
@@ -392,18 +484,20 @@ class UnifiedKernel:
         observed = {p: float(v) for p, v in targets.items() if p in self.graph.target_names}
         if not all(isfinite(v) for v in observed.values()):
             raise ValueError("advance() requires finite observations")
-        self._pending = None
+        self.cancel_pending()
         self.step_clock += 1
         cost = 0.0
         errors: Dict[str, float] = {}
         for port, y in observed.items():
-            errors[port] = abs(frozen.formal_preds[port] - y)
+            errors[port] = self._selection_loss(port, y, frozen.formal_preds[port])
             for preds in (frozen.active_preds[port], frozen.shadow_preds[port]):
                 for nid in preds:
                     node = self.graph.nodes[nid]
                     if node.stateful:
                         run = self.graph.step_node_feedback(node, frozen.node_values, y, trace=False)
                         cost += run.cost * self.config.tape_step_cost
+        if frozen.study_forecasts:
+            cost += self.regulation.study.advance(frozen, observed)
         self.total_cost_spent += cost
         return {
             "step": frozen.step, "formal_errs": errors, "chosen_nodes": dict(frozen.chosen_nodes),
@@ -465,15 +559,35 @@ class UnifiedKernel:
             return max(nd.live_gain_sum, 0.0)
         other_active = [k for k in self.graph.active_nodes(port) if k != nid]
         y = np.asarray([f.targets[port] for f in recent], dtype=np.float64)
-        base_mae = float(np.mean(np.abs(y - self.graph.port_mean[port])))
+        def estimate(name):
+            return sum(self._selection_loss(port, f.targets[port], f.node_values[name])
+                       for f in recent) / len(recent)
+        base_mae = sum(self._selection_loss(port, label, self.graph.port_mean[port]) for label in y) / len(y)
+        with_mae = estimate(nid)
 
         best_without = base_mae
         for oid in other_active:
             if all(oid in f.node_values for f in recent):
-                o_mae = float(np.mean(np.abs(y - np.asarray([f.node_values[oid] for f in recent]))))
+                o_mae = estimate(oid)
                 if o_mae < best_without:
                     best_without = o_mae
-        with_mae = float(np.mean(np.abs(y - np.asarray([f.node_values[nid] for f in recent]))))
+            elif self.use_shadow_evidence:
+                ond = self.graph.nodes.get(oid)
+                if (
+                    ond is not None
+                    and ond.status == "provisional"
+                    and ond.live_uses < 4
+                    and not ond.wake_count
+                    and ond.shadow_trials >= self.config.min_shadow_trials
+                ):
+                    _, o_lcb, _ = _lcb_and_winrate(
+                        ond.shadow_gains,
+                        z=self.config.lcb_z + (0.25 if ond.edit_kind == "branch" else 0.0),
+                    )
+                    if o_lcb > 0.0:
+                        est_o_mae = max(ond.mean_shadow_err, with_mae - o_lcb)
+                        if est_o_mae < best_without:
+                            best_without = est_o_mae
         return max(0.0, best_without - with_mae)
 
     def _demote_or_hibernate(self, nd: GraphNode) -> None:
@@ -541,6 +655,19 @@ class UnifiedKernel:
             self.graph.invalidate_topo()
         return removed
 
+    def reactivate(self, nd: GraphNode) -> None:
+        if nd.status != "dormant":
+            raise ValueError("Only dormant nodes can be reactivated")
+        nd.status = "consolidated"
+        nd.bad_streak = nd.live_uses = 0
+        nd.live_gain_sum = nd.live_cost_sum = 0.0
+        nd.live_window_gains.clear()
+        nd.wake_count += 1
+        if self.regulation:
+            self.regulation.evidence.pop(nd.node_id, None)
+        self.dormant_wait_steps[nd.target_port] = 0
+        self.graph.invalidate_topo()
+
     def try_wake_dormant(self, port: str) -> List[str]:
         """Low-cost wakeup test for ``dormant`` consolidated capabilities when ``port`` needs help."""
         dormant = self.graph.dormant_nodes(port)
@@ -551,8 +678,9 @@ class UnifiedKernel:
             return []
 
         y = np.asarray([f.targets[port] for f in recent], dtype=np.float64)
-        cur_mae = float(np.mean(np.abs([f.residuals.get(port, f.targets[port]) for f in recent])))
-        base_mae = float(np.mean(np.abs(y - self.graph.port_mean[port])))
+        cur_mae = sum(self._selection_loss(port, label, label - f.residuals.get(port, label))
+                      for label, f in zip(y, recent)) / len(recent)
+        base_mae = sum(self._selection_loss(port, label, self.graph.port_mean[port]) for label in y) / len(y)
         ref_mae = min(cur_mae, base_mae)
         if ref_mae <= 0.02:
             return []
@@ -564,8 +692,7 @@ class UnifiedKernel:
         replay_cost = 0.0
 
         for nid, nd in dormant.items():
-            # Check upstream deps: only wake if deps are external inputs or active/dormant nodes
-            if any(d in self.graph.nodes and self.graph.nodes[d].status == "archived" for d in nd.deps):
+            if not self.may_restore(nd):
                 continue
             errs: List[float] = []
             img = nd.program.tape if nd.stateful else nd.image
@@ -592,7 +719,7 @@ class UnifiedKernel:
                 if not isfinite(pred) or abs(pred) > 1e7:
                     ok = False
                     break
-                errs.append(abs(float(f.targets[port]) - pred))
+                errs.append(self._selection_loss(port, float(f.targets[port]), pred))
                 if nd.stateful:
                     fb_map = dict(nmap)
                     fb_map["feedback.actual"] = float(f.targets[port])
@@ -630,20 +757,13 @@ class UnifiedKernel:
                 dep_nd.wake_count += 1
                 woken.append(d)
 
-        nd.status = "consolidated"
+        self.reactivate(nd)
         if nd.stateful and best_img is not None:
             nd.image = best_img
         nd.bad_streak = 0
         nd.recent_errs = list(best_errs)
         nd.selection_losses.clear()
         nd.recent_err_ema = best_mae
-        # Start a fresh live accounting window on wakeup so pre-dormancy regime-shift losses
-        # do not cause immediate re-demotion or eviction in _enforce_homeostasis!
-        nd.live_uses = 0
-        nd.live_gain_sum = 0.0
-        nd.live_cost_sum = 0.0
-        nd.live_window_gains = []
-        nd.wake_count += 1
         self.graph.port_err_ema[port] = best_mae
         woken.append(best_nid)
         self.graph.invalidate_topo()
@@ -688,6 +808,11 @@ class UnifiedKernel:
         # 2. Credit shadow memory hits & check F4 promotion / grace expiration
         sh_hits_map = {h.policy_id: h for h in frozen.shadow_memory_hits[port]}
         for pid, pol in list(self.graph.memory.shadow_policies(port).items()):
+            if not self.permitted(pol):
+                pol.status = "archived"
+                self.graph.memory.remove_policy_cases(pid)
+                rejected.append(pid)
+                continue
             pol.shadow_steps += 1
             hit = sh_hits_map.get(pid)
             if hit is not None:
@@ -763,6 +888,12 @@ class UnifiedKernel:
 
         # 3. Active (provisional/consolidated) memory policies: write, consolidate, or demote
         for pid, pol in list(self.graph.memory.active_policies(port).items()):
+            if not self.permitted(pol):
+                pol.status = "dormant" if pol.status == "consolidated" else "archived"
+                if pol.status == "archived":
+                    self.graph.memory.remove_policy_cases(pid)
+                demoted.append(pid)
+                continue
             pol.live_steps += 1
             _, wcost = self.graph.memory.maybe_write(
                 pol, frozen.node_values, actual_y=y, base_pred=rpred, step=step
@@ -801,10 +932,13 @@ class UnifiedKernel:
         *,
         external_ref_costs: Optional[Mapping[str, float]] = None,
         external_ref_errs: Optional[Mapping[str, float]] = None,
+        allow_internal_edits: bool = True,
     ) -> Dict[str, Any]:
         """Settle all observed target ports under F1-F5, LCB capability gates, and memory royalty."""
         if self._pending is None or self._pending is not frozen:
             raise RuntimeError("F1 violation: settle() must match the active FrozenStep")
+        context = self._event_context
+        self._event_context = {}
         self._pending = None
 
         step = frozen.step
@@ -817,6 +951,7 @@ class UnifiedKernel:
         woken: List[str] = []
         edit_outcomes: List[Tuple[str, str, float]] = []
         edit_outcome_records: List[Tuple[str, str, str, float]] = []
+        validation_gains: Dict[str, float] = {}
         formal_errs: Dict[str, float] = {}
         residuals: Dict[str, float] = {}
         settled_targets: Dict[str, float] = {}
@@ -832,12 +967,12 @@ class UnifiedKernel:
             fpred = frozen.formal_preds[port]
             rpred = frozen.rule_preds[port]
             bpred = frozen.baseline_preds[port]
-            ferr = abs(y - fpred)
-            berr = abs(y - bpred)
+            ferr = self._selection_loss(port, y, fpred)
+            berr = self._selection_loss(port, y, bpred)
             formal_errs[port] = ferr
             residuals[port] = y - fpred
 
-            ref_err = float(external_ref_errs[port]) if (external_ref_errs and port in external_ref_errs) else abs(y - rpred)
+            ref_err = float(external_ref_errs[port]) if (external_ref_errs and port in external_ref_errs) else self._selection_loss(port, y, rpred)
             ref_cost = float(external_ref_costs[port]) if (external_ref_costs and port in external_ref_costs) else frozen.chosen_costs[port]
             ref_util = -ref_err - self.config.cost_weight * ref_cost
 
@@ -853,7 +988,7 @@ class UnifiedKernel:
 
             for nid, pred_v in frozen.active_preds[port].items():
                 nd = self.graph.nodes[nid]
-                err_v = abs(y - pred_v)
+                err_v = self._selection_loss(port, y, pred_v)
                 self._record_selection_loss(nd, y, pred_v, bpred)
                 c_v = frozen.active_costs[port][nid]
                 nd.recent_errs.append(err_v)
@@ -918,19 +1053,42 @@ class UnifiedKernel:
                         _, _, w_wr = _lcb_and_winrate(nd.live_window_gains[-10:], z=0.5)
                         win_fail = w_wr < 0.38 and float(np.mean(nd.live_window_gains[-10:])) < -0.01
                     net_negative = nd.live_gain_sum < -0.4 * max(base_err_ema, 0.25) * nd.live_uses * 0.15
-                    if nd.bad_streak >= 4 or win_fail or net_negative:
+                    sleep = nd.bad_streak >= 4 or win_fail or net_negative
+                    review = frozen.review
+                    if (review is not None and review.entity == nid and review.operation == "retain"
+                            and review.vote is not None and nd.status == "consolidated"):
+                        # A validated internal program may replace the bootstrap test.
+                        # Do not remove a rule that still wins on paired observations.
+                        sleep = not review.vote and sum(a - b for a, b in nd.selection_losses) > 0.
+                    if sleep:
                         self._demote_or_hibernate(nd)
                         demoted.append(nid)
                         if self.graph.dormant_nodes(port):
                             self.dormant_wait_steps[port] = max(self.dormant_wait_steps[port], 5)
                         self.graph.invalidate_topo()
 
+            # Only a real label on this port counts as a missed chance.
+            # Expiration releases capacity, without fabricating a prediction loss.
+            for nid in frozen.unavailable_shadows:
+                nd = self.graph.nodes.get(nid)
+                if nd is None or nd.target_port != port or nd.status != "shadow":
+                    continue
+                nd.faults += 1
+                nd.bad_streak += 1
+                if nd.bad_streak >= self.config.min_shadow_trials:
+                    rejected.append(nid)
+                    self.graph.nodes.pop(nid)
+                    self.graph.invalidate_topo()
+                    self.ledger.record(step, "kernel", "shadow_unavailable", target=nid,
+                                       parents=(nd.origin_ref,), details={"missed": nd.bad_streak})
+
             # 2. Update ALL shadow Tape nodes (F4 statistical LCB + win-rate gate!)
             for nid, spred in frozen.shadow_preds[port].items():
                 nd = self.graph.nodes.get(nid)
                 if nd is None or nd.status != "shadow":
                     continue
-                serr = abs(y - spred)
+                nd.bad_streak = 0
+                serr = self._selection_loss(port, y, spred)
                 self._record_selection_loss(nd, y, spred, bpred)
                 nd.recent_errs.append(serr)
                 del nd.recent_errs[:-16]
@@ -996,7 +1154,7 @@ class UnifiedKernel:
                             vis.remove(d)
                         return True
 
-                    deps_alive = _all_deps_viable(nd.deps)
+                    deps_alive = self.may_restore(nd) and _all_deps_viable(nd.deps)
 
                     if deps_alive and ((mean_ug >= scale_floor and rel_ok and lcb_ok) or shortcut_win):
                         # Wake any dormant upstream neural assemblies required by this promoted node
@@ -1024,6 +1182,7 @@ class UnifiedKernel:
                         self._propagate_royalty(nd, max(mean_ug, 0.05))
                         self.graph.invalidate_topo()
                         promoted.append(nid)
+                        validation_gains[nid] = mean_ug
                         edit_outcomes.append((nd.edit_kind, port, max(mean_ug, 0.05)))
                         edit_outcome_records.append((nid, nd.edit_kind, port, max(mean_ug, 0.05)))
                         self.ledger.record(
@@ -1042,6 +1201,12 @@ class UnifiedKernel:
                                 "expr": nd.display(),
                             },
                         )
+                    elif (deps_alive and port in self.config.probability_ports
+                          and nd.shadow_trials < self.config.min_shadow_trials * 3
+                          and lcb_ug <= 0. < 2. * mean_ug - lcb_ug):
+                        # A rare high-loss outcome can make a small Brier window
+                        # inconclusive. Keep observing within the same shadow cap.
+                        continue
                     elif (
                         deps_alive
                         and nd.shadow_trials < self.config.min_shadow_trials * 2
@@ -1053,6 +1218,7 @@ class UnifiedKernel:
                         continue
                     else:
                         rejected.append(nid)
+                        validation_gains[nid] = mean_ug
                         edit_outcomes.append((nd.edit_kind, port, -0.02))
                         edit_outcome_records.append((nid, nd.edit_kind, port, -0.02))
                         self.graph.nodes.pop(nid, None)
@@ -1074,6 +1240,13 @@ class UnifiedKernel:
 
             self.graph.update_port_baseline(port, y, ferr, base_err=berr)
 
+        # The research learner needs measured gains, separate from bootstrap
+        # promotion bonuses or scheduler penalties. No hit means no label.
+        for entity, _, _, _ in edit_outcome_records:
+            pol = self.graph.memory.policies.get(entity)
+            if pol is not None and pol.shadow_gains:
+                validation_gains[entity] = sum(pol.shadow_gains) / len(pol.shadow_gains)
+
         if self.passive is not None and frozen.passive is not None:
             self.passive.settle(frozen, settled_targets, self._selection_loss)
 
@@ -1082,6 +1255,14 @@ class UnifiedKernel:
         fb_cost_total += rent_cost
 
         self.total_cost_spent += fb_cost_total
+        if self.regulation is not None:
+            work = self.regulation.observe(frozen.review, settled_targets, allow_edits=allow_internal_edits,
+                                           failed=frozen.review_failed)
+            if self.regulation.study is not None:
+                work += self.regulation.study.observe(frozen, settled_targets)
+            self.total_cost_spent += work
+            fb_cost_total += work
+            woken.extend(self.regulation.wake(frozen.review, settled_targets, demoted))
         removed_cap = self._enforce_homeostasis()
         demoted.extend(removed_cap)
 
@@ -1093,7 +1274,7 @@ class UnifiedKernel:
                     responses.setdefault(trial.port, []).append(trial.expr)
         self.graph.record_history(
             step, dict(frozen.node_values), settled_targets, residuals,
-            responses={name: tuple(exprs) for name, exprs in responses.items()},
+            responses={name: tuple(exprs) for name, exprs in responses.items()}, **context,
         )
 
         # 5. Low-cost dormant capability wakeup when any settled port lacks an active node or has high error
@@ -1101,6 +1282,10 @@ class UnifiedKernel:
             if self.dormant_wait_steps[port] > 0:
                 self.dormant_wait_steps[port] -= 1
             if self.graph.dormant_nodes(port):
+                review = frozen.review
+                if (review is not None and review.operation == "recall"
+                        and review.port == port and review.vote is not None):
+                    continue
                 needs_help = (not self.graph.active_nodes(port)) or (
                     self.graph.port_err_ema[port] > max(self.graph.port_base_err_ema[port] * 0.45, 0.15)
                 )
@@ -1109,6 +1294,10 @@ class UnifiedKernel:
                     woken.extend(just_woken)
                     if just_woken:
                         self.dormant_wait_steps[port] = 0
+
+        if woken:
+            demoted.extend(self._enforce_homeostasis())
+            woken = [nid for nid in woken if self.graph.nodes[nid].is_active]
 
         return {
             "step": step,
@@ -1122,11 +1311,12 @@ class UnifiedKernel:
             "demoted": demoted,
             "edit_outcomes": edit_outcomes,
             "edit_outcome_records": edit_outcome_records,
+            "validation_gains": validation_gains,
             "eval_cost": frozen.eval_cost_spent + fb_cost_total,
             "total_cost": self.total_cost_spent,
         }
 
-    def defer(self, frozen: FrozenStep) -> int:
+    def defer(self, frozen: FrozenStep, *, port: Optional[str] = None) -> int:
         """Keep a single stateless forecast until its delayed label arrives.
 
         Execution cost was paid by freeze. Only settlement advances the learning
@@ -1134,9 +1324,12 @@ class UnifiedKernel:
         """
         if self._pending is None or frozen is not self._pending:
             raise RuntimeError("F1 violation: defer() must match the active FrozenStep")
-        if len(self.graph.target_names) != 1 or self.graph.memory.max_slots or self.graph.memory.policies:
+        if port is None and len(self.graph.target_names) == 1:
+            port = self.graph.target_names[0]
+        if port not in self.graph.target_names or self.graph.memory.max_slots or self.graph.memory.policies:
             raise ValueError("Deferred forecasts require one stateless port without episodic memory")
-        port = self.graph.target_names[0]
+        if self._event_context:
+            raise ValueError("Cannot defer an event with a live internal decision")
 
         def capture(preds, costs):
             rows = []
@@ -1147,14 +1340,31 @@ class UnifiedKernel:
                 rows.append((nid, nd.created_step, pred, costs[port][nid]))
             return tuple(rows)
 
+        if frozen.study_forecasts:
+            self.regulation.study.check_defer(frozen.study_forecasts, port)
+        active = capture(frozen.active_preds, frozen.active_costs)
+        shadows = capture(frozen.shadow_preds, frozen.shadow_costs)
+        # Suspend the paired calculation too. Do not re-evaluate it under
+        # whatever rules happen to exist when the delayed fact arrives.
+        review = frozen.review
+        paired = None
+        if review is not None:
+            inner = self.regulation.model.kernel
+            if review.port == port:
+                paired = (inner.defer(review.forecast, port="reuse"), review.entity,
+                          review.operation, review.value, review.reference, review.cost, review.vote)
+            else:
+                inner.cancel_pending()
         key = self._next_deferred_id
         self._deferred[key] = _DeferredPrediction(
+            port=port,
             node_values=tuple(frozen.node_values.items()),
             pred=frozen.formal_preds[port], baseline=frozen.baseline_preds[port],
             chosen=frozen.chosen_nodes[port], cost=frozen.chosen_costs[port],
-            active=capture(frozen.active_preds, frozen.active_costs),
-            shadows=capture(frozen.shadow_preds, frozen.shadow_costs),
+            active=active, shadows=shadows, paired=paired,
+            review_failed=frozen.review_failed, unavailable_shadows=frozen.unavailable_shadows,
             eval_cost=frozen.eval_cost_spent,
+            study_forecasts=tuple(row for row in frozen.study_forecasts if row[1] == port),
             passive=frozen.passive,
         )
         self._next_deferred_id += 1
@@ -1163,7 +1373,9 @@ class UnifiedKernel:
 
     def discard_deferred(self, key: int) -> None:
         """Release a forecast whose outcome will not be observed."""
-        self._deferred.pop(key)
+        saved = self._deferred.pop(key)
+        if saved.paired is not None:
+            self.regulation.model.kernel.discard_deferred(saved.paired[0])
 
     def resume_delayed(self, key: int) -> FrozenStep:
         """Consume one original F1 receipt. Newly proposed rules get no past trials."""
@@ -1171,7 +1383,7 @@ class UnifiedKernel:
         if key not in self._deferred:
             raise RuntimeError("Missing or already consumed deferred forecast")
         saved = self._deferred.pop(key)
-        port = self.graph.target_names[0]
+        port = saved.port if saved.port is not None else self.graph.target_names[0]
 
         def field(value):
             return MappingProxyType({port: value})
@@ -1189,6 +1401,11 @@ class UnifiedKernel:
 
         active, active_costs = retained(saved.active, shadow=False)
         shadows, shadow_costs = retained(saved.shadows, shadow=True)
+        review = None
+        if saved.paired is not None:
+            token, entity, operation, prediction, ref, cost, vote = saved.paired
+            original = self.regulation.model.kernel.resume_delayed(token)
+            review = Review(port, entity, operation, prediction, ref, cost, original, vote)
         self._pending = FrozenStep(
             step=self.step_clock, fact_ref=FactRef(self.ledger.stream, self.step_clock),
             node_values=MappingProxyType(dict(saved.node_values)),
@@ -1197,7 +1414,8 @@ class UnifiedKernel:
             chosen_costs=field(saved.cost), chosen_memory_hits=field(None),
             shadow_memory_hits=field(()), shadow_preds=shadows, shadow_costs=shadow_costs,
             active_preds=active, active_costs=active_costs, eval_cost_spent=saved.eval_cost,
-            passive=saved.passive,
+            passive=saved.passive, review=review, review_failed=saved.review_failed,
+            unavailable_shadows=saved.unavailable_shadows, study_forecasts=saved.study_forecasts,
         )
         return self._pending
 
@@ -1213,3 +1431,8 @@ class _DeferredPrediction:
     shadows: Tuple[Tuple[str, int, float, float], ...]
     eval_cost: float
     passive: Optional[PassiveTrace] = None
+    port: Optional[str] = None
+    paired: Optional[Tuple[int, str, str, float, float, float, Optional[bool]]] = None
+    study_forecasts: Tuple[Tuple, ...] = ()
+    review_failed: bool = False
+    unavailable_shadows: Tuple[str, ...] = ()

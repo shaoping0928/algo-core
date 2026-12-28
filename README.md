@@ -1,6 +1,10 @@
 # Algo Core：节点信号基建与 Flappy Bird 实验
 
-## 当前进展（2026-12-25）
+## V4 自生长学习系统
+
+[规则的生存、遗忘与再生长](docs/self-growing/v4-resource-selection.md)梳理了节点和规则如何获得信用、参与竞争、休眠和恢复。当前重点是让有用的备选规则留到下一次真实验证，并追踪发现它的学习方法是否持续受益。参见[同起点对照](docs/self-growing/v4-paired-study.md)和[任务看板](TODO.md)。
+
+## 前期进展（2026-12-25）
 
 [第三版自生长学习系统总览](core/self_growing/README.md)介绍了规则怎样从原子算子与指令组合中产生，如何利用已执行的内部操作继续学习，以及旧规则如何恢复。系统可独立运行，现有 `System.run()` 默认路径保持不变。早期方案与分阶段实验见[设计规格](docs/self-growing/design-spec-2026-12-24.md)。
 

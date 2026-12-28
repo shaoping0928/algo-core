@@ -146,3 +146,32 @@ class TestPassiveResponse(unittest.TestCase):
         for kwargs in ({"capacity": 0}, {"decay": 1.}, {"trial_budget": -1}, {"history_span": False}):
             with self.assertRaises(ValueError):
                 PassiveConfig(**kwargs)
+
+    def test_passive_metabolic_fatigue_throttles_quiet_steps_and_wakes_on_surprise(self):
+        import tempfile
+        from pathlib import Path
+
+        ag = UnifiedSelfGrowingAgent(["x", "z"], passive_config=PassiveConfig(trial_budget=8, decay=0.9))
+        install(ag, ExprNode("var", "x"))
+        # Zero-win low-pressure steps with varying inputs build local fatigue and throttle passive trials
+        for i in range(10):
+            v = 1.0 + 0.5 * i
+            fr = ag.predict([v, 1.0])
+            ag.settle(fr, v, allow_edits=False)
+        self.assertGreaterEqual(ag.passive.fatigue["y"], 4)
+        throttled_preview = ag.preview([3.0, -1.0])
+        self.assertLess(throttled_preview.passive.attempts, 8)
+        throttled = ag.predict([3.0, -1.0])
+        self.assertEqual(throttled_preview.passive.attempts, throttled.passive.attempts)
+        ag.advance(throttled, 3.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "passive_fatigue.json"
+            ag.save(ckpt)
+            restored = UnifiedSelfGrowingAgent.load(ckpt)
+            self.assertEqual(restored.passive.fatigue, ag.passive.fatigue)
+
+        # Surprise residual spike immediately restores full trial budget
+        ag.settle(ag.predict([2.0, 1.0]), 50.0, allow_edits=False)
+        woken = ag.preview([4.0, 2.0])
+        self.assertGreater(woken.passive.attempts, throttled.passive.attempts)

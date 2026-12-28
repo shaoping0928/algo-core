@@ -86,10 +86,15 @@ class PassiveField:
         self.config = config
         self.editor = editor
         self.sites: dict[str, dict[tuple, PassiveSite]] = {}
+        self.fatigue: dict[str, int] = {}
         self.counters = dict(attempts=0, verified=0, wins=0, ties=0, expired=0, cost=0.0)
 
     def summary(self) -> dict:
-        return {**self.counters, "sites": {p: len(pool) for p, pool in self.sites.items()}}
+        return {
+            **self.counters,
+            "sites": {p: len(pool) for p, pool in self.sites.items()},
+            "fatigue": dict(self.fatigue),
+        }
 
     def respond(
         self,
@@ -117,7 +122,7 @@ class PassiveField:
         cfg = self.config
         pool = self.sites.get(port, {})
         blocked = (*self.editor.forbidden_inputs_by_port.get(port, ()),
-                   *self.editor.gate_only_inputs_by_port.get(port, ()))
+                   *self.editor.gate_only_inputs(port))
         allowed = {n: values[n] for n in self.editor._allowed_sources(port)
                    if n in values and not graph.depends_on_any(n, blocked)}
         if not allowed:
@@ -126,8 +131,12 @@ class PassiveField:
         # The last settled event is an internal cue. This frame has no label yet.
         history = [h for h in graph.history[-cfg.history_span:] if port in h.targets]
         previous = history[-1].node_values if history else {}
-        residual = abs(history[-1].residuals.get(port, 0.0)) if history else 0.0
-        pressure = residual / max(residual, graph.port_base_err_ema[port], 1e-12)
+        surprise = 0.
+        if history:
+            last = history[-1]
+            y = last.targets[port]
+            surprise = self.editor.kernel._selection_loss(port, y, y - last.residuals.get(port, 0.))
+        pressure = surprise / max(surprise, graph.port_base_err_ema[port], 1e-12)
         pulse = {n: _change(v, previous.get(n)) + pressure for n, v in allowed.items()}
         # An internal register can change while the external input stays still.
         # Route its activity back along readable edges, never its target value.
@@ -203,18 +212,22 @@ class PassiveField:
 
         # Cold start also works with the editor off. Vary the pair/order on
         # successive settled events so a permanent tie cannot monopolize growth.
+        fat = self.fatigue.get(port, 0)
+        # Pressure can restore the full budget continuously, including at high fatigue.
+        effort = pressure + (1.0 - pressure) / (1.0 + fat / cfg.trial_budget)
+        eff_budget = max(1, round(cfg.trial_budget * effort))
         tick = graph.port_count[port]
         names = sorted(allowed, key=pulse.get, reverse=True)
         lead = names[0]
         starter = ExprNode("var", lead)
         strength = pulse[lead]
         if history:
-            for n in names[:cfg.trial_budget]:
+            for n in names[:eff_budget]:
                 offer(ExprNode("call", "recall", (ExprNode("var", n),)), "memory", pulse[n])
         offer(starter, "input", strength)
 
         def spread(expr: ExprNode, energy: float, depth: int) -> None:
-            # Unary and binary atoms only. One secondary pulse at most.
+            # Every changed computation can wake new readers until the budget is spent.
             refs = expr.referenced_vars()
             others = [n for n in names if n not in refs]
             if others:
@@ -229,10 +242,20 @@ class PassiveField:
         # Siblings reuse the same private intermediate on this port and frame.
         # Keep the original expression for feedback, including on a cache hit.
         cache: dict[ExprNode, Optional[float]] = {}
+        reads = 0
 
         def evaluate(expr: ExprNode) -> Optional[float]:
+            nonlocal reads
             if expr not in cache:
-                if expr.kind == "call":
+                if expr.kind == "call" and expr.value == "recall":
+                    # Re-evaluate against this frozen prefix on every tick. Downstream
+                    # expressions reuse the result, never a literal from an earlier label.
+                    n = expr.args[0].value
+                    nearest = min((h for h in reversed(history) if n in h.node_values),
+                                  key=lambda h: abs(h.node_values[n] - allowed[n]), default=None)
+                    cache[expr] = nearest.targets[port] if nearest else None
+                    reads += 1
+                elif expr.kind == "call":
                     op = _ATOMS.get(expr.value)
                     args = tuple(evaluate(arg) for arg in expr.args)
                     valid = op is not None and len(args) == op.arity and None not in args
@@ -244,7 +267,7 @@ class PassiveField:
         trials = []
         attempts = 0
         cost = 0.0
-        while pending and attempts < cfg.trial_budget:
+        while pending and attempts < eff_budget:
             # Rotate ties without perturbing any shared random stream.
             top = max(row[0] for row in pending.values())
             tied = [k for k, row in pending.items() if row[0] == top]
@@ -254,28 +277,22 @@ class PassiveField:
                 break
             seen.add(key)
             attempts += 1
-            if expr.kind == "call" and expr.value == "recall":
-                # A private history read, never a literal copied into an expression.
-                # Most recent match wins ties. No write, case reward or live use.
-                n = expr.args[0].value
-                nearest = min((h for h in reversed(history) if n in h.node_values),
-                              key=lambda h: abs(h.node_values[n] - allowed[n]), default=None)
-                pred = nearest.targets[port] if nearest else None
-                cost += graph.memory.read_cost
+            pred = evaluate(expr)
+            if "recall" in expr.called_ops():
+                # A retrieved value (including any descendant) is private. It
+                # cannot be replayed as a stateless expression or written to Tape.
                 origin = "memory"
-            else:
-                pred = evaluate(expr)
             if pred is None or not isfinite(pred):
                 continue
             prev = pool.get(key)
             response = _change(pred, prev.last_value if prev is not None else None)
             energy = min(1.0, max(response, incident(expr)))
             trials.append(PassiveTrial(port, expr, pred, origin, energy))
-            if depth == 0 and response > 0 and expr.kind == "call" and origin != "memory":
-                next_pulse = (response + pressure) * cfg.decay
-                neighbors(expr, next_pulse, 1)
-                spread(expr, next_pulse, 1)
-        cost += len(cache) * self.editor.kernel.config.trial_cost
+            if response > 0 and expr.kind == "call" and attempts < eff_budget:
+                next_pulse = (response + pressure) * cfg.decay ** (depth + 1)
+                neighbors(expr, next_pulse, depth + 1)
+                spread(expr, next_pulse, depth + 1)
+        cost += reads * graph.memory.read_cost + (len(cache) - reads) * self.editor.kernel.config.trial_cost
         return PassiveTrace(tuple(trials), cost, attempts)
 
     def settle(self, frozen: FrozenStep, targets: Mapping[str, float],
@@ -291,6 +308,8 @@ class PassiveField:
                 if site.excitation < 0.01:
                     del pool[key]
                     self.counters["expired"] += 1
+        port_attempts: dict[str, int] = {}
+        port_wins: dict[str, int] = {}
         for trial in trace.trials:
             p = trial.port
             if p not in targets:
@@ -301,6 +320,7 @@ class PassiveField:
             formal = loss(p, y, frozen.formal_preds[p])
             if not all(map(isfinite, (actual, base, formal))):
                 continue
+            port_attempts[p] = port_attempts.get(p, 0) + 1
             pool = self.sites[p]
             key = trial.expr.canonical_key()
             site = pool.setdefault(key, PassiveSite(trial.expr))
@@ -315,8 +335,15 @@ class PassiveField:
                 comparative_rate = max(1.0 / site.comparisons, 1.0 - self.config.decay)
                 site.gain += comparative_rate * (_relative(formal, actual) - site.gain)
             self.counters["verified"] += 1
-            self.counters["wins"] += int(actual < formal)
+            won = int(actual < formal)
+            port_wins[p] = port_wins.get(p, 0) + won
+            self.counters["wins"] += won
             self.counters["ties"] += int(actual == formal)
+        for p in targets:
+            if port_wins.get(p, 0) > 0:
+                self.fatigue[p] = 0
+            elif port_attempts.get(p, 0) > 0:
+                self.fatigue[p] = min(self.fatigue.get(p, 0) + 1, 32)
         for port in targets:
             pool = self.sites[port]
             excess = len(pool) - self.config.capacity

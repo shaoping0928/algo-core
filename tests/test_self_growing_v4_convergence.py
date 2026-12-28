@@ -110,6 +110,7 @@ class TestSelfMetaConvergence(unittest.TestCase):
             "int_tail_err": 0.05,
             "int_acc_rate": 0.95,
             "int_conf_gap": 0.10,
+            "int_res_struct": 0.00,
         }
         high_err_obs = {
             "int_err_ratio": 1.2,
@@ -121,6 +122,7 @@ class TestSelfMetaConvergence(unittest.TestCase):
             "int_tail_err": 1.6,
             "int_acc_rate": 0.05,
             "int_conf_gap": 0.25,
+            "int_res_struct": 0.85,
         }
         ctrl.monitors["y0"]._settled_errs = [0.02] * 16
         ag.graph.port_base_err_ema["y0"] = 1.0
