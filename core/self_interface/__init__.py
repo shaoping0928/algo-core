@@ -87,6 +87,12 @@ from .protocol import (
     UnifiedComponent,
     WorldModelComponent,
 )
+from .replay import (
+    ReplayLog,
+    ReplayResult,
+    ReplaySignal,
+    ReplayStep,
+)
 from .residual import PendingPrediction, ResidualReport, ResidualTracker
 from .session import ProgramTrigger, StepReport
 from .unified import (
@@ -147,6 +153,10 @@ __all__ = [
     "ProgramSpec",
     "ProgramTrigger",
     "ProgramValidationError",
+    "ReplayLog",
+    "ReplayResult",
+    "ReplaySignal",
+    "ReplayStep",
     "ResidualReport",
     "ResidualTracker",
     "SelfInterface",

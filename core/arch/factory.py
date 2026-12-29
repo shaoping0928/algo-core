@@ -494,6 +494,7 @@ def build_search_system(
         ProgramAuditLog,
         ProgramGraphStore,
         ProgramRuntime,
+        ReplayLog,
         ResidualTracker,
         SelfInterface,
         SelfInterfaceConfig,
@@ -511,6 +512,7 @@ def build_search_system(
     edge_capacity = 512
     edge_receipt_capacity = 256
     max_graph_edits_per_step = 8
+    replay_capacity = 0
     if self_interface is not None:
         if not isinstance(self_interface, SelfInterfaceConfig):
             raise TypeError("self_interface must be a SelfInterfaceConfig or None")
@@ -532,6 +534,7 @@ def build_search_system(
         edge_capacity = self_interface.edge_capacity
         edge_receipt_capacity = self_interface.edge_receipt_capacity
         max_graph_edits_per_step = self_interface.max_graph_edits_per_step
+        replay_capacity = self_interface.replay_capacity
     if unified_self is True:
         unified_self = UnifiedSelfConfig()
     elif unified_self is False:
@@ -952,6 +955,7 @@ def build_search_system(
                 history_capacity=edge_receipt_capacity,
             ),
             max_graph_edits_per_step=max_graph_edits_per_step,
+            replay=ReplayLog(replay_capacity),
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

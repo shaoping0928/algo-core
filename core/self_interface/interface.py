@@ -14,6 +14,7 @@ from .isa import _copy_value
 from .machine import ProgramResult, ProgramRuntime
 from .passive import PassiveAttributeConfig, PassiveAttributeField
 from .protocol import ComponentRegistry
+from .replay import ReplayLog
 from .residual import ResidualReport, ResidualTracker
 from .session import ProgramTrigger, StepReport
 from .unified import UnifiedSelfConfig, UnifiedSelfModel
@@ -45,6 +46,7 @@ class SelfInterfaceConfig:
     edge_capacity: int = 512
     edge_receipt_capacity: int = 256
     max_graph_edits_per_step: int = 8
+    replay_capacity: int = 0
 
     def __post_init__(self) -> None:
         unified = self.unified
@@ -92,6 +94,8 @@ class SelfInterfaceConfig:
             raise TypeError(
                 "internal_control must be an InternalControlConfig"
             )
+        if type(self.replay_capacity) is not int or self.replay_capacity < 0:
+            raise ValueError("replay_capacity must be a nonnegative integer")
         object.__setattr__(self, "unified", unified)
         object.__setattr__(self, "passive", passive)
         object.__setattr__(self, "program_triggers", triggers)
@@ -121,6 +125,7 @@ class SelfInterface:
     control: InternalController = field(default_factory=InternalController)
     edges: ProgramGraphStore = field(default_factory=ProgramGraphStore)
     max_graph_edits_per_step: int = 8
+    replay: ReplayLog = field(default_factory=ReplayLog)
     clock: int = 0
 
     def __post_init__(self) -> None:
@@ -147,6 +152,8 @@ class SelfInterface:
             or self.max_graph_edits_per_step < 1
         ):
             raise ValueError("max_graph_edits_per_step must be a positive integer")
+        if not isinstance(self.replay, ReplayLog):
+            raise TypeError("replay must be a ReplayLog")
         triggers = tuple(self.triggers)
         if any(not isinstance(item, ProgramTrigger) for item in triggers):
             raise TypeError("triggers must contain ProgramTrigger entries")
@@ -366,6 +373,7 @@ class SelfInterface:
         self.residuals.reset()
         self.control.clear_receipts()
         self.edges.reset()
+        self.replay.clear()
 
     def evaluation_shadow(self) -> "SelfInterface":
         """Return an isolated, read-only diagnostic interface for evaluation.
@@ -397,6 +405,7 @@ class SelfInterface:
                 history_capacity=self.edges.history_capacity,
             ),
             max_graph_edits_per_step=self.max_graph_edits_per_step,
+            replay=ReplayLog(capacity=self.replay.capacity),
         )
 
     def reset_audit(self) -> None:

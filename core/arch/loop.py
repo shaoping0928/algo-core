@@ -795,6 +795,10 @@ class System:
         passive = getattr(self, "passive_attributes", None)
         components = getattr(self, "component_registry", None)
         interface = getattr(self, "self_interface", None)
+        replay_enabled = bool(
+            interface is not None
+            and getattr(getattr(interface, "replay", None), "enabled", False)
+        )
         beam = getattr(self, "beam_monitor", None)
         reflection = self._reflection()
         if reflection is not None:
@@ -867,6 +871,7 @@ class System:
                 for step in range(self.config.max_episode_steps):
                     self_next_state = None
                     self_step_report = None
+                    self_snapshot = None
                     snapshot = self._replay_snapshot()
                     if incoming_history is not None:
                         snapshot["encoder_history"] = incoming_history
@@ -891,7 +896,10 @@ class System:
                         last_transition.info["next_input_values"] = dict(
                             state.node_values
                         )
-                    if interface is not None and getattr(interface, "has_lifecycle", False):
+                    if interface is not None and (
+                        getattr(interface, "has_lifecycle", False)
+                        or replay_enabled
+                    ):
                         self_snapshot = self.build_self_snapshot(
                             state,
                             clock=interface.clock,
@@ -902,7 +910,8 @@ class System:
                                 "step": step,
                             },
                         )
-                        self_step_report = interface.begin_step(self_snapshot)
+                        if getattr(interface, "has_lifecycle", False):
+                            self_step_report = interface.begin_step(self_snapshot)
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     self._preview_stages(state, observed)
@@ -1330,7 +1339,9 @@ class System:
                             action_decision = None
                         if reflection is not None:
                             reflection.cancel()
-                    if interface is not None and self_step_report is not None:
+                    if interface is not None and (
+                        self_step_report is not None or replay_enabled
+                    ):
                         next_state = self_next_state
                         if next_state is None:
                             next_state = self._state_from_observed(
@@ -1354,7 +1365,7 @@ class System:
                             },
                         )
                         settled = interface.finish_step(next_snapshot)
-                        if settled:
+                        if self_step_report is not None and settled:
                             info["self_interface_settled"] = tuple({
                                 "target": report.target,
                                 "status": report.status,
@@ -1362,6 +1373,15 @@ class System:
                                 "baseline_error": report.baseline_error,
                                 "gain": report.gain,
                             } for report in settled)
+                        if replay_enabled and self_snapshot is not None:
+                            interface.replay.record(
+                                episode=episode,
+                                step=step,
+                                action=int(action),
+                                signal=signal,
+                                before=self_snapshot,
+                                after=next_snapshot,
+                            )
                     transitions.append(transition)
                     if (done and registers is not None and
                             (registers.config.explore_pairs or registers.config.accumulate)):

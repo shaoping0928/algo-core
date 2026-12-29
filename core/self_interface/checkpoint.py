@@ -5,7 +5,7 @@ is intentionally not restored: a checkpoint cannot grant control authority.
 Callers must configure the same capabilities/capacities and restore into an
 instance with the desired current permissions.  Dynamic state (clock,
 triggers, audit, attributes, residual pending/reports, graph overlay, control
-receipts) is restored atomically after full validation.
+receipts, replay log) is restored atomically after full validation.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .audit import ProgramAuditEntry
 from .control import OperationReceipt
 from .graph import GraphEditReceipt
 from .isa import MISSING
+from .replay import decode_replay_step, encode_replay_step
 from .residual import PendingPrediction, ResidualReport
 from .session import ProgramTrigger
 
@@ -495,6 +496,13 @@ def checkpoint_self_interface(interface) -> dict:
                 for item in interface.control.receipts
             ],
         },
+        "replay": {
+            "capacity": interface.replay.capacity,
+            "entries": [
+                encode_replay_step(step)
+                for step in interface.replay.entries
+            ],
+        },
     }
 
 
@@ -675,6 +683,19 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     if len(control_receipts) > control_capacity:
         raise ValueError("checkpoint control receipts exceed capacity")
 
+    replay_data = _mapping(data.get("replay"), "replay")
+    replay_capacity = _int(replay_data.get("capacity"), "replay.capacity")
+    if replay_capacity != interface.replay.capacity:
+        raise ValueError("checkpoint replay capacity mismatch")
+    replay_steps = [
+        decode_replay_step(item)
+        for item in _seq(replay_data.get("entries"), "replay.entries")
+    ]
+    if len(replay_steps) > replay_capacity:
+        raise ValueError("checkpoint replay entries exceed capacity")
+    if replay_capacity == 0 and replay_steps:
+        raise ValueError("disabled replay log cannot contain entries")
+
     # All validation and reconstruction succeeded; commit atomically.
     interface.clock = clock
     interface.triggers = triggers
@@ -696,6 +717,9 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     interface.control._receipts = deque(
         control_receipts,
         maxlen=interface.control.config.history_capacity,
+    )
+    interface.replay._entries = deque(
+        replay_steps, maxlen=replay_capacity,
     )
 
 
