@@ -365,6 +365,7 @@ core/self_interface/
   session.py        # ProgramTrigger / StepReport 步骤生命周期契约
   control.py        # InternalController / ControlReport / OperationReceipt
   graph.py          # ProgramGraphStore / GraphEditReceipt / GraphCommitReport
+  checkpoint.py     # JSON-safe SelfInterface 动态状态检查点/恢复
 ```
 
 已有协议映射：
@@ -472,14 +473,20 @@ core/self_interface/
   - overlay 容量有界（`edge_capacity`）、历史 receipt 有界（`edge_receipt_capacity`），确定性淘汰；
   - `snapshot_edges(base_edges)` 将 overlay 合并进快照图，`build_snapshot_view(..., program_edges=...)` 与 `System.build_self_snapshot` 已接入；
   - `StepReport.graph_report` 汇总每步图编辑结果。
+- `checkpoint.py`：`SelfInterface.checkpoint()` / `load_checkpoint()` 与 `checkpoint_self_interface / restore_self_interface`：
+  - JSON-safe tagged 编码支持 `MISSING / numpy 数组 / tuple / map`，拒绝非有限值；
+  - 保存 clock、triggers、capabilities 签名、audit、attributes、residual pending/reports/stats、graph weights/blocked/touched/receipts、control receipts；
+  - 恢复前完整校验 schema version、capability 签名、容量配置、字段合法性，失败时保持当前状态不变（原子恢复）；
+  - control 权限模式不随检查点恢复，必须由宿主显式配置，避免检查点授予控制权限；
+  - 恢复后的 pending predictions 可按正常 `finish_step` 继续结算。
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（3 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、图编辑提交、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（3 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、图编辑提交、检查点恢复、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
 - `PointerRetention._unified_choice` 与通用 `InternalController` 的收敛；目前规则池仍有自己的统一选择路径，控制器主要用于 ISA proposal/action 边界。
 - `evaluate` 生命周期：当前评估路径不运行 triggers（保持冻结），后续可增加隔离 shadow 副本诊断。
-- 检查点/回放与完整状态序列化。
+- 完整交互回放：当前检查点覆盖 SelfInterface 动态状态与审计/receipts，尚未记录并重放外部环境 step/transition 序列。
 - `ProgramGraphStore` 与 `EdgeBank` 的完整合并/回写策略：当前 overlay 在快照构建时覆盖 base edges，不回写 `EdgeBank`；`EdgeBank` 内部算法仍只看到自身边。

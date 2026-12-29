@@ -369,3 +369,13 @@ class SelfInterface:
 
     def reset_audit(self) -> None:
         self.audit.clear()
+
+    def checkpoint(self) -> dict:
+        """Return a JSON-safe snapshot of dynamic runtime state."""
+        from .checkpoint import checkpoint_self_interface
+        return checkpoint_self_interface(self)
+
+    def load_checkpoint(self, checkpoint_data) -> None:
+        """Atomically restore dynamic state; control mode/config stay local."""
+        from .checkpoint import restore_self_interface
+        restore_self_interface(self, checkpoint_data)

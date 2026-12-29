@@ -15,6 +15,13 @@ from .capabilities import (
     CapabilitySpec,
     required_authority,
 )
+from .checkpoint import (
+    CHECKPOINT_VERSION,
+    checkpoint_self_interface,
+    decode_checkpoint_value,
+    encode_checkpoint_value,
+    restore_self_interface,
+)
 from .composition import ProgramCall, compose_programs
 from .control import (
     CONTROL_MODES,
@@ -94,6 +101,7 @@ __all__ = [
     "AUTHORITY_CEILING",
     "ActionSpec",
     "AttributeEntry",
+    "CHECKPOINT_VERSION",
     "CONTROL_MODES",
     "CapabilityLibrary",
     "CapabilitySpec",
@@ -152,10 +160,14 @@ __all__ = [
     "ValueType",
     "WorldModelComponent",
     "build_snapshot_view",
+    "checkpoint_self_interface",
     "compose_programs",
+    "decode_checkpoint_value",
     "default_instruction_specs",
     "default_intrinsics",
+    "encode_checkpoint_value",
     "intrinsic_specs",
+    "restore_self_interface",
     "passive_prediction_program",
     "required_authority",
     "residual_gate_program",

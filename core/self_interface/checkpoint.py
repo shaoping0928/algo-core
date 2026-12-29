@@ -1,0 +1,708 @@
+"""JSON-safe checkpoint and restore for SelfInterface runtime state.
+
+Static configuration (registered capabilities, component specs, control mode)
+is intentionally not restored: a checkpoint cannot grant control authority.
+Callers must configure the same capabilities/capacities and restore into an
+instance with the desired current permissions.  Dynamic state (clock,
+triggers, audit, attributes, residual pending/reports, graph overlay, control
+receipts) is restored atomically after full validation.
+"""
+from __future__ import annotations
+
+from collections import deque
+from math import isfinite
+from typing import Any, Mapping
+
+import numpy as np
+
+from .attributes import AttributeEntry
+from .audit import ProgramAuditEntry
+from .control import OperationReceipt
+from .graph import GraphEditReceipt
+from .isa import MISSING
+from .residual import PendingPrediction, ResidualReport
+from .session import ProgramTrigger
+
+
+CHECKPOINT_VERSION = 1
+MAX_CHECKPOINT_TRIGGERS = 64
+
+
+def encode_checkpoint_value(value):
+    """Encode a runtime value into JSON-safe tagged primitives."""
+    if value is MISSING:
+        return {"$missing": True}
+    if isinstance(value, np.ndarray):
+        array = np.asarray(value, dtype=float)
+        if not np.isfinite(array).all():
+            raise ValueError("cannot checkpoint non-finite array")
+        return {
+            "$ndarray": {
+                "shape": list(array.shape),
+                "data": array.tolist(),
+            }
+        }
+    if isinstance(value, Mapping):
+        return {
+            "$map": [
+                [encode_checkpoint_value(key), encode_checkpoint_value(item)]
+                for key, item in value.items()
+            ]
+        }
+    if isinstance(value, tuple):
+        return {
+            "$tuple": [encode_checkpoint_value(item) for item in value]
+        }
+    if isinstance(value, list):
+        return {
+            "$list": [encode_checkpoint_value(item) for item in value]
+        }
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        if not isfinite(number):
+            raise ValueError("cannot checkpoint non-finite number")
+        return number
+    if value is None or isinstance(value, str):
+        return value
+    raise TypeError(
+        f"unsupported checkpoint value type: {type(value).__name__}"
+    )
+
+
+def decode_checkpoint_value(value):
+    """Decode a value produced by ``encode_checkpoint_value``."""
+    if isinstance(value, (str, bool, int, float)) or value is None:
+        return value
+    if isinstance(value, list):
+        raise ValueError("untagged list in checkpoint value")
+    if not isinstance(value, Mapping):
+        raise ValueError("unsupported checkpoint value")
+    if set(value) == {"$missing"} and value["$missing"] is True:
+        return MISSING
+    if set(value) == {"$ndarray"}:
+        payload = value["$ndarray"]
+        if not isinstance(payload, Mapping) or set(payload) != {
+            "shape", "data",
+        }:
+            raise ValueError("malformed ndarray checkpoint payload")
+        shape = payload["shape"]
+        if not isinstance(shape, list) or any(
+            type(item) is not int or item < 0 for item in shape
+        ):
+            raise ValueError("malformed ndarray shape")
+        try:
+            array = np.asarray(payload["data"], dtype=float)
+            if list(array.shape) != shape:
+                raise ValueError("ndarray shape mismatch")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("malformed ndarray data") from exc
+        if not np.isfinite(array).all():
+            raise ValueError("non-finite ndarray data")
+        return array.copy()
+    if set(value) == {"$list"}:
+        payload = value["$list"]
+        if not isinstance(payload, list):
+            raise ValueError("malformed list checkpoint payload")
+        return [decode_checkpoint_value(item) for item in payload]
+    if set(value) == {"$tuple"}:
+        payload = value["$tuple"]
+        if not isinstance(payload, list):
+            raise ValueError("malformed tuple checkpoint payload")
+        return tuple(decode_checkpoint_value(item) for item in payload)
+    if set(value) == {"$map"}:
+        payload = value["$map"]
+        if not isinstance(payload, list):
+            raise ValueError("malformed map checkpoint payload")
+        result = {}
+        for pair in payload:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("malformed map entry")
+            key = decode_checkpoint_value(pair[0])
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise ValueError("unhashable checkpoint map key") from exc
+            result[key] = decode_checkpoint_value(pair[1])
+        return result
+    raise ValueError("unrecognized checkpoint value tag")
+
+
+def _mapping(value, name: str) -> dict:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"checkpoint {name} must be a mapping")
+    return dict(value)
+
+
+def _seq(value, name: str) -> list:
+    if not isinstance(value, list):
+        raise ValueError(f"checkpoint {name} must be a list")
+    return value
+
+
+def _int(value, name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"checkpoint {name} must be an int >= {minimum}")
+    return value
+
+
+def _nonempty_str(value, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"checkpoint {name} must be a nonempty string")
+    return value
+
+
+def _finite_number(value, name: str, *, nonnegative: bool = False) -> float:
+    if isinstance(value, bool) or type(value) not in (int, float):
+        raise ValueError(f"checkpoint {name} must be numeric")
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError(f"checkpoint {name} must be finite")
+    if nonnegative and number < 0.0:
+        raise ValueError(f"checkpoint {name} must be nonnegative")
+    return number
+
+
+def _audit_to_obj(entry: ProgramAuditEntry) -> dict:
+    return {
+        "clock": entry.clock,
+        "state_version": entry.state_version,
+        "capability_id": entry.capability_id,
+        "capability_version": entry.capability_version,
+        "authority": entry.authority,
+        "status": entry.status,
+        "cost": entry.cost,
+        "fuel_used": entry.fuel_used,
+        "outputs": encode_checkpoint_value(dict(entry.outputs)),
+        "staged_predictions": entry.staged_predictions,
+        "staged_attributes": entry.staged_attributes,
+        "staged_proposals": entry.staged_proposals,
+        "staged_edge_updates": entry.staged_edge_updates,
+        "staged_graph_edits": entry.staged_graph_edits,
+        "error": entry.error,
+    }
+
+
+def _audit_from_obj(obj) -> ProgramAuditEntry:
+    data = _mapping(obj, "audit entry")
+    return ProgramAuditEntry(
+        clock=_int(data.get("clock"), "audit.clock"),
+        state_version=_int(data.get("state_version"), "audit.state_version"),
+        capability_id=_nonempty_str(data.get("capability_id"), "audit.capability_id"),
+        capability_version=_nonempty_str(
+            data.get("capability_version"), "audit.capability_version",
+        ),
+        authority=_nonempty_str(data.get("authority"), "audit.authority"),
+        status=_nonempty_str(data.get("status"), "audit.status"),
+        cost=_finite_number(data.get("cost"), "audit.cost", nonnegative=True),
+        fuel_used=_int(data.get("fuel_used"), "audit.fuel_used"),
+        outputs=decode_checkpoint_value(data.get("outputs")),
+        staged_predictions=_int(
+            data.get("staged_predictions"), "audit.staged_predictions",
+        ),
+        staged_attributes=_int(
+            data.get("staged_attributes"), "audit.staged_attributes",
+        ),
+        staged_proposals=_int(
+            data.get("staged_proposals"), "audit.staged_proposals",
+        ),
+        staged_edge_updates=_int(
+            data.get("staged_edge_updates"), "audit.staged_edge_updates",
+        ),
+        staged_graph_edits=_int(
+            data.get("staged_graph_edits"), "audit.staged_graph_edits",
+        ),
+        error=data.get("error"),
+    )
+
+
+def _attribute_to_obj(entry: AttributeEntry) -> dict:
+    return {
+        "layer": entry.layer,
+        "key": entry.key,
+        "value": encode_checkpoint_value(entry.value),
+        "clock": entry.clock,
+        "status": entry.status,
+        "confidence": entry.confidence,
+        "source": entry.source,
+        "count": entry.count,
+    }
+
+
+def _attribute_from_obj(obj) -> AttributeEntry:
+    data = _mapping(obj, "attribute entry")
+    return AttributeEntry(
+        layer=_nonempty_str(data.get("layer"), "attribute.layer"),
+        key=_nonempty_str(data.get("key"), "attribute.key"),
+        value=decode_checkpoint_value(data.get("value")),
+        clock=_int(data.get("clock"), "attribute.clock"),
+        status=_nonempty_str(data.get("status"), "attribute.status"),
+        confidence=data.get("confidence"),
+        source=_nonempty_str(data.get("source"), "attribute.source"),
+        count=_int(data.get("count"), "attribute.count", minimum=1),
+    )
+
+
+def _pending_to_obj(record: PendingPrediction) -> dict:
+    return {
+        "prediction_id": record.prediction_id,
+        "issued_clock": record.issued_clock,
+        "due_clock": record.due_clock,
+        "state_version": record.state_version,
+        "source": record.source,
+        "target": record.target,
+        "predicted": encode_checkpoint_value(record.predicted),
+        "baseline": encode_checkpoint_value(record.baseline),
+        "horizon": record.horizon,
+    }
+
+
+def _pending_from_obj(obj) -> PendingPrediction:
+    data = _mapping(obj, "pending prediction")
+    return PendingPrediction(
+        prediction_id=_int(data.get("prediction_id"), "pending.prediction_id", minimum=1),
+        issued_clock=_int(data.get("issued_clock"), "pending.issued_clock"),
+        due_clock=_int(data.get("due_clock"), "pending.due_clock"),
+        state_version=_int(data.get("state_version"), "pending.state_version"),
+        source=_nonempty_str(data.get("source"), "pending.source"),
+        target=_nonempty_str(data.get("target"), "pending.target"),
+        predicted=decode_checkpoint_value(data.get("predicted")),
+        baseline=decode_checkpoint_value(data.get("baseline")),
+        horizon=_int(data.get("horizon"), "pending.horizon", minimum=1),
+    )
+
+
+def _report_to_obj(report: ResidualReport) -> dict:
+    return {
+        "prediction_id": report.prediction_id,
+        "target": report.target,
+        "issued_clock": report.issued_clock,
+        "due_clock": report.due_clock,
+        "settled_clock": report.settled_clock,
+        "source": report.source,
+        "status": report.status,
+        "predicted": encode_checkpoint_value(report.predicted),
+        "actual": encode_checkpoint_value(report.actual),
+        "baseline": encode_checkpoint_value(report.baseline),
+        "error": report.error,
+        "baseline_error": report.baseline_error,
+        "gain": report.gain,
+        "improved": report.improved,
+        "reason": report.reason,
+    }
+
+
+def _report_from_obj(obj) -> ResidualReport:
+    data = _mapping(obj, "residual report")
+    return ResidualReport(
+        prediction_id=_int(data.get("prediction_id"), "report.prediction_id", minimum=1),
+        target=_nonempty_str(data.get("target"), "report.target"),
+        issued_clock=_int(data.get("issued_clock"), "report.issued_clock"),
+        due_clock=_int(data.get("due_clock"), "report.due_clock"),
+        settled_clock=_int(data.get("settled_clock"), "report.settled_clock"),
+        source=_nonempty_str(data.get("source"), "report.source"),
+        status=_nonempty_str(data.get("status"), "report.status"),
+        predicted=decode_checkpoint_value(data.get("predicted")),
+        actual=decode_checkpoint_value(data.get("actual")),
+        baseline=decode_checkpoint_value(data.get("baseline")),
+        error=data.get("error"),
+        baseline_error=data.get("baseline_error"),
+        gain=data.get("gain"),
+        improved=data.get("improved"),
+        reason=data.get("reason"),
+    )
+
+
+def _graph_receipt_to_obj(receipt: GraphEditReceipt) -> dict:
+    return {
+        "clock": receipt.clock,
+        "state_version": receipt.state_version,
+        "op": receipt.op,
+        "src": receipt.src,
+        "dst": receipt.dst,
+        "kind": receipt.kind,
+        "mode": receipt.mode,
+        "status": receipt.status,
+        "weight": receipt.weight,
+        "reason": receipt.reason,
+    }
+
+
+def _graph_receipt_from_obj(obj) -> GraphEditReceipt:
+    data = _mapping(obj, "graph receipt")
+    return GraphEditReceipt(
+        clock=_int(data.get("clock"), "graph.clock"),
+        state_version=_int(data.get("state_version"), "graph.state_version"),
+        op=_nonempty_str(data.get("op"), "graph.op"),
+        src=_nonempty_str(data.get("src"), "graph.src"),
+        dst=_nonempty_str(data.get("dst"), "graph.dst"),
+        kind=_nonempty_str(data.get("kind"), "graph.kind"),
+        mode=_nonempty_str(data.get("mode"), "graph.mode"),
+        status=_nonempty_str(data.get("status"), "graph.status"),
+        weight=data.get("weight"),
+        reason=data.get("reason"),
+    )
+
+
+def _control_receipt_to_obj(receipt: OperationReceipt) -> dict:
+    return {
+        "clock": receipt.clock,
+        "state_version": receipt.state_version,
+        "qualified_action": receipt.qualified_action,
+        "mode": receipt.mode,
+        "status": receipt.status,
+        "score": receipt.score,
+        "action_cost": receipt.action_cost,
+        "params": encode_checkpoint_value(dict(receipt.params)),
+        "result": (
+            None if receipt.result is None
+            else encode_checkpoint_value(dict(receipt.result))
+        ),
+        "error": receipt.error,
+        "reason": receipt.reason,
+    }
+
+
+def _control_receipt_from_obj(obj) -> OperationReceipt:
+    data = _mapping(obj, "control receipt")
+    raw_result = data.get("result")
+    return OperationReceipt(
+        clock=_int(data.get("clock"), "control.clock"),
+        state_version=_int(data.get("state_version"), "control.state_version"),
+        qualified_action=_nonempty_str(
+            data.get("qualified_action"), "control.qualified_action",
+        ),
+        mode=_nonempty_str(data.get("mode"), "control.mode"),
+        status=_nonempty_str(data.get("status"), "control.status"),
+        score=_finite_number(data.get("score"), "control.score"),
+        action_cost=_finite_number(
+            data.get("action_cost"), "control.action_cost", nonnegative=True,
+        ),
+        params=decode_checkpoint_value(data.get("params")),
+        result=(
+            None if raw_result is None
+            else decode_checkpoint_value(raw_result)
+        ),
+        error=data.get("error"),
+        reason=data.get("reason"),
+    )
+
+
+def _trigger_to_obj(trigger: ProgramTrigger) -> dict:
+    return {
+        "capability_id": trigger.capability_id,
+        "version": trigger.version,
+        "inputs": encode_checkpoint_value(dict(trigger.inputs)),
+        "input_refs": encode_checkpoint_value(dict(trigger.input_refs)),
+    }
+
+
+def _trigger_from_obj(obj) -> ProgramTrigger:
+    data = _mapping(obj, "trigger")
+    return ProgramTrigger(
+        capability_id=_nonempty_str(
+            data.get("capability_id"), "trigger.capability_id",
+        ),
+        version=data.get("version"),
+        inputs=decode_checkpoint_value(data.get("inputs")),
+        input_refs=decode_checkpoint_value(data.get("input_refs")),
+    )
+
+
+def _edge_key(obj, name: str) -> tuple[str, str, str]:
+    data = _mapping(obj, name)
+    parts = []
+    for field in ("src", "dst", "kind"):
+        value = _nonempty_str(data.get(field), f"{name}.{field}")
+        if any(char.isspace() for char in value):
+            raise ValueError(f"checkpoint {name}.{field} contains whitespace")
+        parts.append(value)
+    return tuple(parts)
+
+
+def checkpoint_self_interface(interface) -> dict:
+    """Return a JSON-safe snapshot of dynamic self-interface state."""
+    if int(interface.clock) < 0:
+        raise ValueError("interface clock must be nonnegative")
+    capabilities = {
+        capability_id: list(interface.capabilities.versions(capability_id))
+        for capability_id in interface.capabilities.ids
+    }
+    graph = interface.edges
+    residuals = interface.residuals
+    return {
+        "schema_version": CHECKPOINT_VERSION,
+        "clock": int(interface.clock),
+        "capabilities": capabilities,
+        "triggers": [_trigger_to_obj(item) for item in interface.triggers],
+        "audit": {
+            "capacity": interface.audit.capacity,
+            "entries": [
+                _audit_to_obj(entry) for entry in interface.audit.entries
+            ],
+        },
+        "attributes": {
+            "capacity": interface.attributes.capacity,
+            "entries": [
+                _attribute_to_obj(entry)
+                for entry in interface.attributes.entries
+            ],
+        },
+        "residuals": {
+            "capacity": residuals.capacity,
+            "max_pending": residuals.max_pending,
+            "ema_rate": residuals.ema_rate,
+            "next_id": residuals._next_id,
+            "pending": [_pending_to_obj(item) for item in residuals.pending],
+            "reports": [_report_to_obj(item) for item in residuals.reports],
+            "error_ema": dict(sorted(residuals._error_ema.items())),
+            "baseline_ema": dict(sorted(residuals._baseline_ema.items())),
+            "counts": dict(sorted(residuals._counts.items())),
+        },
+        "edges": {
+            "capacity": graph.capacity,
+            "history_capacity": graph.history_capacity,
+            "sequence": graph._sequence,
+            "weights": [
+                {
+                    "src": key[0], "dst": key[1], "kind": key[2],
+                    "weight": float(value),
+                }
+                for key, value in sorted(graph._weights.items())
+            ],
+            "blocked": [
+                {"src": key[0], "dst": key[1], "kind": key[2]}
+                for key in sorted(graph._blocked)
+            ],
+            "touched": [
+                {
+                    "src": key[0], "dst": key[1], "kind": key[2],
+                    "tick": int(tick),
+                }
+                for key, tick in sorted(graph._touched.items())
+            ],
+            "receipts": [
+                _graph_receipt_to_obj(item) for item in graph.receipts
+            ],
+        },
+        "control": {
+            "history_capacity": interface.control.config.history_capacity,
+            "receipts": [
+                _control_receipt_to_obj(item)
+                for item in interface.control.receipts
+            ],
+        },
+    }
+
+
+def restore_self_interface(interface, checkpoint_data) -> None:
+    """Validate and atomically restore dynamic state from a checkpoint."""
+    data = _mapping(checkpoint_data, "root")
+    if data.get("schema_version") != CHECKPOINT_VERSION:
+        raise ValueError("unsupported checkpoint schema_version")
+    clock = _int(data.get("clock"), "clock")
+
+    capabilities = _mapping(data.get("capabilities"), "capabilities")
+    current_capabilities = {
+        capability_id: list(interface.capabilities.versions(capability_id))
+        for capability_id in interface.capabilities.ids
+    }
+    normalized_capabilities = {}
+    for capability_id, versions in capabilities.items():
+        _nonempty_str(capability_id, "capability id")
+        entries = _seq(versions, "capability versions")
+        normalized_capabilities[capability_id] = [
+            _nonempty_str(item, "capability version") for item in entries
+        ]
+    if normalized_capabilities != current_capabilities:
+        raise ValueError(
+            "checkpoint capabilities do not match the current interface"
+        )
+
+    triggers_data = _seq(data.get("triggers"), "triggers")
+    if len(triggers_data) > MAX_CHECKPOINT_TRIGGERS:
+        raise ValueError("checkpoint has too many triggers")
+    triggers = tuple(_trigger_from_obj(item) for item in triggers_data)
+    if any(
+        triggers[i] == triggers[j]
+        for i in range(len(triggers))
+        for j in range(i + 1, len(triggers))
+    ):
+        raise ValueError("checkpoint has duplicate triggers")
+
+    audit_data = _mapping(data.get("audit"), "audit")
+    audit_capacity = _int(audit_data.get("capacity"), "audit.capacity", minimum=1)
+    if audit_capacity != interface.audit.capacity:
+        raise ValueError("checkpoint audit capacity mismatch")
+    audit_entries = [
+        _audit_from_obj(item)
+        for item in _seq(audit_data.get("entries"), "audit.entries")
+    ]
+    if len(audit_entries) > audit_capacity:
+        raise ValueError("checkpoint audit entries exceed capacity")
+
+    attributes_data = _mapping(data.get("attributes"), "attributes")
+    attribute_capacity = _int(
+        attributes_data.get("capacity"), "attributes.capacity", minimum=1,
+    )
+    if attribute_capacity != interface.attributes.capacity:
+        raise ValueError("checkpoint attribute capacity mismatch")
+    attribute_entries = [
+        _attribute_from_obj(item)
+        for item in _seq(
+            attributes_data.get("entries"), "attributes.entries",
+        )
+    ]
+    if len(attribute_entries) > attribute_capacity:
+        raise ValueError("checkpoint attribute entries exceed capacity")
+    attribute_map = {}
+    for entry in attribute_entries:
+        key = (entry.layer, entry.key)
+        if key in attribute_map:
+            raise ValueError("checkpoint has duplicate attribute keys")
+        attribute_map[key] = entry
+
+    residuals_data = _mapping(data.get("residuals"), "residuals")
+    residuals = interface.residuals
+    if _int(residuals_data.get("capacity"), "residuals.capacity", minimum=1) != residuals.capacity:
+        raise ValueError("checkpoint residual capacity mismatch")
+    if _int(
+        residuals_data.get("max_pending"), "residuals.max_pending", minimum=1,
+    ) != residuals.max_pending:
+        raise ValueError("checkpoint residual max_pending mismatch")
+    ema_rate = _finite_number(residuals_data.get("ema_rate"), "residuals.ema_rate")
+    if not 0.0 < ema_rate <= 1.0 or abs(ema_rate - residuals.ema_rate) > 1e-12:
+        raise ValueError("checkpoint residual ema_rate mismatch")
+    next_id = _int(residuals_data.get("next_id"), "residuals.next_id", minimum=1)
+    pending = [
+        _pending_from_obj(item)
+        for item in _seq(residuals_data.get("pending"), "residuals.pending")
+    ]
+    if len(pending) > residuals.max_pending:
+        raise ValueError("checkpoint pending predictions exceed limit")
+    reports = [
+        _report_from_obj(item)
+        for item in _seq(residuals_data.get("reports"), "residuals.reports")
+    ]
+    if len(reports) > residuals.capacity:
+        raise ValueError("checkpoint residual reports exceed capacity")
+    if any(item.prediction_id >= next_id for item in pending + reports):
+        raise ValueError("checkpoint residual prediction_id out of range")
+
+    def float_map(raw, name):
+        mapping = _mapping(raw, name)
+        result = {}
+        for target, value in mapping.items():
+            target = _nonempty_str(target, f"{name} target")
+            result[target] = _finite_number(
+                value, f"{name}[{target}]", nonnegative=True,
+            )
+        return result
+
+    error_ema = float_map(
+        residuals_data.get("error_ema"), "residuals.error_ema",
+    )
+    baseline_ema = float_map(
+        residuals_data.get("baseline_ema"), "residuals.baseline_ema",
+    )
+    counts_raw = _mapping(residuals_data.get("counts"), "residuals.counts")
+    counts = {}
+    for target, value in counts_raw.items():
+        target = _nonempty_str(target, "residuals.counts target")
+        counts[target] = _int(value, f"residuals.counts[{target}]")
+
+    edges_data = _mapping(data.get("edges"), "edges")
+    graph = interface.edges
+    if _int(edges_data.get("capacity"), "edges.capacity", minimum=1) != graph.capacity:
+        raise ValueError("checkpoint graph capacity mismatch")
+    history_capacity = _int(
+        edges_data.get("history_capacity"), "edges.history_capacity", minimum=1,
+    )
+    if history_capacity != graph.history_capacity:
+        raise ValueError("checkpoint graph history_capacity mismatch")
+    sequence = _int(edges_data.get("sequence"), "edges.sequence")
+    weights = {}
+    for item in _seq(edges_data.get("weights"), "edges.weights"):
+        data_item = _mapping(item, "edges.weights entry")
+        key = _edge_key(data_item, "edges.weights")
+        if key in weights:
+            raise ValueError("checkpoint has duplicate edge weight key")
+        weights[key] = _finite_number(data_item.get("weight"), "edge weight")
+    blocked = set()
+    for item in _seq(edges_data.get("blocked"), "edges.blocked"):
+        key = _edge_key(item, "edges.blocked")
+        if key in blocked:
+            raise ValueError("checkpoint has duplicate blocked edge key")
+        blocked.add(key)
+    if len(weights) + len(blocked) > graph.capacity:
+        raise ValueError("checkpoint graph entries exceed capacity")
+    if set(weights) & blocked:
+        raise ValueError("checkpoint edge cannot be both weighted and blocked")
+    touched = {}
+    for item in _seq(edges_data.get("touched"), "edges.touched"):
+        data_item = _mapping(item, "edges.touched entry")
+        key = _edge_key(data_item, "edges.touched")
+        tick = _int(data_item.get("tick"), "edges.touched.tick")
+        if key in touched:
+            raise ValueError("checkpoint has duplicate touched edge key")
+        touched[key] = tick
+    if not set(touched) <= (set(weights) | blocked):
+        raise ValueError("checkpoint touched keys are not stored edges")
+    if touched and sequence <= max(touched.values()):
+        raise ValueError("checkpoint graph sequence is behind touched ticks")
+    graph_receipts = [
+        _graph_receipt_from_obj(item)
+        for item in _seq(edges_data.get("receipts"), "edges.receipts")
+    ]
+    if len(graph_receipts) > history_capacity:
+        raise ValueError("checkpoint graph receipts exceed history capacity")
+
+    control_data = _mapping(data.get("control"), "control")
+    control_capacity = _int(
+        control_data.get("history_capacity"),
+        "control.history_capacity",
+        minimum=1,
+    )
+    if control_capacity != interface.control.config.history_capacity:
+        raise ValueError("checkpoint control history_capacity mismatch")
+    control_receipts = [
+        _control_receipt_from_obj(item)
+        for item in _seq(control_data.get("receipts"), "control.receipts")
+    ]
+    if len(control_receipts) > control_capacity:
+        raise ValueError("checkpoint control receipts exceed capacity")
+
+    # All validation and reconstruction succeeded; commit atomically.
+    interface.clock = clock
+    interface.triggers = triggers
+    interface.audit._entries = deque(
+        audit_entries, maxlen=interface.audit.capacity,
+    )
+    interface.attributes._entries = attribute_map
+    residuals._pending = list(pending)
+    residuals._reports = deque(reports, maxlen=residuals.capacity)
+    residuals._next_id = next_id
+    residuals._error_ema = error_ema
+    residuals._baseline_ema = baseline_ema
+    residuals._counts = counts
+    graph._weights = weights
+    graph._blocked = blocked
+    graph._touched = touched
+    graph._sequence = sequence
+    graph._receipts = deque(graph_receipts, maxlen=history_capacity)
+    interface.control._receipts = deque(
+        control_receipts,
+        maxlen=interface.control.config.history_capacity,
+    )
+
+
+__all__ = [
+    "CHECKPOINT_VERSION",
+    "checkpoint_self_interface",
+    "decode_checkpoint_value",
+    "encode_checkpoint_value",
+    "restore_self_interface",
+]
