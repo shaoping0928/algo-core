@@ -9,6 +9,11 @@ import numpy as np
 
 from .intrinsics import (
     ATTRIBUTE_LAYERS,
+    DEFAULT_GRAPH_FANOUT,
+    GRAPH_DIRECTIONS,
+    GRAPH_FIELDS,
+    GRAPH_REDUCERS,
+    MAX_GRAPH_FANOUT,
     PREDICTION_SOURCES,
     IntrinsicContext,
     SnapshotView,
@@ -41,6 +46,8 @@ class ProgramResult:
     staged_predictions: tuple[dict, ...]
     staged_attributes: tuple[dict, ...]
     staged_proposals: tuple[dict, ...]
+    staged_edge_updates: tuple[dict, ...] = ()
+    staged_graph_edits: tuple[dict, ...] = ()
 
 
 def _numeric(value, name="value") -> np.ndarray:
@@ -231,6 +238,8 @@ class ProgramRuntime:
                 self._validate_emit_params(index, instruction.params)
             elif instruction.opcode == "predict":
                 self._validate_predict_params(index, instruction.params)
+            elif instruction.opcode == "neighbor_reduce":
+                self._validate_graph_params(index, instruction.params)
             elif instruction.opcode == "propose_operation":
                 for key in ("component", "operation"):
                     value = instruction.params.get(key)
@@ -353,6 +362,38 @@ class ProgramRuntime:
                 )
 
     @staticmethod
+    @staticmethod
+    def _validate_graph_params(index: int, params: Mapping[str, Any]) -> None:
+        reducer = params.get("reducer", "sum")
+        if not isinstance(reducer, str) or reducer not in GRAPH_REDUCERS:
+            raise ProgramValidationError(
+                f"instruction {index} (neighbor_reduce) has unsupported "
+                f"reducer: {reducer!r}"
+            )
+        direction = params.get("direction", "in")
+        if not isinstance(direction, str) or direction not in GRAPH_DIRECTIONS:
+            raise ProgramValidationError(
+                f"instruction {index} (neighbor_reduce) has unsupported "
+                f"direction: {direction!r}"
+            )
+        field = params.get("field", "weight")
+        if not isinstance(field, str) or field not in GRAPH_FIELDS:
+            raise ProgramValidationError(
+                f"instruction {index} (neighbor_reduce) has unsupported "
+                f"field: {field!r}"
+            )
+        max_fanout = params.get("max_fanout", DEFAULT_GRAPH_FANOUT)
+        if (
+            type(max_fanout) is not int
+            or max_fanout < 1
+            or max_fanout > MAX_GRAPH_FANOUT
+        ):
+            raise ProgramValidationError(
+                f"instruction {index} (neighbor_reduce) max_fanout must be "
+                f"an integer in [1, {MAX_GRAPH_FANOUT}]"
+            )
+
+    @staticmethod
     def _validate_predict_params(index: int, params: Mapping[str, Any]) -> None:
         target = params.get("target")
         if target is not None and (not isinstance(target, str) or not target):
@@ -458,7 +499,7 @@ class ProgramRuntime:
             if value is MISSING or value is None:
                 return MISSING
             return _copy(value)
-        if opcode == "copy":
+        if opcode in ("copy", "yield_value"):
             return _copy(inputs[0])
         if opcode in ("add", "sub", "mul", "div", "min", "max"):
             if opcode == "div":
@@ -715,6 +756,12 @@ class ProgramRuntime:
             ),
             staged_proposals=tuple(
                 _copy(item) for item in context.staged_proposals
+            ),
+            staged_edge_updates=tuple(
+                _copy(item) for item in context.staged_edge_updates
+            ),
+            staged_graph_edits=tuple(
+                _copy(item) for item in context.staged_graph_edits
             ),
         )
 

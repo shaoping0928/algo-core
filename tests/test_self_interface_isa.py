@@ -3,6 +3,8 @@ import unittest
 import numpy as np
 
 from core.self_interface.intrinsics import (
+    MAX_GRAPH_FANOUT,
+    EdgeView,
     IntrinsicContext,
     SnapshotView,
     default_intrinsics,
@@ -906,6 +908,331 @@ class SelfInterfaceIntrinsicTests(unittest.TestCase):
         self.assertEqual(
             default_intrinsics()["remaining_fuel"]((), {}, context), 0,
         )
+
+
+class SelfInterfaceGraphTests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = ProgramRuntime()
+        self.snapshot = SnapshotView(
+            clock=11,
+            version=5,
+            edges=(
+                EdgeView("a", "b", "cooccur", 0.5, 2.0),
+                EdgeView("a", "c", "cooccur", 1.5, 4.0),
+                EdgeView("d", "c", "cooccur", 2.0, None),
+                EdgeView("a", "b", "assoc", -0.25, None),
+            ),
+        )
+
+    def _neighbor_program(
+        self, reducer, direction="in", field="weight", name=None,
+        max_fanout=None,
+    ):
+        params = {
+            "reducer": reducer,
+            "direction": direction,
+            "field": field,
+        }
+        if max_fanout is not None:
+            params["max_fanout"] = max_fanout
+        return ProgramSpec(
+            name or f"neighbor_{reducer}_{direction}_{field}",
+            inputs=(("node", ValueType("key")),),
+            outputs=(("value", ValueType("any")),),
+            instructions=(
+                Instruction(
+                    "neighbor_reduce",
+                    (OperandRef.input("node"), OperandRef.key("cooccur")),
+                    ("value",),
+                    params,
+                ),
+            ),
+            output_map={"value": OperandRef.temp("value")},
+            max_effect=Effect.READ,
+            max_fuel=4,
+        )
+
+    def test_neighbor_reduce_reducers_fields_directions_and_missing(self):
+        for reducer, expected in (
+            ("sum", 3.5), ("mean", 1.75), ("max", 2.0), ("min", 1.5),
+        ):
+            program = self._neighbor_program(reducer)
+            result = self.runtime.execute(
+                program, {"node": "c"}, snapshot=self.snapshot,
+            )
+            self.assertAlmostEqual(result.outputs["value"], expected)
+
+        value_mean = self.runtime.execute(
+            self._neighbor_program("mean", field="value"),
+            {"node": "c"}, snapshot=self.snapshot,
+        )
+        self.assertEqual(value_mean.outputs["value"], 4.0)
+        out_sum = self.runtime.execute(
+            self._neighbor_program("sum", direction="out", name="out_sum"),
+            {"node": "a"}, snapshot=self.snapshot,
+        )
+        self.assertEqual(out_sum.outputs["value"], 2.0)
+        both_sum = self.runtime.execute(
+            self._neighbor_program("sum", direction="both", name="both_sum"),
+            {"node": "a"}, snapshot=self.snapshot,
+        )
+        self.assertEqual(both_sum.outputs["value"], 2.0)
+        isolated = self.runtime.execute(
+            self._neighbor_program("sum", name="isolated"),
+            {"node": "z"}, snapshot=self.snapshot,
+        )
+        self.assertIs(isolated.outputs["value"], MISSING)
+
+    def test_neighbor_reduce_fanout_is_deterministic_and_bounded(self):
+        edges = tuple(
+            EdgeView(f"s{index}", "hub", "cooccur", float(index), None)
+            for index in range(1, 6)
+        )
+        snapshot = SnapshotView(clock=2, version=1, edges=edges)
+        top_two = self.runtime.execute(
+            self._neighbor_program(
+                "sum", name="fanout_sum", max_fanout=2,
+            ),
+            {"node": "hub"}, snapshot=snapshot,
+        )
+        self.assertEqual(top_two.outputs["value"], 9.0)
+        top_two_mean = self.runtime.execute(
+            self._neighbor_program(
+                "mean", name="fanout_mean", max_fanout=2,
+            ),
+            {"node": "hub"}, snapshot=snapshot,
+        )
+        self.assertEqual(top_two_mean.outputs["value"], 4.5)
+
+        for params in (
+            {"reducer": "median"},
+            {"direction": "sideways"},
+            {"field": "payload"},
+            {"max_fanout": 0},
+            {"max_fanout": MAX_GRAPH_FANOUT + 1},
+            {"max_fanout": True},
+        ):
+            with self.assertRaises(ProgramValidationError):
+                self.runtime.validate(ProgramSpec(
+                    "bad_graph_params",
+                    inputs=(("node", ValueType("key")),),
+                    outputs=(("value", ValueType("any")),),
+                    instructions=(
+                        Instruction(
+                            "neighbor_reduce",
+                            (OperandRef.input("node"), OperandRef.key("cooccur")),
+                            ("value",),
+                            params,
+                        ),
+                    ),
+                    output_map={"value": OperandRef.temp("value")},
+                    max_effect=Effect.READ,
+                ))
+
+    def test_edge_weight_and_edge_update_are_read_only_and_staged(self):
+        snapshot = SnapshotView(
+            clock=13,
+            version=6,
+            edges=(
+                EdgeView("a", "b", "cooccur", 0.5),
+                EdgeView("a", "b", "cooccur", 0.25),
+                EdgeView("c", "d", "assoc", -1.0),
+            ),
+        )
+        weight_program = ProgramSpec(
+            "edge_weight",
+            inputs=(
+                ("src", ValueType("key")),
+                ("dst", ValueType("key")),
+                ("kind", ValueType("key")),
+            ),
+            outputs=(("weight", ValueType("any")),),
+            instructions=(
+                Instruction(
+                    "edge_weight",
+                    (
+                        OperandRef.input("src"),
+                        OperandRef.input("dst"),
+                        OperandRef.input("kind"),
+                    ),
+                    ("weight",),
+                ),
+            ),
+            output_map={"weight": OperandRef.temp("weight")},
+            max_effect=Effect.READ,
+            max_fuel=4,
+        )
+        self.assertEqual(self.runtime.execute(
+            weight_program,
+            {"src": "a", "dst": "b", "kind": "cooccur"},
+            snapshot=snapshot,
+        ).outputs["weight"], 0.75)
+        self.assertEqual(self.runtime.execute(
+            weight_program,
+            {"src": "c", "dst": "d", "kind": "assoc"},
+            snapshot=snapshot,
+        ).outputs["weight"], -1.0)
+        self.assertIs(self.runtime.execute(
+            weight_program,
+            {"src": "x", "dst": "y", "kind": "cooccur"},
+            snapshot=snapshot,
+        ).outputs["weight"], MISSING)
+
+        update_program = ProgramSpec(
+            "edge_update",
+            inputs=(
+                ("src", ValueType("key")),
+                ("dst", ValueType("key")),
+                ("kind", ValueType("key")),
+                ("delta", ValueType("scalar")),
+            ),
+            outputs=(("ok", ValueType("scalar")),),
+            instructions=(
+                Instruction(
+                    "edge_update",
+                    (
+                        OperandRef.input("src"),
+                        OperandRef.input("dst"),
+                        OperandRef.input("kind"),
+                        OperandRef.input("delta"),
+                    ),
+                    ("ok",),
+                ),
+            ),
+            output_map={"ok": OperandRef.temp("ok")},
+            max_effect=Effect.EMIT,
+            max_fuel=4,
+        )
+        result = self.runtime.execute(
+            update_program,
+            {"src": "a", "dst": "b", "kind": "cooccur", "delta": -0.25},
+            snapshot=snapshot,
+        )
+        self.assertEqual(result.outputs["ok"], 1.0)
+        self.assertEqual(result.staged_edge_updates, ({
+            "clock": 13,
+            "state_version": 6,
+            "src": "a",
+            "dst": "b",
+            "kind": "cooccur",
+            "delta": -0.25,
+            "previous_weight": 0.75,
+            "candidate_weight": 0.5,
+        },))
+        self.assertEqual(result.staged_graph_edits, ())
+        self.assertEqual(len(snapshot.edges), 3)
+
+        fresh = self.runtime.execute(
+            update_program,
+            {"src": "x", "dst": "y", "kind": "cooccur", "delta": 0.4},
+            snapshot=snapshot,
+        )
+        self.assertIsNone(fresh.staged_edge_updates[0]["previous_weight"])
+        self.assertEqual(fresh.staged_edge_updates[0]["candidate_weight"], 0.4)
+
+    def test_bind_and_unbind_edges_require_propose_effect_and_stay_staged(self):
+        edit_program = ProgramSpec(
+            "graph_edit",
+            inputs=(
+                ("src", ValueType("key")),
+                ("dst", ValueType("key")),
+                ("kind", ValueType("key")),
+                ("weight", ValueType("scalar")),
+            ),
+            outputs=(("ok", ValueType("scalar")),),
+            instructions=(
+                Instruction(
+                    "bind_edge",
+                    (
+                        OperandRef.input("src"),
+                        OperandRef.input("dst"),
+                        OperandRef.input("kind"),
+                        OperandRef.input("weight"),
+                    ),
+                    ("bound",),
+                ),
+                Instruction(
+                    "unbind_edge",
+                    (
+                        OperandRef.input("src"),
+                        OperandRef.input("dst"),
+                        OperandRef.input("kind"),
+                    ),
+                    ("unbound",),
+                ),
+                Instruction(
+                    "yield_value",
+                    (OperandRef.temp("bound"),),
+                    ("ok",),
+                ),
+            ),
+            output_map={"ok": OperandRef.temp("ok")},
+            max_effect=Effect.PROPOSE,
+            max_fuel=8,
+        )
+        result = self.runtime.execute(
+            edit_program,
+            {"src": "a", "dst": "z", "kind": "memory", "weight": 0.75},
+            snapshot=self.snapshot,
+        )
+        self.assertEqual(result.outputs["ok"], 1.0)
+        self.assertEqual(result.staged_graph_edits, (
+            {
+                "op": "bind",
+                "clock": 11,
+                "state_version": 5,
+                "src": "a",
+                "dst": "z",
+                "kind": "memory",
+                "weight": 0.75,
+            },
+            {
+                "op": "unbind",
+                "clock": 11,
+                "state_version": 5,
+                "src": "a",
+                "dst": "z",
+                "kind": "memory",
+            },
+        ))
+        self.assertEqual(len(self.snapshot.edges), 4)
+
+        with self.assertRaises(ProgramValidationError):
+            self.runtime.validate(ProgramSpec(
+                "graph_edit_too_low",
+                inputs=edit_program.inputs,
+                outputs=edit_program.outputs,
+                instructions=edit_program.instructions,
+                output_map=edit_program.output_map,
+                max_effect=Effect.EMIT,
+            ))
+
+    def test_edge_view_validation_and_yield_value_copy(self):
+        for kwargs in (
+            {"src": "", "dst": "b", "kind": "k"},
+            {"src": "a", "dst": "b", "kind": "bad kind"},
+            {"src": "a", "dst": "b", "kind": "k", "weight": float("nan")},
+            {"src": "a", "dst": "b", "kind": "k", "weight": True},
+            {"src": "a", "dst": "b", "kind": "k", "value": float("inf")},
+        ):
+            with self.assertRaises(ValueError):
+                EdgeView(**kwargs)
+
+        program = ProgramSpec(
+            "yield_copy",
+            inputs=(("vector", ValueType("vector", 2)),),
+            outputs=(("copy", ValueType("vector", 2)),),
+            instructions=(
+                Instruction(
+                    "yield_value",
+                    (OperandRef.input("vector"),),
+                    ("copy",),
+                ),
+            ),
+            output_map={"copy": OperandRef.temp("copy")},
+        )
+        result = self.runtime.execute(program, {"vector": [1.0, 2.0]})
+        self.assertTrue(np.array_equal(result.outputs["copy"], [1.0, 2.0]))
 
 
 if __name__ == "__main__":

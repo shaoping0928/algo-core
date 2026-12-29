@@ -272,6 +272,7 @@ class ProgramSpec:
     max_effect: Effect = Effect.PURE
     max_cost: float | None = None
     description: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _channel_ref(self.name, "program name")
@@ -300,6 +301,8 @@ class ProgramSpec:
             raise ValueError("max_depth must be a nonnegative integer")
         if not isinstance(self.max_effect, Effect):
             raise TypeError("max_effect must be Effect")
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError("program metadata must be a mapping")
         if self.max_cost is not None:
             if (type(self.max_cost) not in (int, float)
                     or not isfinite(float(self.max_cost))
@@ -327,6 +330,7 @@ class ProgramSpec:
         object.__setattr__(self, "outputs", outputs)
         object.__setattr__(self, "instructions", instructions)
         object.__setattr__(self, "output_map", mapping)
+        object.__setattr__(self, "metadata", dict(self.metadata))
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +347,7 @@ _ANY = ValueType("any")
 _SCALAR = ValueType("scalar")
 _BOOL = ValueType("bool")
 _INTEGER = ValueType("integer")
+_KEY = ValueType("key")
 
 
 def default_instruction_specs() -> dict[str, InstructionSpec]:
@@ -350,6 +355,7 @@ def default_instruction_specs() -> dict[str, InstructionSpec]:
     specs = [
         _spec("const", (), (_ANY,)),
         _spec("copy", (_ANY,), (_ANY,)),
+        _spec("yield_value", (_ANY,), (_ANY,)),
         *(
             _spec(opcode, (_ANY, _ANY), (_ANY,))
             for opcode in ("add", "sub", "mul", "div", "min", "max")
@@ -385,6 +391,12 @@ def default_instruction_specs() -> dict[str, InstructionSpec]:
         _spec("query_residual", (), (_ANY,), Effect.READ),
         _spec("current_cost", (), (_SCALAR,), Effect.PURE, 0.0),
         _spec("remaining_fuel", (), (_INTEGER,), Effect.PURE, 0.0),
+        # Graph relation intrinsics.
+        _spec("neighbor_reduce", (_KEY, _KEY), (_ANY,), Effect.READ),
+        _spec("edge_weight", (_KEY, _KEY, _KEY), (_ANY,), Effect.READ),
+        _spec("edge_update", (_KEY, _KEY, _KEY, _SCALAR), (_SCALAR,), Effect.EMIT),
+        _spec("bind_edge", (_KEY, _KEY, _KEY, _SCALAR), (_SCALAR,), Effect.PROPOSE),
+        _spec("unbind_edge", (_KEY, _KEY, _KEY), (_SCALAR,), Effect.PROPOSE),
     ]
     result = {}
     for spec in specs:

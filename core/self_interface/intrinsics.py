@@ -67,6 +67,7 @@ class SnapshotView:
     channels: Mapping[str, Any] = field(default_factory=dict)
     attributes: Mapping[str, Any] = field(default_factory=dict)
     residuals: Mapping[str, Any] = field(default_factory=dict)
+    edges: tuple[EdgeView, ...] = ()
 
 
 @dataclass
@@ -82,6 +83,8 @@ class IntrinsicContext:
     staged_predictions: list[dict] = field(default_factory=list)
     staged_attributes: list[dict] = field(default_factory=list)
     staged_proposals: list[dict] = field(default_factory=list)
+    staged_edge_updates: list[dict] = field(default_factory=list)
+    staged_graph_edits: list[dict] = field(default_factory=list)
 
 
 def _snapshot_lookup(snapshot: SnapshotView, kind: str, ref: str):
@@ -125,6 +128,50 @@ def resolve_snapshot_ref(snapshot: SnapshotView, ref: str):
 
 PREDICTION_SOURCES = frozenset({"formal", "passive", "candidate", "component"})
 ATTRIBUTE_LAYERS = frozenset({"passive", "residual", "control"})
+GRAPH_REDUCERS = frozenset({"sum", "mean", "max", "min"})
+GRAPH_DIRECTIONS = frozenset({"in", "out", "both"})
+GRAPH_FIELDS = frozenset({"weight", "value"})
+MAX_GRAPH_FANOUT = 256
+DEFAULT_GRAPH_FANOUT = 64
+
+
+@dataclass(frozen=True)
+class EdgeView:
+    """One read-only directed typed relation in a snapshot graph."""
+
+    src: str
+    dst: str
+    kind: str
+    weight: float = 0.0
+    value: float | None = None
+
+    def __post_init__(self) -> None:
+        for label, item in (
+            ("src", self.src), ("dst", self.dst), ("kind", self.kind),
+        ):
+            if (
+                not isinstance(item, str)
+                or not item
+                or any(char.isspace() for char in item)
+            ):
+                raise ValueError(
+                    f"edge {label} must be a nonempty string without whitespace"
+                )
+        if (
+            isinstance(self.weight, (bool, np.bool_))
+            or type(self.weight) not in (int, float, np.integer, np.floating)
+            or not isfinite(float(self.weight))
+        ):
+            raise ValueError("edge weight must be a finite number")
+        object.__setattr__(self, "weight", float(self.weight))
+        if self.value is not None:
+            if (
+                isinstance(self.value, (bool, np.bool_))
+                or type(self.value) not in (int, float, np.integer, np.floating)
+                or not isfinite(float(self.value))
+            ):
+                raise ValueError("edge value must be a finite number or None")
+            object.__setattr__(self, "value", float(self.value))
 
 
 def _predictor_call(context: IntrinsicContext, action, params: Mapping[str, Any]):
@@ -333,9 +380,181 @@ def _remaining_fuel(inputs, params, context):
     return int(max(context.max_fuel - context.steps, 0))
 
 
+def _snapshot_edges(snapshot: SnapshotView) -> list[EdgeView]:
+    raw = snapshot.edges
+    if isinstance(raw, Mapping) or isinstance(raw, (str, bytes)):
+        raise ValueError("snapshot edges must be a sequence of EdgeView")
+    try:
+        edges = list(raw)
+    except TypeError as exc:
+        raise ValueError("snapshot edges must be a sequence") from exc
+    if any(not isinstance(edge, EdgeView) for edge in edges):
+        raise ValueError("snapshot edges must contain EdgeView values")
+    return edges
+
+
+def _key_arg(value, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a nonempty key string")
+    return value
+
+
+def _edge_weight_sum(edges: list[EdgeView], src: str, dst: str, kind: str):
+    total = 0.0
+    found = False
+    for edge in edges:
+        if edge.src == src and edge.dst == dst and edge.kind == kind:
+            total += edge.weight
+            found = True
+    if not found:
+        return MISSING
+    if not isfinite(total):
+        raise ValueError("aggregated edge weight is non-finite")
+    return float(total)
+
+
+def _neighbor_reduce(inputs, params, context):
+    node = _key_arg(inputs[0], "node")
+    kind = _key_arg(inputs[1], "edge kind")
+    reducer = params.get("reducer", "sum")
+    direction = params.get("direction", "in")
+    field = params.get("field", "weight")
+    max_fanout = params.get("max_fanout", DEFAULT_GRAPH_FANOUT)
+    if not isinstance(reducer, str) or reducer not in GRAPH_REDUCERS:
+        raise ValueError(f"unsupported graph reducer: {reducer!r}")
+    if not isinstance(direction, str) or direction not in GRAPH_DIRECTIONS:
+        raise ValueError(f"unsupported graph direction: {direction!r}")
+    if not isinstance(field, str) or field not in GRAPH_FIELDS:
+        raise ValueError(f"unsupported graph field: {field!r}")
+    if (
+        type(max_fanout) is not int
+        or max_fanout < 1
+        or max_fanout > MAX_GRAPH_FANOUT
+    ):
+        raise ValueError(
+            f"max_fanout must be an integer in [1, {MAX_GRAPH_FANOUT}]"
+        )
+    selected = []
+    for edge in _snapshot_edges(context.snapshot):
+        if edge.kind != kind:
+            continue
+        if direction == "in" and edge.dst != node:
+            continue
+        if direction == "out" and edge.src != node:
+            continue
+        if direction == "both" and edge.src != node and edge.dst != node:
+            continue
+        if field == "weight":
+            value = edge.weight
+        else:
+            if edge.value is None:
+                continue
+            value = edge.value
+        selected.append((value, edge))
+    if not selected:
+        return MISSING
+    selected.sort(
+        key=lambda item: (
+            -abs(item[0]), item[1].src, item[1].dst, item[1].kind,
+            item[1].weight,
+        )
+    )
+    values = [float(item[0]) for item in selected[:max_fanout]]
+    if reducer == "sum":
+        result = float(sum(values))
+    elif reducer == "mean":
+        result = float(sum(values) / len(values))
+    elif reducer == "max":
+        result = float(max(values))
+    else:
+        result = float(min(values))
+    if not isfinite(result):
+        raise ValueError("neighbor_reduce result is non-finite")
+    return result
+
+
+def _edge_weight(inputs, params, context):
+    src = _key_arg(inputs[0], "edge src")
+    dst = _key_arg(inputs[1], "edge dst")
+    kind = _key_arg(inputs[2], "edge kind")
+    return _edge_weight_sum(
+        _snapshot_edges(context.snapshot), src, dst, kind,
+    )
+
+
+def _edge_update(inputs, params, context):
+    src = _key_arg(inputs[0], "edge src")
+    dst = _key_arg(inputs[1], "edge dst")
+    kind = _key_arg(inputs[2], "edge kind")
+    delta = inputs[3]
+    if (
+        isinstance(delta, (bool, np.bool_))
+        or type(delta) not in (int, float, np.integer, np.floating)
+        or not isfinite(float(delta))
+    ):
+        raise ValueError("edge_update delta must be finite")
+    previous = _edge_weight_sum(
+        _snapshot_edges(context.snapshot), src, dst, kind,
+    )
+    previous_weight = None if previous is MISSING else float(previous)
+    candidate = (0.0 if previous_weight is None else previous_weight) + float(delta)
+    if not isfinite(candidate):
+        raise ValueError("edge_update candidate weight is non-finite")
+    context.staged_edge_updates.append({
+        "clock": int(context.snapshot.clock),
+        "state_version": int(context.snapshot.version),
+        "src": src,
+        "dst": dst,
+        "kind": kind,
+        "delta": float(delta),
+        "previous_weight": previous_weight,
+        "candidate_weight": float(candidate),
+    })
+    return 1.0
+
+
+def _bind_edge(inputs, params, context):
+    src = _key_arg(inputs[0], "edge src")
+    dst = _key_arg(inputs[1], "edge dst")
+    kind = _key_arg(inputs[2], "edge kind")
+    weight = inputs[3]
+    if (
+        isinstance(weight, (bool, np.bool_))
+        or type(weight) not in (int, float, np.integer, np.floating)
+        or not isfinite(float(weight))
+    ):
+        raise ValueError("bind_edge weight must be finite")
+    context.staged_graph_edits.append({
+        "op": "bind",
+        "clock": int(context.snapshot.clock),
+        "state_version": int(context.snapshot.version),
+        "src": src,
+        "dst": dst,
+        "kind": kind,
+        "weight": float(weight),
+    })
+    return 1.0
+
+
+def _unbind_edge(inputs, params, context):
+    src = _key_arg(inputs[0], "edge src")
+    dst = _key_arg(inputs[1], "edge dst")
+    kind = _key_arg(inputs[2], "edge kind")
+    context.staged_graph_edits.append({
+        "op": "unbind",
+        "clock": int(context.snapshot.clock),
+        "state_version": int(context.snapshot.version),
+        "src": src,
+        "dst": dst,
+        "kind": kind,
+    })
+    return 1.0
+
+
 INTRINSIC_OPCODES = frozenset({
     "snapshot_read", "predict", "emit_prediction", "emit_attribute",
     "propose_operation", "query_residual", "current_cost", "remaining_fuel",
+    "neighbor_reduce", "edge_weight", "edge_update", "bind_edge", "unbind_edge",
 })
 
 
@@ -354,13 +573,24 @@ def default_intrinsics() -> dict[str, Callable[[tuple, Mapping[str, Any], Intrin
         "query_residual": _query_residual,
         "current_cost": _current_cost,
         "remaining_fuel": _remaining_fuel,
+        "neighbor_reduce": _neighbor_reduce,
+        "edge_weight": _edge_weight,
+        "edge_update": _edge_update,
+        "bind_edge": _bind_edge,
+        "unbind_edge": _unbind_edge,
     }
 
 
 __all__ = [
     "ATTRIBUTE_LAYERS",
+    "DEFAULT_GRAPH_FANOUT",
+    "EdgeView",
+    "GRAPH_DIRECTIONS",
+    "GRAPH_FIELDS",
+    "GRAPH_REDUCERS",
     "INTRINSIC_OPCODES",
     "IntrinsicContext",
+    "MAX_GRAPH_FANOUT",
     "PREDICTION_SOURCES",
     "SnapshotView",
     "default_intrinsics",

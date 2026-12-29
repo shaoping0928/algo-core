@@ -24,6 +24,8 @@ import numpy as np
 
 from ..arch.nodes import NodeBank, SlotNodeBank
 from ..arch.types import State
+from .capabilities import CapabilityLibrary, CapabilitySpec
+from .machine import ProgramResult
 
 
 def _name(value: str, label: str) -> str:
@@ -76,6 +78,7 @@ class ComponentSpec:
     version: str = "1"
     channels: tuple[ChannelSpec, ...] = ()
     actions: tuple[ActionSpec, ...] = ()
+    programs: tuple[CapabilitySpec, ...] = ()
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -84,18 +87,25 @@ class ComponentSpec:
             raise ValueError("component version must be a nonempty string")
         channels = tuple(self.channels)
         actions = tuple(self.actions)
+        programs = tuple(self.programs)
         if any(not isinstance(item, ChannelSpec) for item in channels):
             raise TypeError("channels must contain ChannelSpec entries")
         if any(not isinstance(item, ActionSpec) for item in actions):
             raise TypeError("actions must contain ActionSpec entries")
+        if any(not isinstance(item, CapabilitySpec) for item in programs):
+            raise TypeError("programs must contain CapabilitySpec entries")
         names = [item.name for item in channels]
         if len(set(names)) != len(names):
             raise ValueError("duplicate channel name in component spec")
         action_names = [item.name for item in actions]
         if len(set(action_names)) != len(action_names):
             raise ValueError("duplicate action name in component spec")
+        program_keys = [(item.capability_id, item.version) for item in programs]
+        if len(set(program_keys)) != len(program_keys):
+            raise ValueError("duplicate program capability in component spec")
         object.__setattr__(self, "channels", channels)
         object.__setattr__(self, "actions", actions)
+        object.__setattr__(self, "programs", programs)
         if not isinstance(self.description, str):
             raise TypeError("component description must be a string")
 
@@ -365,14 +375,37 @@ class PassiveAttributeComponent(ComponentAdapter):
 
 
 class ComponentRegistry:
-    """Register components and provide their shared input/feedback/action hub."""
+    """Register components and provide their shared input/feedback/action hub.
 
-    def __init__(self) -> None:
+    Components may also declare versioned ISA capabilities.  Those are
+    registered into a shared ``CapabilityLibrary`` under
+    ``<component>.<capability_id>`` so the same runtime/library can be used
+    by the self interface without granting any extra authority.
+    """
+
+    def __init__(self, capabilities: CapabilityLibrary | None = None) -> None:
+        if capabilities is not None and not isinstance(
+            capabilities, CapabilityLibrary,
+        ):
+            raise TypeError("capabilities must be a CapabilityLibrary or None")
+        self.capabilities = (
+            CapabilityLibrary() if capabilities is None else capabilities
+        )
         self._components: Dict[str, UnifiedComponent] = {}
         self._channels: Dict[str, dict] = {}
         self._actions: Dict[str, dict] = {}
+        self._component_programs: Dict[str, tuple[tuple[str, str], ...]] = {}
         self._bound_bank = None
         self._bound_names: Dict[str, tuple[str, ...]] = {}
+
+    @staticmethod
+    def _qualified_program(component: str, capability: CapabilitySpec) -> str:
+        return f"{component}.{capability.capability_id}"
+
+    def _has_capability(self, qualified: str, version: str) -> bool:
+        if qualified not in self.capabilities:
+            return False
+        return version in self.capabilities.versions(qualified)
 
     # ---- registration ----------------------------------------------------
     def register(self, component: UnifiedComponent) -> ComponentSpec:
@@ -391,6 +424,13 @@ class ComponentRegistry:
             qualified = f"{spec.name}.{action.name}"
             if qualified in self._actions:
                 raise ValueError(f"duplicate action: {qualified}")
+        for program in spec.programs:
+            qualified = self._qualified_program(spec.name, program)
+            if self._has_capability(qualified, program.version):
+                raise ValueError(
+                    f"duplicate component program: {qualified}@{program.version}"
+                )
+            self.capabilities.runtime.validate(program.program)
         for channel in spec.channels:
             qualified = f"{spec.name}.{channel.name}"
             self._channels[qualified] = dict(
@@ -405,7 +445,20 @@ class ComponentRegistry:
                 action=action,
                 qualified=qualified,
             )
+        entries = []
+        for program in spec.programs:
+            qualified = self._qualified_program(spec.name, program)
+            self.capabilities.register(CapabilitySpec(
+                qualified,
+                program.program,
+                version=program.version,
+                authority=program.authority,
+                description=program.description,
+                metadata=program.metadata,
+            ))
+            entries.append((qualified, program.version))
         self._components[spec.name] = component
+        self._component_programs[spec.name] = tuple(entries)
         return spec
 
     @property
@@ -427,11 +480,43 @@ class ComponentRegistry:
     def actions(self) -> tuple[str, ...]:
         return tuple(self._actions)
 
+    @property
+    def programs(self) -> tuple[str, ...]:
+        return tuple(
+            qualified
+            for entries in self._component_programs.values()
+            for qualified, _ in entries
+        )
+
     def channel_spec(self, qualified: str) -> ChannelSpec:
         return self._channels[qualified]["channel"]
 
     def action_spec(self, qualified: str) -> ActionSpec:
         return self._actions[qualified]["action"]
+
+    def program_spec(
+        self, qualified: str, version: str | None = None,
+    ) -> CapabilitySpec:
+        return self.capabilities.get(qualified, version)
+
+    def execute_program(
+        self,
+        qualified: str,
+        inputs: Mapping[str, Any] | None = None,
+        *,
+        version: str | None = None,
+        snapshot=None,
+        predictor=None,
+        residuals: Mapping[str, Any] | None = None,
+    ) -> ProgramResult:
+        return self.capabilities.execute(
+            qualified,
+            inputs,
+            version=version,
+            snapshot=snapshot,
+            predictor=predictor,
+            residuals=residuals,
+        )
 
     # ---- runtime I/O -----------------------------------------------------
     def read(self, context: Mapping[str, Any] | None = None) -> Dict[str, Any]:
@@ -575,7 +660,7 @@ class ComponentRegistry:
         return self._bound_bank.annotate_inputs(state, node_values)
 
     def unregister(self, component: str) -> None:
-        """Remove a component; its declared channels/actions disappear."""
+        """Remove a component; its channels/actions/programs disappear."""
         if component not in self._components:
             raise KeyError(f"unknown component: {component}")
         spec = self._components.pop(component).spec()
@@ -584,3 +669,8 @@ class ComponentRegistry:
             self._bound_names.pop(f"{component}.{channel.name}", None)
         for action in spec.actions:
             self._actions.pop(f"{component}.{action.name}", None)
+        for qualified, version in self._component_programs.pop(component, ()):
+            try:
+                self.capabilities.unregister(qualified, version)
+            except KeyError:
+                pass

@@ -28,6 +28,17 @@ AUTHORITY_CEILING: dict[str, Effect] = {
 }
 
 
+def required_authority(effect: Effect) -> str:
+    """Return the least capability authority that permits ``effect``."""
+
+    if not isinstance(effect, Effect):
+        raise TypeError("effect must be an Effect")
+    for authority, ceiling in AUTHORITY_CEILING.items():
+        if EFFECT_RANK[effect] <= EFFECT_RANK[ceiling]:
+            return authority
+    raise AssertionError(f"unreachable effect rank: {effect}")
+
+
 def _identifier(value: str, label: str) -> str:
     if (
         not isinstance(value, str)
@@ -212,4 +223,5 @@ __all__ = [
     "AUTHORITY_CEILING",
     "CapabilityLibrary",
     "CapabilitySpec",
+    "required_authority",
 ]

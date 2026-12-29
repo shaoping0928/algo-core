@@ -354,8 +354,9 @@ ISA 层必须强制：
 core/self_interface/
   isa.py            # InstructionSpec / OperandRef / ProgramSpec / Effect / Types
   machine.py        # 校验器、编译/链接、受限执行器、fuel/成本、staging
-  intrinsics.py     # snapshot_read / predict / emit / propose / query_residual
-  capabilities.py   # CapabilityLibrary、宏组合、版本/依赖
+  intrinsics.py     # snapshot_read / predict / emit / propose / graph / query_residual
+  composition.py    # ProgramCall / compose_programs 静态宏内联
+  capabilities.py   # CapabilityLibrary、版本/依赖、authority 上限
   programs.py       # 用原语表达的内建通用能力程序
 ```
 
@@ -410,18 +411,24 @@ core/self_interface/
 
 已落地：
 
-- `isa.py`：`Effect / ValueType / OperandRef / InstructionSpec / Instruction / ProgramSpec` 与默认指令规格；严格类型、有限数值、输出映射和程序上限校验。
-- `machine.py`：`ProgramRuntime` 静态校验（未知指令、arity、效果上限、label/target、输入/temp 地址、已知类型兼容、intrinsic 参数）及受限执行器（fuel/成本上限、分支/循环、staged 输出、错误转 `ProgramError`）。
-- `intrinsics.py`：`SnapshotView` 与 `snapshot_read / predict / emit_prediction / emit_attribute / propose_operation / query_residual / current_cost / remaining_fuel`；只读/staged，预测和属性发布有合法 source/layer 与有限数值校验。
-- `capabilities.py`：`CapabilitySpec / CapabilityLibrary`，按 id/version 注册、解析、执行、注销；authority 上限（`none <= EMIT`、`propose_only <= PROPOSE`、`controlled <= SYSTEM`）在注册前强制校验。
+- `isa.py`：`Effect / ValueType / OperandRef / InstructionSpec / Instruction / ProgramSpec` 与默认指令规格；严格类型、有限数值、输出映射和程序上限校验；`ProgramSpec.metadata` 保留组合来源。
+- `machine.py`：`ProgramRuntime` 静态校验（未知指令、arity、效果上限、label/target、输入/temp 地址、已知类型兼容、intrinsic 参数）及受限执行器（fuel/成本上限、分支/循环、staged 输出、错误转 `ProgramError`）；`yield_value` 作为纯复制原语。
+- `intrinsics.py`：`SnapshotView` + `EdgeView` 与 `snapshot_read / predict / emit_prediction / emit_attribute / propose_operation / query_residual / current_cost / remaining_fuel`；只读/staged，预测和属性发布有合法 source/layer 与有限数值校验。
+- 图原语已实现：
+  - `neighbor_reduce`：按 `kind` 和 `in/out/both` 聚合 `weight` 或 `value`，支持 `sum/mean/max/min`、`max_fanout` 上限、确定性排序；空集合返回 `MISSING`。
+  - `edge_weight`：同一 `(src, dst, kind)` 多条边权重求和，不存在返回 `MISSING`。
+  - `edge_update`：staged edge update 候选，不修改快照。
+  - `bind_edge / unbind_edge`：`PROPOSE` 级 staged graph edit，需显式提交。
+- `composition.py`：`ProgramCall / compose_programs` 静态宏内联，命名空间化 label/temp、输入输出绑定、效果上限检查、燃料/深度/成本汇总、metadata 来源审计。
+- `capabilities.py`：`CapabilitySpec / CapabilityLibrary`，按 id/version 注册、解析、执行、注销；authority 上限（`none <= EMIT`、`propose_only <= PROPOSE`、`controlled <= SYSTEM`）在注册前强制校验；`required_authority` 计算最低权限。
 - `programs.py`：通用内建程序工厂：`scalar_change_program`、`threshold_gate_program`、`passive_prediction_program`、`residual_gate_program`、`self_monitor_program`。
-- `SelfInterface` 现在持有共享的 `ProgramRuntime` 与 `CapabilityLibrary`，但尚未接入 V2 loop，默认路径不变。
-- 测试：`tests/test_self_interface_isa.py` 与 `tests/test_self_interface_capabilities.py` 覆盖类型/地址/参数校验、预算与异常、staged 无副作用、能力版本与 authority。
+- `protocol.py`：`ComponentSpec.programs` 可声明 `CapabilitySpec`，`ComponentRegistry` 注册时校验并命名空间化为 `<component>.<capability_id>`，提供 `programs / program_spec / execute_program`，注销时同步移除；可与 `SelfInterface` 共享同一个 `CapabilityLibrary`。
+- `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序与 authority。
 
 尚未实现（后续切片）：
 
-- 图原语 `neighbor_reduce / edge_weight / edge_update / bind_edge / unbind_edge`。
-- 程序调用/组合 `call / compose / yield_value` 与能力宏展开、依赖版本和 `max_depth` 运行期约束。
-- `ComponentSpec.programs` / `OperationSpec` 与能力的连接、组件私有能力调用。
-- V2 loop 的正式 `SelfInterface` 单步生命周期接入、残差结算器与 off/shadow/live 内部控制策略程序。
+- 运行期动态 `call`（当前组合是静态内联宏；`max_depth` 在组合时校验）。
+- `ActionSpec` 到能力程序入口的绑定（目前 programs 独立声明，尚未把 action invoke 路由到程序）。
+- V2 loop 的正式 `SelfInterface` 单步生命周期接入、`SnapshotView` 构建、残差结算器与 off/shadow/live 内部控制策略程序。
 - 检查点/回放、指令级审计日志与更完整的容量淘汰。

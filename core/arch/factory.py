@@ -481,12 +481,14 @@ def build_search_system(
     task state and system input nodes jointly from (external, internal) actions.
     """
     from ..self_interface import (
+        CapabilityLibrary,
         ComponentRegistry,
         EncoderComponent,
         MemoryComponent,
         PassiveAttributeComponent,
         PassiveAttributeConfig,
         PassiveAttributeField,
+        ProgramRuntime,
         SelfInterface,
         SelfInterfaceConfig,
         UnifiedSelfConfig,
@@ -523,6 +525,12 @@ def build_search_system(
         )
     if type(component_protocol) is not bool:
         raise TypeError("component_protocol must be a boolean")
+    self_runtime = None
+    self_capabilities = None
+    if (unified_self is not None or passive_attributes is not None
+            or component_protocol):
+        self_runtime = ProgramRuntime()
+        self_capabilities = CapabilityLibrary(self_runtime)
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     if stage_value_mode not in ("legacy", "split", "validated"):
         raise ValueError("stage_value_mode must be legacy, split or validated")
@@ -689,7 +697,7 @@ def build_search_system(
             world.replay_gate.online = OnlineTransition()
     component_registry = None
     if component_protocol:
-        component_registry = ComponentRegistry()
+        component_registry = ComponentRegistry(capabilities=self_capabilities)
         component_registry.register(EncoderComponent(encoder))
         component_registry.register(MemoryComponent(memory))
         component_registry.register(WorldModelComponent(world))
@@ -905,6 +913,8 @@ def build_search_system(
             unified=unified_model,
             passive=passive_field,
             components=component_registry,
+            runtime=self_runtime,
+            capabilities=self_capabilities,
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

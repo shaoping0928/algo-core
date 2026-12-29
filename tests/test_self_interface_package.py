@@ -72,6 +72,10 @@ class SelfInterfacePackageTests(unittest.TestCase):
             system.self_interface.capabilities.runtime,
             system.self_interface.runtime,
         )
+        self.assertIs(
+            system.component_registry.capabilities,
+            system.self_interface.capabilities,
+        )
         rows = system.collect_round(4)
         self.assertTrue(all("passive_attributes" in row.info for row in rows))
 
