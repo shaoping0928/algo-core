@@ -582,6 +582,12 @@ class System:
     ):
         """Build the read-only ISA snapshot view for the current V2 state."""
         from ..self_interface.adapters import build_snapshot_view
+        interface = getattr(self, "self_interface", None)
+        if residuals is None and interface is not None:
+            residuals = interface.residuals.snapshot()
+        program_attributes = (
+            interface.attributes if interface is not None else None
+        )
         return build_snapshot_view(
             state,
             clock=clock,
@@ -590,6 +596,7 @@ class System:
             components=getattr(self, "component_registry", None),
             component_context=component_context,
             passive=getattr(self, "passive_attributes", None),
+            program_attributes=program_attributes,
             edge_bank=getattr(self, "edge_bank", None),
             residuals=residuals,
             max_edges=max_edges,
@@ -777,6 +784,7 @@ class System:
         unified = getattr(self, "unified_self", None)
         passive = getattr(self, "passive_attributes", None)
         components = getattr(self, "component_registry", None)
+        interface = getattr(self, "self_interface", None)
         beam = getattr(self, "beam_monitor", None)
         reflection = self._reflection()
         if reflection is not None:
@@ -810,6 +818,8 @@ class System:
                     tree.truncate()
                     self._episode_counter = max(self._episode_counter, tree.next_episode)
                 episode = self._episode_counter
+                if interface is not None and getattr(interface, "has_lifecycle", False):
+                    interface.end_episode(reason="episode_change")
                 seed = self.config.seed + episode
                 if hasattr(self, "_review_worlds"):
                     seed = self._review_worlds.training_seed(episode)
@@ -845,6 +855,8 @@ class System:
                 attention_forecast = None
                 inquiry_budget = int(getattr(self, "active_inquiry_budget", 0))
                 for step in range(self.config.max_episode_steps):
+                    self_next_state = None
+                    self_step_report = None
                     snapshot = self._replay_snapshot()
                     if incoming_history is not None:
                         snapshot["encoder_history"] = incoming_history
@@ -869,6 +881,18 @@ class System:
                         last_transition.info["next_input_values"] = dict(
                             state.node_values
                         )
+                    if interface is not None and getattr(interface, "has_lifecycle", False):
+                        self_snapshot = self.build_self_snapshot(
+                            state,
+                            clock=interface.clock,
+                            version=interface.clock,
+                            component_context={
+                                "state": state,
+                                "episode": episode,
+                                "step": step,
+                            },
+                        )
+                        self_step_report = interface.begin_step(self_snapshot)
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     self._preview_stages(state, observed)
@@ -1087,6 +1111,15 @@ class System:
                         "input_values": dict(state.node_values),
                     }
                     info.update(snapshot)
+                    if self_step_report is not None:
+                        info["self_interface"] = {
+                            "clock": self_step_report.clock,
+                            "triggered": len(self_step_report.results),
+                            "failed": len(self_step_report.failures),
+                            "settled": len(self_step_report.residuals),
+                            "issued_predictions": self_step_report.issued_predictions,
+                            "committed_attributes": self_step_report.committed_attributes,
+                        }
                     if autonomous and inquiry_active:
                         info["action_decision_skip"] = "active_inquiry"
                     if rule_feedback is not None:
@@ -1232,6 +1265,7 @@ class System:
                                     "episode": episode,
                                     "step": step + 1,
                                 })
+                            self_next_state = next_unified
                             unified.observe(
                                 input_unified, action,
                                 (decision_record["action"]
@@ -1268,6 +1302,38 @@ class System:
                             action_decision = None
                         if reflection is not None:
                             reflection.cancel()
+                    if interface is not None and self_step_report is not None:
+                        next_state = self_next_state
+                        if next_state is None:
+                            next_state = self._state_from_observed(
+                                observed_next, signal=signal,
+                            )
+                            if components is not None:
+                                next_state = components.annotate(next_state, {
+                                    "state": next_state,
+                                    "episode": episode,
+                                    "step": step + 1,
+                                })
+                        next_clock = interface.clock + 1
+                        next_snapshot = self.build_self_snapshot(
+                            next_state,
+                            clock=next_clock,
+                            version=next_clock,
+                            component_context={
+                                "state": next_state,
+                                "episode": episode,
+                                "step": step + 1,
+                            },
+                        )
+                        settled = interface.finish_step(next_snapshot)
+                        if settled:
+                            info["self_interface_settled"] = tuple({
+                                "target": report.target,
+                                "status": report.status,
+                                "error": report.error,
+                                "baseline_error": report.baseline_error,
+                                "gain": report.gain,
+                            } for report in settled)
                     transitions.append(transition)
                     if (done and registers is not None and
                             (registers.config.explore_pairs or registers.config.accumulate)):
@@ -1279,6 +1345,8 @@ class System:
                     obs = next_obs
                     observed = observed_next
                     if done or len(transitions) >= budget:
+                        if interface is not None and getattr(interface, "has_lifecycle", False):
+                            interface.end_episode(reason="episode_end")
                         break
         finally:
             if action_decision is not None:
@@ -1307,6 +1375,8 @@ class System:
                 bias.reset()
             if passive is not None:
                 passive.cancel()
+            if interface is not None and getattr(interface, "has_lifecycle", False):
+                interface.end_episode(reason="collect_round_end")
             if planner is not None and hasattr(planner, "exploring"):
                 planner.exploring = saved_exploring
         return transitions
@@ -2366,9 +2436,13 @@ class System:
             self.passive_attributes.reset()
         interface = getattr(self, "self_interface", None)
         if interface is not None:
-            reset_audit = getattr(interface, "reset_audit", None)
-            if callable(reset_audit):
-                reset_audit()
+            reset_runtime = getattr(interface, "reset_runtime_state", None)
+            if callable(reset_runtime):
+                reset_runtime()
+            else:
+                reset_audit = getattr(interface, "reset_audit", None)
+                if callable(reset_audit):
+                    reset_audit()
         control = self._world_rule_control()
         if control is not None:
             control.approved_version = None

@@ -360,6 +360,9 @@ core/self_interface/
   programs.py       # 用原语表达的内建通用能力程序
   audit.py          # ProgramAuditEntry / ProgramAuditLog 有界执行审计
   adapters.py       # V2 State / 组件 / 被动层 / EdgeBank -> SnapshotView
+  attributes.py     # ProgramAttributeStore 分层属性提交与结算
+  residual.py       # PendingPrediction / ResidualReport / ResidualTracker
+  session.py        # ProgramTrigger / StepReport 步骤生命周期契约
 ```
 
 已有协议映射：
@@ -432,14 +435,27 @@ core/self_interface/
   - 绑定校验在注册变更前完成，失败不污染 registry/library。
 - `audit.py`：`ProgramAuditEntry / ProgramAuditLog` 有界审计，记录成功/失败、capability/version/authority、clock/state_version、cost/fuel、staged 计数和错误；`SelfInterface.execute_capability` 统一执行并写入审计，`SelfInterfaceConfig.audit_capacity` 配置容量。
 - `adapters.py`：`build_snapshot_view` 从 V2 `State`、`NodeBank`、组件通道、被动属性层、`EdgeBank`/显式边和 residual 构建只读 `SnapshotView`；所有值复制，边按权重确定性排序并受 `max_edges` 限制。
-- `loop.py` 提供显式 V2 集成入口：`System.build_self_snapshot` 与 `System.execute_self_capability`（不改变默认 `collect_round` 路径）；`reset_run_state` 清空审计。
+- `attributes.py`：`AttributeEntry / ProgramAttributeStore`，按 `(layer, key)` 有界提交 staged attribute，支持 pending/settled 状态、覆盖计数、确定性淘汰和只读映射输出；SnapshotView 构建时与被动属性层合并。
+- `residual.py`：`PendingPrediction / ResidualReport / ResidualTracker`，冻结预测、`due_clock = clock + horizon`、只结算一次、persistence baseline 对比（error/baseline_error/gain/improved）、缺失 target/shape mismatch 显式 invalid、pending 容量淘汰和 episode cancel；维护 per-target error EMA 供 `residual:` 查询。
+- `session.py`：`ProgramTrigger` 支持常量 inputs + snapshot reference `input_refs`（`core/self/attr/residual`），`StepReport` 汇总触发结果、失败、残差结算、属性提交和 staged proposals/edge updates/graph edits。
+- `SelfInterface` 生命周期：
+  - `begin_step(snapshot)`：结算到期预测，在冻结快照上执行全部 triggers（输出先隔离、不互相可见），随后提交 attributes 与 pending predictions。
+  - `finish_step(snapshot)`：在真实下一快照结算到期预测并推进 clock。
+  - `end_episode(reason)`：取消无法在 episode 内结算的 pending 预测，标记 cancelled。
+  - `reset_runtime_state()`：清理 clock/audit/attributes/residuals，保留已注册能力与 triggers。
+  - 单项程序失败被审计并隔离，不污染同一步其他 trigger。
+- `loop.py` 生命周期接入（仅当 `SelfInterface` 配置了 triggers 或存在 pending predictions 时启用；默认 `self_interface=None` 或未配置 triggers 时行为不变）：
+  - `collect_round` 每步 pre-action 构建冻结 `SnapshotView` 并调用 `begin_step`；真实下一状态构建后调用 `finish_step`，结果摘要写入 `transition.info["self_interface"]` / `["self_interface_settled"]`；episode 边界和 `collect_round` 结束取消未结算预测。
+  - 保留显式入口 `System.build_self_snapshot` 与 `System.execute_self_capability`。
+  - `reset_run_state` 调用 `reset_runtime_state`。
+- `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers`，与 `audit_capacity` 一起在 factory 中配置。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
 - 运行期动态 `call`（当前组合是静态内联宏；`max_depth` 在组合时校验）。
-- 在 `collect_round / evaluate` 自动生命周期中按触发器执行能力程序；当前是显式 `execute_self_capability` 入口，尚未自动调度或提交 staged 输出。
-- 残差结算器与 staged 输出提交：prediction/attribute 仍只返回和审计，未自动写入被动层或触发内部控制。
+- staged proposals / edge updates / graph edits 的实际权限决策与提交：目前只汇总在 `StepReport`/审计中，未自动执行。
 - off / shadow / live 内部控制策略程序与 `PointerRetention` 内部操作选择收敛。
-- 检查点/回放、更多容量淘汰与说明。
+- `evaluate` 生命周期：当前评估路径不运行 triggers（保持冻结），后续可增加隔离 shadow 副本诊断。
+- 检查点/回放与完整状态序列化。

@@ -7,6 +7,7 @@ paths remain thin compatibility re-exports during migration.
 from __future__ import annotations
 
 from .adapters import build_snapshot_view
+from .attributes import AttributeEntry, ProgramAttributeStore
 from .audit import ProgramAuditEntry, ProgramAuditLog
 from .capabilities import (
     AUTHORITY_CEILING,
@@ -70,6 +71,8 @@ from .protocol import (
     UnifiedComponent,
     WorldModelComponent,
 )
+from .residual import PendingPrediction, ResidualReport, ResidualTracker
+from .session import ProgramTrigger, StepReport
 from .unified import (
     LayeredTransitionPredictor,
     UnifiedNodeGraph,
@@ -82,6 +85,7 @@ __all__ = [
     "ATTRIBUTE_LAYERS",
     "AUTHORITY_CEILING",
     "ActionSpec",
+    "AttributeEntry",
     "CapabilityLibrary",
     "CapabilitySpec",
     "ChannelSpec",
@@ -107,6 +111,8 @@ __all__ = [
     "PassiveAttributeComponent",
     "PassiveAttributeConfig",
     "PassiveAttributeField",
+    "PendingPrediction",
+    "ProgramAttributeStore",
     "ProgramAuditEntry",
     "ProgramAuditLog",
     "ProgramCall",
@@ -114,10 +120,14 @@ __all__ = [
     "ProgramResult",
     "ProgramRuntime",
     "ProgramSpec",
+    "ProgramTrigger",
     "ProgramValidationError",
+    "ResidualReport",
+    "ResidualTracker",
     "SelfInterface",
     "SelfInterfaceConfig",
     "SnapshotView",
+    "StepReport",
     "UnifiedComponent",
     "UnifiedNodeGraph",
     "UnifiedSelfConfig",

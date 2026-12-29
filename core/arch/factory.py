@@ -488,8 +488,10 @@ def build_search_system(
         PassiveAttributeComponent,
         PassiveAttributeConfig,
         PassiveAttributeField,
+        ProgramAttributeStore,
         ProgramAuditLog,
         ProgramRuntime,
+        ResidualTracker,
         SelfInterface,
         SelfInterfaceConfig,
         UnifiedSelfConfig,
@@ -498,6 +500,10 @@ def build_search_system(
     )
     config = config or SystemConfig()
     audit_capacity = 256
+    attribute_capacity = 256
+    residual_capacity = 256
+    max_pending_predictions = 128
+    program_triggers = ()
     if self_interface is not None:
         if not isinstance(self_interface, SelfInterfaceConfig):
             raise TypeError("self_interface must be a SelfInterfaceConfig or None")
@@ -511,6 +517,10 @@ def build_search_system(
         passive_attributes = self_interface.passive
         component_protocol = self_interface.components
         audit_capacity = self_interface.audit_capacity
+        attribute_capacity = self_interface.attribute_capacity
+        residual_capacity = self_interface.residual_capacity
+        max_pending_predictions = self_interface.max_pending_predictions
+        program_triggers = self_interface.program_triggers
     if unified_self is True:
         unified_self = UnifiedSelfConfig()
     elif unified_self is False:
@@ -919,6 +929,12 @@ def build_search_system(
             runtime=self_runtime,
             capabilities=self_capabilities,
             audit=ProgramAuditLog(audit_capacity),
+            attributes=ProgramAttributeStore(attribute_capacity),
+            residuals=ResidualTracker(
+                capacity=residual_capacity,
+                max_pending=max_pending_predictions,
+            ),
+            triggers=program_triggers,
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

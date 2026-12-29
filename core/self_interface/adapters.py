@@ -16,15 +16,22 @@ from .intrinsics import EdgeView, SnapshotView
 
 
 def _copy_value(value):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("snapshot values must be numeric, not bool")
     if isinstance(value, np.ndarray):
+        if not np.isfinite(value).all():
+            raise ValueError("snapshot values must be finite")
         return value.astype(float, copy=True)
     if isinstance(value, (np.integer, np.floating, int, float)):
-        if isinstance(value, (bool, np.bool_)):
-            raise ValueError("snapshot values must be numeric, not bool")
         number = float(value)
         if not isfinite(number):
             raise ValueError("snapshot values must be finite")
         return number
+    if isinstance(value, (list, tuple)):
+        array = np.asarray(value, dtype=float).reshape(-1)
+        if not np.isfinite(array).all():
+            raise ValueError("snapshot values must be finite")
+        return array.copy()
     raise ValueError(f"unsupported snapshot value type: {type(value).__name__}")
 
 
@@ -133,6 +140,7 @@ def build_snapshot_view(
     components=None,
     component_context: Mapping[str, Any] | None = None,
     passive=None,
+    program_attributes=None,
     edge_bank=None,
     edges: Sequence[EdgeView] | None = None,
     residuals: Mapping[str, Any] | None = None,
@@ -158,6 +166,20 @@ def build_snapshot_view(
             else:
                 channels[name] = _copy_value(value)
     attributes = _passive_attributes(passive)
+    if program_attributes is not None:
+        as_mapping = getattr(program_attributes, "as_mapping", None)
+        if callable(as_mapping):
+            extra_attributes = as_mapping()
+        elif isinstance(program_attributes, Mapping):
+            extra_attributes = program_attributes
+        else:
+            raise TypeError(
+                "program_attributes must expose as_mapping() or be a mapping"
+            )
+        for key, value in extra_attributes.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("attribute keys must be nonempty strings")
+            attributes[key] = _copy_value(value)
 
     if edges is not None:
         if isinstance(edges, (str, bytes)) or not isinstance(edges, Sequence):
