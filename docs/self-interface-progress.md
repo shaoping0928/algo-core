@@ -1,0 +1,347 @@
+# V2 统一自身接口：实现进度与验证记录
+
+更新时间：2026-12-29
+
+当前实现基线提交：`ecbde04`
+
+实现目录：`core/self_interface/`
+
+配套设计文档：
+
+- [self-interface-contract.md](self-interface-contract.md)：V2 理论保留边界与契约
+- [self-interface-detailed-design.md](self-interface-detailed-design.md)：分层、生命周期与接口详细设计
+- [self-interface-isa.md](self-interface-isa.md)：能力汇编层（ISA）设计与实现细节
+- [self-interface-architecture.md](self-interface-architecture.md)：V2 架构收敛目标
+
+---
+
+## 1. 当前目标与边界
+
+本阶段目标是在不破坏 V2 理论性质和默认路径的前提下，把系统自身监视、被动预测、残差反馈、组件接入、内部控制、图编辑、检查点与回放统一收敛到 `core/self_interface/`。
+
+保留的 V2 理论：
+
+1. 一个统一状态空间：外部任务状态与自身通道、属性、残差、控制层在同一快照视图中读取；
+2. 真实转移驱动学习：程序执行和被动预测只产生 staged 候选，不伪造真实转移；
+3. 一个闭环：观察 → 预测/触发 → 决定 → 真实反馈 → 结算；
+4. 预测与控制统一：预测、属性、残差、内部控制共享同一快照时钟和版本；
+5. 真实后果优先：内部控制不能只优化内部分数，需显式权限、预算和 receipt；
+6. 有限且任务无关：容量、预算、深度、调用、历史都有上限，不引入任务 ID 或任务专用分支；
+7. 默认路径兼容：`self_interface` 未启用时 V2 默认行为不变。
+
+---
+
+## 2. 模块实现进度
+
+### 2.1 ISA 与程序执行
+
+| 模块 | 状态 | 内容 |
+| --- | --- | --- |
+| `isa.py` | 已完成 | `Effect / ValueType / OperandRef / InstructionSpec / Instruction / ProgramSpec`；严格类型、有限数值、输出映射、`metadata` 来源信息 |
+| `machine.py` | 已完成 | `ProgramRuntime` 静态校验与受限执行器；fuel/cost/depth 上限；分支/循环；动态 `call`；递归循环拒绝；staged 输出；错误转 `ProgramError` |
+| `intrinsics.py` | 已完成 | `SnapshotView / EdgeView`；`snapshot_read / predict / emit_prediction / emit_attribute / propose_operation / query_residual / current_cost / remaining_fuel`；图原语 `neighbor_reduce / edge_weight / edge_update / bind_edge / unbind_edge` |
+| `composition.py` | 已完成 | `ProgramCall / compose_programs` 静态宏内联；label/temp 命名空间化；输入输出绑定；effect/fuel/depth/cost 汇总；来源 metadata |
+| `capabilities.py` | 已完成 | `CapabilitySpec / CapabilityLibrary`；id/version 注册解析；authority 上限；`required_authority`；动态 `call` 依赖解析 |
+| `programs.py` | 已完成 | `scalar_change_program`、`threshold_gate_program`、`passive_prediction_program`、`residual_gate_program`、`self_monitor_program` |
+
+关键约束已经落实：
+
+- 程序不能写核心 `φ`，不能直接执行外部动作，不能绕过控制层直接执行内部操作；
+- 所有副作用先进入 staged buffer，由宿主/生命周期阶段提交；
+- effect 等级严格控制：`pure < read < emit < propose < system`；
+- `ProgramRuntime.validate` 检查参数、arity、类型、label/target、地址引用、effect、调用深度、递归；
+- 动态 `call` 共享顶层 fuel/cost，固定版本调用不被后续新版本静默替换；
+- 静态组合保留子程序来源与版本 metadata。
+
+### 2.2 组件协议与能力绑定
+
+`protocol.py` 现状：
+
+- `ChannelSpec / ActionSpec / ComponentSpec / UnifiedComponent / ComponentAdapter`；
+- `ComponentSpec.programs` 声明组件能力；
+- `ComponentRegistry`：
+  - 注册/校验/命名冲突检查；
+  - `read / read_by_layer / invoke / settle`；
+  - `programs / program_spec / execute_program`；
+  - `bind_node_bank / annotate`；
+- `ActionSpec.program / program_version`：
+  - 可将动作绑定到本组件或 qualified capability；
+  - 注册时解析并固定版本；
+  - `action_program / execute_action_program` 提供显式程序入口；
+  - 注册失败保持 registry/library 原子性。
+
+组件通道、动作、程序命名空间均通过 `ComponentRegistry` 统一管理；兼容 `core/arch/component_protocol.py` 重导出。
+
+### 2.3 V2 快照、属性与残差
+
+| 模块 | 状态 | 内容 |
+| --- | --- | --- |
+| `adapters.py` | 已完成 | `build_snapshot_view`：从 V2 `State / NodeBank / ComponentRegistry / PassiveAttributeField / EdgeBank / ProgramAttributeStore / ProgramGraphStore` 构建只读 `SnapshotView`；值复制、边确定性排序、`max_edges` 上限 |
+| `attributes.py` | 已完成 | `AttributeEntry / ProgramAttributeStore`：按 `(layer, key)` 提交 staged 属性；pending/settled；覆盖计数；容量淘汰；只读映射 |
+| `residual.py` | 已完成 | `PendingPrediction / ResidualReport / ResidualTracker`：冻结预测、`due_clock = clock + horizon`、只结算一次、persistence baseline 对比、缺失/非法/形状错误显式 invalid、pending 容量淘汰、episode cancel、per-target error EMA |
+| `audit.py` | 已完成 | `ProgramAuditEntry / ProgramAuditLog`：有界审计，记录 capacity/version/authority/clock/version/cost/fuel/staged 计数/错误 |
+
+属性与残差边界：
+
+- 被动属性和程序属性均不写入核心 `φ`；
+- `SnapshotView` 中合并被动层与程序属性层，但来源与 key 分层保留；
+- 预测只作为 pending record 或 invalid/cancelled report 存在，不作为事实样本；
+- 缺失 target 计为 invalid，不计为 0 误差；
+- 残差统计只维护误差 EMA 与 baseline 对比，不被直接当作控制权限。
+
+### 2.4 步进生命周期与 loop 集成
+
+`session.py`：
+
+- `ProgramTrigger`：常量 `inputs` + 快照引用 `input_refs`（`core / self / attr / residual`）；
+- `StepReport`：触发结果、失败、残差结算、预测/属性提交、staged proposals/edge updates/graph edits、control report、graph report。
+
+`interface.py`：
+
+- `SelfInterfaceConfig` 单入口聚合：
+  - `unified`
+  - `passive`
+  - `components`
+  - `audit_capacity`
+  - `attribute_capacity`
+  - `residual_capacity`
+  - `max_pending_predictions`
+  - `program_triggers`
+  - `internal_control`
+  - `edge_capacity`
+  - `edge_receipt_capacity`
+  - `max_graph_edits_per_step`
+  - `replay_capacity`
+- `SelfInterface` 生命周期：
+  - `begin_step(snapshot, predictor=None)`：结算到期预测，在冻结快照上执行全部 triggers，统一提交属性与 pending predictions，运行内部控制/图编辑提交；
+  - `finish_step(snapshot)`：在真实下一快照结算到期预测并推进 clock；
+  - `end_episode(reason)`：取消未到期预测；
+  - `reset_runtime_state()`：清空 clock/audit/attributes/residuals/control/edges/replay，保留能力与触发器；
+  - `execute_capability(...)`：显式执行能力并写审计；
+  - `evaluation_shadow()`：创建隔离只读诊断副本，强制 control 为 `shadow`；
+  - `checkpoint()` / `load_checkpoint()`：JSON-safe 状态序列化与原子恢复。
+
+`loop.py` 集成：
+
+- 仅当配置了 triggers 或存在 pending predictions 时运行生命周期；默认 `self_interface=None` 或未配置 triggers 时行为不变；
+- pre-action 构建冻结 `SnapshotView` 并执行 `begin_step`；
+- 真实下一状态构建快照并执行 `finish_step`；
+- 摘要写入 `transition.info["self_interface"]`（含 `control_mode / control_receipts / control_selected / graph_receipts / graph_applied`）与 `transition.info["self_interface_settled"]`；
+- episode 边界和 `collect_round` 结束取消未结算预测；
+- 保留 `System.build_self_snapshot` / `System.execute_self_capability` 显式入口；
+- `reset_run_state` 重置运行时状态；
+- `replay_capacity > 0` 时记录真实 step 快照、action、signal，用于离线生命周期回放。
+
+### 2.5 内部控制与图编辑提交
+
+`control.py`：
+
+- `InternalControlConfig / InternalController / OperationReceipt / ControlReport`；
+- `off / shadow / live` 权限模式，默认 `off`；
+- 消费 `propose_operation` staged proposals：
+  - 校验 clock/state_version、action 声明、最低 score；
+  - 确定性排序 `(-score, cost, action, index)`；
+  - 受 `max_candidates / max_executions_per_step / max_step_cost / history_capacity` 限制；
+  - shadow 只生成选择 receipt，不执行；
+  - live 通过绑定 capability 程序（经 `SelfInterface.execute_capability` 审计）或组件 `invoke` 边界执行；
+  - 未知动作、过期、低分、预算不足、执行失败均产生明确 receipt；
+- `select_scored(...)` 共享打分策略：
+  - 统一 `off / shadow / live`、确定性 argmax、baseline margin 回退；
+  - `InternalController.select_scored` 与 `PointerRetention._unified_choice` 共用。
+
+`graph.py`：
+
+- `ProgramGraphStore / GraphEditReceipt / GraphCommitReport`；
+- `edge_update / bind_edge / unbind_edge` 的 staged 输出按 control mode 处理：
+  - `off` 忽略；
+  - `shadow` 只记录 receipt；
+  - `live` 写入有界 overlay；
+- 支持权重覆盖、tombstone unbind、重新 bind 清除 tombstone、确定性容量淘汰；
+- `snapshot_edges(base_edges)` 合并进快照图；`build_snapshot_view(..., program_edges=...)` 与 `System.build_self_snapshot` 已接入。
+
+### 2.6 检查点、回放与评测诊断
+
+`checkpoint.py`：
+
+- `CHECKPOINT_VERSION = 1`；
+- JSON-safe tagged codec：`MISSING / ndarray / tuple / list / map / 数值`，拒绝非有限值；
+- `checkpoint_self_interface / restore_self_interface`：
+  - 保存并校验 clock、capability 签名、triggers、audit、attributes、residual pending/reports/stats、graph overlay/receipts、control receipts、replay log；
+  - 校验 schema version、capability 签名、容量配置、字段值域；
+  - 先完整校验和构造，后原子提交，失败不改当前状态；
+  - **control 权限模式不随 checkpoint 恢复**，避免检查点授予控制权；
+  - 恢复后的 pending predictions 可按正常 `finish_step` 继续结算。
+
+`replay.py`：
+
+- `ReplaySignal / ReplayStep / ReplayResult / ReplayLog`；
+- `ReplayStep` 保存 episode/step/action/signal + 克隆的 before/after `SnapshotView`；
+- `ReplayLog` 固定容量，capacity=0 禁用；append/record 深拷贝隔离；
+- `ReplayLog.replay(target_interface)` 在隔离目标（如 `evaluation_shadow()`）上重放 `begin_step/finish_step`，在 episode 边界和回放结束调用 `end_episode`；
+- 快照/step 支持 JSON-safe 编解码并纳入 checkpoint。
+
+`evaluate(details=True)`：
+
+- 存在 triggers 且非 review 路径时，创建 `evaluation_shadow()`；
+- 每个 world 独立 reset shadow；pre-action 运行 `begin_step`，真实下一状态运行 `finish_step`，world 结束 `end_episode`；
+- 聚合输出 `result["self_interface"]`：
+  - `mode = "shadow"`
+  - `worlds / steps / triggered / failures / failure_samples`
+  - `issued_predictions / committed_attributes`
+  - `reports / settled_predictions / valid_predictions / improved_predictions / improved_rate`
+  - `invalid_predictions / cancelled_predictions`
+  - `mean_error / mean_baseline_error / mean_gain`
+  - `control_selected / control_receipts / graph_receipts / audit_events`
+- 不修改真实 `SelfInterface` 的任何动态状态；`details=False` 不运行诊断。
+
+---
+
+## 3. 提交记录
+
+本轮实现按切片提交（从旧到新）：
+
+| 提交 | 内容 |
+| --- | --- |
+| `8fa89c0` | bounded capability ISA runtime and tests |
+| `a443637` | graph ISA intrinsics, program composition, component capabilities |
+| `6f5bf77` | execution audit, V2 snapshot adapter, action capability bindings |
+| `89982f7` | program lifecycle, attribute store, residual settlement, loop triggers |
+| `0c01131` | opt-in internal control policy with receipts and budgets |
+| `a1eca8f` | bounded graph edit commit overlay under control modes |
+| `f75587e` | bounded dynamic program call and recursive-cycle checks |
+| `b60cab6` | JSON-safe checkpoint and atomic runtime restore |
+| `21b2bcb` | shared scored internal selection policy with retention |
+| `7e3d5ce` | isolated shadow diagnostics for detailed evaluation |
+| `ecbde04` | bounded real-step replay log and lifecycle replay |
+
+更早的原型检查点：`d4a5008`。
+
+---
+
+## 4. 测试与验证矩阵
+
+当前相关回归命令共 **137 项测试通过**。其中本轮 self-interface 专项测试 70 项：
+
+| 测试文件 | 项数 | 覆盖重点 |
+| --- | ---: | --- |
+| `tests/test_self_interface_isa.py` | 19 | 类型、地址、参数、预算/异常、图原语、staged 无副作用、effect ceiling |
+| `tests/test_self_interface_capabilities.py` | 7 | 能力注册/版本/authority、内建程序、residual gate、self monitor |
+| `tests/test_self_interface_composition.py` | 7 | 静态组合、标签重命名、effect ceiling、组件程序注册/注销/原子性 |
+| `tests/test_self_interface_runtime.py` | 5 | 审计、V2 snapshot 构建、System facade、action 程序绑定与版本固定 |
+| `tests/test_self_interface_lifecycle.py` | 8 | 属性提交、残差结算、begin/finish 生命周期、冻结快照隔离、loop trigger 集成 |
+| `tests/test_self_interface_control.py` | 4 | off/shadow/live、预算、receipt、失败隔离、共享打分选择策略 |
+| `tests/test_self_interface_graph_control.py` | 4 | 图 overlay 提交、shadow/live、tombstone、容量、快照合并、loop 集成 |
+| `tests/test_self_interface_dynamic_call.py` | 3 | 动态调用预算/深度/递归/类型/effect、能力库解析、staging 透传 |
+| `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
+| `tests/test_self_interface_evaluation.py` | 3 | evaluation_shadow 隔离、details shadow 诊断、无副作用验证 |
+| `tests/test_self_interface_replay.py` | 4 | replay step/codec、容量/克隆、collect_round 回放一致性、checkpoint 集成 |
+| `tests/test_self_interface_package.py` | 3 | 新包导出、旧 wrapper 兼容、单入口配置、共享能力库 |
+
+此外以下既有回归测试仍通过：
+
+- `tests.test_arch_component_protocol`
+- `tests.test_arch_unified_self`
+- `tests.test_arch_passive_attributes`
+- `tests.test_internal_transitions`
+- `tests.test_input_nodes`
+- `tests.test_pointer_retention`
+- `tests.test_pointer_search`
+- `tests.test_operation_system`
+
+最近一次综合验证命令：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest `
+  tests.test_self_interface_isa `
+  tests.test_self_interface_capabilities `
+  tests.test_self_interface_composition `
+  tests.test_self_interface_runtime `
+  tests.test_self_interface_lifecycle `
+  tests.test_self_interface_control `
+  tests.test_self_interface_graph_control `
+  tests.test_self_interface_dynamic_call `
+  tests.test_self_interface_checkpoint `
+  tests.test_self_interface_evaluation `
+  tests.test_self_interface_replay `
+  tests.test_self_interface_package `
+  tests.test_arch_component_protocol `
+  tests.test_arch_unified_self `
+  tests.test_arch_passive_attributes `
+  tests.test_internal_transitions `
+  tests.test_input_nodes `
+  tests.test_pointer_retention `
+  tests.test_pointer_search `
+  tests.test_operation_system -q
+```
+
+结果：`Ran 137 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+
+### 契约不变量对应关系
+
+| 不变量 | 实现位置 | 验证 |
+| --- | --- | --- |
+| 单快照 | `adapters.build_snapshot_view`；`begin_step` 全 trigger 共用冻结 snapshot | `test_frozen_snapshot_prevents_same_step_attribute_feedback` |
+| 一步因果 | staged 输出不写 core；预测按 `due_clock` 结算 | `test_prediction_lifecycle_begin_finish_and_episode_cancel` |
+| 预测冻结/只结算一次 | `PendingPrediction` immutable；`ResidualTracker.settle` 移除 pending | `test_issue_settle_baseline_gain_invalid_and_horizon` |
+| 评测冻结 | `evaluation_shadow` 独立 stores + 强制 shadow；真实 checkpoint 前后相等 | `test_evaluate_details_runs_isolated_shadow_diagnostics_without_mutation` |
+| 被动无权限 | ISA 只能 emit pending/attribute/proposal；无 core 写指令 | ISA/control/graph 测试 |
+| 内部操作显式计费 | `InternalController` cost/attempts 预算与 receipts | `test_off_shadow_live_selection_budgets_and_execution` |
+| 图编辑受控提交 | `ProgramGraphStore` shadow 只记账、live 才提交 | `test_commit_modes_update_bind_unbind_and_snapshot_merge` |
+| 有界 | audit/attributes/residuals/graph/replay/triggers 容量与方法深度上限 | 各模块测试 |
+| 默认隔离 | 未启用 self interface 时不运行 triggers/不改变行为 | 既有工厂与自身接口测试 |
+| 可恢复/可回放 | checkpoint 原子恢复；ReplayLog 在 shadow 重放 | checkpoint/replay 测试 |
+
+---
+
+## 5. 已知边界与待完成项
+
+1. **Graph overlay 与 EdgeBank 尚未统一**
+   - `ProgramGraphStore` 在快照构建时覆盖 base edges；
+   - 不回写 `EdgeBank`；`EdgeBank` 内部算法只看到自身边；
+   - 后续需要统一存储/回写策略或明确 overlay 的持久化边界。
+
+2. **`PointerRetention` 仍未完全组件化**
+   - 选择策略已共享 `select_scored`；
+   - 候选生成、paired trial、review 与规则池应用逻辑仍留在 `pointer_retention.py`；
+   - 后续可将候选与执行进一步收敛到组件协议。
+
+3. **回放范围**
+   - `ReplayLog` 重放的是真实 step 的 `SnapshotView` 与 SelfInterface 生命周期；
+   - 不重新驱动外部环境；若要环境级回放，需要记录 seed/action 或环境状态并单独支持。
+
+4. **评测 shadow 诊断范围**
+   - 当前仅普通 `evaluate(details=True)` 启用；
+   - review / paired 评测路径暂未运行 shadow 诊断。
+
+5. **控制 live 动作的 staged 输出**
+   - 控制层执行绑定 capability 动作时，程序自身的 staged predictions/attributes 目前计入 receipt/审计，但未自动提交到属性/残差层；
+   - 后续需明确 live action 输出的提交边界。
+
+6. **层存储统一**
+   - 被动层 `PassiveAttributeField` 与程序 `ProgramAttributeStore` 在快照层合并，但底层仍是两个存储；
+   - 后续可统一属性后端或明确持久化/衰减策略。
+
+7. **检查点版本迁移**
+   - 当前 `CHECKPOINT_VERSION = 1`，恢复要求 capability 签名和容量配置一致；
+   - 尚无版本迁移/downgrade 逻辑。
+
+---
+
+## 6. 建议的后续实施顺序
+
+1. **P0：图存储收敛**：明确 `ProgramGraphStore` 与 `EdgeBank` 的读写/合并关系，统一快照边的权威来源。
+2. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
+3. **P1：live action staged 输出提交**：定义控制动作内 `emit_prediction / emit_attribute` 的事务提交与残差结算语义。
+4. **P2：环境级回放**：在现有 `ReplayLog` 之上记录外部 seed/action/obs/frame，支持确定性实验回放。
+5. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
+6. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
+
+---
+
+## 7. 运行约定
+
+- 默认关闭自身层时 V2 行为不变；
+- 自身层 opt-in 入口统一为 `build_search_system(..., self_interface=SelfInterfaceConfig(...))`；
+- 内部控制和图编辑必须显式设置 `InternalControlConfig.mode="shadow"` 或 `"live"`，默认 `off`；
+- 评测诊断必须通过隔离 shadow，禁止把评测数据写入主自身状态；
+- 任何新增能力优先通过 ISA `InstructionSpec` / `CapabilitySpec` / `ComponentSpec` 组合实现，不增加任务专用分支。
