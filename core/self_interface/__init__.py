@@ -6,12 +6,50 @@ paths remain thin compatibility re-exports during migration.
 """
 from __future__ import annotations
 
+from .capabilities import (
+    AUTHORITY_CEILING,
+    CapabilityLibrary,
+    CapabilitySpec,
+)
 from .interface import SelfInterface, SelfInterfaceConfig
+from .intrinsics import (
+    ATTRIBUTE_LAYERS,
+    INTRINSIC_OPCODES,
+    PREDICTION_SOURCES,
+    IntrinsicContext,
+    SnapshotView,
+    default_intrinsics,
+    intrinsic_specs,
+    resolve_snapshot_ref,
+)
+from .isa import (
+    MISSING,
+    Effect,
+    Instruction,
+    InstructionSpec,
+    OperandRef,
+    ProgramSpec,
+    ValueType,
+    default_instruction_specs,
+)
+from .machine import (
+    ProgramError,
+    ProgramResult,
+    ProgramRuntime,
+    ProgramValidationError,
+)
 from .passive import (
     NodeAttributeGraph,
     PassiveAttribute,
     PassiveAttributeConfig,
     PassiveAttributeField,
+)
+from .programs import (
+    passive_prediction_program,
+    residual_gate_program,
+    scalar_change_program,
+    self_monitor_program,
+    threshold_gate_program,
 )
 from .protocol import (
     ActionSpec,
@@ -35,26 +73,54 @@ from .unified import (
 )
 
 __all__ = [
+    "ATTRIBUTE_LAYERS",
+    "AUTHORITY_CEILING",
     "ActionSpec",
+    "CapabilityLibrary",
+    "CapabilitySpec",
     "ChannelSpec",
     "ComponentAdapter",
     "ComponentRegistry",
     "ComponentSpec",
+    "Effect",
     "EncoderComponent",
+    "INTRINSIC_OPCODES",
+    "Instruction",
+    "InstructionSpec",
+    "IntrinsicContext",
     "InternalTransitionsComponent",
     "LayeredTransitionPredictor",
+    "MISSING",
     "MemoryComponent",
     "NodeAttributeGraph",
+    "OperandRef",
+    "PREDICTION_SOURCES",
     "PassiveAttribute",
     "PassiveAttributeComponent",
     "PassiveAttributeConfig",
     "PassiveAttributeField",
+    "ProgramError",
+    "ProgramResult",
+    "ProgramRuntime",
+    "ProgramSpec",
+    "ProgramValidationError",
     "SelfInterface",
     "SelfInterfaceConfig",
+    "SnapshotView",
     "UnifiedComponent",
     "UnifiedNodeGraph",
     "UnifiedSelfConfig",
     "UnifiedSelfModel",
     "UnifiedTransition",
+    "ValueType",
     "WorldModelComponent",
+    "default_instruction_specs",
+    "default_intrinsics",
+    "intrinsic_specs",
+    "passive_prediction_program",
+    "residual_gate_program",
+    "resolve_snapshot_ref",
+    "scalar_change_program",
+    "self_monitor_program",
+    "threshold_gate_program",
 ]

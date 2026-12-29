@@ -1,8 +1,10 @@
 """Single entry types for the consolidated V2 self interface."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from .capabilities import CapabilityLibrary
+from .machine import ProgramRuntime
 from .passive import PassiveAttributeConfig, PassiveAttributeField
 from .protocol import ComponentRegistry
 from .unified import UnifiedSelfConfig, UnifiedSelfModel
@@ -44,8 +46,26 @@ class SelfInterfaceConfig:
 
 @dataclass
 class SelfInterface:
-    """Runtime handles for the three connected self layers."""
+    """Runtime handles for the connected self layers and capability ISA.
+
+    ``runtime`` and ``capabilities`` are always present on an instantiated
+    self interface, but they are not wired into the host loop unless a
+    caller explicitly registers/executes capabilities.  This keeps the
+    default V2 path unchanged while giving the ISA a single canonical home.
+    """
 
     unified: UnifiedSelfModel | None = None
     passive: PassiveAttributeField | None = None
     components: ComponentRegistry | None = None
+    runtime: ProgramRuntime = field(default_factory=ProgramRuntime)
+    capabilities: CapabilityLibrary | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.runtime, ProgramRuntime):
+            raise TypeError("runtime must be a ProgramRuntime")
+        if self.capabilities is None:
+            self.capabilities = CapabilityLibrary(self.runtime)
+        elif not isinstance(self.capabilities, CapabilityLibrary):
+            raise TypeError("capabilities must be a CapabilityLibrary or None")
+        elif self.capabilities.runtime is not self.runtime:
+            raise ValueError("capabilities must use the self interface runtime")
