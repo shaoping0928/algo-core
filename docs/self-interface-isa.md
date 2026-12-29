@@ -1,0 +1,405 @@
+# 能力汇编层设计（ISA / Capability Assembly）
+
+## 1. 目标
+
+V2 保留“一个状态空间、转移驱动学习、一个闭环、真实后果优先”的理论；实现上不能把能力固定成一组任务模块。
+
+目标是把基座做成一层**通用能力汇编机**：
+
+- 只有少量、稳定、任务无关的原语和系统内建操作；
+- 各类能力由原语组合成程序/能力图，而不是预先写死模块；
+- 所有能力共享同一状态快照、动作/操作、预测、残差和反馈语义；
+- 程序可检查、可组合、可版本化、可计费、可暂停、可回放；
+- 被动预测、残差对比、自监视和自操作都可以表示为这层指令/能力上的运行时机制；
+- 基座不因新增高层能力而不断增加特判模块。
+
+它不是 Python VM，也不是允许任意代码直接改核心状态的脚本系统。
+
+---
+
+## 2. 机器模型
+
+### 2.1 地址空间与值
+
+统一状态按层组织：
+
+```text
+core         V2 外部任务核心状态（只读给普通程序）
+self         组件自身通道
+passive      被动属性（预测、共现、记忆、置信度）
+residual     误差/增益/校准统计
+control      内部操作候选与回执
+```
+
+程序操作数使用稳定地址引用：
+
+```text
+OperandRef =
+  const(value)
+  core(node_id | channel)
+  self(component, channel, index?)
+  attr(layer, key)
+  temp(register_id)        # 本次调用私有临时槽
+  input(name)              # 程序入口参数
+```
+
+所有值是有类型的：
+
+```text
+Type =
+  scalar(float)
+  vector(float[n])
+  bool | bit
+  integer(index | handle)
+  key(typed reference, 不可被当作数值运算)
+  missing
+```
+
+- 数值必须有限；缺失值必须显式是 `missing`，不能默认为 0；
+- 类型/宽度在编译期和运行期都检查；
+- 不能把 key/handle 当作数值任意索引；
+- 临时寄存器数量、向量宽度、程序输入输出数量都有上限。
+
+### 2.2 指令与效果分类
+
+每条指令有：
+
+```text
+InstructionSpec(
+    opcode: str,
+    inputs: tuple[Type, ...],
+    outputs: tuple[Type, ...],
+    effect: "pure" | "read" | "emit" | "propose" | "system",
+    cost: int | float,
+    deterministic: bool,
+    description: str,
+)
+```
+
+效果等级决定权限：
+
+| effect | 能力 |
+| --- | --- |
+| `pure` | 只计算临时值 |
+| `read` | 读取冻结快照/有限历史 |
+| `emit` | 生成 pending `PredictionRecord` 或属性候选 |
+| `propose` | 生成内部操作候选，不能直接执行 |
+| `system` | 调用运行时内建服务（预测器、残差器、控制器） |
+| 禁止 | 直接写 core、直接执行外部动作、绕过权限改其他组件 |
+
+核心 `φ` 只能由 V2 运行时在真实转移提交时更新；被动/候选程序没有 core 写权限。
+
+---
+
+## 3. 最小指令集
+
+指令集按“值运算、结构、图、程序控制、系统内建”五组组织。实现可以增加新原语，但必须通过版本化 `InstructionSpec`，不能成为任务专用快捷分支。
+
+### 3.1 值与运算
+
+```text
+const(value) -> scalar/vector/bool
+copy(x) -> x
+add/sub/mul/div(x, y)
+abs/neg(x)
+min/max(x, y)
+clamp(x, low, high)
+lt/le/gt/ge/eq(x, y) -> bool
+and/or/not/xor(bool, bool)
+select(condition, x, y)
+```
+
+只要求有限数值上的确定性语义；除零、非有限结果返回显式失败/`missing`，不能静默传播 NaN。
+
+### 3.2 结构与索引
+
+```text
+concat(vector...)
+slice(vector, start, length)
+gather(vector, index_or_mask)
+scatter(vector, index, value)
+length(vector)
+```
+
+用于处理向量节点、多坐标通道、特征切片和掩码；索引越界必须失败并记录，不能自动截断。
+
+### 3.3 图与关联
+
+```text
+neighbor_reduce(node, edge_kind, reducer)   # sum/mean/max/min，受扇出上限
+edge_weight(src, dst, edge_kind)
+edge_update(src, dst, edge_kind, delta_prediction)  # 仅生成候选/属性，不直接改核心图
+bind_edge/unbind_edge(...)                  # 受控图编辑，需提交/验证
+```
+
+关联/共现边只是有类型的关系证据；更新是候选或属性操作，不能自动当因果或控制权限。
+
+### 3.4 程序与能力组合
+
+```text
+call(program_id | capability_id, args...)
+branch_if(condition, then_block, else_block)
+loop_bounded(condition, block, max_iterations, max_fuel)
+compose(program..., wiring)
+yield_value(value)
+stop()
+```
+
+约束：
+
+- 循环必须有显式 `max_iterations` 和 `max_fuel`；
+- 调用深度有上限，不能动态无限递归；
+- 程序是静态/可序列化图或字节码，不是任意 Python 回调；
+- `compose` 产生新的 capability/宏，保留子程序来源和版本；
+- 编译时做类型、维度、地址、效果权限检查。
+
+### 3.5 系统内建原语
+
+系统服务不写成普通数值运算，而是受控 intrinsic：
+
+```text
+snapshot_read(ref) -> value
+predict(targets, action | none, horizon) -> PredictedState
+emit_prediction(source, targets, values, horizon) -> pending record
+emit_attribute(layer, key, value, confidence?)
+propose_operation(component, operation, params) -> InternalCandidate
+current_cost() / remaining_fuel()
+query_residual(target, metric?)
+```
+
+- `predict` 调用统一 V2/统一预测器；不能绕过预测器版本和冻结规则；
+- `emit_prediction` 只生成 pending 记录，不直接作为真实值；
+- `propose_operation` 只生成候选，真正执行由内部控制层在 `live` 权限下完成；
+- `emit_attribute` 只能写程序声明过的属性层/目标；
+- 程序不能直接引用/调用任意 Python 内部方法。
+
+---
+
+## 4. 程序/能力规格
+
+```text
+ProgramSpec(
+    program_id: str,
+    version: str,
+    inputs: tuple[(name, Type)],
+    outputs: tuple[(name, Type)],
+    instructions: tuple[Instruction],
+    effect_ceiling: Effect,
+    max_fuel: int,
+    max_depth: int,
+    cost_estimate: float,
+    metadata: Mapping,
+)
+```
+
+`CapabilitySpec` 是发布后的程序/服务：
+
+```text
+CapabilitySpec(
+    capability_id: str,
+    program: ProgramSpec,
+    channels: tuple[ChannelSpec, ...],
+    operations: tuple[OperationSpec, ...],
+    authority: "none" | "propose_only" | "controlled",
+)
+```
+
+能力类型：
+
+1. **Primitive**：一条原子指令或 intrinsic；
+2. **Macro/Capability**：多条指令/子能力组合，可作为原子被调用；
+3. **Component**：有状态的组件，发布通道、内部操作和程序；
+4. **Policy**：在统一状态上运行的能力程序，产生控制候选/选择；
+5. **Adapter**：把遗留组件接到通道/程序接口的外部边界。
+
+同一套 `spec/read/invoke/settle` 协议适用于 component；程序通过注册表调用，能力通过 `CapabilityLibrary` 版本化管理。
+
+---
+
+## 5. 执行模型
+
+### 5.1 编译/链接
+
+```text
+ProgramSource → type/layout check → address bind → effect check → fuel check → CompiledProgram
+```
+
+编译期拒绝：
+
+- 未知 opcode；
+- 输入/输出维度/类型不匹配；
+- 写未声明层/未授权目标；
+- 没有上限的循环/递归；
+- 无界临时寄存器或无限内存分配；
+- 任务专用操作名/分支。
+
+### 5.2 运行时
+
+一次程序执行：
+
+```text
+输入冻结 StateSnapshot（只读）
+  ↓
+按指令执行（计 fuel/cost，受限循环/调用）
+  ↓
+所有输出先写 staged buffer
+  ↓
+校验输出类型/有限性/效果等级
+  ↓
+提交：
+  - pure outputs -> 调用者/候选结果
+  - emit -> pending PredictionRecord / AttributeBatch
+  - propose -> InternalCandidate
+  - 不能直接写 core φ 或直接执行外部动作
+```
+
+- 程序不能在执行中看到同一 clock 的未来输出；
+- 执行错误产生 `ProgramError`/`missing`，不能静默使用部分非法结果；
+- 程序输出不可信时只能成为 pending candidate；
+- 每个指令/程序消耗预算并产生审计记录。
+
+### 5.3 为什么是“汇编式”的
+
+不是要求程序员写底层字节码，而是：
+
+- 基座只承诺少量通用原语和组合规则；
+- 任何新能力应优先由原语图/能力宏组合出来；
+- 能力图可以展开、替换、版本化、回放、局部修订；
+- 普通程序、被动预测程序、内部控制策略使用同一执行语义；
+- 需要新增原语时，必须证明现有原语无法表达，并作为通用 `InstructionSpec` 加入。
+
+---
+
+## 6. 与被动预测、残差、组件协议的关系
+
+### 6.1 预测器与程序
+
+- 预测器不是由每条普通程序重造；它是系统 intrinsic `predict`；
+- 普通能力程序可以读取预测结果、产生目标供预测器使用、发出 pending prediction；
+- `predict` 的输出仍遵守 `PredictionRecord` 冻结规则；
+- 能力程序本体不直接训练预测器，训练只走真实 `TransitionRecord` 路径。
+
+### 6.2 被动预测程序
+
+一个被动能力程序可以：
+
+```text
+读取当前快照/变化/关联/记忆
+  → 组合原语计算触发条件
+  → 调用 predict 或 emit_prediction
+  → emit_attribute 写 passive 属性
+```
+
+运行时强制：
+
+- 只会执行 `read/pure/emit` 级指令；
+- 禁止 `propose`/操作执行（除非显式提升到控制阶段）；
+- 预算、深度、fan-out 受限；
+- 预测结果只是 pending 属性，不写 core。
+
+### 6.3 残差对比程序
+
+`ResidualComparator` 是系统内建阶段，不是任务规则：
+
+- 对每个 pending prediction 根据其目标/动作类型匹配真实 outcome；
+- 使用 `ChannelMetric` 原语计算误差、baseline 误差、相对收益、置信度更新；
+- 输出 residual 层属性和触发信号；
+- `invalid/missing` 与原子的执行失败独立记录；
+- 只有真实提交的预测被结算，候选计划的预测不混入。
+
+### 6.4 组件如何暴露能力
+
+组件可以：
+
+- 发布状态通道：`ComponentSpec.channels`；
+- 发布内部操作：`OperationSpec`（执行可委托给一个能力程序）；
+- 发布能力程序：由 `CapabilityLibrary` 注册，可通过 `invoke`/`call` 使用；
+- 适配遗留对象：只在边界处用 `Adapter`，边界外统一成通道/程序/操作。
+
+外部/遗留 Python 回调只能出现在明确标记的 adapter/external effect 边界，并必须声明成本、输入输出与权限。
+
+---
+
+## 7. 自监视与自操作如何使用 ISA
+
+1. 系统自身状态/组件/属性都作为快照地址；
+2. 监视程序读取 `snapshot_read/query_residual`，产生属性或候选；
+3. 控制策略程序读取状态和预测，调用 `propose_operation` 产生候选；
+4. 控制策略不能自己绕过 `SelfController` 直接执行；
+5. 图编辑程序（新增/修改/替换能力或连接）只能产生 staged 修改建议，必须经过验证、版本、权限和提交；
+6. 任何自修改都是普通可审计操作，记录来源、成本、前后版本、回退点。
+
+---
+
+## 8. 安全与不变量
+
+ISA 层必须强制：
+
+1. **类型安全**：操作数/输出类型维度固定；
+2. **效果安全**：核心写/外部动作/操作执行不在普通程序权限内；
+3. **因果安全**：只读取当前冻结快照及明确允许的过去历史；
+4. **有界**：fuel、循环、深度、临时槽、寄存器、扇出、容量上限；
+5. **单快照**：一次执行只绑定一个 `state_version`；
+6. **提交边界**：程序输出先 staged，校验后提交 next clock；
+7. **可审计**：每条指令/能力/操作有来源、版本、成本、输入摘要；
+8. **任务无关**：指令集不含任务名/任务 ID 分支；
+9. **确定性**：同输入/同版本/同随机种子输出可复现；随机原语显式声明；
+10. **可回滚**：能力/图修改和能力执行都有检查点/版本，失败可撤销或隔离。
+
+---
+
+## 9. `core/self_interface` 计划新增文件
+
+```text
+core/self_interface/
+  isa.py            # InstructionSpec / OperandRef / ProgramSpec / Effect / Types
+  machine.py        # 校验器、编译/链接、受限执行器、fuel/成本、staging
+  intrinsics.py     # snapshot_read / predict / emit / propose / query_residual
+  capabilities.py   # CapabilityLibrary、宏组合、版本/依赖
+  programs.py       # 用原语表达的内建通用能力程序
+```
+
+已有协议映射：
+
+- `ComponentSpec` 里增加可选 `programs: tuple[ProgramSpec,...]`；
+- `OperationSpec` 指向可执行的 capability/program 入口；
+- `SelfInterface` 持有 `CapabilityLibrary` 和 `ProgramRuntime`；
+- `SelfController` 只调用 `propose/invoke` 协议，不认识具体能力实现。
+
+---
+
+## 10. 实现顺序与验收
+
+### P0：ISA 规格与静态校验
+- 只定义 `InstructionSpec / ProgramSpec / OperandRef / Type / Effect`；
+- 类型、维度、效果、fuel、地址校验；
+- 不实现具体能力，不接 V2 loop。
+
+### P1：最小执行器
+- 实现纯值、结构、程序控制原语；
+- staged output、预算/异常/审计；
+- 验证无 core 写入、无无限循环、错误隔离。
+
+### P2：系统 intrinsic
+- snapshot_read、predict、emit_prediction、emit_attribute、propose_operation；
+- 与冻结预测/残差结算流程对接；
+- 被动程序只能使用允许的 effect 集合。
+
+### P3：能力库与组件
+- compose/macro、版本化 CapabilityLibrary；
+- 组件公开程序/通道/操作；
+- 适配 V2 Encoder/Memory/World/Value/Planner/内部规则池。
+
+### P4：自监视/自控制闭环
+- 被动能力程序、残差程序、控制策略程序；
+- off/shadow/live、成本、回退、配对验证；
+- 清理旧专用模块，确认所有目标能力可通过 ISA/宏/组件表达。
+
+### 验收
+
+- 同一能力程序可跨任务复用（无任务 ID/分支）；
+- 新增能力优先不需要修改核心循环；
+- 普通程序无法越权写 core/直接执行操作；
+- 任意程序执行成本/深度/容量可预测且可中断；
+- 预测、残差、被动、控制全部能在同一地址空间和同一逻辑时钟上审计；
+- V2 默认关闭自身层时行为不变。

@@ -228,15 +228,26 @@ class _InputNodeSupport:
             raise KeyError(name)
         return next(node for node in self.input_nodes if node.name == name)
 
-    def register_internal_inputs(self, names):
-        """Reserve host input IDs before creating detached reader layouts."""
+    def register_inputs(self, names, *, internal_only=True):
+        """Reserve host input IDs before creating reader layouts."""
         names = tuple(names)
         if len(set(names)) != len(names) or self.input_ids.keys() & set(names):
             raise ValueError("duplicate internal input name")
         first = min(self.input_ids.values(), default=0) - 1
-        nodes = [InputNode(first - i, name, internal_only=True) for i, name in enumerate(names)]
+        nodes = [
+            InputNode(first - i, name, internal_only=bool(internal_only))
+            for i, name in enumerate(names)
+        ]
         self.input_nodes.extend(nodes)
         self.input_ids.update((node.name, node.id) for node in nodes)
+
+    def register_internal_inputs(self, names):
+        """Reserve isolated internal input IDs for detached readers."""
+        self.register_inputs(names, internal_only=True)
+
+    def register_shared_inputs(self, names):
+        """Reserve input IDs that participate in the main node graph."""
+        self.register_inputs(names, internal_only=False)
 
     def internal_input_layout(self, names):
         """Extend the input namespace for a detached reader, never a fitted column."""

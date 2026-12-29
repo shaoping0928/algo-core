@@ -53,7 +53,9 @@ class InternalPolicy:
         self.model = model or UnifiedSelfGrowingAgent(
             _SOURCES, ("reuse", "study"), memory_max_slots=0, seed=seed,
             stream="internal", kernel_config=UnifiedKernelConfig(max_shadow_per_port=1),
+            sparse_inputs=True,
         )
+        self.model.sparse_inputs = True
         self.model.editor.non_temporal_ports.update(self.model.graph.target_names)
         self.model.editor.isolate_target_ports = True
         self.model.graph.balance_history = True
@@ -126,7 +128,7 @@ class InternalPolicy:
                 cost = extra = run.cost * self.owner.kernel.config.tape_step_cost
                 if pred is None:
                     return None, extra, True
-                pred = self.owner.kernel.config.bounded(port, pred)
+                pred = self.owner.kernel.bounded(port, pred)
             else:
                 pred, cost = active[port][nid], costs[port][nid]
             ref = baseline[port]

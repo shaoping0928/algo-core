@@ -30,6 +30,7 @@ from ..tape import Run, Tape
 from .memory import EpisodicMemoryBank
 from .experience import ExperienceTree
 from .rule_experience import RuleFact
+from .workspace import Workspace
 
 
 _ACTIVE_STATES = ("provisional", "consolidated", "active")  # "active" kept as compat alias
@@ -40,7 +41,7 @@ class GraphNode:
     """One grown computational node (always executed natively as a ``RuleProgram`` on ``Tape``)."""
 
     node_id: str
-    target_port: str
+    target_port: Optional[str]
     program: RuleProgram
     image: Tape
     deps: Tuple[str, ...]
@@ -79,6 +80,8 @@ class GraphNode:
     # One pair per real prediction, including shadows and unselected alternatives.
     # Keep separate from live_uses (authority) and recent_errs (regime changes).
     selection_losses: List[Tuple[float, float]] = field(default_factory=list)
+    # Explicit post-settlement workspace updates: ((slot_name, expr), ...).
+    workspace_updates: Tuple[Tuple[str, ExprNode], ...] = ()
 
     @property
     def is_active(self) -> bool:
@@ -179,6 +182,7 @@ class UnifiedGraph:
 
         self.nodes: Dict[str, GraphNode] = {}
         self.memory: EpisodicMemoryBank = memory if memory is not None else EpisodicMemoryBank()
+        self.workspace: Workspace = Workspace()
         self._next_node_num: int = 0
         self._topo_cache: Optional[List[str]] = None
 
@@ -188,6 +192,10 @@ class UnifiedGraph:
         self.port_err_ema: Dict[str, float] = {t: 1.0 for t in self.target_names}
         self.port_base_err_ema: Dict[str, float] = {t: 1.0 for t in self.target_names}
         self.port_abs_target_ema: Dict[str, float] = {t: 1.0 for t in self.target_names}
+        # Baseline losses on the same causal facts as rule evidence; used so
+        # the trivial port mean competes with grown rules instead of being a
+        # silent fallback that is never compared.
+        self.port_base_losses: Dict[str, List[float]] = {t: [] for t in self.target_names}
 
         self.history: List[HistoryFrame] = []
         # Optional for interleaved, non-temporal one-target streams. Keep a
@@ -208,8 +216,13 @@ class UnifiedGraph:
         self._topo_cache = None
 
     def available_source_names(self) -> List[str]:
-        """All currently readable nodes in the unified graph: external inputs + active grown nodes."""
-        return [*self.input_names, *self.active_topological_order()]
+        """All readable inputs: external, shared workspace and active grown nodes."""
+        return [*self.input_names, *self.workspace.names(), *self.active_topological_order()]
+
+    def declare_workspace(self, name: str, initial: float = 0.0) -> Any:
+        if self.history:
+            raise RuntimeError("workspace slots must be declared before the first settled frame")
+        return self.workspace.declare(name, initial)
 
     def active_nodes(self, target_port: Optional[str] = None) -> Dict[str, GraphNode]:
         if target_port is None:

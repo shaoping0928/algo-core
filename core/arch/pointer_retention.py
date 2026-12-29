@@ -5,6 +5,7 @@ from collections import deque
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain, tee
+from math import isfinite
 
 from .decision_improvement import Decision, DecisionImprover
 from .derived_pointer import formula_depth
@@ -103,14 +104,15 @@ _POOL = ("size", "tested", "verified", "waiting", "pending",
          "old_present", "new_present", "old_accuracy", "new_accuracy")
 
 
-def pool_transitions(bank, config, *, lookahead=False, improvement=False, evaluation=False):
+def pool_transitions(bank, config, *, lookahead=False, improvement=False, evaluation=False,
+                     shared=False):
     from .internal_transitions import InternalTransitions
 
     feedback = _PROGRESS + ("age", "gain", "stop", "selected", "closed", "late", "credit")
     return InternalTransitions(bank, config, prefix="internal.rule", fields=_POOL,
                                actions=("keep", "defer", "swap"), proposals=("defer", "swap"),
                                context=_NODES + _REVIEW, lookahead=lookahead, improvement=improvement,
-                               feedback=feedback if evaluation else ())
+                               feedback=feedback if evaluation else (), shared=shared)
 
 
 def _pool_state(host, evidence, discovery, pair, pending):
@@ -124,6 +126,27 @@ def _pool_state(host, evidence, discovery, pair, pending):
                 waiting=len(discovery.waiting), pending=int(pending),
                 old_present=int(old in evidence), new_present=int(new in evidence),
                 old_accuracy=accuracy(old), new_accuracy=accuracy(new))
+
+
+def _unified_pool_utility(bank, state):
+    """Score a predicted pool state by the accuracy of its present pair member."""
+    ids = getattr(bank, "input_ids", {})
+    values = getattr(state, "node_values", {})
+
+    def value(name, *, bounded=False):
+        node_id = ids.get("internal.rule." + name)
+        if node_id is None:
+            return 0.0
+        raw = float(values.get(node_id, 0.0))
+        if not isfinite(raw):
+            return 0.0
+        return float(min(1.0, max(0.0, raw))) if bounded else raw
+
+    return sum(
+        value(f"after.{side}_present", bounded=True)
+        * value(f"after.{side}_accuracy", bounded=True)
+        for side in ("old", "new")
+    )
 
 
 def _actions(host, all_paths, kept, scores, discovery, options, limit, revision):
@@ -297,7 +320,7 @@ class PointerRetention:
                    successor=successor, review_successor=review_successor, improver=improver,
                    evaluator=evaluator)
 
-    def choose(self, host, before, kept, scores, discovery, options):
+    def choose(self, host, before, kept, scores, discovery, options, *, frame=None):
         cfg = self.config
         # Charge both timings to the same bounded action budget. Never truncate
         # the second timing of a pair, even for an odd limit.
@@ -306,8 +329,72 @@ class PointerRetention:
         candidates = pairs
         if cfg.defer:
             candidates = (a for pair in pairs for a in (pair, replace(pair, kind="defer")))
-        return self.policy.choose(candidates, limit=cfg.max_candidates,
-                                  exploration=cfg.exploration)
+        choice = self.policy.choose(candidates, limit=cfg.max_candidates,
+                                    exploration=cfg.exploration)
+        if choice is not None and frame is not None:
+            choice = self._unified_choice(choice, frame, host, kept, discovery)
+        return choice
+
+    def _unified_choice(self, choice, frame, host, kept, discovery):
+        """Let an explicitly attached unified model rescore the proposed pair."""
+        model = getattr(frame.owner, "unified_model", None)
+        cfg = self.config
+        if (model is None or cfg.mode != "live"
+                or getattr(model.config, "control_mode", "off") == "off"
+                or not model.ready()
+                or self.policy.count < cfg.min_pairs
+                or choice.exploring
+                or getattr(frame, "external_action", None) is None):
+            return choice
+        allowed = ["keep", "swap"] + (["defer"] if cfg.defer else [])
+        candidates = tuple(name for name in allowed if name in model.internal_actions)
+        if "keep" not in candidates or len(candidates) < 2:
+            return choice
+        before_values = _pool_state(
+            host, kept, discovery, choice.action.objects, pending=False,
+        )
+        context = dict(zip(self.policy.names, choice.action.readings))
+        base_proposal = (
+            choice.action.kind
+            if choice.action.kind in ("swap", "defer") else "swap"
+        )
+        candidate_states = {}
+        for name in candidates:
+            proposal = name if name in ("swap", "defer") else base_proposal
+            candidate_states[name] = frame.candidate_state(
+                before_values, action=name, proposal=proposal,
+                review=False, shadow=False, expected=choice.expected, context=context,
+            )
+        result = model.choose_internal_action(
+            candidate_states.get("keep", next(iter(candidate_states.values()))),
+            int(frame.external_action), candidates,
+            utility=lambda predicted: _unified_pool_utility(frame.owner.bank, predicted),
+            candidate_states=candidate_states,
+        )
+        scores = result["scores"]
+        selected = result["action"]
+        if (selected != "keep"
+                and scores[selected] <= scores["keep"] + float(model.config.control_margin)):
+            selected = "keep"
+        frame.control = dict(
+            mode=model.config.control_mode,
+            baseline_kind=choice.action.kind,
+            baseline_preferred=bool(choice.preferred),
+            selected=selected,
+            scores={name: float(value) for name, value in scores.items()},
+        )
+        if model.config.control_mode == "shadow":
+            return choice
+        if selected == "keep":
+            action = choice.action
+            if action.kind != "swap":
+                action = replace(action, kind="swap")
+            return replace(choice, action=action, preferred=False)
+        return replace(
+            choice,
+            action=replace(choice.action, kind=selected),
+            preferred=True,
+        )
 
     def _authorized(self, choice):
         return (self.config.mode == "live" and self.policy.count >= self.config.min_pairs

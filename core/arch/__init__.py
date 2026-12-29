@@ -241,6 +241,40 @@ from .runtime_attention import AttentionConfig
 from .runtime_routines import RoutineLibrary
 from .self_monitoring import SelfMonitor
 from .internal_transitions import InternalTransitions
+_SELF_INTERFACE_EXPORTS = {
+    "ActionSpec",
+    "ChannelSpec",
+    "ComponentAdapter",
+    "ComponentRegistry",
+    "ComponentSpec",
+    "EncoderComponent",
+    "InternalTransitionsComponent",
+    "LayeredTransitionPredictor",
+    "MemoryComponent",
+    "NodeAttributeGraph",
+    "PassiveAttribute",
+    "PassiveAttributeComponent",
+    "PassiveAttributeConfig",
+    "PassiveAttributeField",
+    "SelfInterface",
+    "SelfInterfaceConfig",
+    "UnifiedComponent",
+    "UnifiedNodeGraph",
+    "UnifiedSelfConfig",
+    "UnifiedSelfModel",
+    "UnifiedTransition",
+    "WorldModelComponent",
+}
+
+
+def __getattr__(name):
+    """Lazy compatibility exports; canonical home is ``core.self_interface``."""
+    if name in _SELF_INTERFACE_EXPORTS:
+        from .. import self_interface
+        value = getattr(self_interface, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from .pointer_retention import RetentionConfig
 from .transition_kernel import (
     ArtifactChange,
@@ -499,9 +533,31 @@ __all__ = [
     "DecisionImprover",
     "InternalChoice",
     "InternalTransitions",
+    "LayeredTransitionPredictor",
     "NodeDecisionPolicy",
     "PairedOutcome",
     "RetentionConfig",
+    "UnifiedNodeGraph",
+    "UnifiedSelfConfig",
+    "UnifiedSelfModel",
+    "UnifiedTransition",
+    "NodeAttributeGraph",
+    "PassiveAttribute",
+    "PassiveAttributeConfig",
+    "PassiveAttributeField",
+    "ActionSpec",
+    "ChannelSpec",
+    "ComponentAdapter",
+    "ComponentRegistry",
+    "ComponentSpec",
+    "EncoderComponent",
+    "InternalTransitionsComponent",
+    "MemoryComponent",
+    "PassiveAttributeComponent",
+    "SelfInterface",
+    "SelfInterfaceConfig",
+    "UnifiedComponent",
+    "WorldModelComponent",
     "PointerPrediction",
     "PointerSearchConfig",
     "CandidateScore",

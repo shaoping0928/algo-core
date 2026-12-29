@@ -322,6 +322,7 @@ class MetaControlAgent:
             memory_max_slots=0,
             seed=self.config.seed + 7919,
             stream="v4_meta_control",
+            sparse_inputs=True,
         )
         self.meta_agent.editor.non_temporal_ports.add("meta_voc")
         self.meta_agent.editor.balanced_sign_ports.add("meta_voc")
@@ -400,7 +401,7 @@ class MetaControlAgent:
                 nmap[cur_id] = float(val)
             if not ok or nid not in nmap:
                 return None
-            pred = self.meta_agent.kernel.config.bounded("meta_voc", float(nmap[nid]))
+            pred = self.meta_agent.kernel.bounded("meta_voc", float(nmap[nid]))
             errs.append(abs(y - pred))
             if (pred > 0.0) == (y > 0.0):
                 hits += 1

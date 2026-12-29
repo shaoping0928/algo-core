@@ -16,13 +16,14 @@ from .types import State
 
 class InternalTransitions:
     def __init__(self, bank, config, *, prefix, fields, actions, proposals, context,
-                 lookahead=False, improvement=False, feedback=()):
+                 lookahead=False, improvement=False, feedback=(), shared=False):
         self.bank = bank
         self.prefix = prefix + "."
         self.fields = tuple(fields)
         self.actions = tuple(actions)
         self.proposals = tuple(proposals)
         self.context = tuple(context)
+        self.shared = bool(shared)
         names = ("age", "review", "shadow", "expected", "error", "corrected")
         names += tuple("proposal." + k for k in self.proposals)
         names += tuple("executed." + k for k in (*self.actions, "skip"))
@@ -37,9 +38,12 @@ class InternalTransitions:
         if lookahead:
             names += tuple(f"lookahead.{a}.{k}" for a in self.actions
                            for k in (*self.fields, "prior", "score", "support"))
-        bank.register_internal_inputs(self.prefix + k for k in names)
+        register = (bank.register_shared_inputs if self.shared
+                    else bank.register_internal_inputs)
+        register(self.prefix + k for k in names)
         self._options = dict(trace_max=config.local_trace_max, trace_decay=config.local_trace_decay,
                              error_threshold=config.local_error_threshold, correction_rate=config.local_error_rate)
+        self.unified_model = None
         self.reset()
 
     def __setstate__(self, state):
@@ -49,6 +53,8 @@ class InternalTransitions:
         self.__dict__.setdefault("lookahead", False)
         self.__dict__.setdefault("improvement", False)
         self.__dict__.setdefault("feedback", ())
+        self.__dict__.setdefault("shared", False)
+        self.__dict__.setdefault("unified_model", None)
 
     def reset(self):
         projection = NodeBank([Node(i, name, "observed", i, i + 1, True)
@@ -67,8 +73,8 @@ class InternalTransitions:
     def annotate(self, state):
         return self.bank.annotate_inputs(state, self.latest)
 
-    def frame(self, state):
-        return _Frame(self, state)
+    def frame(self, state, external_action=None):
+        return _Frame(self, state, external_action=external_action)
 
     def advance(self, frame):
         """Called once per real host step, including steps without a decision."""
@@ -95,14 +101,53 @@ class InternalTransitions:
 class _Frame:
     """Scratch space owned by one host step. Never attached to the learner."""
 
-    def __init__(self, owner, state):
+    def __init__(self, owner, state, external_action=None):
         self.owner = owner
         self.state = state
+        self.external_action = external_action
         self.record = None
         self.prediction = None
         self.lookahead = None
         self.feedback = None
+        self.pre_values = None
+        self.control = None
         self.closed = False
+
+    @staticmethod
+    def _base_values(owner, before, *, proposal, review, shadow, expected, context):
+        values = dict(age=0., review=float(review), shadow=float(shadow), expected=expected)
+        values.update(("proposal." + k, float(k == proposal)) for k in owner.proposals)
+        values.update(("context." + k, float(v)) for k, v in context.items())
+        values.update(("before." + k, float(v)) for k, v in before.items())
+        return values
+
+    def _annotated(self, values):
+        """Clear stale committed prefix outputs, then publish current candidates."""
+        owner = self.owner
+        update = {
+            name: 0.0
+            for name in owner.bank.input_ids
+            if name.startswith(owner.prefix)
+        }
+        update.update((owner.prefix + k, v) for k, v in values.items())
+        return owner.bank.annotate_inputs(self.state, update)
+
+    def input_state(self):
+        """The host state with this decision's pre-action readings visible."""
+        if not self.pre_values:
+            return self.state
+        return self._annotated(self.pre_values)
+
+    def candidate_state(self, before, *, action, proposal, review, shadow, expected, context):
+        """Build an uncommitted pre-action state for counterfactual scoring."""
+        if self.closed:
+            raise ValueError("expected a fresh internal frame")
+        owner = self.owner
+        values = self._base_values(
+            owner, before, proposal=proposal, review=review, shadow=shadow,
+            expected=expected, context=context,
+        )
+        return self._annotated(values)
 
     def imagine(self, before, actions):
         """Evaluate alternatives from a single pre-action projection without credit."""
@@ -125,10 +170,11 @@ class _Frame:
         self.record = dict(before=before, action=action, proposal=proposal, reason=reason,
                            review=review, shadow=shadow, expected=expected,
                            prediction=None, error=None, corrected=0)
-        self.values = dict(age=0., review=float(review), shadow=float(shadow), expected=expected)
-        self.values.update(("proposal." + k, float(k == proposal)) for k in owner.proposals)
-        self.values.update(("context." + k, v) for k, v in context.items())
-        self.values.update(("before." + k, v) for k, v in before.items())
+        self.values = self._base_values(
+            owner, before, proposal=proposal, review=review, shadow=shadow,
+            expected=expected, context=context,
+        )
+        self.pre_values = dict(self.values)
         if self.lookahead is not None:
             self.record["lookahead"] = self.lookahead
             if owner.lookahead:
@@ -180,6 +226,8 @@ class _Frame:
             owner.learner = self.staged
             owner.count += 1
             owner.action_counts[action] += 1
+        if self.control is not None:
+            self.record["unified_control"] = dict(self.control)
         owner.latest = latest
         self.closed = True
         return self.record

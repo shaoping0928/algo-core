@@ -28,6 +28,7 @@ import numpy as np
 
 from ..operators import default_atomic_seed
 from .activity import ActivityConfig, ActivityField
+from .contract import OutcomeContract
 from .edits import AtomicGraphEditor, EditScheduler
 from .graph import UnifiedGraph
 from .kernel import FrozenStep, UnifiedKernel, UnifiedKernelConfig
@@ -51,8 +52,10 @@ class UnifiedSelfGrowingAgent:
         target_names: Sequence[str] = ("y",),
         *,
         kernel_config: UnifiedKernelConfig | None = None,
+        outcome_contract: OutcomeContract | None = None,
         activity_config: ActivityConfig | None = None,
         passive_config: PassiveConfig | None = None,
+        sparse_inputs: bool = False,
         max_history: int = 128,
         min_history: int = 20,
         memory_max_slots: int = 48,
@@ -74,13 +77,20 @@ class UnifiedSelfGrowingAgent:
             max_history=max_history,
             memory=EpisodicMemoryBank(max_slots=memory_max_slots),
         )
+        # Only internal feature vectors may explicitly treat absent features as
+        # zero. Public prediction inputs must name every declared input and be
+        # finite; silently padding them corrupts rules, memory keys and
+        # passive change detection.
+        self.sparse_inputs = bool(sparse_inputs)
         eff_activity_cfg = activity_config
         if enable_candidate_review and (enable_regulation is False or not enable_paired_study):
             raise ValueError("Candidate review requires regulation and paired study")
         if (enable_self_meta or enable_candidate_review) and eff_activity_cfg is None:
             eff_activity_cfg = ActivityConfig(independent_growth=False, adaptive_history=True)
         self.kernel = UnifiedKernel(
-            self.graph, kernel_config, stream=stream, use_shadow_evidence=eff_activity_cfg is not None
+            self.graph, kernel_config, stream=stream,
+            use_shadow_evidence=eff_activity_cfg is not None,
+            outcome_contract=outcome_contract,
         )
         if enable_origin_credit:
             from .origin_credit import OriginCredit
@@ -133,6 +143,10 @@ class UnifiedSelfGrowingAgent:
     def passive(self) -> Optional[PassiveField]:
         return self.kernel.passive
 
+    def declare_workspace(self, name: str, initial: float = 0.0):
+        """Declare an explicit shared workspace slot before the first settled frame."""
+        return self.graph.declare_workspace(name, initial)
+
     def enable_passive(self, config: Optional[PassiveConfig]) -> None:
         """Attach a private response field to this stream, or disable it between runs."""
         self.kernel.ensure_ready()
@@ -141,10 +155,32 @@ class UnifiedSelfGrowingAgent:
         self.kernel.passive = PassiveField(config, self.editor) if config is not None else None
 
     def _obs_to_map(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> Dict[str, float]:
+        names = self.graph.input_names
         if isinstance(obs, Mapping):
-            return {nm: float(obs.get(nm, 0.0)) for nm in self.graph.input_names}
-        arr = np.asarray(obs, dtype=np.float64)
-        return {nm: float(arr[i]) if i < len(arr) else 0.0 for i, nm in enumerate(self.graph.input_names)}
+            missing = [nm for nm in names if nm not in obs]
+            if missing and not self.sparse_inputs:
+                raise ValueError(f"missing inputs: {', '.join(missing)}")
+            mapping = {nm: float(obs.get(nm, 0.0)) if self.sparse_inputs else float(obs[nm])
+                       for nm in names}
+        else:
+            arr = np.asarray(obs, dtype=np.float64).ravel()
+            if self.sparse_inputs:
+                if arr.size > len(names):
+                    raise ValueError(
+                        f"expected at most {len(names)} inputs, got {arr.size}"
+                    )
+                mapping = {nm: float(arr[i]) if i < arr.size else 0.0
+                           for i, nm in enumerate(names)}
+            else:
+                if arr.size != len(names):
+                    raise ValueError(
+                        f"expected {len(names)} inputs for {list(names)}, got {arr.size}"
+                    )
+                mapping = {nm: float(arr[i]) for i, nm in enumerate(names)}
+        bad = [nm for nm, value in mapping.items() if not isfinite(value)]
+        if bad:
+            raise ValueError(f"non-finite inputs: {', '.join(bad)}")
+        return mapping
 
     def predict(self, obs: Mapping[str, float] | Sequence[float] | np.ndarray) -> FrozenStep:
         """F1: Freeze predictions for ALL ports in the unified graph before outcome arrives."""
@@ -283,6 +319,33 @@ class UnifiedSelfGrowingAgent:
                     and nd.target_port not in self.editor.balanced_sign_ports
                 ):
                     self.learning_core.motifs.harvest_from_expr(nd.expr_tree)
+
+        if self.kernel.config.enable_lifted_operators:
+            for nid in rep.get("promoted", ()):
+                ids = self.editor.pending_lifted_ops.pop(nid, ())
+                if ids:
+                    nd = self.graph.nodes.get(nid)
+                    gain = nd.mean_shadow_util_gain if nd is not None else 0.0
+                    self.editor.lifted_bank.record_outcome(ids, True, gain)
+            for nid in rep.get("rejected", ()):
+                ids = self.editor.pending_lifted_ops.pop(nid, ())
+                if ids:
+                    self.editor.lifted_bank.record_outcome(ids, False, -0.02)
+            for nid in [*rep.get("promoted", ()), *rep.get("consolidated", ())]:
+                nd = self.graph.nodes.get(nid)
+                if (
+                    nd is not None
+                    and not nd.stateful
+                    and nd.expr_tree is not None
+                    and nd.target_port not in self.shortcut_ports
+                    and nd.target_port not in self.editor.balanced_sign_ports
+                ):
+                    self.editor.lifted_bank.consider(
+                        nd.expr_tree, nd.origin_ref,
+                        mdl_gain=float(nd.mean_shadow_util_gain),
+                    )
+            for stale_id in [k for k in self.editor.pending_lifted_ops if k not in self.graph.nodes]:
+                self.editor.pending_lifted_ops.pop(stale_id, None)
 
         if self.editor.pending_entity_contexts:
             live_entities = set(self.graph.nodes.keys()) | set(self.graph.memory.policies.keys())
@@ -712,7 +775,7 @@ class UnifiedControlAgent:
                     if isfinite(val) and abs(val) <= 1e9:
                         out_col[b] = val
                         if routed:
-                            captured = RuleRun.capture(nd, row, run, self.agent.kernel.config.bounded(
+                            captured = RuleRun.capture(nd, row, run, self.agent.kernel.bounded(
                                 nd.target_port, val), self.agent.kernel.step_clock)
                             branch.runs[nid][b] = (captured, run.cost * step_cost)
             mat[nid] = out_col
@@ -744,7 +807,7 @@ class UnifiedControlAgent:
                         port, {n: (r.prediction, c) for n, (r, c) in rows.items()}, mean,
                         runs={n: r for n, (r, _) in rows.items()})
                 value, owner, _ = cache[key]
-                base[b] = self.agent.kernel.config.bounded(port, value)
+                base[b] = self.agent.kernel.bounded(port, value)
                 owners.append(owner)
             valid = np.array([n is not None for n in owners], dtype=bool)
         elif nid is None or nid not in mat:
@@ -900,7 +963,7 @@ class UnifiedControlAgent:
                 node_map[nid] = val
                 if nd.target_port == "a_reflex":
                     if runs is not None:
-                        val = self.agent.kernel.config.bounded("a_reflex", val)
+                        val = self.agent.kernel.bounded("a_reflex", val)
                         runs[nid] = RuleRun.capture(nd, node_map, run, val, self.agent.kernel.step_clock)
                     candidates[nid] = (val, run.cost * self.agent.kernel.config.tape_step_cost)
 

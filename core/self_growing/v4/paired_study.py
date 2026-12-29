@@ -33,12 +33,12 @@ def _forecast(kernel, candidate, inputs, formal, rule):
         if not kernel.permitted(policy) or not all(k in inputs for k in policy.key_names):
             return None, 0.
         hit = candidate.read_for_policy(policy, inputs, rule)
-        value = kernel.config.bounded(policy.target_port, hit.predicted_value) if hit else formal
+        value = kernel.bounded(policy.target_port, hit.predicted_value) if hit else formal
         return value, candidate.read_cost
     if not kernel.permitted(candidate) or not kernel.graph.all_deps_available(candidate, inputs):
         return None, 0.
     value, run = kernel.graph.evaluate_node_forward(candidate, inputs, trace=False)
-    pred = None if value is None else kernel.config.bounded(candidate.target_port, value)
+    pred = None if value is None else kernel.bounded(candidate.target_port, value)
     return pred, run.cost * kernel.config.tape_step_cost
 
 

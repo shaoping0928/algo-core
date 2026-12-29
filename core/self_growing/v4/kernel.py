@@ -6,7 +6,7 @@ under ONE unified cost-vs-utility law:
     utility(node) = -error(node) - cost_weight * f2_cost(node)
 
 v4.1 Additions (Retain ONLY Proven Capability):
-  1. Statistical LCB + Robust Win-Rate F4 Gate: eliminates lucky pure-noise promotions while
+  1. Statistical LCB + Robust Win-Rate F4 Gate: reduces lucky pure-noise promotions while
      protecting 24/25-exact trackers from 1-step jump false demotion via trimmed ``robust_err``.
   2. 4-State Capability Lifecycle (``shadow -> provisional -> consolidated <-> dormant``):
      only multi-window proven or load-bearing capabilities consolidate into long-term storage;
@@ -29,12 +29,17 @@ import numpy as np
 from core.arch.provenance import FactRef, OperationRef
 
 from ..ledger import ProvenanceLedger
+from ..operators import default_atomic_seed
 from .graph import GraphNode, UnifiedGraph
 from .memory import MemoryReadHit, WritePolicy
+from .contract import OutcomeContract, StandardOutcomeContract
 from .passive import PassiveField, PassiveTrace
 from .regulation import InternalPolicy, Review
 from .rule_experience import RuleRun, resolve_runs
 from .contribution import ContributionBook, local_winner, retained_advantage
+
+
+_ATOMS = default_atomic_seed()
 
 
 def _lcb_and_winrate(gains: List[float], z: float = 1.0) -> Tuple[float, float, float]:
@@ -88,6 +93,11 @@ class UnifiedKernelConfig:
     enable_capsules: bool = False
     enable_capacity_shadow: bool = False
     enable_long_credit: bool = False
+    # Opt-in structural edit: factor compound expressions into port-independent
+    # computation nodes plus port readout nodes.
+    enable_shared_computations: bool = False
+    # Opt-in reuse of verified parameterized macro operators lifted from rules.
+    enable_lifted_operators: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "probability_ports", tuple(self.probability_ports))
@@ -147,10 +157,18 @@ class UnifiedKernel:
         *,
         stream: str = "v4_unified",
         use_shadow_evidence: bool = False,
+        outcome_contract: OutcomeContract | None = None,
     ) -> None:
         self.graph = graph
         self.use_shadow_evidence = use_shadow_evidence
         self.config = config if config is not None else UnifiedKernelConfig()
+        self.contract = (
+            outcome_contract
+            if outcome_contract is not None
+            else StandardOutcomeContract(
+                self.config.probability_ports, self.config.output_bounds
+            )
+        )
         self.ledger = ProvenanceLedger(
             stream=stream,
             royalty_decay=self.config.royalty_decay,
@@ -252,18 +270,26 @@ class UnifiedKernel:
             if not self.permitted(nd):
                 return False
             for dep in nd.deps:
-                if dep in self.graph.input_names:
+                if dep in self.graph.input_names or dep in self.graph.workspace.slots:
                     continue
                 child = self.graph.nodes.get(dep)
-                if child is None or not (child.is_active or child.status == "dormant"):
+                if child is None or not (
+                    child.is_active
+                    or child.status == "dormant"
+                    or (child.target_port is None and child.status == "shadow")
+                ):
                     return False
                 stack.append(child)
         return True
 
+    def bounded(self, port: str, value: float) -> float:
+        return self.contract.bounded(port, value)
+
+    def is_probability_port(self, port: str) -> bool:
+        return self.contract.is_probability(port)
+
     def _selection_loss(self, port: str, y: float, pred: float) -> float:
-        if port in self.config.probability_ports:
-            return (y - min(1.0, max(0.0, pred))) ** 2
-        return abs(y - self.config.bounded(port, pred))
+        return self.contract.loss(port, y, pred)
 
     def _record_selection_loss(self, node: GraphNode, y: float, pred: float, base: float) -> None:
         """Record predictions on the same fact, even for a rule without authority."""
@@ -283,9 +309,7 @@ class UnifiedKernel:
         if not pairs:  # previous checkpoint or a newly reawakened circuit
             return node.robust_err
         losses = [loss for loss, _ in pairs]
-        probabilistic = node.target_port in self.config.probability_ports
-        if not probabilistic and len(losses) >= self.config.consolidate_min_uses and len(losses) >= 6:
-            losses.remove(max(losses))
+        probabilistic = self.is_probability_port(node.target_port)
         n = len(losses)
         avg = sum(losses) / n
         se = sqrt(sum((e - avg) ** 2 for e in losses) / (n * (n - 1))) if n > 1 else 0.0
@@ -293,8 +317,24 @@ class UnifiedKernel:
             # Recent observations already appear in the full sample. Give
             # the recent window one extra vote per fact, not half the mass
             # regardless of how many long-run observations it competes with.
+            # Keep the full-window average inclusive of large losses: trimming
+            # an exceptional loss hides recurring heavy-tail risk.
             recent = len(node.recent_errs)
             avg = (n * avg + recent * node.robust_err) / (n + recent)
+        return avg + self.config.lcb_z * se
+
+    def _baseline_selection_risk(self, port: str) -> Optional[float]:
+        """Port-mean baseline risk on the same rolling facts as rule evidence."""
+        losses = list(self.graph.port_base_losses.get(port, ()))
+        if not losses:
+            return None
+        n = len(losses)
+        avg = sum(losses) / n
+        se = sqrt(sum((e - avg) ** 2 for e in losses) / (n * (n - 1))) if n > 1 else 0.0
+        if not self.is_probability_port(port) and len(losses) > 16:
+            recent = losses[-16:]
+            recent_avg = sum(recent) / len(recent)
+            avg = (n * avg + len(recent) * recent_avg) / (n + len(recent))
         return avg + self.config.lcb_z * se
 
     def _select_port_incumbent(
@@ -309,6 +349,7 @@ class UnifiedKernel:
             return baseline_pred, None, 0.0
 
         best_nid: Optional[str] = None
+        baseline_risk = self._baseline_selection_risk(port)
         best_score = -float("inf")
         best_pred = baseline_pred
         best_cost = 0.0
@@ -328,6 +369,13 @@ class UnifiedKernel:
                     if avg > self.config.lcb_z * se:
                         continue
             score = -est_err - self.config.cost_weight * f2_cost
+            # A mature rule must also beat the trivial port-mean baseline
+            # under the same risk estimate. Young rules keep their probation
+            # (including shadow evidence) before the baseline can veto them.
+            if (baseline_risk is not None
+                    and nd.live_uses >= self.config.consolidate_min_uses
+                    and score <= -baseline_risk):
+                continue
             if eligible is not None:
                 eligible[nid] = score
             if score > best_score:
@@ -355,11 +403,23 @@ class UnifiedKernel:
         step = self.step_clock
         fact_ref = FactRef(self.ledger.stream, step)
 
-        # 1. Start node_map with external input ports
+        # 1. Start node_map with external input ports. Missing or non-finite
+        # inputs are an explicit error, never a synthetic zero observation.
         node_map: Dict[str, float] = {}
+        missing = [nm for nm in self.graph.input_names if nm not in obs_map]
+        if missing:
+            raise ValueError(f"missing inputs: {', '.join(missing)}")
+        bad = []
         for nm in self.graph.input_names:
-            val = float(obs_map.get(nm, 0.0))
-            node_map[nm] = val if isfinite(val) else 0.0
+            val = float(obs_map[nm])
+            if not isfinite(val):
+                bad.append(nm)
+            else:
+                node_map[nm] = val
+        if bad:
+            raise ValueError(f"non-finite inputs: {', '.join(bad)}")
+        for name, value in self.graph.workspace.snapshot().items():
+            node_map[name] = value
 
         eval_cost = 0.0
         record = self.research is not None or self.contribution is not None
@@ -382,15 +442,21 @@ class UnifiedKernel:
             eval_cost += c
             if val is not None:
                 node_map[nid] = val
-                if nd.target_port in active_preds_by_port:
-                    active_preds_by_port[nd.target_port][nid] = self.config.bounded(nd.target_port, val)
-                    active_costs_by_port[nd.target_port][nid] = c
-                    if rule_runs is not None or need_edges:
-                        receipt = RuleRun.capture(nd, node_map, run, active_preds_by_port[nd.target_port][nid], step)
-                        if rule_runs is not None:
-                            rule_runs.append(receipt)
-                        if need_edges:
-                            credit_runs.append(receipt)
+                port = nd.target_port
+                if port in active_preds_by_port:
+                    active_preds_by_port[port][nid] = self.bounded(port, val)
+                    active_costs_by_port[port][nid] = c
+                    capture_pred = active_preds_by_port[port][nid]
+                else:
+                    # Port-independent computation node: evaluated into the
+                    # shared node map and consumed through ordinary deps.
+                    capture_pred = val
+                if rule_runs is not None or need_edges:
+                    receipt = RuleRun.capture(nd, node_map, run, capture_pred, step)
+                    if rule_runs is not None:
+                        rule_runs.append(receipt)
+                    if need_edges:
+                        credit_runs.append(receipt)
             elif not read_only:
                 nd.faults += 1
 
@@ -424,25 +490,55 @@ class UnifiedKernel:
                 elif not read_only:
                     nd.faults += 1
 
-        # 3. Evaluate SHADOW Tape nodes
+        # 3. Evaluate SHADOW Tape nodes in dependency order. Shared shadow
+        # computation nodes feed shadow readout nodes but stay out of node_map
+        # so no shadow value can leak into active/formal execution.
         shadow_preds_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         shadow_costs_by_port: Dict[str, Dict[str, float]] = {t: {} for t in self.graph.target_names}
         unavailable = []
-        for nid, nd in list(self.graph.shadow_nodes().items()):
-            if not self.graph.all_deps_available(nd, node_map) or not self.permitted(nd):
+        shadow_nodes = dict(self.graph.shadow_nodes())
+        shadow_map = dict(node_map)
+        visited_shadow: set[str] = set()
+        visiting_shadow: set[str] = set()
+
+        def evaluate_shadow(nid: str) -> None:
+            nonlocal eval_cost
+            if nid in visited_shadow:
+                return
+            if nid in visiting_shadow:
                 unavailable.append(nid)
-                continue
-            val, run = self.graph.evaluate_node_forward(nd, node_map, trace=False)
+                return
+            nd = shadow_nodes.get(nid)
+            if nd is None:
+                return
+            visiting_shadow.add(nid)
+            for dep in nd.deps:
+                if dep in shadow_nodes:
+                    evaluate_shadow(dep)
+            visiting_shadow.discard(nid)
+            visited_shadow.add(nid)
+            if not self.graph.all_deps_available(nd, shadow_map) or not self.permitted(nd):
+                unavailable.append(nid)
+                return
+            val, run = self.graph.evaluate_node_forward(nd, shadow_map, trace=False)
             c = run.cost * self.config.tape_step_cost
             eval_cost += c
-            if val is not None and nd.target_port in shadow_preds_by_port:
-                shadow_preds_by_port[nd.target_port][nid] = self.config.bounded(nd.target_port, val)
+            if val is None:
+                unavailable.append(nid)
+                return
+            shadow_map[nid] = val
+            if nd.target_port in shadow_preds_by_port:
+                shadow_preds_by_port[nd.target_port][nid] = self.bounded(nd.target_port, val)
                 shadow_costs_by_port[nd.target_port][nid] = c
                 if rule_runs is not None:
                     rule_runs.append(RuleRun.capture(
-                        nd, node_map, run, shadow_preds_by_port[nd.target_port][nid], step))
-            else:
-                unavailable.append(nid)
+                        nd, shadow_map, run, shadow_preds_by_port[nd.target_port][nid], step))
+            # An unbound shadow computation is a support node: it has no
+            # output authority or own shadow statistics until a readout that
+            # depends on it is promoted.
+
+        for nid in list(shadow_nodes):
+            evaluate_shadow(nid)
 
         # 4. Choose rule prediction + evaluate F1-frozen episodic memory reads per port
         rule_preds: Dict[str, float] = {}
@@ -466,7 +562,7 @@ class UnifiedKernel:
             }
             rpred, cnid, ccost = self._select_port_incumbent(
                 port, cands, bpred, changes=changes, runs=runs, local_changes=local_changes)
-            rpred = self.config.bounded(port, rpred)
+            rpred = self.bounded(port, rpred)
             rule_preds[port] = rpred
             chosen_nodes[port] = cnid
             if (self.contribution is not None or self.config.enable_long_credit) and cnid is not None and not read_only:
@@ -475,7 +571,7 @@ class UnifiedKernel:
                 other = {k: v for k, v in cands.items()
                          if not self.graph.depends_on_any(k, (cnid,))}
                 value, fallback, _ = self._select_port_incumbent(port, other, bpred, runs=runs)
-                alternatives.append((port, cnid, fallback, self.config.bounded(port, value)))
+                alternatives.append((port, cnid, fallback, self.bounded(port, value)))
 
             # Active episodic memory policies read BEFORE outcome arrives (F1!)
             best_hit: Optional[MemoryReadHit] = None
@@ -488,7 +584,7 @@ class UnifiedKernel:
 
             if best_hit is not None:
                 p = best_hit.predicted_value
-                formal_preds[port] = self.config.bounded(port, p)
+                formal_preds[port] = self.bounded(port, p)
                 chosen_costs[port] = ccost + best_hit.read_cost
                 chosen_mem_hits[port] = best_hit
             else:
@@ -635,6 +731,10 @@ class UnifiedKernel:
         nd = self.graph.nodes.get(nid)
         if nd is None:
             return 0.0
+        if nd.target_port is None:
+            # Port-independent computation nodes inherit value only through
+            # their consumers; _active_upstream_refs protects used ones.
+            return max(float(nd.royalty_gain), 0.0)
         if self.contribution is not None:
             return retained_advantage(self.graph, nd, self.config)
         # Upstream dependency of an active downstream node inherits positive load-bearing delta
@@ -698,8 +798,21 @@ class UnifiedKernel:
     def _enforce_homeostasis(self) -> List[str]:
         """F5: Enforce per-port & global caps using counterfactual marginal delta + royalty."""
         removed: List[str] = []
+        # Port-independent computation nodes survive only through consumers.
+        live_consumers = {
+            dep
+            for nd in self.graph.nodes.values()
+            if nd.status in ("shadow", "provisional", "consolidated", "dormant", "active")
+            for dep in nd.deps
+        }
+        for nid, nd in list(self.graph.active_nodes().items()):
+            if nd.target_port is None and nid not in live_consumers:
+                self._demote_or_hibernate(nd)
+                removed.append(nid)
+        if removed:
+            self.graph.invalidate_topo()
         # Cascade-clean zombie active nodes whose upstream dependencies are no longer active
-        evaluable: set[str] = set(self.graph.input_names)
+        evaluable: set[str] = set(self.graph.input_names) | set(self.graph.workspace.names())
         for nid in self.graph.active_topological_order():
             nd = self.graph.nodes[nid]
             if all(d in evaluable for d in nd.deps):
@@ -788,6 +901,31 @@ class UnifiedKernel:
         best_errs: List[float] = []
         replay_cost = 0.0
 
+        def dormant_value(nid: str, nmap: Dict[str, float], visiting: set[str]) -> bool:
+            """Reconstruct a whole dormant dependency chain on one historical row."""
+            nonlocal replay_cost
+            if nid in nmap:
+                return True
+            node = self.graph.nodes.get(nid)
+            if node is None or node.is_active or node.status != "dormant" or nid in visiting:
+                return False
+            visiting.add(nid)
+            try:
+                for dep in node.deps:
+                    if dep in self.graph.input_names:
+                        if dep not in nmap:
+                            return False
+                    elif not dormant_value(dep, nmap, visiting):
+                        return False
+                val, run = self.graph.evaluate_node_forward(node, nmap, trace=False)
+                replay_cost += run.cost * self.config.tape_step_cost
+                if val is None:
+                    return False
+                nmap[nid] = val
+                return True
+            finally:
+                visiting.discard(nid)
+
         for nid, nd in dormant.items():
             if not self.may_restore(nd):
                 continue
@@ -796,15 +934,15 @@ class UnifiedKernel:
             ok = True
             for f in recent:
                 nmap = dict(f.node_values)
-                # If a dependency is dormant, evaluate it transiently too
+                # Reconstruct transitive dormant dependencies first; evaluating
+                # only direct deps left deeper chains permanently unrecoverable.
                 for d in nd.deps:
-                    if d not in nmap and d in self.graph.nodes and self.graph.nodes[d].status == "dormant":
-                        d_nd = self.graph.nodes[d]
-                        d_val, d_run = self.graph.evaluate_node_forward(d_nd, nmap, trace=False)
-                        replay_cost += d_run.cost * self.config.tape_step_cost
-                        if d_val is not None:
-                            nmap[d] = d_val
-                if not self.graph.all_deps_available(nd, nmap):
+                    if d in self.graph.input_names:
+                        continue
+                    if not dormant_value(d, nmap, set()):
+                        ok = False
+                        break
+                if not ok or not self.graph.all_deps_available(nd, nmap):
                     ok = False
                     break
                 r_fwd = nd.program.run(nmap, image=img, feedback=False, trace=False)
@@ -845,14 +983,32 @@ class UnifiedKernel:
 
         woken: List[str] = []
         nd = self.graph.nodes[best_nid]
-        # Wake any dormant upstream dependencies first
-        for d in nd.deps:
-            dep_nd = self.graph.nodes.get(d)
-            if dep_nd is not None and dep_nd.status == "dormant":
-                dep_nd.status = "consolidated"
-                dep_nd.bad_streak = 0
-                dep_nd.wake_count += 1
-                woken.append(d)
+        # Wake the whole dormant dependency closure, dependency-first.
+        closure: List[str] = []
+        seen_deps: set[str] = set()
+
+        def collect_dormant(cur: str) -> None:
+            cur_nd = self.graph.nodes.get(cur)
+            if cur_nd is None:
+                return
+            for dep in cur_nd.deps:
+                if dep in seen_deps:
+                    continue
+                seen_deps.add(dep)
+                dep_nd = self.graph.nodes.get(dep)
+                if dep_nd is None:
+                    continue
+                collect_dormant(dep)
+                if dep_nd.status == "dormant":
+                    closure.append(dep)
+
+        collect_dormant(best_nid)
+        for d in closure:
+            dep_nd = self.graph.nodes[d]
+            dep_nd.status = "consolidated"
+            dep_nd.bad_streak = 0
+            dep_nd.wake_count += 1
+            woken.append(d)
 
         self.reactivate(nd)
         if nd.stateful and best_img is not None:
@@ -930,8 +1086,12 @@ class UnifiedKernel:
             )
             mem_cost += wcost
 
-            if pol.gate_kind == "high_residual" and 2 <= pol.shadow_hits < 4:
-                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=0.8)
+            # Memory policies compete under the same finite-sample discipline as
+            # graph rules. Sparse high-residual storage may use a shorter warm-up
+            # but still needs a conservative bound, never a single lucky hit.
+            mem_z = max(0.8, float(self.config.lcb_z))
+            if pol.gate_kind == "high_residual" and 3 <= pol.shadow_hits < 5:
+                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=mem_z)
                 if lcb_g > 0.08 and mean_g >= 0.25 and wr >= 0.99:
                     pol.status = "provisional"
                     promoted.append(pid)
@@ -955,8 +1115,8 @@ class UnifiedKernel:
                     continue
 
             if pol.shadow_hits >= 4:
-                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=0.8)
-                if lcb_g > 0.0 and mean_g >= 0.05 and wr >= 0.70:
+                mean_g, lcb_g, wr = _lcb_and_winrate(pol.shadow_gains, z=mem_z)
+                if lcb_g > 0.0 and mean_g >= 0.05 and wr >= 0.75:
                     pol.status = "provisional"
                     promoted.append(pid)
                     edit_outcomes.append(("cultivate_memory", port, max(mean_g, 0.1)))
@@ -1032,6 +1192,42 @@ class UnifiedKernel:
                 demoted.append(pid)
 
         return mem_cost
+
+    def _apply_workspace_updates(
+        self,
+        frozen: FrozenStep,
+        settled_targets: Mapping[str, float],
+        step: int,
+    ) -> float:
+        cost = 0.0
+        for nd in self.graph.active_nodes().values():
+            if not nd.workspace_updates:
+                continue
+            env = dict(frozen.node_values)
+            for port, value in settled_targets.items():
+                env[f"feedback.{port}"] = float(value)
+            if nd.target_port in settled_targets:
+                env["feedback.actual"] = float(settled_targets[nd.target_port])
+            for slot_name, expr in nd.workspace_updates:
+                if slot_name not in self.graph.workspace.slots:
+                    continue
+                val = expr.eval_dict(env, atomic_ops=_ATOMS, lifted_ops=None)
+                if val is None or not isfinite(float(val)) or abs(float(val)) > 1e12:
+                    continue
+                write_cost = max(1, expr.size()) * self.config.tape_step_cost
+                before = self.graph.workspace.slots[slot_name].value
+                self.graph.workspace.write(
+                    slot_name, float(val), origin_ref=nd.origin_ref, step=step
+                )
+                cost += write_cost
+                self.ledger.record(
+                    step, "kernel", "workspace_write",
+                    parents=(nd.origin_ref,), target=slot_name,
+                    cost=write_cost,
+                    details={"port": nd.target_port, "from": round(before, 6),
+                             "to": round(float(val), 6)},
+                )
+        return cost
 
     def settle(
         self,
@@ -1109,6 +1305,9 @@ class UnifiedKernel:
             bpred = frozen.baseline_preds[port]
             ferr = self._selection_loss(port, y, fpred)
             berr = self._selection_loss(port, y, bpred)
+            base_losses = self.graph.port_base_losses.setdefault(port, [])
+            base_losses.append(berr)
+            del base_losses[:-64]
             formal_errs[port] = ferr
             residuals[port] = y - fpred
 
@@ -1300,7 +1499,11 @@ class UnifiedKernel:
                             if d in self.graph.input_names:
                                 continue
                             dep_nd = self.graph.nodes.get(d)
-                            if dep_nd is None or (not dep_nd.is_active and dep_nd.status != "dormant"):
+                            if dep_nd is None or (
+                                not dep_nd.is_active
+                                and dep_nd.status != "dormant"
+                                and not (dep_nd.target_port is None and dep_nd.status == "shadow")
+                            ):
                                 return False
                             if d in vis:
                                 return False
@@ -1342,6 +1545,35 @@ class UnifiedKernel:
                         nd.recent_util_ema = -mean_serr - self.config.cost_weight * nd.mean_f2_cost(
                             self.config.tape_step_cost
                         )
+                        # A readout node's promotion validates the shared
+                        # computation nodes it depends on; they have no direct
+                        # output authority of their own.
+                        shared_stack = list(nd.deps)
+                        seen_shared: set[str] = set()
+                        while shared_stack:
+                            dep_id = shared_stack.pop()
+                            if dep_id in seen_shared:
+                                continue
+                            seen_shared.add(dep_id)
+                            dep_nd = self.graph.nodes.get(dep_id)
+                            if dep_nd is None:
+                                continue
+                            if dep_nd.target_port is None and dep_nd.status == "shadow":
+                                dep_nd.status = "provisional"
+                                dep_nd.recent_err_ema = mean_serr
+                                dep_nd.recent_util_ema = (
+                                    -mean_serr - self.config.cost_weight
+                                    * dep_nd.mean_f2_cost(self.config.tape_step_cost)
+                                )
+                                promoted.append(dep_id)
+                                self.ledger.record(
+                                    step, "kernel", "promote_shared_computation",
+                                    parents=(dep_nd.origin_ref,), target=dep_id,
+                                    status="provisional",
+                                    details={"via": nid, "expr": dep_nd.display()},
+                                )
+                            if dep_nd.target_port is None:
+                                shared_stack.extend(dep_nd.deps)
                         # A validation window can span multiple paths. Wait
                         # for an actual use before paying its dependencies.
                         self.graph.invalidate_topo()
@@ -1371,7 +1603,7 @@ class UnifiedKernel:
                           and self.fair_review.request(self, nd)):
                         # Delay the unique editor outcome until this trial is resolved.
                         continue
-                    elif (deps_alive and port in self.config.probability_ports
+                    elif (deps_alive and self.is_probability_port(port)
                           and nd.shadow_trials < self.config.min_shadow_trials * 3
                           and lcb_ug <= 0. < 2. * mean_ug - lcb_ug):
                         # A rare high-loss outcome can make a small Brier window
@@ -1391,7 +1623,21 @@ class UnifiedKernel:
                         validation_gains[nid] = mean_ug
                         edit_outcomes.append((nd.edit_kind, port, -0.02))
                         edit_outcome_records.append((nid, nd.edit_kind, port, -0.02))
+                        orphan_stack = list(nd.deps)
                         self.graph.nodes.pop(nid, None)
+                        while orphan_stack:
+                            dep_id = orphan_stack.pop()
+                            dep_nd = self.graph.nodes.get(dep_id)
+                            if dep_nd is None or dep_nd.target_port is not None or dep_nd.status != "shadow":
+                                continue
+                            still_used = any(
+                                dep_id in other.deps
+                                for other_id, other in self.graph.nodes.items()
+                                if other_id != nid and other.status == "shadow"
+                            )
+                            if not still_used:
+                                orphan_stack.extend(dep_nd.deps)
+                                self.graph.nodes.pop(dep_id, None)
 
             # 3. Settle episodic memory credit, promotion, and writes for this port
             fb_cost_total += self._settle_memory_policies(
@@ -1420,7 +1666,10 @@ class UnifiedKernel:
         if self.passive is not None and frozen.passive is not None:
             self.passive.settle(frozen, settled_targets, self._selection_loss)
 
-        # 4. Deduct F2 storage rent on all stored cases & evaporate expired unpaid cases
+        # 4. Apply explicit post-outcome workspace updates of active rules.
+        fb_cost_total += self._apply_workspace_updates(frozen, settled_targets, step)
+
+        # 5. Deduct F2 storage rent on all stored cases & evaporate expired unpaid cases
         rent_cost, _ = self.graph.memory.charge_rent_and_evaporate(step)
         fb_cost_total += rent_cost
 

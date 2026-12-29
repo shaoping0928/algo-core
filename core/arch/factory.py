@@ -465,14 +465,64 @@ def build_search_system(
     world_rule_operators: TransitionOperatorConfig | None = None,
     world_rule_proposals: AdaptiveProposalConfig | None = None,
     world_rule_weighted_predictions: bool = False,
+    unified_self: UnifiedSelfConfig | bool | None = None,
+    passive_attributes: PassiveAttributeConfig | bool | None = None,
+    component_protocol: bool = False,
+    self_interface: SelfInterfaceConfig | None = None,
 ) -> System:
     """Sequence-search stack: history-aware world, forest field, beam search.
 
     Conditional retries, sharing, property memory, quick screening, opportunity
     windows, learned transition operators, adaptive proposals and weighted
     predictions imply world_rule_review.
+
+    ``unified_self`` is opt-in: when supplied, bounded internal input nodes are
+    shared with the host graph and one multilayer transition model predicts
+    task state and system input nodes jointly from (external, internal) actions.
     """
+    from ..self_interface import (
+        ComponentRegistry,
+        EncoderComponent,
+        MemoryComponent,
+        PassiveAttributeComponent,
+        PassiveAttributeConfig,
+        PassiveAttributeField,
+        SelfInterface,
+        SelfInterfaceConfig,
+        UnifiedSelfConfig,
+        UnifiedSelfModel,
+        WorldModelComponent,
+    )
     config = config or SystemConfig()
+    if self_interface is not None:
+        if not isinstance(self_interface, SelfInterfaceConfig):
+            raise TypeError("self_interface must be a SelfInterfaceConfig or None")
+        if (unified_self not in (None, False)
+                or passive_attributes not in (None, False)
+                or component_protocol):
+            raise ValueError(
+                "pass self_interface or legacy self flags, not both"
+            )
+        unified_self = self_interface.unified
+        passive_attributes = self_interface.passive
+        component_protocol = self_interface.components
+    if unified_self is True:
+        unified_self = UnifiedSelfConfig()
+    elif unified_self is False:
+        unified_self = None
+    elif unified_self is not None and not isinstance(unified_self, UnifiedSelfConfig):
+        raise TypeError("unified_self must be UnifiedSelfConfig, bool or None")
+    if passive_attributes is True:
+        passive_attributes = PassiveAttributeConfig()
+    elif passive_attributes is False:
+        passive_attributes = None
+    elif (passive_attributes is not None
+          and not isinstance(passive_attributes, PassiveAttributeConfig)):
+        raise TypeError(
+            "passive_attributes must be PassiveAttributeConfig, bool or None"
+        )
+    if type(component_protocol) is not bool:
+        raise TypeError("component_protocol must be a boolean")
     use_stage = bool(config.stage_search if stage_search is None else stage_search)
     if stage_value_mode not in ("legacy", "split", "validated"):
         raise ValueError("stage_value_mode must be legacy, split or validated")
@@ -574,6 +624,24 @@ def build_search_system(
         node_bank.concept_capacity = shared_concept_slots
     if edge_bank is None:
         edge_bank = EdgeBank()
+    # Reserve shared internal node IDs before fitting feature maps/readouts so
+    # an opted-in unified graph keeps one consistent width.
+    internal_transitions = None
+    if stage_recall is not None and stage_recall.search.discovery is not None:
+        retention = stage_recall.search.discovery.retention
+        if retention is not None:
+            from .pointer_retention import pool_transitions
+            internal_transitions = pool_transitions(
+                node_bank, config, lookahead=retention.lookahead != "off",
+                improvement=retention.improvement != "off",
+                evaluation=retention.evaluation is not None,
+                shared=unified_self is not None,
+            )
+    passive_field = None
+    if passive_attributes is not None:
+        passive_field = PassiveAttributeField(
+            node_bank, passive_attributes, edge_bank,
+        )
     memory_step_fn = (
         getattr(memory, "step_batch", None)
         if memory.dim > 0 else None
@@ -619,6 +687,17 @@ def build_search_system(
         if online_transition:
             from .online_transition import OnlineTransition
             world.replay_gate.online = OnlineTransition()
+    component_registry = None
+    if component_protocol:
+        component_registry = ComponentRegistry()
+        component_registry.register(EncoderComponent(encoder))
+        component_registry.register(MemoryComponent(memory))
+        component_registry.register(WorldModelComponent(world))
+        if passive_field is not None:
+            component_registry.register(PassiveAttributeComponent(passive_field))
+        # Keep protocol channels in the unified input space without expanding
+        # the existing host feature maps unless callers bind them shared.
+        component_registry.bind_node_bank(node_bank, shared=False)
     feature_extractor = StaticStateFeatures(
         drop_drift=True,
         drop_decreasing_drift=bool(drop_decreasing_drift),
@@ -805,20 +884,32 @@ def build_search_system(
         if diverse_cold_start
         else None
     )
-    # Reserve host node IDs before constructing the monitor's detached layout.
-    internal_transitions = None
     if stage_recall is not None:
         planner.stage_recall = StageRecall(stage_recall, encoder.dim, planner.stage_bridge)
-        if planner.stage_recall.rules.retention is not None:
-            from .pointer_retention import pool_transitions
-            retention = planner.stage_recall.rules.retention.config
-            internal_transitions = pool_transitions(
-                node_bank, config, lookahead=retention.lookahead != "off",
-                improvement=retention.improvement != "off", evaluation=retention.evaluation is not None)
     if search_monitor is not None:
         planner.search_monitor = SearchMonitor(search_monitor, node_bank)
     if stage_forecasts is not None:
         planner.stage_forecasts = StageForecasts(stage_forecasts)
+    unified_model = None
+    if unified_self is not None:
+        internal_actions = (tuple(dict.fromkeys(
+            (*internal_transitions.actions, "skip")),
+        ) if internal_transitions is not None else ())
+        unified_model = UnifiedSelfModel(
+            node_bank, edge_bank, env.action_space, internal_actions, unified_self,
+        )
+        if internal_transitions is not None:
+            internal_transitions.unified_model = unified_model
+    self_handle = (
+        SelfInterface(
+            unified=unified_model,
+            passive=passive_field,
+            components=component_registry,
+        )
+        if any(item is not None for item in (
+            unified_model, passive_field, component_registry,
+        )) else None
+    )
     system = System(
         env_factory=env_factory,
         encoder=encoder,
@@ -835,6 +926,10 @@ def build_search_system(
         novelty=planner.novelty_model,
         virtual_bridge=vbridge,
         internal_transitions=internal_transitions,
+        unified_self=unified_model,
+        passive_attributes=passive_field,
+        component_registry=component_registry,
+        self_interface=self_handle,
     )
     if event_rule_shadow or dyadic_shadow:
         from .transition_shadow import TransitionShadow

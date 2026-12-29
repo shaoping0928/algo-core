@@ -1849,7 +1849,10 @@ class PointerSearch:
                                                      frame=internal_frame, discovery=discovery)
                     choice = retention.active.review
                 elif allowed and demand.needed:
-                    selected = retention.choose(self, before, evidence, scores, discovery, options)
+                    selected = retention.choose(
+                        self, before, evidence, scores, discovery, options,
+                        frame=internal_frame,
+                    )
                     if selected is not None:
                         retention = retention.start(selected, frame=internal_frame, host=self,
                                                     kept=evidence, discovery=discovery)

@@ -136,7 +136,8 @@ class TestPassiveResponse(unittest.TestCase):
     def test_control_cannot_retrieve_current_action_as_its_own_prediction(self):
         a = UnifiedControlAgent(2, (0, 1), passive_config=PassiveConfig()).agent
         b = deepcopy(a)
-        x, y = a.predict({"a": 0.}), b.predict({"a": 1.})
+        x, y = (a.predict({"s0": 0., "s1": 0., "a": 0.}),
+                b.predict({"s0": 0., "s1": 0., "a": 1.}))
         for port in ("pain", "a_reflex"):
             actual = [t for t in x.passive.trials if t.port == port]
             self.assertTrue(actual)

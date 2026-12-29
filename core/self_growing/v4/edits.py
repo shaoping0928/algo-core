@@ -35,6 +35,7 @@ from .activity import ActivityField
 from .branch_routing import port_losses, screen_partitions, supported_assignment
 from .fit_history import select_fit_history
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
+from .lifted import LiftedOperatorBank
 from .kernel import UnifiedKernel, _lcb_and_winrate
 from .memory import EpisodicMemoryBank, ReplayKeys, WritePolicy
 from .split_evidence import SplitEvidence, propose_split
@@ -67,14 +68,21 @@ def _improves_split(loss: float, incumbent: float) -> bool:
 # Universal numerical helpers (zero domain knowledge!)
 # ---------------------------------------------------------------------------
 
+def _std(values: np.ndarray) -> float:
+    """Population std without NumPy's per-call wrapper overhead."""
+    mean = float(values.mean())
+    centered = values - mean
+    return float(np.sqrt((centered * centered).mean()))
+
+
 def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
     if len(a) < 4:
         return 0.0
-    sa = float(np.std(a))
-    sb = float(np.std(b))
+    sa = _std(a)
+    sb = _std(b)
     if sa < 1e-9 or sb < 1e-9:
         return 0.0
-    c = float(np.mean((a - np.mean(a)) * (b - np.mean(b))) / (sa * sb))
+    c = float(((a - a.mean()) * (b - b.mean())).mean() / (sa * sb))
     return abs(c) if isfinite(c) else 0.0
 
 
@@ -84,8 +92,8 @@ def _fit_loss(
 ) -> float:
     """Residual fits score the final forecast, never a clipped signed correction."""
     if probabilistic and offset is not None:
-        return float(np.mean(port_losses(y + offset, prediction + offset, True)))
-    return float(np.mean(port_losses(y, prediction, probabilistic)))
+        return float(port_losses(y + offset, prediction + offset, True).mean())
+    return float(port_losses(y, prediction, probabilistic).mean())
 
 
 def _fit_affine_1d(
@@ -97,15 +105,15 @@ def _fit_affine_1d(
     offset: Optional[np.ndarray] = None,
 ) -> Tuple[float, float, float]:
     """Fit ``s * x + b ≈ y`` on training slice; return the scale, bias and port loss."""
-    mx = float(np.mean(x))
-    my = float(np.mean(y))
+    mx = float(x.mean())
+    my = float(y.mean())
     dx = x - mx
-    var = float(np.mean(dx * dx))
+    var = float((dx * dx).mean())
     if var < 1e-10:
         b = my
         mae = _fit_loss(y, b, probabilistic, offset)
         return 0.0, b, mae
-    cov = float(np.mean(dx * (y - my)))
+    cov = float((dx * (y - my)).mean())
     if probabilistic:
         reg = max(float(ridge), 0.05 * var + 1e-4)
         s = float(np.clip(cov / (var + reg), -5.0, 5.0))
@@ -244,7 +252,9 @@ def _build_history_matrices(
 
 def _corr_terms(values: np.ndarray) -> Tuple[float, np.ndarray]:
     """Reuse a column only within the current ranking and its exact row slice."""
-    return float(np.std(values)), values - np.mean(values)
+    mean = float(values.mean())
+    centered = values - mean
+    return float(np.sqrt(np.mean(centered * centered))), centered
 
 
 def _rank_corr(a: Tuple[float, np.ndarray], b: Tuple[float, np.ndarray]) -> float:
@@ -253,8 +263,109 @@ def _rank_corr(a: Tuple[float, np.ndarray], b: Tuple[float, np.ndarray]) -> floa
     sb, db = b
     if len(da) < 4 or sa < 1e-9 or sb < 1e-9:
         return 0.0
-    c = float(np.mean(da * db) / (sa * sb))
+    c = float((da * db).mean() / (sa * sb))
     return abs(c) if isfinite(c) else 0.0
+
+
+def _rank_sources_vectorized(
+    mat_tr: Mapping[str, np.ndarray],
+    y_tr: np.ndarray,
+    r_tr: np.ndarray,
+    active_ids: Sequence[str],
+    salience: Mapping[str, float],
+    *,
+    top_k: int = 8,
+) -> Optional[List[str]]:
+    """Row-wise vectorized form of the non-temporal ``_rank_sources`` loop.
+
+    Returns ``None`` for inputs outside the fast path so the scalar path keeps
+    its original behavior for unusual dtypes, shapes or non-finite values.
+    """
+    names = list(mat_tr.keys())
+    if not names:
+        return []
+    n = len(y_tr)
+    arrays = list(mat_tr.values())
+    if n < 4 or any(
+        not isinstance(arr, np.ndarray)
+        or arr.ndim != 1
+        or arr.shape[0] != n
+        or arr.dtype != np.float64
+        for arr in arrays
+    ):
+        return None
+    stacked = np.stack(arrays, axis=0)
+    if not (np.isfinite(stacked).all() and np.isfinite(y_tr).all() and np.isfinite(r_tr).all()):
+        return None
+
+    r_mean = float(r_tr.mean())
+    r_centered = r_tr - r_mean
+    r_std = float(np.sqrt(np.mean(r_centered * r_centered)))
+    same_target = r_tr is y_tr
+    if same_target:
+        t_centered, t_std = r_centered, r_std
+    else:
+        t_mean = float(y_tr.mean())
+        t_centered = y_tr - t_mean
+        t_std = float(np.sqrt(np.mean(t_centered * t_centered)))
+    abs_r = np.abs(r_tr)
+    ar_mean = float(abs_r.mean())
+    ar_centered = abs_r - ar_mean
+    ar_std = float(np.sqrt(np.mean(ar_centered * ar_centered)))
+
+    means = stacked.mean(axis=1)
+    centered = stacked - means[:, None]
+    stds = np.sqrt((centered * centered).mean(axis=1))
+    keep = stds >= 1e-9
+    if not np.any(keep):
+        scored: List[Tuple[float, str]] = []
+        names = []
+        scores = np.empty(0)
+    else:
+        names = [nm for nm, ok in zip(names, keep) if ok]
+        scores = np.zeros(int(np.sum(keep)), dtype=np.float64)
+        C = centered[keep]
+        S = stds[keep]
+
+        def abs_corr(X: np.ndarray, XS: np.ndarray, Y: np.ndarray, YS: float) -> np.ndarray:
+            if YS < 1e-9:
+                return np.zeros(len(XS), dtype=np.float64)
+            out = np.zeros(len(XS), dtype=np.float64)
+            valid = XS >= 1e-9
+            if np.any(valid):
+                out[valid] = np.abs((X[valid] * Y).mean(axis=1) / (XS[valid] * YS))
+            return out
+
+        base = abs_corr(C, S, r_centered, r_std)
+        if same_target:
+            scores = base
+        else:
+            scores = np.maximum(base, abs_corr(C, S, t_centered, t_std))
+        values = stacked[keep]
+        squared = values * values
+        sq_centered = squared - squared.mean(axis=1)[:, None]
+        sq_std = np.sqrt((sq_centered * sq_centered).mean(axis=1))
+        scores = np.maximum(scores, abs_corr(sq_centered, sq_std, r_centered, r_std))
+        magnitude = np.abs(values)
+        mag_centered = magnitude - magnitude.mean(axis=1)[:, None]
+        mag_std = np.sqrt((mag_centered * mag_centered).mean(axis=1))
+        scores = np.maximum(scores, abs_corr(mag_centered, mag_std, r_centered, r_std))
+        scores = np.maximum(scores, 0.95 * abs_corr(mag_centered, mag_std, ar_centered, ar_std))
+
+    active_set = set(active_ids)
+    scored = []
+    for j, nm in enumerate(names):
+        sc = float(scores[j])
+        sc += 0.12 * min(float(salience.get(nm, 0.0)), 1.5)
+        if nm in active_set:
+            sc += 0.15
+        scored.append((sc, nm))
+    scored.sort(key=lambda x: -x[0])
+    chosen = [nm for _, nm in scored[:top_k]]
+    for nid in active_ids:
+        if nid in mat_tr and nid not in chosen and len(chosen) < top_k + 2:
+            chosen.append(nid)
+    return chosen
 
 
 def _rank_sources(
@@ -270,6 +381,10 @@ def _rank_sources(
     """Universal error-modulated source ranking (works identically from 2D to 128D+)."""
     if not mat_tr:
         return []
+    if not temporal:
+        fast = _rank_sources_vectorized(mat_tr, y_tr, r_tr, active_ids, salience, top_k=top_k)
+        if fast is not None:
+            return fast
     residual = _corr_terms(r_tr)
     target = residual if r_tr is y_tr else _corr_terms(y_tr)
     abs_r = _corr_terms(np.abs(r_tr))
@@ -429,6 +544,40 @@ def _eval_expr_batch(expr: ExprNode, mat: Mapping[str, np.ndarray]) -> Optional[
     if arr is None or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > 1e6:
         return None
     return arr
+
+
+def _checked_array(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Apply the same bounds as ``_eval_expr_batch`` to a directly built column."""
+    if arr is None or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > 1e6:
+        return None
+    return arr
+
+
+def _shared_subexpression(expr: ExprNode) -> Optional[ExprNode]:
+    """Choose a deterministic nontrivial call subtree for port-independent sharing."""
+    if expr.kind != "call":
+        return None
+    best: Optional[ExprNode] = None
+    best_rank: Optional[Tuple[int, int]] = None
+    stack = list(expr.args)
+    while stack:
+        node = stack.pop()
+        if node.kind == "call":
+            rank = (node.size(), node.depth())
+            if best_rank is None or rank > best_rank:
+                best, best_rank = node, rank
+            stack.extend(node.args)
+    return best
+
+
+def _replace_subexpression(expr: ExprNode, target: ExprNode, replacement: ExprNode) -> ExprNode:
+    if expr is target:
+        return replacement
+    if expr.kind == "call":
+        return ExprNode("call", expr.value, tuple(
+            _replace_subexpression(arg, target, replacement) for arg in expr.args
+        ))
+    return expr
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +979,8 @@ class AtomicGraphEditor:
         self.motif_bank: Optional["LiftedMotifBank"] = None
         self.pending_motifs: Dict[str, str] = {}
         self.pending_chunk_motifs: Dict[str, Tuple[str, ...]] = {}
+        self.lifted_bank = LiftedOperatorBank()
+        self.pending_lifted_ops: Dict[str, Tuple[str, ...]] = {}
         self.pending_entity_contexts: Dict[str, np.ndarray] = {}
         self.pending_strategy_receipts: Dict[str, int] = {}
         self.control_provider: Optional[Callable[[str], Mapping[str, float]]] = None
@@ -1126,7 +1277,7 @@ class AtomicGraphEditor:
         y_tr: np.ndarray,
     ) -> float:
         """Compare against the best available incumbent or training-mean baseline."""
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         ref_mae = _fit_loss(y_va, float(np.mean(y_tr)), is_prob)
         # Compare against the best active stateless/stateful incumbent on this port
         act_nodes = self.graph.active_nodes(port)
@@ -1156,6 +1307,7 @@ class AtomicGraphEditor:
         trials_used: int = 1,
         extra_min_rel_gain: float = 0.0,
         routing: Optional[Dict[str, Any]] = None,
+        lifted_ops: Sequence[str] = (),
     ) -> Optional[GraphNode]:
         """Single zero-peeking holdout check + compile to native Tape + register F4 shadow."""
         self.kernel.charge_cost(
@@ -1170,7 +1322,7 @@ class AtomicGraphEditor:
         arr_va = _eval_expr_batch(expr, mat_va)
         if arr_va is None:
             return None
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         va_mae = _fit_loss(y_va, scale * arr_va + bias, is_prob)
         if not isfinite(va_mae):
             return None
@@ -1192,6 +1344,71 @@ class AtomicGraphEditor:
         canon = f"{expr.canonical_key()}|s={round(scale, 2)}|b={round(bias, 2)}"
         if self.graph.has_canonical(port, canon):
             return None
+
+        if self.kernel.config.enable_shared_computations:
+            shared_expr = _shared_subexpression(expr)
+            if shared_expr is not None:
+                sid = self.graph.allocate_node_id()
+                readout_expr = _replace_subexpression(expr, shared_expr, ExprNode("var", sid))
+                try:
+                    shared_prog = RuleProgram.compile(shared_expr, scale=1.0, bias=0.0, limit=128)
+                    readout_prog = RuleProgram.compile(readout_expr, scale=scale, bias=bias, limit=128)
+                except ValueError:
+                    pass
+                else:
+                    shared_origin = self.kernel.charge_cost(
+                        0.0, phase="edit", kind="propose_shared_computation",
+                        target=sid,
+                        details={"port": port, "expr": shared_expr.format()},
+                    )
+                    shared_node = GraphNode(
+                        node_id=sid,
+                        target_port=None,
+                        program=shared_prog,
+                        image=shared_prog.tape,
+                        deps=tuple(sorted(shared_expr.referenced_vars())),
+                        edit_kind="shared_computation",
+                        origin_ref=shared_origin,
+                        canonical_key=f"shared|{shared_expr.canonical_key()}",
+                        expr_tree=shared_expr,
+                        scale=1.0,
+                        bias=0.0,
+                        stateful=False,
+                        created_step=self.kernel.step_clock,
+                    )
+                    nid = self.graph.allocate_node_id()
+                    origin = self.kernel.charge_cost(
+                        0.0,
+                        phase="edit",
+                        kind=f"propose_{edit_kind}",
+                        target=nid,
+                        details={"port": port, "expr": readout_expr.format(),
+                                 ("va_brier" if is_prob else "va_mae"): round(va_mae, 4),
+                                 "shared_node": sid, **(routing or {})},
+                    )
+                    node = GraphNode(
+                        node_id=nid,
+                        target_port=port,
+                        program=readout_prog,
+                        image=readout_prog.tape,
+                        deps=tuple(sorted(readout_expr.referenced_vars())),
+                        edit_kind=edit_kind,
+                        origin_ref=origin,
+                        canonical_key=canon,
+                        expr_tree=readout_expr,
+                        scale=scale,
+                        bias=bias,
+                        stateful=False,
+                        created_step=self.kernel.step_clock,
+                    )
+                    if self.graph.register_node(shared_node):
+                        if self.graph.register_node(node):
+                            if lifted_ops:
+                                self.pending_lifted_ops[node.node_id] = tuple(sorted(set(lifted_ops)))
+                            return node
+                        self.graph.nodes.pop(sid, None)
+                        self.graph.invalidate_topo()
+                    return None
 
         try:
             prog = RuleProgram.compile(expr, scale=scale, bias=bias, limit=128)
@@ -1225,7 +1442,52 @@ class AtomicGraphEditor:
         )
         if not self.graph.register_node(node):
             return None
+        if lifted_ops:
+            self.pending_lifted_ops[node.node_id] = tuple(sorted(set(lifted_ops)))
         return node
+
+    def _try_lifted_operators(
+        self,
+        mat_tr: Mapping[str, np.ndarray],
+        y_tr: np.ndarray,
+        top_src: Sequence[str],
+        *,
+        probabilistic: bool = False,
+        max_trials: int = 32,
+    ) -> Tuple[Optional[Tuple[ExprNode, float, float]], float, int, Tuple[str, ...]]:
+        """Try active/shadow lifted macro operators on the top ranked sources."""
+        if not self.kernel.config.enable_lifted_operators:
+            return None, float("inf"), 0, ()
+        ops = self.lifted_bank.available()
+        pool = [str(name) for name in top_src[:6] if name in mat_tr]
+        if not ops or not pool:
+            return None, float("inf"), 0, ()
+        best_spec: Optional[Tuple[ExprNode, float, float]] = None
+        best_mae = float("inf")
+        best_ids: Tuple[str, ...] = ()
+        trials = 0
+        for op in ops[:6]:
+            if op.arity > len(pool):
+                continue
+            for args in permutations(pool, op.arity):
+                if trials >= max_trials:
+                    break
+                arg_exprs = tuple(ExprNode("var", name) for name in args)
+                expr = self.lifted_bank.instantiate(op, arg_exprs)
+                if expr is None:
+                    continue
+                trials += 1
+                arr = _eval_expr_batch(expr, mat_tr)
+                if arr is None:
+                    continue
+                s, b, mae = _fit_affine_1d(arr, y_tr, probabilistic=probabilistic)
+                if mae < best_mae:
+                    best_mae = mae
+                    best_spec = (expr, s, b)
+                    best_ids = (op.op_id,)
+            if trials >= max_trials:
+                break
+        return best_spec, best_mae, trials, best_ids
 
     def _edit_compose(
         self,
@@ -1301,7 +1563,7 @@ class AtomicGraphEditor:
         if not top_src:
             return None
 
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         trials = 0
         motif_src = (
             _rank_sources(mat_tr, y_tr, r_tr, active_other, self.scheduler.node_salience, top_k=9)
@@ -1467,6 +1729,27 @@ class AtomicGraphEditor:
                         best_spec = m_spec
                         win_motif_id = m_id
 
+        win_lifted_ids: Tuple[str, ...] = ()
+        if self.kernel.config.enable_lifted_operators and self.lifted_bank.available():
+            l_spec, l_mae, l_trials, l_ids = self._try_lifted_operators(
+                mat_tr, y_tr, top_src, probabilistic=is_prob
+            )
+            trials += l_trials
+            if l_spec is not None:
+                l_expr = l_spec[0]
+                atomic_raw_mae = (
+                    max(0.0, best_tr_mae - 1e-4 * best_spec[0].size())
+                    if best_spec is not None else float("inf")
+                )
+                if (best_spec is None or l_mae < atomic_raw_mae * 0.95) and (
+                    l_mae + 0.004 * l_expr.size() < best_tr_mae
+                ):
+                    best_tr_mae = l_mae + 0.004 * l_expr.size()
+                    best_spec = l_spec
+                    win_lifted_ids = l_ids
+                    win_motif_id = None
+                    injected_chunks = []
+
         # Rehearsal buys more train-only trials. Exactly one winner sees the holdout.
         initial_best = best_spec
         search_ref = None
@@ -1500,6 +1783,7 @@ class AtomicGraphEditor:
             allow_tie_for_shortcut=as_shortcut,
             trials_used=trials,
             extra_min_rel_gain=(0.22 if is_rehearsed else (0.12 if is_motif else 0.0)),
+            lifted_ops=win_lifted_ids,
         )
         if node is not None and is_motif and win_motif_id is not None:
             self.pending_motifs[node.node_id] = win_motif_id
@@ -1529,18 +1813,23 @@ class AtomicGraphEditor:
         """Fit the simplest accurate leaf expression on one side of a conditional branch."""
         if trial_limit is not None and trial_limit < 1:
             raise ValueError("A leaf needs at least one trial")
-        best_mae = _fit_loss(sub_y, float(np.mean(sub_y)), probabilistic, offset)
-        best_expr = ExprNode("const", round(float(np.mean(sub_y)), 5))
+        sub_mean = float(sub_y.mean())
+        best_mae = _fit_loss(sub_y, sub_mean, probabilistic, offset)
+        best_expr = ExprNode("const", round(sub_mean, 5))
         trials = 1
         for nm in cand_names:
             arr = sub_mat[nm]
-            if float(np.std(arr)) < 1e-8:
+            if _std(arr) < 1e-8:
                 continue
             v = ExprNode("var", nm)
-            for e_raw in (v, ExprNode("call", "sq", (v,)), ExprNode("call", "abs", (v,))):
+            variants = (
+                (v, _checked_array(arr)),
+                (ExprNode("call", "sq", (v,)), _checked_array(arr * arr)),
+                (ExprNode("call", "abs", (v,)), _checked_array(np.abs(arr))),
+            )
+            for e_raw, earr in variants:
                 if trial_limit is not None and trials >= trial_limit:
                     return best_expr, best_mae, trials
-                earr = _eval_expr_batch(e_raw, sub_mat)
                 if earr is None:
                     trials += int(trial_limit is not None)
                     continue
@@ -1559,7 +1848,7 @@ class AtomicGraphEditor:
             for i in range(pair_n):
                 u_nm = cand_names[i]
                 u_arr = sub_mat[u_nm]
-                if float(np.std(u_arr)) < 1e-8:
+                if _std(u_arr) < 1e-8:
                     continue
                 u = ExprNode("var", u_nm)
                 for j in range(i + 1, pair_n):
@@ -1567,11 +1856,10 @@ class AtomicGraphEditor:
                         return best_expr, best_mae, trials
                     v_nm = cand_names[j]
                     v_arr = sub_mat[v_nm]
-                    if float(np.std(v_arr)) < 1e-8:
+                    if _std(v_arr) < 1e-8:
                         continue
                     v = ExprNode("var", v_nm)
-                    e_mul = ExprNode("call", "mul", (u, v))
-                    marr = _eval_expr_batch(e_mul, sub_mat)
+                    marr = _checked_array(u_arr * v_arr)
                     if marr is None and trial_limit is not None:
                         trials += 1
                     if marr is not None:
@@ -1579,7 +1867,7 @@ class AtomicGraphEditor:
                         s, b, mae = _fit_affine_1d(marr, sub_y, probabilistic=probabilistic, offset=offset)
                         if mae < best_mae * 0.88 and (best_mae - mae) >= 0.015:
                             best_mae = mae
-                            best_expr = _make_affine_expr(e_mul, s, b)
+                            best_expr = _make_affine_expr(ExprNode("call", "mul", (u, v)), s, b)
                     if trial_limit is not None and trials >= trial_limit:
                         return best_expr, best_mae, trials
                     lin2 = _fit_linear_2d(
@@ -1631,7 +1919,7 @@ class AtomicGraphEditor:
         trials = 0
         leaf_seeds: Dict[ExprNode, np.ndarray] = {}
 
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
 
         def _try_leaf(cand_e: ExprNode, arr: Optional[np.ndarray], *, rehearsed: bool = False) -> bool:
             nonlocal best_expr, best_mae, trials
@@ -1654,7 +1942,7 @@ class AtomicGraphEditor:
 
         for nm in side_cands[:4]:
             arr = side_mat.get(nm)
-            if arr is None or float(np.std(arr)) < 1e-8:
+            if arr is None or _std(arr) < 1e-8:
                 continue
             v = ExprNode("var", nm)
             _try_leaf(v, arr)
@@ -1666,13 +1954,13 @@ class AtomicGraphEditor:
         for i in range(pair_n):
             u_nm = side_cands[i]
             u_arr = side_mat.get(u_nm)
-            if u_arr is None or float(np.std(u_arr)) < 1e-8:
+            if u_arr is None or _std(u_arr) < 1e-8:
                 continue
             u = ExprNode("var", u_nm)
             for j in range(i + 1, pair_n):
                 v_nm = side_cands[j]
                 v_arr = side_mat.get(v_nm)
-                if v_arr is None or float(np.std(v_arr)) < 1e-8:
+                if v_arr is None or _std(v_arr) < 1e-8:
                     continue
                 v = ExprNode("var", v_nm)
                 for e_pair in (
@@ -1742,7 +2030,7 @@ class AtomicGraphEditor:
         else:
             return None, float("inf"), 0, None
 
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         e_inc = port_losses(y_tr, inc_pred_tr, is_prob)
         inc_mae = float(np.mean(e_inc))
         if inc_mae <= 0.02:
@@ -1899,7 +2187,7 @@ class AtomicGraphEditor:
         cfg = self.kernel.passive.config
         fit, heldout, available, support = evidence
         mat, y, residuals, _ = _build_history_matrices(fit, port, sorted(available))
-        prob = port in self.kernel.config.probability_ports
+        prob = self.kernel.is_probability_port(port)
         baseline = port_losses(y, float(np.mean(y)), prob)
         formal = port_losses(y, y - residuals, prob)
         budget = min(cfg.capacity, max(1, round(cfg.trial_budget * min(1., priority))))
@@ -1970,7 +2258,7 @@ class AtomicGraphEditor:
                     pool[expr] = col
         if len(pool) == len(usable):
             return None, float("inf"), trials
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
 
         def eligible(choice) -> bool:
             if all(e.kind == "var" for e in (choice.gate, choice.left, choice.right)):
@@ -2014,7 +2302,7 @@ class AtomicGraphEditor:
         recent = {k: v[-span:] for k, v in mat.items()}
         target = y[-span:]
         incumbent = _eval_expr_batch(fitted, recent) if fitted is not None else None
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         best = _fit_loss(target, incumbent, is_prob) if incumbent is not None else float("inf")
         trials = int(fitted is not None)
         winner = None
@@ -2057,7 +2345,7 @@ class AtomicGraphEditor:
         history = [f for f in self._fit_history(port) if port in f.targets]
         if len(history) > 96:
             history = [history[i] for i in np.linspace(0, len(history) - 1, 96, dtype=int)]
-        return propose_split(history, port, parents, gates, config=self.kernel.config, min_side=5)
+        return propose_split(history, port, parents, gates, config=self.kernel.config, contract=self.kernel.contract, min_side=5)
 
     def _recombine_split(
         self, port: str, work: _SplitWork, hint: SplitEvidence, proposal: ExprNode,
@@ -2070,7 +2358,7 @@ class AtomicGraphEditor:
         ordinary search on identical partitions, or fit new ones. A third option
         models the signed error on that side and adds it to the parent.
         """
-        prob = port in self.kernel.config.probability_ports
+        prob = self.kernel.is_probability_port(port)
         parent = ExprNode("var", hint.parent)
         cond, *leaves = proposal.args
         sides = ["offset", "offset"]
@@ -2220,7 +2508,7 @@ class AtomicGraphEditor:
         routing: Dict[str, Any] = {}
         if self.conditional_gates and len(leaf_mat_tr) > 5:
             choice, trials = screen_partitions(
-                leaf_mat_tr, leaf_mat_tr, y_tr, min_side, probabilistic=port in self.kernel.config.probability_ports
+                leaf_mat_tr, leaf_mat_tr, y_tr, min_side, probabilistic=self.kernel.is_probability_port(port)
             )
             routing["screen_trials"] = trials
             if choice is not None:
@@ -2249,7 +2537,7 @@ class AtomicGraphEditor:
 
         for g_nm in gate_cands:
             g_arr = mat_tr[g_nm]
-            if float(np.std(g_arr)) < 1e-8:
+            if _std(g_arr) < 1e-8:
                 continue
             thresholds = [0.0, float(np.median(g_arr))]
             uniq = np.unique(g_arr)
@@ -2278,7 +2566,7 @@ class AtomicGraphEditor:
                 r_cands = _rank_sources(
                     r_mat, r_y, r_y, leaf_active_other, self.scheduler.node_salience, top_k=4
                 )
-                is_prob_branch = port in self.kernel.config.probability_ports
+                is_prob_branch = self.kernel.is_probability_port(port)
                 bal_ridge = 0.05 if port in self.balanced_sign_ports else 1e-4
                 bal_cap = 12.0 if port in self.balanced_sign_ports else 1e4
                 l_expr, l_mae, t1 = self._fit_branch_leaf(
@@ -2363,7 +2651,7 @@ class AtomicGraphEditor:
             proposal = ExprNode("call", "select", (cond, *leaves))
             orig = _eval_expr_batch(best_expr, mat_tr) if best_expr is not None else None
             alt = _eval_expr_batch(proposal, mat_tr)
-            prob = port in self.kernel.config.probability_ports
+            prob = self.kernel.is_probability_port(port)
             trials += 1 + int(orig is not None)
             ordinary_loss = _fit_loss(y_tr, orig * scale + bias, prob) if orig is not None else float("inf")
             alt_loss = _fit_loss(y_tr, alt, prob) if alt is not None else float("inf")
@@ -2478,7 +2766,7 @@ class AtomicGraphEditor:
                 drive_exprs.append((ExprNode("call", "mul", (u_e, ExprNode("var", top3[j]))), ("add_track", "mul_track")))
 
         y0 = float(y_tr[0])
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         wirings = []
         programs = []
         static_drive = None
@@ -2660,7 +2948,7 @@ class AtomicGraphEditor:
         if base_tr is None:
             return None
 
-        is_prob = port in self.kernel.config.probability_ports
+        is_prob = self.kernel.is_probability_port(port)
         trials = 1
         # Candidate A: recalibrate (scale, bias) on recent training window
         s_re, b_re, mae_re = _fit_affine_1d(base_tr, y_tr, probabilistic=is_prob)
@@ -2878,7 +3166,7 @@ class AtomicGraphEditor:
         hi_mask = abs_r_tr > max(0.25, float(np.quantile(abs_r_tr, 0.75))) if has_rule else np.ones(split, dtype=bool)
         key_scores: List[Tuple[float, str]] = []
         for nm, arr in mat_tr.items():
-            std = float(np.std(arr))
+            std = _std(arr)
             if std < 1e-8:
                 continue
             sub = arr[hi_mask] if int(np.sum(hi_mask)) >= 4 else arr
@@ -2909,7 +3197,7 @@ class AtomicGraphEditor:
         # AND novel storage (one-shot discrete lookup) — F2 write+rent economics selects the winner!
         specs: List[Tuple[str, str, float, float]] = []
         med_r = float(np.median(abs_r_tr))
-        std_r = float(np.std(r_tr))
+        std_r = _std(r_tr)
         thr = max(0.25, 2.2 * med_r, 0.50 * std_r)
         p_hi = "residual" if has_rule else "actual"
         radii = (0.05, 0.15, 0.30, 0.45) if sparse_surprise else (0.05, 0.15, 0.30)
@@ -2917,6 +3205,25 @@ class AtomicGraphEditor:
             specs.append((p_hi, "high_residual", thr, rad))
         for rad in (0.05, 0.15, 0.30):
             specs.append(("actual", "always_novel", 0.0, rad))
+
+        prepared_cache: Dict[int, List[Tuple[HistoryFrame, float, float, float, float, int]]] = {}
+
+        def _prepared_frames(frames: Sequence[HistoryFrame]) -> List[Tuple[HistoryFrame, float, float, float, float, int]]:
+            key = id(frames)
+            cached = prepared_cache.get(key)
+            if cached is not None:
+                return cached
+            port_mean = self.graph.port_mean[port]
+            cached = []
+            for f in frames:
+                y_f = float(f.targets[port])
+                # Reconstruct pre-memory rule prediction from settled frame
+                res_f = float(f.residuals.get(port, y_f - port_mean))
+                rpred_f = y_f - res_f
+                ref_err = self.kernel._selection_loss(port, y_f, rpred_f)
+                cached.append((f, y_f, res_f, rpred_f, ref_err, f.step))
+            prepared_cache[key] = cached
+            return cached
 
         def _simulate_policy(
             k_names: Tuple[str, ...],
@@ -2956,36 +3263,51 @@ class AtomicGraphEditor:
             gains: List[float] = []
             wcost_sum = 0.0
             queries = iter(train_keys) if train_keys is not None else None
-            for f in frames:
+            read = bank.read_for_policy
+            write = bank.maybe_write
+            rent = bank.charge_rent_and_evaporate
+            settle_credit = bank.settle_retrieval_credit
+            selection_loss = self.kernel._selection_loss
+            cost_weight = self.kernel.config.cost_weight
+            for f, y_f, _res_f, rpred_f, ref_err, step in _prepared_frames(frames):
                 query = next(queries) if queries is not None else None
-                y_f = float(f.targets[port])
-                # Reconstruct pre-memory rule prediction from settled frame
-                res_f = float(f.residuals.get(port, y_f - self.graph.port_mean[port]))
-                rpred_f = y_f - res_f
-                ref_err = self.kernel._selection_loss(port, y_f, rpred_f)
-                hit = bank.read_for_policy(pol, f.node_values, rpred_f, _replay=query)
+                hit = read(pol, f.node_values, rpred_f, _replay=query)
                 if hit is not None:
-                    mem_err = self.kernel._selection_loss(port, y_f, hit.predicted_value)
-                    g = (ref_err - mem_err) - self.kernel.config.cost_weight * hit.read_cost
+                    mem_err = selection_loss(port, y_f, hit.predicted_value)
+                    g = (ref_err - mem_err) - cost_weight * hit.read_cost
                     gains.append(g)
-                    bank.settle_retrieval_credit(hit, gain=g, step=f.step, is_live=True)
-                _, wc = bank.maybe_write(pol, f.node_values, actual_y=y_f, base_pred=rpred_f,
-                                         step=f.step, _replay=query)
-                rc, _ = bank.charge_rent_and_evaporate(f.step)
+                    settle_credit(hit, gain=g, step=step, is_live=True)
+                _, wc = write(pol, f.node_values, actual_y=y_f, base_pred=rpred_f,
+                               step=step, _replay=query)
+                if bank.cases:
+                    rc, _ = rent(step)
+                else:
+                    rc = 0.0
                 wcost_sum += wc + rc
             return bank, pol, gains, wcost_sum
 
         best_score = 0.0
         best_pack = None
         trials = 0
+        prepared_tr = _prepared_frames(tr_frames)
+        abs_res_tr = np.asarray([abs(row[2]) for row in prepared_tr], dtype=np.float64)
 
         for k_names in key_tuples:
-            k_scale = np.asarray([max(float(np.std(mat_tr[nm])), 0.25) for nm in k_names], dtype=np.float64)
+            k_scale = np.asarray([max(_std(mat_tr[nm]), 0.25) for nm in k_names], dtype=np.float64)
             # Share distances only across specifications of this key. The
             # winning bank continues into validation with ordinary live lookups.
             train_keys = ReplayKeys([mat_tr[nm] for nm in k_names], k_scale)
+            min_pair = min((min(row) for row in train_keys.distances if row), default=float("inf"))
             for p_kind, g_kind, g_thr, rad in specs:
                 trials += 1
+                # No write can pass the gate, or no two keys can ever fall
+                # inside the read radius: the simulation necessarily has zero
+                # hits and is rejected below without touching graph state.
+                if (g_kind == "high_residual" and (not len(abs_res_tr) or float(np.max(abs_res_tr)) < g_thr)) or min_pair > rad:
+                    # Keep the zero-cost provenance record the skipped
+                    # simulation would have emitted.
+                    self.kernel.charge_cost(0.0, phase="edit", kind="sim_mem", target=port)
+                    continue
                 sim_bank, sim_pol, tr_gains, tr_wcost = _simulate_policy(
                     k_names, k_scale, p_kind, g_kind, g_thr, rad, tr_frames, train_keys=train_keys
                 )

@@ -32,8 +32,10 @@ from .activity import ActivityConfig, ActivityField, _Site
 from .edits import AtomicGraphEditor, EditScheduler, _ArmStats
 from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .kernel import UnifiedKernel, UnifiedKernelConfig, _DeferredPrediction
+from .contract import StandardOutcomeContract
 from .rule_experience import RuleFact, RuleRun
 from .learning_core import ContextualMetaStrategy, LearningCore, LiftedMotifBank
+from .lifted import LiftedOperatorBank
 from .memory import EpisodicMemoryBank, MemoryCase, WritePolicy
 from .metacontrol import (
     INTERNAL_FEATURE_NAMES,
@@ -223,13 +225,17 @@ def _enc_node(nd: GraphNode) -> Dict[str, Any]:
         "bad_streak": int(nd.bad_streak),
         "created_step": int(nd.created_step),
         "faults": int(nd.faults),
+        **({"workspace_updates": [
+            [name, _enc_expr(expr)] for name, expr in nd.workspace_updates
+        ]} if nd.workspace_updates else {}),
     }
 
 
 def _dec_node(data: Mapping[str, Any]) -> GraphNode:
+    target_port = data.get("target_port")
     return GraphNode(
         node_id=str(data["node_id"]),
-        target_port=str(data["target_port"]),
+        target_port=None if target_port is None else str(target_port),
         program=_dec_program(data["program"]),
         image=_dec_tape(data["image"]),
         deps=tuple(str(d) for d in data["deps"]),
@@ -262,6 +268,10 @@ def _dec_node(data: Mapping[str, Any]) -> GraphNode:
         bad_streak=int(data["bad_streak"]),
         created_step=int(data["created_step"]),
         faults=int(data.get("faults", 0)),
+        workspace_updates=tuple(
+            (str(name), _dec_expr(expr))
+            for name, expr in data.get("workspace_updates", ())
+        ),
     )
 
 
@@ -386,6 +396,25 @@ def _dec_memory(data: Mapping[str, Any]) -> EpisodicMemoryBank:
     return mem
 
 
+def _enc_workspace(workspace) -> Dict[str, Any]:
+    data = workspace.to_dict()
+    for row in data["slots"]:
+        slot = workspace.slots[row["name"]]
+        row["origin_ref"] = (
+            _enc_op_ref(slot.origin_ref) if slot.origin_ref is not None else None
+        )
+    return data
+
+
+def _dec_workspace(data: Mapping[str, Any]):
+    from .workspace import Workspace
+    ws = Workspace.from_dict(data)
+    for row in data.get("slots", ()):
+        if row.get("origin_ref") is not None:
+            ws.slots[str(row["name"])].origin_ref = _dec_op_ref(row["origin_ref"])
+    return ws
+
+
 def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
     return {
         "input_names": list(graph.input_names),
@@ -400,8 +429,10 @@ def _enc_graph(graph: UnifiedGraph) -> Dict[str, Any]:
         "port_err_ema": {k: float(v) for k, v in graph.port_err_ema.items()},
         "port_base_err_ema": {k: float(v) for k, v in graph.port_base_err_ema.items()},
         "port_abs_target_ema": {k: float(v) for k, v in graph.port_abs_target_ema.items()},
+        "port_base_losses": {k: [float(x) for x in v] for k, v in graph.port_base_losses.items()},
         "nodes": [[nid, _enc_node(nd)] for nid, nd in graph.nodes.items()],
         "memory": _enc_memory(graph.memory),
+        **({"workspace": _enc_workspace(graph.workspace)} if graph.workspace.slots else {}),
         "history": [
             {
                 "step": int(f.step),
@@ -436,8 +467,16 @@ def _dec_graph(data: Mapping[str, Any]) -> UnifiedGraph:
     g.port_err_ema = {str(k): float(v) for k, v in data["port_err_ema"].items()}
     g.port_base_err_ema = {str(k): float(v) for k, v in data["port_base_err_ema"].items()}
     g.port_abs_target_ema = {str(k): float(v) for k, v in data["port_abs_target_ema"].items()}
+    g.port_base_losses = {
+        str(k): [float(x) for x in data.get("port_base_losses", {}).get(k, ())]
+        for k in g.target_names
+    }
+    for k, values in data.get("port_base_losses", {}).items():
+        g.port_base_losses.setdefault(str(k), [float(x) for x in values])
     for nid, ndata in data.get("nodes", ()):
         g.nodes[str(nid)] = _dec_node(ndata)
+    if "workspace" in data:
+        g.workspace = _dec_workspace(data["workspace"])
     g.invalidate_topo()
     for fd in data.get("history", ()):
         g.history.append(
@@ -593,6 +632,8 @@ def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
 
 def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Sequence[OperationRef] = ()) -> Dict[str, Any]:
     kernel.ensure_ready()
+    if not isinstance(kernel.contract, StandardOutcomeContract):
+        raise ValueError("Checkpointing custom outcome contracts is not supported yet")
     config = asdict(kernel.config)
     # Preserve the serialized identity of previously frozen learning cores.
     if not config["enable_split_recombination"]:
@@ -600,7 +641,8 @@ def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Seque
     if not config["enable_rule_experience"]:
         del config["enable_rule_experience"]
     for key in ("enable_path_credit", "enable_local_evidence", "enable_resource_feedback",
-                "enable_capsules", "enable_capacity_shadow", "enable_long_credit"):
+                "enable_capsules", "enable_capacity_shadow", "enable_long_credit",
+                "enable_shared_computations", "enable_lifted_operators"):
         if not config[key]:
             del config[key]
     return {
@@ -814,6 +856,12 @@ def _enc_editor(editor: AtomicGraphEditor) -> Dict[str, Any]:
             for eid, ctx in editor.pending_entity_contexts.items()
         },
         "pending_strategy_receipts": dict(editor.pending_strategy_receipts),
+        **({
+            "lifted_bank": editor.lifted_bank.to_dict(_enc_expr, _enc_op_ref),
+            "pending_lifted_ops": {
+                str(k): list(v) for k, v in editor.pending_lifted_ops.items()
+            },
+        } if editor.lifted_bank.operators or editor.pending_lifted_ops else {}),
     }
 
 
@@ -839,6 +887,14 @@ def _apply_editor_state(editor: AtomicGraphEditor, data: Mapping[str, Any]) -> N
     }
     editor.pending_strategy_receipts = {
         str(eid): int(key) for eid, key in data.get("pending_strategy_receipts", {}).items()
+    }
+    if "lifted_bank" in data:
+        editor.lifted_bank = LiftedOperatorBank.from_dict(
+            data["lifted_bank"], _dec_expr, _dec_op_ref
+        )
+    editor.pending_lifted_ops = {
+        str(eid): tuple(str(op) for op in ops)
+        for eid, ops in data.get("pending_lifted_ops", {}).items()
     }
     if "pending_strategy_receipts" not in data:
         # Old checkpoints lack proposal-time forecasts. Keep local promotion
@@ -923,6 +979,9 @@ def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
     meta.rng = _dec_rng(data["rng"])
     bounds = meta.meta_agent.kernel.config.output_bounds
     meta.meta_agent = _dec_streaming_agent(data["meta_agent"])
+    # Meta-control inputs are a fixed named feature vector; absent legacy
+    # feature keys mean "no signal" for that row, not the main public API.
+    meta.meta_agent.sparse_inputs = True
     kernel = meta.meta_agent.kernel
     if not kernel.config.output_bounds and bounds:
         kernel.config = replace(kernel.config, output_bounds=bounds)
@@ -1065,6 +1124,7 @@ def _enc_streaming_agent(ag: "UnifiedSelfGrowingAgent") -> Dict[str, Any]:
         "activity": _enc_activity(ag.activity),
         "editor": _enc_editor(ag.editor),
         "shortcut_ports": sorted(ag.shortcut_ports),
+        "sparse_inputs": bool(getattr(ag, "sparse_inputs", False)),
         "edit_history": [[int(st), str(p), str(act)] for st, p, act in ag.edit_history],
         "plasticity_ctrl": _enc_plasticity(ag.plasticity_ctrl, keep_from=keep_from),
         "learning_core": (
@@ -1110,6 +1170,7 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
 
     ag = UnifiedSelfGrowingAgent.__new__(UnifiedSelfGrowingAgent)
     ag.graph = _dec_graph(data["graph"])
+    ag.sparse_inputs = bool(data.get("sparse_inputs", False))
     ag.kernel = _dec_kernel(data["kernel"], ag.graph)
     ag.long_credit = None
     if ag.kernel.config.enable_long_credit:
@@ -1159,6 +1220,9 @@ def _dec_streaming_agent(data: Mapping[str, Any]) -> "UnifiedSelfGrowingAgent":
         policy = InternalPolicy(ag, 0, model=_dec_streaming_agent(record["model"]),
                                 enable_paired_study="paired_study" in record,
                                 enable_candidate_review="retention" in record.get("paired_study", {}))
+        # Old regulation checkpoints predate sparse_inputs metadata; the
+        # internal model's partial feature rows are explicitly zero-filled.
+        policy.model.sparse_inputs = True
         if policy.study is not None:
             policy.study.restore(record["paired_study"])
         policy.rng = _dec_rng(record["rng"])

@@ -267,6 +267,10 @@ class System:
         novelty=None,
         virtual_bridge=None,
         internal_transitions=None,
+        unified_self=None,
+        passive_attributes=None,
+        component_registry=None,
+        self_interface=None,
     ):
         self.env_factory = env_factory
         self.encoder = encoder
@@ -294,7 +298,24 @@ class System:
         self.event_rule_online_review_pairs = 12
         self.node_bank = node_bank
         self.internal_transitions = internal_transitions
+        self.unified_self = unified_self
         self.edge_bank = edge_bank
+        if passive_attributes is not None:
+            from ..self_interface.passive import (
+                PassiveAttributeConfig, PassiveAttributeField,
+            )
+            if isinstance(passive_attributes, PassiveAttributeConfig):
+                if node_bank is None:
+                    raise ValueError("passive attributes require a node bank")
+                passive_attributes = PassiveAttributeField(
+                    node_bank, passive_attributes, edge_bank,
+                )
+            if not (callable(getattr(passive_attributes, "issue", None))
+                    and callable(getattr(passive_attributes, "settle", None))):
+                raise TypeError("passive_attributes must be a config or passive field")
+        self.passive_attributes = passive_attributes
+        self.component_registry = component_registry
+        self.self_interface = self_interface
         self.termination = termination
         self.stage_bridge = stage_bridge
         self.transition_shadow = None
@@ -689,6 +710,9 @@ class System:
         monitor = getattr(search, "search_monitor", None)
         operations = getattr(self, "operation_monitor", None)
         internal = getattr(self, "internal_transitions", None)
+        unified = getattr(self, "unified_self", None)
+        passive = getattr(self, "passive_attributes", None)
+        components = getattr(self, "component_registry", None)
         beam = getattr(self, "beam_monitor", None)
         reflection = self._reflection()
         if reflection is not None:
@@ -771,6 +795,12 @@ class System:
                         if last_transition is not None:
                             last_transition.info["next_register_read"] = decision.read
                             last_transition.info["next_register_second_read"] = decision.second_read
+                    if components is not None:
+                        state = components.annotate(state, {
+                            "state": state,
+                            "episode": episode,
+                            "step": step,
+                        })
                     if last_transition is not None:
                         last_transition.info["next_input_values"] = dict(
                             state.node_values
@@ -898,6 +928,18 @@ class System:
                                      history, action, forecast, last_plan)
                     if attention is not None:
                         attention_forecast = self._attention_forecast(predicted)
+                    if passive is not None:
+                        # Issue passive attributes from the frozen pre-action
+                        # core state, using V2's own prediction for this step.
+                        passive_prediction = predicted
+                        if passive_prediction is None:
+                            passive_prediction = self.world.predict(
+                                state, action, history,
+                            )
+                        passive.issue(
+                            state, episode=episode, step=step, action=action,
+                            history=history, prediction=passive_prediction,
+                        )
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
@@ -961,6 +1003,19 @@ class System:
                         self.local_learner.observe(
                             local_prediction, self._compose(observed_next),
                         )
+                    passive_report = None
+                    if passive is not None:
+                        passive_report = passive.settle(
+                            self._annotate(self._compose(observed_next))
+                        )
+                    if components is not None:
+                        components.settle({
+                            "episode": episode,
+                            "step": step,
+                            "action": int(action),
+                            "signal": signal,
+                            "prediction_error": float(prediction_error),
+                        })
                     info = {
                         "predicted_doomed": predicted_doomed,
                         "prediction_available": predicted is not None and getattr(
@@ -972,6 +1027,16 @@ class System:
                         info["action_decision_skip"] = "active_inquiry"
                     if rule_feedback is not None:
                         info["rule_feedback"] = rule_feedback
+                    if passive_report is not None:
+                        info["passive_attributes"] = {
+                            key: passive_report[key]
+                            for key in (
+                                "clock", "episode", "step", "nodes",
+                                "prediction_mae", "memory_mae",
+                                "persistence_mae", "memory_match",
+                                "memory_size",
+                            )
+                        }
                     if "stage_preview" in state.info:
                         from .stage_outcomes import executed
                         info["stage_outcomes"] = executed(state.info["stage_preview"], action)
@@ -1036,7 +1101,10 @@ class System:
                             else:
                                 reasoning.cancel()
                         if committed and query is not None:
-                            internal_frame = internal.frame(state) if internal is not None else None
+                            internal_frame = (
+                                internal.frame(state, external_action=action)
+                                if internal is not None else None
+                            )
                             query.settle(tree.frames[-1], internal_frame=internal_frame, provenance=batch)
                             if action_decision is not None and not action_decision.used_plan and query.audit:
                                 # A factual forecast can still learn. The
@@ -1072,6 +1140,7 @@ class System:
                                 shadow.close()
                             tree.truncate()
                     if tree is None or committed:
+                        decision_record = None
                         if internal is not None:
                             decision_record = internal.advance(internal_frame)
                             if decision_record is not None:
@@ -1080,6 +1149,32 @@ class System:
                                 # Terminal rows and truncated batches may not have
                                 # a later frame to supply next_input_values.
                                 info["internal_next_inputs"] = dict(internal.latest)
+                        if unified is not None:
+                            # Bound both task state and system input nodes in the
+                            # same factual transition.  When an internal decision
+                            # was proposed, its pre-action readings belong to the
+                            # input state so the model can condition on the
+                            # concrete candidate, not only on the action name.
+                            input_unified = state
+                            if (decision_record is not None and internal_frame is not None
+                                    and internal_frame.pre_values):
+                                input_unified = internal_frame.input_state()
+                            next_unified = self._state_from_observed(
+                                observed_next, signal=signal,
+                            )
+                            if components is not None:
+                                next_unified = components.annotate(next_unified, {
+                                    "state": next_unified,
+                                    "episode": episode,
+                                    "step": step + 1,
+                                })
+                            unified.observe(
+                                input_unified, action,
+                                (decision_record["action"]
+                                 if decision_record is not None else "none"),
+                                next_unified, signal=signal,
+                                episode=episode, step=step,
+                            )
                         if fast is not None:
                             arrival = self._compose(observed_next)
                             if next_circuit is not None:
@@ -1146,6 +1241,8 @@ class System:
                 recall.rules.pending = None
             if bias is not None:
                 bias.reset()
+            if passive is not None:
+                passive.cancel()
             if planner is not None and hasattr(planner, "exploring"):
                 planner.exploring = saved_exploring
         return transitions
@@ -1710,6 +1807,9 @@ class System:
                     min_separation=self.stage_bridge.min_separation,
                     min_support=self.stage_bridge.min_support,
                 )
+        unified = getattr(self, "unified_self", None)
+        if unified is not None:
+            unified.fit()
         mark_fitted = getattr(self.behavior, "mark_fitted", None)
         if callable(mark_fitted):
             mark_fitted()
@@ -1947,6 +2047,11 @@ class System:
                     if event_review and self.event_guard is not None:
                         self.event_guard.intervened = False
                     state = self._state_from_observed(observed, signal=last_signal)
+                    components = getattr(self, "component_registry", None)
+                    if components is not None:
+                        state = components.annotate(state, {
+                            "state": state, "episode": world, "step": steps,
+                        })
                     if observer is not None:
                         observer.observe(state)
                     if session is not None:
@@ -2191,6 +2296,10 @@ class System:
         self._training_inputs = None
         if getattr(self, "internal_transitions", None) is not None:
             self.internal_transitions.reset()
+        if getattr(self, "unified_self", None) is not None:
+            self.unified_self.reset()
+        if getattr(self, "passive_attributes", None) is not None:
+            self.passive_attributes.reset()
         control = self._world_rule_control()
         if control is not None:
             control.approved_version = None

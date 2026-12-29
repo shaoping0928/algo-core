@@ -32,7 +32,7 @@ def _formal_losses(rows: Sequence[HistoryFrame], port: str, probabilistic: bool)
 
 def propose_split(
     rows: Sequence[HistoryFrame], port: str, parents: Sequence[str], gates: Sequence[str],
-    *, config, min_side: int, compare_formal: bool = False,
+    *, config, contract=None, min_side: int, compare_formal: bool = False,
 ) -> tuple[SplitEvidence | None, int]:
     """Fit once, check just the winner in chronological order, never use public validation.
 
@@ -44,7 +44,7 @@ def propose_split(
     # Keep even the earliest (70/30) editor holdout blind to this decision.
     rows = [r for r in rows if port in r.targets]
     rows = rows[:int(.70 * len(rows))]
-    prob = port in config.probability_ports
+    prob = contract.is_probability(port) if contract is not None else port in config.probability_ports
     center = np.mean if prob else np.median
     best = None
     trials = 0
@@ -54,7 +54,9 @@ def propose_split(
         return np.asarray([r.node_values.get(name, np.nan) for r in batch], dtype=float)
 
     def losses(y, prediction):
-        if config.output_bounds:
+        if contract is not None:
+            prediction = np.array([contract.bounded(port, v) for v in prediction])
+        elif config.output_bounds:
             prediction = np.array([config.bounded(port, v) for v in prediction])
         return port_losses(y, prediction, prob)
 

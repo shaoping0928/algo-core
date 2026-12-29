@@ -33,7 +33,8 @@ def _fixed_demand(target, current_stage, *, observation=None):
     return target
 
 
-def build_host(source, mode="live", *, lookahead="off", improvement="off", evaluation=None):
+def build_host(source, mode="live", *, lookahead="off", improvement="off", evaluation=None,
+               unified_self=None):
     """Build a fresh host, sharing only the previously settled decision policy."""
     config = SystemConfig(max_episode_steps=3, horizon=1, stage_search=True,
                           epsilon=0., monitor_operations=True)
@@ -45,7 +46,7 @@ def build_host(source, mode="live", *, lookahead="off", improvement="off", evalu
     system = build_search_system(
         Stream, config, stage_recall=StageRecallConfig(rules=1, search=search),
         search_monitor=SearchMonitorConfig(reflection=True), node_circuit_gpu=False,
-        n_trees=3, ensemble_rounds=1)
+        n_trees=3, ensemble_rounds=1, unified_self=unified_self)
     system.planner.stage_recall.rules.reuse_retention_policy(source)
     system.fit(system.collect_round(24))
     # As in test_operation_system, isolate a known stage with a weak forecast.
