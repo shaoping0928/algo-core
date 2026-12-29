@@ -6,6 +6,8 @@ paths remain thin compatibility re-exports during migration.
 """
 from __future__ import annotations
 
+from .adapters import build_snapshot_view
+from .audit import ProgramAuditEntry, ProgramAuditLog
 from .capabilities import (
     AUTHORITY_CEILING,
     CapabilityLibrary,
@@ -105,6 +107,8 @@ __all__ = [
     "PassiveAttributeComponent",
     "PassiveAttributeConfig",
     "PassiveAttributeField",
+    "ProgramAuditEntry",
+    "ProgramAuditLog",
     "ProgramCall",
     "ProgramError",
     "ProgramResult",
@@ -121,6 +125,7 @@ __all__ = [
     "UnifiedTransition",
     "ValueType",
     "WorldModelComponent",
+    "build_snapshot_view",
     "compose_programs",
     "default_instruction_specs",
     "default_intrinsics",

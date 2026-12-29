@@ -488,6 +488,7 @@ def build_search_system(
         PassiveAttributeComponent,
         PassiveAttributeConfig,
         PassiveAttributeField,
+        ProgramAuditLog,
         ProgramRuntime,
         SelfInterface,
         SelfInterfaceConfig,
@@ -496,6 +497,7 @@ def build_search_system(
         WorldModelComponent,
     )
     config = config or SystemConfig()
+    audit_capacity = 256
     if self_interface is not None:
         if not isinstance(self_interface, SelfInterfaceConfig):
             raise TypeError("self_interface must be a SelfInterfaceConfig or None")
@@ -508,6 +510,7 @@ def build_search_system(
         unified_self = self_interface.unified
         passive_attributes = self_interface.passive
         component_protocol = self_interface.components
+        audit_capacity = self_interface.audit_capacity
     if unified_self is True:
         unified_self = UnifiedSelfConfig()
     elif unified_self is False:
@@ -915,6 +918,7 @@ def build_search_system(
             components=component_registry,
             runtime=self_runtime,
             capabilities=self_capabilities,
+            audit=ProgramAuditLog(audit_capacity),
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

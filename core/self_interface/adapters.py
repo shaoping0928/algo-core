@@ -1,0 +1,197 @@
+"""V2-facing adapters for building immutable ISA snapshot views.
+
+The helpers here are read-only: they copy numeric state/channel/attribute
+values into a ``SnapshotView`` and never mutate the V2 state, components,
+passive fields or edge bank.
+"""
+from __future__ import annotations
+
+import copy
+from math import isfinite
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from .intrinsics import EdgeView, SnapshotView
+
+
+def _copy_value(value):
+    if isinstance(value, np.ndarray):
+        return value.astype(float, copy=True)
+    if isinstance(value, (np.integer, np.floating, int, float)):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("snapshot values must be numeric, not bool")
+        number = float(value)
+        if not isfinite(number):
+            raise ValueError("snapshot values must be finite")
+        return number
+    raise ValueError(f"unsupported snapshot value type: {type(value).__name__}")
+
+
+def _state_vector(state) -> np.ndarray:
+    as_array = getattr(state, "as_array", None)
+    if callable(as_array):
+        vector = np.asarray(as_array(), dtype=float).reshape(-1)
+    else:
+        vector = np.asarray(getattr(state, "vector"), dtype=float).reshape(-1)
+    if not np.isfinite(vector).all():
+        raise ValueError("state vector must contain finite values")
+    return vector
+
+
+def _core_values(state, node_bank) -> dict[str, Any]:
+    vector = _state_vector(state)
+    core: dict[str, Any] = {}
+    if node_bank is not None:
+        for node in getattr(node_bank, "feature_nodes", ()):
+            if not getattr(node, "active", True):
+                continue
+            start = int(node.start)
+            stop = int(node.stop)
+            if stop > vector.size or start < 0:
+                raise ValueError(
+                    f"node {node.id} slice [{start}:{stop}] exceeds state dim "
+                    f"{vector.size}"
+                )
+            values = vector[start:stop]
+            key = str(int(node.id))
+            core[key] = float(values[0]) if values.size == 1 else values.copy()
+    else:
+        for index, value in enumerate(vector):
+            core[str(index)] = float(value)
+    for node_id, value in dict(getattr(state, "node_values", {}) or {}).items():
+        key = str(int(node_id))
+        if key in core:
+            continue
+        core[key] = _copy_value(value)
+    return core
+
+
+def _passive_attributes(passive) -> dict[str, Any]:
+    if passive is None:
+        return {}
+    layers = getattr(passive, "layers", None)
+    if layers is None:
+        graph = getattr(passive, "graph", None)
+        layers = getattr(graph, "layers", None)
+    if not isinstance(layers, Mapping):
+        raise TypeError("passive attributes object does not expose attribute layers")
+    attributes: dict[str, Any] = {}
+    for kind in sorted(layers):
+        layer = layers[kind]
+        if not isinstance(layer, Mapping):
+            continue
+        for node_id in sorted(layer):
+            record = layer[node_id]
+            value = getattr(record, "value", record)
+            key = f"passive:core:{int(node_id)}.{kind}"
+            if isinstance(value, np.ndarray):
+                attributes[key] = _copy_value(
+                    np.asarray(value, dtype=float).reshape(-1)
+                )
+            elif isinstance(value, (list, tuple)):
+                array = np.asarray(value, dtype=float).reshape(-1)
+                if not np.isfinite(array).all():
+                    raise ValueError("attribute value must be finite")
+                attributes[key] = array.copy()
+            else:
+                attributes[key] = _copy_value(value)
+    return attributes
+
+
+def _edge_bank_views(edge_bank, max_edges: int) -> tuple[EdgeView, ...]:
+    raw = getattr(edge_bank, "edges", ())
+    edges = raw.values() if isinstance(raw, Mapping) else raw
+    candidates = []
+    for edge in edges:
+        source = getattr(edge, "source", None)
+        target = getattr(edge, "target", None)
+        kind = getattr(edge, "kind", None)
+        weight = getattr(edge, "weight", None)
+        if source is None or target is None or kind is None or weight is None:
+            continue
+        sign = -1.0 if int(getattr(edge, "sign", 1)) < 0 else 1.0
+        value = float(weight) * sign
+        if not isfinite(value):
+            continue
+        ev = EdgeView(str(int(source)), str(int(target)), str(kind), value)
+        candidates.append(ev)
+    candidates.sort(
+        key=lambda edge: (
+            -abs(edge.weight), edge.src, edge.dst, edge.kind, edge.weight,
+        )
+    )
+    return tuple(candidates[:max_edges])
+
+
+def build_snapshot_view(
+    state,
+    *,
+    clock: int = 0,
+    version: int = 0,
+    node_bank=None,
+    components=None,
+    component_context: Mapping[str, Any] | None = None,
+    passive=None,
+    edge_bank=None,
+    edges: Sequence[EdgeView] | None = None,
+    residuals: Mapping[str, Any] | None = None,
+    max_edges: int = 512,
+) -> SnapshotView:
+    """Build one read-only ``SnapshotView`` from current V2 objects."""
+
+    for name, value in (("clock", clock), ("version", version)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if type(max_edges) is not int or max_edges < 1:
+        raise ValueError("max_edges must be a positive integer")
+
+    core = _core_values(state, node_bank)
+    channels: dict[str, Any] = {}
+    if components is not None:
+        context = {} if component_context is None else dict(component_context)
+        for name, value in components.read(context).items():
+            if isinstance(value, np.ndarray):
+                channels[name] = _copy_value(
+                    np.asarray(value, dtype=float).reshape(-1)
+                )
+            else:
+                channels[name] = _copy_value(value)
+    attributes = _passive_attributes(passive)
+
+    if edges is not None:
+        if isinstance(edges, (str, bytes)) or not isinstance(edges, Sequence):
+            raise TypeError("edges must be a sequence of EdgeView")
+        if len(edges) > max_edges:
+            raise ValueError(
+                f"explicit edges length {len(edges)} exceeds max_edges {max_edges}"
+            )
+        if any(not isinstance(edge, EdgeView) for edge in edges):
+            raise TypeError("edges must contain EdgeView entries")
+        edge_views = tuple(edges)
+    elif edge_bank is not None:
+        edge_views = _edge_bank_views(edge_bank, max_edges)
+    else:
+        edge_views = ()
+
+    if residuals is None:
+        residual_values = {}
+    else:
+        if not isinstance(residuals, Mapping):
+            raise TypeError("residuals must be a mapping")
+        residual_values = copy.deepcopy(dict(residuals))
+
+    return SnapshotView(
+        clock=clock,
+        version=version,
+        core=core,
+        channels=channels,
+        attributes=attributes,
+        residuals=residual_values,
+        edges=edge_views,
+    )
+
+
+__all__ = [
+    "build_snapshot_view",
+]

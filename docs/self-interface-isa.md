@@ -358,6 +358,8 @@ core/self_interface/
   composition.py    # ProgramCall / compose_programs 静态宏内联
   capabilities.py   # CapabilityLibrary、版本/依赖、authority 上限
   programs.py       # 用原语表达的内建通用能力程序
+  audit.py          # ProgramAuditEntry / ProgramAuditLog 有界执行审计
+  adapters.py       # V2 State / 组件 / 被动层 / EdgeBank -> SnapshotView
 ```
 
 已有协议映射：
@@ -423,12 +425,21 @@ core/self_interface/
 - `capabilities.py`：`CapabilitySpec / CapabilityLibrary`，按 id/version 注册、解析、执行、注销；authority 上限（`none <= EMIT`、`propose_only <= PROPOSE`、`controlled <= SYSTEM`）在注册前强制校验；`required_authority` 计算最低权限。
 - `programs.py`：通用内建程序工厂：`scalar_change_program`、`threshold_gate_program`、`passive_prediction_program`、`residual_gate_program`、`self_monitor_program`。
 - `protocol.py`：`ComponentSpec.programs` 可声明 `CapabilitySpec`，`ComponentRegistry` 注册时校验并命名空间化为 `<component>.<capability_id>`，提供 `programs / program_spec / execute_program`，注销时同步移除；可与 `SelfInterface` 共享同一个 `CapabilityLibrary`。
+- `ActionSpec` 能力程序绑定：
+  - `ActionSpec.program / program_version` 可指向本组件声明的 capability 或已有 qualified capability；
+  - 注册时解析并**固定版本**（后续新增版本不会静默改变绑定）；
+  - `ComponentRegistry.action_program / execute_action_program` 执行绑定程序；未绑定时报错，`invoke` 仍保留组件副作用边界；
+  - 绑定校验在注册变更前完成，失败不污染 registry/library。
+- `audit.py`：`ProgramAuditEntry / ProgramAuditLog` 有界审计，记录成功/失败、capability/version/authority、clock/state_version、cost/fuel、staged 计数和错误；`SelfInterface.execute_capability` 统一执行并写入审计，`SelfInterfaceConfig.audit_capacity` 配置容量。
+- `adapters.py`：`build_snapshot_view` 从 V2 `State`、`NodeBank`、组件通道、被动属性层、`EdgeBank`/显式边和 residual 构建只读 `SnapshotView`；所有值复制，边按权重确定性排序并受 `max_edges` 限制。
+- `loop.py` 提供显式 V2 集成入口：`System.build_self_snapshot` 与 `System.execute_self_capability`（不改变默认 `collect_round` 路径）；`reset_run_state` 清空审计。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序与 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照和 authority。
 
 尚未实现（后续切片）：
 
 - 运行期动态 `call`（当前组合是静态内联宏；`max_depth` 在组合时校验）。
-- `ActionSpec` 到能力程序入口的绑定（目前 programs 独立声明，尚未把 action invoke 路由到程序）。
-- V2 loop 的正式 `SelfInterface` 单步生命周期接入、`SnapshotView` 构建、残差结算器与 off/shadow/live 内部控制策略程序。
-- 检查点/回放、指令级审计日志与更完整的容量淘汰。
+- 在 `collect_round / evaluate` 自动生命周期中按触发器执行能力程序；当前是显式 `execute_self_capability` 入口，尚未自动调度或提交 staged 输出。
+- 残差结算器与 staged 输出提交：prediction/attribute 仍只返回和审计，未自动写入被动层或触发内部控制。
+- off / shadow / live 内部控制策略程序与 `PointerRetention` 内部操作选择收敛。
+- 检查点/回放、更多容量淘汰与说明。

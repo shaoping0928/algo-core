@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, Mapping
 
+from .audit import ProgramAuditEntry, ProgramAuditLog
 from .capabilities import CapabilityLibrary
-from .machine import ProgramRuntime
+from .intrinsics import SnapshotView
+from .machine import ProgramResult, ProgramRuntime
 from .passive import PassiveAttributeConfig, PassiveAttributeField
 from .protocol import ComponentRegistry
 from .unified import UnifiedSelfConfig, UnifiedSelfModel
@@ -22,6 +25,7 @@ class SelfInterfaceConfig:
     unified: UnifiedSelfConfig | bool | None = None
     passive: PassiveAttributeConfig | bool | None = None
     components: bool = False
+    audit_capacity: int = 256
 
     def __post_init__(self) -> None:
         unified = self.unified
@@ -40,6 +44,8 @@ class SelfInterfaceConfig:
             raise TypeError("passive must be PassiveAttributeConfig, bool or None")
         if type(self.components) is not bool:
             raise TypeError("components must be a boolean")
+        if type(self.audit_capacity) is not int or self.audit_capacity < 1:
+            raise ValueError("audit_capacity must be a positive integer")
         object.__setattr__(self, "unified", unified)
         object.__setattr__(self, "passive", passive)
 
@@ -59,6 +65,7 @@ class SelfInterface:
     components: ComponentRegistry | None = None
     runtime: ProgramRuntime = field(default_factory=ProgramRuntime)
     capabilities: CapabilityLibrary | None = None
+    audit: ProgramAuditLog = field(default_factory=ProgramAuditLog)
 
     def __post_init__(self) -> None:
         if not isinstance(self.runtime, ProgramRuntime):
@@ -69,3 +76,43 @@ class SelfInterface:
             raise TypeError("capabilities must be a CapabilityLibrary or None")
         elif self.capabilities.runtime is not self.runtime:
             raise ValueError("capabilities must use the self interface runtime")
+        if not isinstance(self.audit, ProgramAuditLog):
+            raise TypeError("audit must be a ProgramAuditLog")
+
+    def execute_capability(
+        self,
+        capability_id: str,
+        inputs: Mapping[str, Any] | None = None,
+        *,
+        version: str | None = None,
+        snapshot: SnapshotView | None = None,
+        predictor: Any = None,
+        residuals: Mapping[str, Any] | None = None,
+    ) -> ProgramResult:
+        """Execute one registered capability and record bounded audit state."""
+        if snapshot is None:
+            snapshot = SnapshotView()
+        elif not isinstance(snapshot, SnapshotView):
+            raise TypeError("snapshot must be a SnapshotView")
+        capability = self.capabilities.get(capability_id, version)
+        try:
+            result = self.capabilities.execute(
+                capability.capability_id,
+                inputs,
+                version=capability.version,
+                snapshot=snapshot,
+                predictor=predictor,
+                residuals=residuals,
+            )
+        except Exception as exc:
+            self.audit.append(ProgramAuditEntry.from_error(
+                snapshot.clock, snapshot.version, capability, exc,
+            ))
+            raise
+        self.audit.append(ProgramAuditEntry.from_result(
+            snapshot.clock, snapshot.version, capability, result,
+        ))
+        return result
+
+    def reset_audit(self) -> None:
+        self.audit.clear()

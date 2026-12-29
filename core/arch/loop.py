@@ -570,6 +570,70 @@ class System:
             )
         return self._annotate(State(vector))
 
+    def build_self_snapshot(
+        self,
+        state,
+        *,
+        clock: int = 0,
+        version: int = 0,
+        residuals=None,
+        component_context=None,
+        max_edges: int = 512,
+    ):
+        """Build the read-only ISA snapshot view for the current V2 state."""
+        from ..self_interface.adapters import build_snapshot_view
+        return build_snapshot_view(
+            state,
+            clock=clock,
+            version=version,
+            node_bank=self.node_bank,
+            components=getattr(self, "component_registry", None),
+            component_context=component_context,
+            passive=getattr(self, "passive_attributes", None),
+            edge_bank=getattr(self, "edge_bank", None),
+            residuals=residuals,
+            max_edges=max_edges,
+        )
+
+    def execute_self_capability(
+        self,
+        state,
+        capability_id: str,
+        inputs=None,
+        *,
+        version: str | None = None,
+        clock: int = 0,
+        state_version: int = 0,
+        residuals=None,
+        predictor=None,
+        component_context=None,
+        max_edges: int = 512,
+    ):
+        """Run one registered ISA capability on a V2 state snapshot.
+
+        This is an explicit opt-in facade; it does not alter the normal
+        ``collect_round`` path or execute internal operations on its own.
+        """
+        interface = getattr(self, "self_interface", None)
+        if interface is None:
+            raise ValueError("self interface is not enabled")
+        snapshot = self.build_self_snapshot(
+            state,
+            clock=clock,
+            version=state_version,
+            residuals=residuals,
+            component_context=component_context,
+            max_edges=max_edges,
+        )
+        return interface.execute_capability(
+            capability_id,
+            inputs,
+            version=version,
+            snapshot=snapshot,
+            predictor=predictor,
+            residuals=residuals,
+        )
+
     def _start_episode(self, obs: np.ndarray, history: np.ndarray) -> np.ndarray:
         self.encoder.reset()
         self.memory.reset()
@@ -2300,6 +2364,11 @@ class System:
             self.unified_self.reset()
         if getattr(self, "passive_attributes", None) is not None:
             self.passive_attributes.reset()
+        interface = getattr(self, "self_interface", None)
+        if interface is not None:
+            reset_audit = getattr(interface, "reset_audit", None)
+            if callable(reset_audit):
+                reset_audit()
         control = self._world_rule_control()
         if control is not None:
             control.approved_version = None

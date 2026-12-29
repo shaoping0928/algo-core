@@ -54,11 +54,19 @@ class ChannelSpec:
 
 @dataclass(frozen=True)
 class ActionSpec:
-    """One internal operation a component makes available to a controller."""
+    """One internal operation a component makes available to a controller.
+
+    ``program`` optionally binds the action to a capability program: either a
+    local capability declared by the same component or an existing qualified
+    capability id.  The binding is resolved and pinned to a concrete version
+    when the component is registered.
+    """
 
     name: str
     cost: float = 0.0
     description: str = ""
+    program: str | None = None
+    program_version: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _name(self.name, "action name"))
@@ -68,6 +76,24 @@ class ActionSpec:
         object.__setattr__(self, "cost", float(self.cost))
         if not isinstance(self.description, str):
             raise TypeError("action description must be a string")
+        if self.program is not None:
+            if (
+                not isinstance(self.program, str)
+                or not self.program
+                or any(char.isspace() for char in self.program)
+            ):
+                raise ValueError(
+                    "action program must be a nonempty string without whitespace"
+                )
+        if self.program_version is not None:
+            if not isinstance(self.program_version, str) or not self.program_version:
+                raise ValueError(
+                    "action program_version must be a nonempty string"
+                )
+            if self.program is None:
+                raise ValueError(
+                    "action program_version requires an action program binding"
+                )
 
 
 @dataclass(frozen=True)
@@ -395,6 +421,7 @@ class ComponentRegistry:
         self._channels: Dict[str, dict] = {}
         self._actions: Dict[str, dict] = {}
         self._component_programs: Dict[str, tuple[tuple[str, str], ...]] = {}
+        self._action_programs: Dict[str, tuple[str, str]] = {}
         self._bound_bank = None
         self._bound_names: Dict[str, tuple[str, ...]] = {}
 
@@ -406,6 +433,48 @@ class ComponentRegistry:
         if qualified not in self.capabilities:
             return False
         return version in self.capabilities.versions(qualified)
+
+    def _resolve_action_bindings(
+        self, spec: ComponentSpec,
+    ) -> dict[str, tuple[str, str]]:
+        bindings: dict[str, tuple[str, str]] = {}
+        for action in spec.actions:
+            if action.program is None:
+                continue
+            local_versions = [
+                program.version for program in spec.programs
+                if program.capability_id == action.program
+            ]
+            if local_versions:
+                qualified = f"{spec.name}.{action.program}"
+                if action.program_version is not None:
+                    if action.program_version not in local_versions:
+                        raise ValueError(
+                            f"action {action.name} references unknown local "
+                            f"program {action.program}@{action.program_version}"
+                        )
+                    version = action.program_version
+                else:
+                    version = local_versions[-1]
+            else:
+                qualified = action.program
+                if qualified not in self.capabilities:
+                    raise ValueError(
+                        f"action {action.name} references unknown capability "
+                        f"{action.program!r}"
+                    )
+                available = self.capabilities.versions(qualified)
+                if action.program_version is not None:
+                    if action.program_version not in available:
+                        raise ValueError(
+                            f"action {action.name} references unknown capability "
+                            f"version {qualified}@{action.program_version}"
+                        )
+                    version = action.program_version
+                else:
+                    version = available[-1]
+            bindings[action.name] = (qualified, version)
+        return bindings
 
     # ---- registration ----------------------------------------------------
     def register(self, component: UnifiedComponent) -> ComponentSpec:
@@ -431,6 +500,7 @@ class ComponentRegistry:
                     f"duplicate component program: {qualified}@{program.version}"
                 )
             self.capabilities.runtime.validate(program.program)
+        action_bindings = self._resolve_action_bindings(spec)
         for channel in spec.channels:
             qualified = f"{spec.name}.{channel.name}"
             self._channels[qualified] = dict(
@@ -457,6 +527,8 @@ class ComponentRegistry:
                 metadata=program.metadata,
             ))
             entries.append((qualified, program.version))
+        for action_name, binding in action_bindings.items():
+            self._action_programs[f"{spec.name}.{action_name}"] = binding
         self._components[spec.name] = component
         self._component_programs[spec.name] = tuple(entries)
         return spec
@@ -493,6 +565,37 @@ class ComponentRegistry:
 
     def action_spec(self, qualified: str) -> ActionSpec:
         return self._actions[qualified]["action"]
+
+    def action_program(self, qualified: str) -> tuple[str, str] | None:
+        if qualified not in self._actions:
+            raise KeyError(f"unknown component action: {qualified}")
+        return self._action_programs.get(qualified)
+
+    def execute_action_program(
+        self,
+        qualified_action: str,
+        inputs: Mapping[str, Any] | None = None,
+        *,
+        snapshot=None,
+        predictor=None,
+        residuals: Mapping[str, Any] | None = None,
+    ) -> ProgramResult:
+        if qualified_action not in self._actions:
+            raise KeyError(f"unknown component action: {qualified_action}")
+        binding = self._action_programs.get(qualified_action)
+        if binding is None:
+            raise ValueError(
+                f"action has no capability program binding: {qualified_action}"
+            )
+        capability_id, version = binding
+        return self.capabilities.execute(
+            capability_id,
+            inputs,
+            version=version,
+            snapshot=snapshot,
+            predictor=predictor,
+            residuals=residuals,
+        )
 
     def program_spec(
         self, qualified: str, version: str | None = None,
@@ -668,7 +771,9 @@ class ComponentRegistry:
             self._channels.pop(f"{component}.{channel.name}", None)
             self._bound_names.pop(f"{component}.{channel.name}", None)
         for action in spec.actions:
-            self._actions.pop(f"{component}.{action.name}", None)
+            qualified_action = f"{component}.{action.name}"
+            self._actions.pop(qualified_action, None)
+            self._action_programs.pop(qualified_action, None)
         for qualified, version in self._component_programs.pop(component, ()):
             try:
                 self.capabilities.unregister(qualified, version)
