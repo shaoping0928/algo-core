@@ -363,6 +363,7 @@ core/self_interface/
   attributes.py     # ProgramAttributeStore 分层属性提交与结算
   residual.py       # PendingPrediction / ResidualReport / ResidualTracker
   session.py        # ProgramTrigger / StepReport 步骤生命周期契约
+  control.py        # InternalController / ControlReport / OperationReceipt
 ```
 
 已有协议映射：
@@ -448,14 +449,24 @@ core/self_interface/
   - `collect_round` 每步 pre-action 构建冻结 `SnapshotView` 并调用 `begin_step`；真实下一状态构建后调用 `finish_step`，结果摘要写入 `transition.info["self_interface"]` / `["self_interface_settled"]`；episode 边界和 `collect_round` 结束取消未结算预测。
   - 保留显式入口 `System.build_self_snapshot` 与 `System.execute_self_capability`。
   - `reset_run_state` 调用 `reset_runtime_state`。
-- `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers`，与 `audit_capacity` 一起在 factory 中配置。
+- `control.py`：显式 opt-in 内部控制 `InternalControlConfig / InternalController / OperationReceipt / ControlReport`：
+  - `mode = off / shadow / live`，默认 `off`；
+  - 消费 `propose_operation` staged proposals，校验 clock/version、action 声明、最低 score；
+  - 按 `(-score, cost, action, index)` 确定性排序，受 `max_candidates / max_executions_per_step / max_step_cost` 限制；
+  - shadow 只生成选择/预算 receipt，不执行；
+  - live 对绑定 capability 的 action 通过 `SelfInterface.execute_capability` 执行并审计，对无绑定 action 走组件 `invoke` 边界；
+  - 未知 action、过期快照、低分、预算不足、候选溢出、执行失败均产生明确 receipt 和错误，不静默成功；
+  - receipts 有界（`history_capacity`）。
+- `SelfInterface.begin_step` 集成：有 staged proposals 且 control 非 `off` 时运行控制策略，`StepReport.control_report` 返回选择/receipts；`reset_runtime_state` 清空 receipts；`control.set_mode` 支持显式切换 shadow/live/off。
+- `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control`，与 `audit_capacity` 一起在 factory 中配置。
+- `loop.py` 的 `transition.info["self_interface"]` 在启用控制时附带 `control_mode / control_receipts / control_selected`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（3 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
 - 运行期动态 `call`（当前组合是静态内联宏；`max_depth` 在组合时校验）。
-- staged proposals / edge updates / graph edits 的实际权限决策与提交：目前只汇总在 `StepReport`/审计中，未自动执行。
-- off / shadow / live 内部控制策略程序与 `PointerRetention` 内部操作选择收敛。
+- `edge_update / bind_edge / unbind_edge` staged 输出的权限决策与实际提交；目前只汇总在 `StepReport`/审计中，未自动写入 `EdgeBank`。
+- `PointerRetention._unified_choice` 与通用 `InternalController` 的收敛；目前规则池仍有自己的统一选择路径，控制器主要用于 ISA proposal/action 边界。
 - `evaluate` 生命周期：当前评估路径不运行 triggers（保持冻结），后续可增加隔离 shadow 副本诊断。
 - 检查点/回放与完整状态序列化。

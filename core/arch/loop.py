@@ -1120,6 +1120,16 @@ class System:
                             "issued_predictions": self_step_report.issued_predictions,
                             "committed_attributes": self_step_report.committed_attributes,
                         }
+                        if self_step_report.control_report is not None:
+                            info["self_interface"]["control_mode"] = (
+                                self_step_report.control_report.mode
+                            )
+                            info["self_interface"]["control_receipts"] = len(
+                                self_step_report.control_report.receipts
+                            )
+                            info["self_interface"]["control_selected"] = len(
+                                self_step_report.control_report.selected
+                            )
                     if autonomous and inquiry_active:
                         info["action_decision_skip"] = "active_inquiry"
                     if rule_feedback is not None:

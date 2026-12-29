@@ -7,6 +7,7 @@ from typing import Any, Mapping
 from .attributes import ProgramAttributeStore
 from .audit import ProgramAuditEntry, ProgramAuditLog
 from .capabilities import CapabilityLibrary
+from .control import ControlReport, InternalControlConfig, InternalController
 from .intrinsics import SnapshotView, resolve_snapshot_ref
 from .isa import _copy_value
 from .machine import ProgramResult, ProgramRuntime
@@ -37,6 +38,9 @@ class SelfInterfaceConfig:
     residual_capacity: int = 256
     max_pending_predictions: int = 128
     program_triggers: tuple[ProgramTrigger, ...] = ()
+    internal_control: InternalControlConfig = field(
+        default_factory=InternalControlConfig,
+    )
 
     def __post_init__(self) -> None:
         unified = self.unified
@@ -79,6 +83,10 @@ class SelfInterfaceConfig:
             for j in range(i + 1, len(triggers))
         ):
             raise ValueError("duplicate program trigger")
+        if not isinstance(self.internal_control, InternalControlConfig):
+            raise TypeError(
+                "internal_control must be an InternalControlConfig"
+            )
         object.__setattr__(self, "unified", unified)
         object.__setattr__(self, "passive", passive)
         object.__setattr__(self, "program_triggers", triggers)
@@ -105,6 +113,7 @@ class SelfInterface:
     )
     residuals: ResidualTracker = field(default_factory=ResidualTracker)
     triggers: tuple[ProgramTrigger, ...] = ()
+    control: InternalController = field(default_factory=InternalController)
     clock: int = 0
 
     def __post_init__(self) -> None:
@@ -122,6 +131,8 @@ class SelfInterface:
             raise TypeError("attributes must be a ProgramAttributeStore")
         if not isinstance(self.residuals, ResidualTracker):
             raise TypeError("residuals must be a ResidualTracker")
+        if not isinstance(self.control, InternalController):
+            raise TypeError("control must be an InternalController")
         triggers = tuple(self.triggers)
         if any(not isinstance(item, ProgramTrigger) for item in triggers):
             raise TypeError("triggers must contain ProgramTrigger entries")
@@ -268,6 +279,23 @@ class SelfInterface:
                 )
         committed = self.attributes.commit(staged_attributes)
         issued = self.residuals.issue(staged_predictions, snapshot)
+        control_report = None
+        if staged_proposals and self.control.mode != "off":
+            if self.components is None:
+                control_report = ControlReport(
+                    mode=self.control.mode,
+                    considered=len(staged_proposals),
+                    reason="no_components",
+                )
+            else:
+                control_report = self.control.run(
+                    staged_proposals,
+                    snapshot=snapshot,
+                    registry=self.components,
+                    predictor=predictor,
+                    residuals=self.residuals.snapshot(),
+                    execute_capability=self.execute_capability,
+                )
         return StepReport(
             clock=snapshot.clock,
             state_version=snapshot.version,
@@ -284,6 +312,7 @@ class SelfInterface:
                 _copy_value(item) for item in staged_graph_edits
             ),
             settled_attributes=settled_attributes,
+            control_report=control_report,
         )
 
     def finish_step(self, snapshot: SnapshotView) -> tuple[ResidualReport, ...]:
@@ -308,6 +337,7 @@ class SelfInterface:
         self.audit.clear()
         self.attributes.clear()
         self.residuals.reset()
+        self.control.clear_receipts()
 
     def reset_audit(self) -> None:
         self.audit.clear()

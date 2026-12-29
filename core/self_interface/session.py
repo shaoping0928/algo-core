@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from .control import ControlReport
 from .machine import ProgramResult
 from .residual import ResidualReport
 from .isa import _copy_value
@@ -93,6 +94,7 @@ class StepReport:
     staged_edge_updates: tuple[dict, ...] = ()
     staged_graph_edits: tuple[dict, ...] = ()
     settled_attributes: int = 0
+    control_report: ControlReport | None = None
 
 
 __all__ = [

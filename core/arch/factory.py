@@ -484,6 +484,8 @@ def build_search_system(
         CapabilityLibrary,
         ComponentRegistry,
         EncoderComponent,
+        InternalControlConfig,
+        InternalController,
         MemoryComponent,
         PassiveAttributeComponent,
         PassiveAttributeConfig,
@@ -504,6 +506,7 @@ def build_search_system(
     residual_capacity = 256
     max_pending_predictions = 128
     program_triggers = ()
+    internal_control = InternalControlConfig()
     if self_interface is not None:
         if not isinstance(self_interface, SelfInterfaceConfig):
             raise TypeError("self_interface must be a SelfInterfaceConfig or None")
@@ -521,6 +524,7 @@ def build_search_system(
         residual_capacity = self_interface.residual_capacity
         max_pending_predictions = self_interface.max_pending_predictions
         program_triggers = self_interface.program_triggers
+        internal_control = self_interface.internal_control
     if unified_self is True:
         unified_self = UnifiedSelfConfig()
     elif unified_self is False:
@@ -935,6 +939,7 @@ def build_search_system(
                 max_pending=max_pending_predictions,
             ),
             triggers=program_triggers,
+            control=InternalController(internal_control),
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

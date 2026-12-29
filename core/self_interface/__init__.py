@@ -16,6 +16,13 @@ from .capabilities import (
     required_authority,
 )
 from .composition import ProgramCall, compose_programs
+from .control import (
+    CONTROL_MODES,
+    ControlReport,
+    InternalControlConfig,
+    InternalController,
+    OperationReceipt,
+)
 from .interface import SelfInterface, SelfInterfaceConfig
 from .intrinsics import (
     ATTRIBUTE_LAYERS,
@@ -86,12 +93,14 @@ __all__ = [
     "AUTHORITY_CEILING",
     "ActionSpec",
     "AttributeEntry",
+    "CONTROL_MODES",
     "CapabilityLibrary",
     "CapabilitySpec",
     "ChannelSpec",
     "ComponentAdapter",
     "ComponentRegistry",
     "ComponentSpec",
+    "ControlReport",
     "EdgeView",
     "Effect",
     "EncoderComponent",
@@ -99,6 +108,8 @@ __all__ = [
     "Instruction",
     "InstructionSpec",
     "IntrinsicContext",
+    "InternalControlConfig",
+    "InternalController",
     "InternalTransitionsComponent",
     "LayeredTransitionPredictor",
     "MAX_GRAPH_FANOUT",
@@ -106,6 +117,7 @@ __all__ = [
     "MemoryComponent",
     "NodeAttributeGraph",
     "OperandRef",
+    "OperationReceipt",
     "PREDICTION_SOURCES",
     "PassiveAttribute",
     "PassiveAttributeComponent",
