@@ -579,17 +579,23 @@ class System:
         residuals=None,
         component_context=None,
         max_edges: int = 512,
+        interface=None,
     ):
         """Build the read-only ISA snapshot view for the current V2 state."""
         from ..self_interface.adapters import build_snapshot_view
-        interface = getattr(self, "self_interface", None)
-        if residuals is None and interface is not None:
-            residuals = interface.residuals.snapshot()
+        active_interface = (
+            getattr(self, "self_interface", None)
+            if interface is None else interface
+        )
+        if residuals is None and active_interface is not None:
+            residuals = active_interface.residuals.snapshot()
         program_attributes = (
-            interface.attributes if interface is not None else None
+            active_interface.attributes
+            if active_interface is not None else None
         )
         program_edges = (
-            interface.edges if interface is not None else None
+            active_interface.edges
+            if active_interface is not None else None
         )
         return build_snapshot_view(
             state,
@@ -2158,6 +2164,65 @@ class System:
         workload = Counter()
         if shadow is not None:
             shadow = shadow.frozen()
+        shadow_interface = None
+        diagnostic = None
+        interface = getattr(self, "self_interface", None)
+        if (
+            details and not review and interface is not None
+            and getattr(interface, "triggers", ())
+            and callable(getattr(interface, "evaluation_shadow", None))
+        ):
+            shadow_interface = interface.evaluation_shadow()
+            diagnostic = {
+                "worlds": 0,
+                "steps": 0,
+                "triggered": 0,
+                "failed": 0,
+                "issued_predictions": 0,
+                "committed_attributes": 0,
+                "reports": 0,
+                "settled_predictions": 0,
+                "valid_predictions": 0,
+                "improved_predictions": 0,
+                "invalid_predictions": 0,
+                "cancelled_predictions": 0,
+                "error_sum": 0.0,
+                "baseline_error_count": 0,
+                "baseline_error_sum": 0.0,
+                "gain_count": 0,
+                "gain_sum": 0.0,
+                "control_selected": 0,
+                "control_receipts": 0,
+                "graph_receipts": 0,
+                "audit_events": 0,
+                "failure_samples": [],
+            }
+
+        def record_diagnostic_reports(reports):
+            if diagnostic is None:
+                return
+            for report in reports:
+                diagnostic["reports"] += 1
+                if report.status == "settled":
+                    diagnostic["settled_predictions"] += 1
+                    if report.error is not None:
+                        diagnostic["valid_predictions"] += 1
+                        diagnostic["error_sum"] += float(report.error)
+                        if report.improved:
+                            diagnostic["improved_predictions"] += 1
+                    if report.baseline_error is not None:
+                        diagnostic["baseline_error_count"] += 1
+                        diagnostic["baseline_error_sum"] += float(
+                            report.baseline_error
+                        )
+                    if report.gain is not None:
+                        diagnostic["gain_count"] += 1
+                        diagnostic["gain_sum"] += float(report.gain)
+                elif report.status == "invalid":
+                    diagnostic["invalid_predictions"] += 1
+                elif report.status == "cancelled":
+                    diagnostic["cancelled_predictions"] += 1
+
         with self.evaluation_mode():
             bias = getattr(self.world, "residual_bias", None)
             for world in range(int(worlds)):
@@ -2165,6 +2230,8 @@ class System:
                 session = registers.episode(world) if registers is not None else None
                 observer = (RecentObservations(world, register_slots, register_observer)
                             if register_observer is not None and session is None else None)
+                if shadow_interface is not None:
+                    shadow_interface.reset_runtime_state()
                 env = self.env_factory(seed_base + world)
                 obs = np.asarray(env.reset(), dtype=float)
                 history = np.zeros(0, dtype=float)
@@ -2214,6 +2281,55 @@ class System:
                         state, decision = session.decide(state, register_observer)
                         if register_trace is not None:
                             register_trace(decision)
+                    if shadow_interface is not None:
+                        eval_snapshot = self.build_self_snapshot(
+                            state,
+                            clock=shadow_interface.clock,
+                            version=shadow_interface.clock,
+                            component_context={
+                                "state": state,
+                                "episode": world,
+                                "step": steps,
+                            },
+                            interface=shadow_interface,
+                        )
+                        shadow_step_report = shadow_interface.begin_step(
+                            eval_snapshot,
+                        )
+                        diagnostic["steps"] += 1
+                        diagnostic["triggered"] += len(
+                            shadow_step_report.results
+                        )
+                        diagnostic["failed"] += len(
+                            shadow_step_report.failures
+                        )
+                        for capability_id, error_text in (
+                            shadow_step_report.failures
+                        ):
+                            if len(diagnostic["failure_samples"]) < 4:
+                                diagnostic["failure_samples"].append((
+                                    capability_id, error_text,
+                                ))
+                        diagnostic["issued_predictions"] += (
+                            shadow_step_report.issued_predictions
+                        )
+                        diagnostic["committed_attributes"] += (
+                            shadow_step_report.committed_attributes
+                        )
+                        if shadow_step_report.control_report is not None:
+                            diagnostic["control_selected"] += len(
+                                shadow_step_report.control_report.selected
+                            )
+                            diagnostic["control_receipts"] += len(
+                                shadow_step_report.control_report.receipts
+                            )
+                        if shadow_step_report.graph_report is not None:
+                            diagnostic["graph_receipts"] += len(
+                                shadow_step_report.graph_report.receipts
+                            )
+                        record_diagnostic_reports(
+                            shadow_step_report.residuals,
+                        )
                     self._preview_stages(state, observed)
                     query = (recall.prepare(scratch, world, state, self.stage_bridge.demand)
                              if recall else None)
@@ -2338,6 +2454,35 @@ class System:
                         )
                     else:
                         self.memory.update(observed_next, signal)
+                    if shadow_interface is not None:
+                        next_eval_state = self._state_from_observed(
+                            observed_next, signal=signal,
+                        )
+                        if components is not None:
+                            next_eval_state = components.annotate(
+                                next_eval_state,
+                                {
+                                    "state": next_eval_state,
+                                    "episode": world,
+                                    "step": steps,
+                                },
+                            )
+                        next_eval_snapshot = self.build_self_snapshot(
+                            next_eval_state,
+                            clock=shadow_interface.clock + 1,
+                            version=shadow_interface.clock + 1,
+                            component_context={
+                                "state": next_eval_state,
+                                "episode": world,
+                                "step": steps,
+                            },
+                            interface=shadow_interface,
+                        )
+                        record_diagnostic_reports(
+                            shadow_interface.finish_step(
+                                next_eval_snapshot,
+                            ),
+                        )
                     if predicted is not None:
                         errors.append(float(np.linalg.norm(
                             observed_next - self._predicted_observed(predicted)
@@ -2364,6 +2509,16 @@ class System:
                         break
                 else:
                     timeout += 1
+                if shadow_interface is not None:
+                    record_diagnostic_reports(
+                        shadow_interface.end_episode(
+                            reason="evaluation_world_end",
+                        ),
+                    )
+                    diagnostic["audit_events"] += len(
+                        shadow_interface.audit
+                    )
+                    diagnostic["worlds"] += 1
                 lengths.append(steps)
                 if shadow is not None:
                     shadow.close()
@@ -2399,6 +2554,65 @@ class System:
                     )
                 if shadow is not None:
                     result["transition_shadow"] = shadow.report()
+                if diagnostic is not None:
+                    valid = diagnostic["valid_predictions"]
+                    result["self_interface"] = {
+                        "mode": "shadow",
+                        "worlds": diagnostic["worlds"],
+                        "steps": diagnostic["steps"],
+                        "triggered": diagnostic["triggered"],
+                        "failures": diagnostic["failed"],
+                        "failure_samples": list(
+                            diagnostic["failure_samples"]
+                        ),
+                        "issued_predictions": diagnostic[
+                            "issued_predictions"
+                        ],
+                        "committed_attributes": diagnostic[
+                            "committed_attributes"
+                        ],
+                        "reports": diagnostic["reports"],
+                        "settled_predictions": diagnostic[
+                            "settled_predictions"
+                        ],
+                        "valid_predictions": valid,
+                        "improved_predictions": diagnostic[
+                            "improved_predictions"
+                        ],
+                        "improved_rate": (
+                            diagnostic["improved_predictions"] / valid
+                            if valid else 0.0
+                        ),
+                        "invalid_predictions": diagnostic[
+                            "invalid_predictions"
+                        ],
+                        "cancelled_predictions": diagnostic[
+                            "cancelled_predictions"
+                        ],
+                        "mean_error": (
+                            diagnostic["error_sum"] / valid
+                            if valid else 0.0
+                        ),
+                        "mean_baseline_error": (
+                            diagnostic["baseline_error_sum"]
+                            / diagnostic["baseline_error_count"]
+                            if diagnostic["baseline_error_count"]
+                            else 0.0
+                        ),
+                        "mean_gain": (
+                            diagnostic["gain_sum"]
+                            / diagnostic["gain_count"]
+                            if diagnostic["gain_count"] else 0.0
+                        ),
+                        "control_selected": diagnostic[
+                            "control_selected"
+                        ],
+                        "control_receipts": diagnostic[
+                            "control_receipts"
+                        ],
+                        "graph_receipts": diagnostic["graph_receipts"],
+                        "audit_events": diagnostic["audit_events"],
+                    }
                 result["world_steps"] = lengths
                 result["world_returns"] = world_returns
                 result["world_net_returns"] = world_net_returns

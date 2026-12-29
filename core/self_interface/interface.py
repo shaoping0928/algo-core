@@ -1,7 +1,7 @@
 """Single entry types for the consolidated V2 self interface."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 from .attributes import ProgramAttributeStore
@@ -366,6 +366,38 @@ class SelfInterface:
         self.residuals.reset()
         self.control.clear_receipts()
         self.edges.reset()
+
+    def evaluation_shadow(self) -> "SelfInterface":
+        """Return an isolated, read-only diagnostic interface for evaluation.
+
+        Shared read-only services (runtime, capabilities, components, passive
+        field) are reused, while all mutable lifecycle stores are fresh and the
+        controller is forced into ``shadow`` mode so evaluation can never
+        execute internal operations or grant authority.
+        """
+        return SelfInterface(
+            unified=self.unified,
+            passive=self.passive,
+            components=self.components,
+            runtime=self.runtime,
+            capabilities=self.capabilities,
+            audit=ProgramAuditLog(self.audit.capacity),
+            attributes=ProgramAttributeStore(self.attributes.capacity),
+            residuals=ResidualTracker(
+                capacity=self.residuals.capacity,
+                max_pending=self.residuals.max_pending,
+                ema_rate=self.residuals.ema_rate,
+            ),
+            triggers=self.triggers,
+            control=InternalController(replace(
+                self.control.config, mode="shadow",
+            )),
+            edges=ProgramGraphStore(
+                capacity=self.edges.capacity,
+                history_capacity=self.edges.history_capacity,
+            ),
+            max_graph_edits_per_step=self.max_graph_edits_per_step,
+        )
 
     def reset_audit(self) -> None:
         self.audit.clear()
