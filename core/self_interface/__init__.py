@@ -23,6 +23,7 @@ from .control import (
     InternalController,
     OperationReceipt,
 )
+from .graph import GraphCommitReport, GraphEditReceipt, ProgramGraphStore
 from .interface import SelfInterface, SelfInterfaceConfig
 from .intrinsics import (
     ATTRIBUTE_LAYERS,
@@ -104,6 +105,8 @@ __all__ = [
     "EdgeView",
     "Effect",
     "EncoderComponent",
+    "GraphCommitReport",
+    "GraphEditReceipt",
     "INTRINSIC_OPCODES",
     "Instruction",
     "InstructionSpec",
@@ -129,6 +132,7 @@ __all__ = [
     "ProgramAuditLog",
     "ProgramCall",
     "ProgramError",
+    "ProgramGraphStore",
     "ProgramResult",
     "ProgramRuntime",
     "ProgramSpec",

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .control import ControlReport
+from .graph import GraphCommitReport
 from .machine import ProgramResult
 from .residual import ResidualReport
 from .isa import _copy_value
@@ -95,6 +96,7 @@ class StepReport:
     staged_graph_edits: tuple[dict, ...] = ()
     settled_attributes: int = 0
     control_report: ControlReport | None = None
+    graph_report: GraphCommitReport | None = None
 
 
 __all__ = [

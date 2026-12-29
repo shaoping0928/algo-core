@@ -492,6 +492,7 @@ def build_search_system(
         PassiveAttributeField,
         ProgramAttributeStore,
         ProgramAuditLog,
+        ProgramGraphStore,
         ProgramRuntime,
         ResidualTracker,
         SelfInterface,
@@ -507,6 +508,9 @@ def build_search_system(
     max_pending_predictions = 128
     program_triggers = ()
     internal_control = InternalControlConfig()
+    edge_capacity = 512
+    edge_receipt_capacity = 256
+    max_graph_edits_per_step = 8
     if self_interface is not None:
         if not isinstance(self_interface, SelfInterfaceConfig):
             raise TypeError("self_interface must be a SelfInterfaceConfig or None")
@@ -525,6 +529,9 @@ def build_search_system(
         max_pending_predictions = self_interface.max_pending_predictions
         program_triggers = self_interface.program_triggers
         internal_control = self_interface.internal_control
+        edge_capacity = self_interface.edge_capacity
+        edge_receipt_capacity = self_interface.edge_receipt_capacity
+        max_graph_edits_per_step = self_interface.max_graph_edits_per_step
     if unified_self is True:
         unified_self = UnifiedSelfConfig()
     elif unified_self is False:
@@ -940,6 +947,11 @@ def build_search_system(
             ),
             triggers=program_triggers,
             control=InternalController(internal_control),
+            edges=ProgramGraphStore(
+                capacity=edge_capacity,
+                history_capacity=edge_receipt_capacity,
+            ),
+            max_graph_edits_per_step=max_graph_edits_per_step,
         )
         if any(item is not None for item in (
             unified_model, passive_field, component_registry,

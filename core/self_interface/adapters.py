@@ -141,6 +141,7 @@ def build_snapshot_view(
     component_context: Mapping[str, Any] | None = None,
     passive=None,
     program_attributes=None,
+    program_edges=None,
     edge_bank=None,
     edges: Sequence[EdgeView] | None = None,
     residuals: Mapping[str, Any] | None = None,
@@ -195,6 +196,22 @@ def build_snapshot_view(
         edge_views = _edge_bank_views(edge_bank, max_edges)
     else:
         edge_views = ()
+    if program_edges is not None:
+        snapshot_edges = getattr(program_edges, "snapshot_edges", None)
+        if not callable(snapshot_edges):
+            raise TypeError(
+                "program_edges must expose a callable snapshot_edges()"
+            )
+        merged = tuple(snapshot_edges(edge_views))
+        if any(not isinstance(edge, EdgeView) for edge in merged):
+            raise TypeError("program_edges produced non-EdgeView entries")
+        edge_views = tuple(sorted(
+            merged,
+            key=lambda edge: (
+                -abs(edge.weight), edge.src, edge.dst, edge.kind,
+                edge.weight,
+            ),
+        )[:max_edges])
 
     if residuals is None:
         residual_values = {}

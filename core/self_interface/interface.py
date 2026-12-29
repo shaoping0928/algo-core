@@ -8,6 +8,7 @@ from .attributes import ProgramAttributeStore
 from .audit import ProgramAuditEntry, ProgramAuditLog
 from .capabilities import CapabilityLibrary
 from .control import ControlReport, InternalControlConfig, InternalController
+from .graph import GraphCommitReport, ProgramGraphStore
 from .intrinsics import SnapshotView, resolve_snapshot_ref
 from .isa import _copy_value
 from .machine import ProgramResult, ProgramRuntime
@@ -41,6 +42,9 @@ class SelfInterfaceConfig:
     internal_control: InternalControlConfig = field(
         default_factory=InternalControlConfig,
     )
+    edge_capacity: int = 512
+    edge_receipt_capacity: int = 256
+    max_graph_edits_per_step: int = 8
 
     def __post_init__(self) -> None:
         unified = self.unified
@@ -61,7 +65,8 @@ class SelfInterfaceConfig:
             raise TypeError("components must be a boolean")
         for name in (
             "audit_capacity", "attribute_capacity", "residual_capacity",
-            "max_pending_predictions",
+            "max_pending_predictions", "edge_capacity",
+            "edge_receipt_capacity", "max_graph_edits_per_step",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -114,6 +119,8 @@ class SelfInterface:
     residuals: ResidualTracker = field(default_factory=ResidualTracker)
     triggers: tuple[ProgramTrigger, ...] = ()
     control: InternalController = field(default_factory=InternalController)
+    edges: ProgramGraphStore = field(default_factory=ProgramGraphStore)
+    max_graph_edits_per_step: int = 8
     clock: int = 0
 
     def __post_init__(self) -> None:
@@ -133,6 +140,13 @@ class SelfInterface:
             raise TypeError("residuals must be a ResidualTracker")
         if not isinstance(self.control, InternalController):
             raise TypeError("control must be an InternalController")
+        if not isinstance(self.edges, ProgramGraphStore):
+            raise TypeError("edges must be a ProgramGraphStore")
+        if (
+            type(self.max_graph_edits_per_step) is not int
+            or self.max_graph_edits_per_step < 1
+        ):
+            raise ValueError("max_graph_edits_per_step must be a positive integer")
         triggers = tuple(self.triggers)
         if any(not isinstance(item, ProgramTrigger) for item in triggers):
             raise TypeError("triggers must contain ProgramTrigger entries")
@@ -296,6 +310,18 @@ class SelfInterface:
                     residuals=self.residuals.snapshot(),
                     execute_capability=self.execute_capability,
                 )
+        graph_report = None
+        if (
+            (staged_edge_updates or staged_graph_edits)
+            and self.control.mode != "off"
+        ):
+            graph_report = self.edges.commit(
+                staged_edge_updates,
+                staged_graph_edits,
+                snapshot=snapshot,
+                mode=self.control.mode,
+                max_edits=self.max_graph_edits_per_step,
+            )
         return StepReport(
             clock=snapshot.clock,
             state_version=snapshot.version,
@@ -313,6 +339,7 @@ class SelfInterface:
             ),
             settled_attributes=settled_attributes,
             control_report=control_report,
+            graph_report=graph_report,
         )
 
     def finish_step(self, snapshot: SnapshotView) -> tuple[ResidualReport, ...]:
@@ -338,6 +365,7 @@ class SelfInterface:
         self.attributes.clear()
         self.residuals.reset()
         self.control.clear_receipts()
+        self.edges.reset()
 
     def reset_audit(self) -> None:
         self.audit.clear()

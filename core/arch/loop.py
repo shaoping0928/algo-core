@@ -588,6 +588,9 @@ class System:
         program_attributes = (
             interface.attributes if interface is not None else None
         )
+        program_edges = (
+            interface.edges if interface is not None else None
+        )
         return build_snapshot_view(
             state,
             clock=clock,
@@ -597,6 +600,7 @@ class System:
             component_context=component_context,
             passive=getattr(self, "passive_attributes", None),
             program_attributes=program_attributes,
+            program_edges=program_edges,
             edge_bank=getattr(self, "edge_bank", None),
             residuals=residuals,
             max_edges=max_edges,
@@ -1129,6 +1133,14 @@ class System:
                             )
                             info["self_interface"]["control_selected"] = len(
                                 self_step_report.control_report.selected
+                            )
+                        if self_step_report.graph_report is not None:
+                            info["self_interface"]["graph_receipts"] = len(
+                                self_step_report.graph_report.receipts
+                            )
+                            info["self_interface"]["graph_applied"] = sum(
+                                1 for receipt in self_step_report.graph_report.receipts
+                                if receipt.status == "applied"
                             )
                     if autonomous and inquiry_active:
                         info["action_decision_skip"] = "active_inquiry"
