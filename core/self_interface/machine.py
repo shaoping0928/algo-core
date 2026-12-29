@@ -50,6 +50,25 @@ class ProgramResult:
     staged_graph_edits: tuple[dict, ...] = ()
 
 
+@dataclass
+class _CallBudget:
+    steps: int = 0
+    cost: float = 0.0
+    max_fuel: int = 0
+    max_cost: float | None = None
+    max_depth: int = 0
+
+
+@dataclass
+class _FrameOutcome:
+    outputs: dict[str, Any]
+    staged_predictions: tuple[dict, ...]
+    staged_attributes: tuple[dict, ...]
+    staged_proposals: tuple[dict, ...]
+    staged_edge_updates: tuple[dict, ...]
+    staged_graph_edits: tuple[dict, ...]
+
+
 def _numeric(value, name="value") -> np.ndarray:
     if isinstance(value, (bool, np.bool_)):
         raise ProgramError(f"{name} must be numeric, not bool")
@@ -172,139 +191,249 @@ class ProgramRuntime:
             return ValueType("key")
         return ValueType("any")
 
-    def validate(self, program: ProgramSpec) -> ProgramSpec:
+    def validate(
+        self,
+        program: ProgramSpec,
+        *,
+        call_resolver: Callable[[str, str | None], ProgramSpec] | None = None,
+    ) -> ProgramSpec:
+        return self._validate(program, call_resolver=call_resolver, stack=set())
+
+    @staticmethod
+    def _resolve_call(
+        index: int,
+        instruction,
+        call_resolver: Callable[[str, str | None], ProgramSpec] | None,
+    ) -> ProgramSpec:
+        params = instruction.params
+        extra = set(params) - {"capability_id", "version"}
+        if extra:
+            raise ProgramValidationError(
+                f"instruction {index} (call) has unsupported params: "
+                f"{sorted(extra)}"
+            )
+        capability_id = params.get("capability_id")
+        if (
+            not isinstance(capability_id, str)
+            or not capability_id
+            or any(char.isspace() for char in capability_id)
+        ):
+            raise ProgramValidationError(
+                f"instruction {index} (call) requires a nonempty capability_id"
+            )
+        version = params.get("version")
+        if version is not None and (
+            not isinstance(version, str) or not version
+        ):
+            raise ProgramValidationError(
+                f"instruction {index} (call) version must be nonempty string or None"
+            )
+        if call_resolver is None:
+            raise ProgramValidationError(
+                f"instruction {index} (call) requires a call resolver"
+            )
+        try:
+            callee = call_resolver(capability_id, version)
+        except Exception as exc:
+            raise ProgramValidationError(
+                f"instruction {index} (call) cannot resolve "
+                f"{capability_id!r}@{version!r}: {exc}"
+            ) from exc
+        if not isinstance(callee, ProgramSpec):
+            raise ProgramValidationError(
+                f"instruction {index} (call) resolver returned "
+                f"{type(callee).__name__}, expected ProgramSpec"
+            )
+        return callee
+
+    def _validate(
+        self,
+        program: ProgramSpec,
+        *,
+        call_resolver,
+        stack: set[int],
+    ) -> ProgramSpec:
         if not isinstance(program, ProgramSpec):
             raise TypeError("program must be a ProgramSpec")
-        labels = {
-            item.label: index
-            for index, item in enumerate(program.instructions)
-            if item.label is not None
-        }
-        input_types = {name: value_type for name, value_type in program.inputs}
-        temp_types: dict[str, ValueType] = {}
-        for index, instruction in enumerate(program.instructions):
-            spec = self.specs.get(instruction.opcode)
-            if spec is None:
-                raise ProgramValidationError(
-                    f"unknown instruction at {index}: {instruction.opcode}"
-                )
-            if len(instruction.inputs) != len(spec.inputs):
-                raise ProgramValidationError(
-                    f"instruction {index} ({instruction.opcode}) expects "
-                    f"{len(spec.inputs)} inputs, got {len(instruction.inputs)}"
-                )
-            if len(instruction.outputs) not in (0, len(spec.outputs)):
-                raise ProgramValidationError(
-                    f"instruction {index} ({instruction.opcode}) writes "
-                    f"{len(instruction.outputs)} outputs, expected "
-                    f"0 or {len(spec.outputs)}"
-                )
-            if EFFECT_RANK[spec.effect] > EFFECT_RANK[program.max_effect]:
-                raise ProgramValidationError(
-                    f"instruction {index} ({instruction.opcode}) effect "
-                    f"{spec.effect.value} exceeds program max_effect "
-                    f"{program.max_effect.value}"
-                )
-            if instruction.opcode in ("jump", "branch_if", "loop_bounded"):
-                if instruction.target is None or instruction.target not in labels:
+        if id(program) in stack:
+            raise ProgramValidationError("recursive program calls are not allowed")
+        stack.add(id(program))
+        try:
+            labels = {
+                item.label: index
+                for index, item in enumerate(program.instructions)
+                if item.label is not None
+            }
+            input_types = {name: value_type for name, value_type in program.inputs}
+            temp_types: dict[str, ValueType] = {}
+            call_callees: dict[int, ProgramSpec] = {}
+            for index, instruction in enumerate(program.instructions):
+                spec = self.specs.get(instruction.opcode)
+                if spec is None:
                     raise ProgramValidationError(
-                        f"instruction {index} ({instruction.opcode}) requires "
-                        "a valid target label"
+                        f"unknown instruction at {index}: {instruction.opcode}"
                     )
-            elif instruction.target is not None and instruction.target not in labels:
-                raise ProgramValidationError(
-                    f"instruction {index} targets unknown label {instruction.target!r}"
-                )
-            if instruction.opcode == "const" and "value" not in instruction.params:
-                raise ProgramValidationError(
-                    f"instruction {index} (const) requires params['value']"
-                )
-            if instruction.opcode == "loop_bounded":
-                value = instruction.params.get("max_iterations")
-                if type(value) is not int or value < 1:
-                    raise ProgramValidationError(
-                        f"instruction {index} (loop_bounded) requires "
-                        "positive integer max_iterations"
-                    )
-            if instruction.opcode == "slice":
-                for key in ("start", "length"):
-                    value = instruction.params.get(key)
-                    if type(value) is not int or value < 0:
+                if instruction.opcode == "call":
+                    callee = self._resolve_call(index, instruction, call_resolver)
+                    if len(instruction.inputs) != len(callee.inputs):
                         raise ProgramValidationError(
-                            f"instruction {index} (slice) requires "
-                            f"nonnegative integer {key}"
+                            f"instruction {index} (call) expects "
+                            f"{len(callee.inputs)} inputs, got "
+                            f"{len(instruction.inputs)}"
                         )
-            if instruction.opcode in ("emit_prediction", "emit_attribute"):
-                self._validate_emit_params(index, instruction.params)
-            elif instruction.opcode == "predict":
-                self._validate_predict_params(index, instruction.params)
-            elif instruction.opcode == "neighbor_reduce":
-                self._validate_graph_params(index, instruction.params)
-            elif instruction.opcode == "propose_operation":
-                for key in ("component", "operation"):
-                    value = instruction.params.get(key)
-                    if not isinstance(value, str) or not value:
+                    if len(instruction.outputs) != len(callee.outputs):
                         raise ProgramValidationError(
-                            f"instruction {index} (propose_operation) requires "
-                            f"nonempty {key!r}"
+                            f"instruction {index} (call) writes "
+                            f"{len(instruction.outputs)} outputs, expected "
+                            f"{len(callee.outputs)}"
                         )
-                extra = instruction.params.get("params", {})
-                if not isinstance(extra, Mapping):
-                    raise ProgramValidationError(
-                        f"instruction {index} (propose_operation) params must "
-                        "be a mapping"
+                    if EFFECT_RANK[callee.max_effect] > EFFECT_RANK[program.max_effect]:
+                        raise ProgramValidationError(
+                            f"instruction {index} (call) target effect "
+                            f"{callee.max_effect.value} exceeds program "
+                            f"max_effect {program.max_effect.value}"
+                        )
+                    if program.max_depth < callee.max_depth + 1:
+                        raise ProgramValidationError(
+                            f"instruction {index} (call) requires max_depth >= "
+                            f"{callee.max_depth + 1}, got {program.max_depth}"
+                        )
+                    if id(callee) in stack:
+                        raise ProgramValidationError(
+                            "recursive program calls are not allowed"
+                        )
+                    self._validate(
+                        callee, call_resolver=call_resolver, stack=stack,
                     )
-            elif instruction.opcode == "snapshot_read":
-                ref = instruction.params.get("ref")
-                if (not isinstance(ref, str) or ":" not in ref
-                        or ref.split(":", 1)[0] not in (
-                            "core", "self", "attr", "residual",
-                        )):
+                    call_callees[index] = callee
+                    output_types = tuple(value_type for _, value_type in callee.outputs)
+                else:
+                    if len(instruction.inputs) != len(spec.inputs):
+                        raise ProgramValidationError(
+                            f"instruction {index} ({instruction.opcode}) expects "
+                            f"{len(spec.inputs)} inputs, got {len(instruction.inputs)}"
+                        )
+                    if len(instruction.outputs) not in (0, len(spec.outputs)):
+                        raise ProgramValidationError(
+                            f"instruction {index} ({instruction.opcode}) writes "
+                            f"{len(instruction.outputs)} outputs, expected "
+                            f"0 or {len(spec.outputs)}"
+                        )
+                    if EFFECT_RANK[spec.effect] > EFFECT_RANK[program.max_effect]:
+                        raise ProgramValidationError(
+                            f"instruction {index} ({instruction.opcode}) effect "
+                            f"{spec.effect.value} exceeds program max_effect "
+                            f"{program.max_effect.value}"
+                        )
+                    output_types = spec.outputs
+                if instruction.opcode in ("jump", "branch_if", "loop_bounded"):
+                    if instruction.target is None or instruction.target not in labels:
+                        raise ProgramValidationError(
+                            f"instruction {index} ({instruction.opcode}) requires "
+                            "a valid target label"
+                        )
+                elif instruction.target is not None and instruction.target not in labels:
                     raise ProgramValidationError(
-                        f"instruction {index} (snapshot_read) requires a valid "
-                        "snapshot reference"
+                        f"instruction {index} targets unknown label {instruction.target!r}"
                     )
-            elif instruction.opcode == "query_residual":
-                target = instruction.params.get("target")
-                if not isinstance(target, str) or not target:
+                if instruction.opcode == "const" and "value" not in instruction.params:
                     raise ProgramValidationError(
-                        f"instruction {index} (query_residual) requires a "
-                        "nonempty target"
+                        f"instruction {index} (const) requires params['value']"
                     )
-            for name, out_type in zip(instruction.outputs, spec.outputs):
-                existing = temp_types.get(name)
-                if existing is None:
-                    temp_types[name] = out_type
-                elif existing != out_type:
-                    temp_types[name] = ValueType("any")
+                if instruction.opcode == "loop_bounded":
+                    value = instruction.params.get("max_iterations")
+                    if type(value) is not int or value < 1:
+                        raise ProgramValidationError(
+                            f"instruction {index} (loop_bounded) requires "
+                            "positive integer max_iterations"
+                        )
+                if instruction.opcode == "slice":
+                    for key in ("start", "length"):
+                        value = instruction.params.get(key)
+                        if type(value) is not int or value < 0:
+                            raise ProgramValidationError(
+                                f"instruction {index} (slice) requires "
+                                f"nonnegative integer {key}"
+                            )
+                if instruction.opcode in ("emit_prediction", "emit_attribute"):
+                    self._validate_emit_params(index, instruction.params)
+                elif instruction.opcode == "predict":
+                    self._validate_predict_params(index, instruction.params)
+                elif instruction.opcode == "neighbor_reduce":
+                    self._validate_graph_params(index, instruction.params)
+                elif instruction.opcode == "propose_operation":
+                    for key in ("component", "operation"):
+                        value = instruction.params.get(key)
+                        if not isinstance(value, str) or not value:
+                            raise ProgramValidationError(
+                                f"instruction {index} (propose_operation) requires "
+                                f"nonempty {key!r}"
+                            )
+                    extra = instruction.params.get("params", {})
+                    if not isinstance(extra, Mapping):
+                        raise ProgramValidationError(
+                            f"instruction {index} (propose_operation) params must "
+                            "be a mapping"
+                        )
+                elif instruction.opcode == "snapshot_read":
+                    ref = instruction.params.get("ref")
+                    if (not isinstance(ref, str) or ":" not in ref
+                            or ref.split(":", 1)[0] not in (
+                                "core", "self", "attr", "residual",
+                            )):
+                        raise ProgramValidationError(
+                            f"instruction {index} (snapshot_read) requires a valid "
+                            "snapshot reference"
+                        )
+                elif instruction.opcode == "query_residual":
+                    target = instruction.params.get("target")
+                    if not isinstance(target, str) or not target:
+                        raise ProgramValidationError(
+                            f"instruction {index} (query_residual) requires a "
+                            "nonempty target"
+                        )
+                for name, out_type in zip(instruction.outputs, output_types):
+                    existing = temp_types.get(name)
+                    if existing is None:
+                        temp_types[name] = out_type
+                    elif existing != out_type:
+                        temp_types[name] = ValueType("any")
 
-        for index, instruction in enumerate(program.instructions):
-            spec = self.specs[instruction.opcode]
-            for position, (operand, expected) in enumerate(
-                zip(instruction.inputs, spec.inputs)
-            ):
-                actual = self._static_operand_type(
-                    operand, input_types, temp_types,
-                    where=f"instruction {index} ({instruction.opcode}) input {position}",
-                )
-                if not self._compatible(expected, actual):
-                    raise ProgramValidationError(
-                        f"instruction {index} ({instruction.opcode}) input "
-                        f"{position} expects {expected.kind}"
-                        + (f"[{expected.width}]" if expected.kind == "vector" else "")
-                        + f", got {actual.kind}"
-                        + (f"[{actual.width}]" if actual.kind == "vector" else "")
+            for index, instruction in enumerate(program.instructions):
+                spec = self.specs[instruction.opcode]
+                if instruction.opcode == "call":
+                    expected_inputs = tuple(
+                        value_type for _, value_type in call_callees[index].inputs
                     )
-        for name, output_type in program.outputs:
-            operand = program.output_map[name]
-            actual = self._static_operand_type(
-                operand, input_types, temp_types, where=f"output {name}",
-            )
-            if not self._compatible(output_type, actual):
-                raise ProgramValidationError(
-                    f"output {name} expects {output_type.kind}, got {actual.kind}"
+                else:
+                    expected_inputs = spec.inputs
+                for position, (operand, expected) in enumerate(
+                    zip(instruction.inputs, expected_inputs)
+                ):
+                    actual = self._static_operand_type(
+                        operand, input_types, temp_types,
+                        where=f"instruction {index} ({instruction.opcode}) input {position}",
+                    )
+                    if not self._compatible(expected, actual):
+                        raise ProgramValidationError(
+                            f"instruction {index} ({instruction.opcode}) input "
+                            f"{position} expects {expected.kind}"
+                            + (f"[{expected.width}]" if expected.kind == "vector" else "")
+                            + f", got {actual.kind}"
+                            + (f"[{actual.width}]" if actual.kind == "vector" else "")
+                        )
+            for name, output_type in program.outputs:
+                operand = program.output_map[name]
+                actual = self._static_operand_type(
+                    operand, input_types, temp_types, where=f"output {name}",
                 )
-        return program
+                if not self._compatible(output_type, actual):
+                    raise ProgramValidationError(
+                        f"output {name} expects {output_type.kind}, got {actual.kind}"
+                    )
+            return program
+        finally:
+            stack.discard(id(program))
 
     @staticmethod
     def _validate_emit_params(index: int, params: Mapping[str, Any]) -> None:
@@ -361,7 +490,6 @@ class ProgramRuntime:
                     f"instruction {index} confidence must lie in [0, 1]"
                 )
 
-    @staticmethod
     @staticmethod
     def _validate_graph_params(index: int, params: Mapping[str, Any]) -> None:
         reducer = params.get("reducer", "sum")
@@ -598,37 +726,38 @@ class ProgramRuntime:
             return int(vector.size)
         raise ProgramError(f"unsupported builtin: {opcode}")
 
-    def execute(
-        self,
-        program: ProgramSpec,
-        inputs: Mapping[str, Any] | None = None,
-        *,
-        snapshot: SnapshotView | None = None,
-        predictor=None,
-        residuals: Mapping[str, Any] | None = None,
-    ) -> ProgramResult:
-        self.validate(program)
-        if not isinstance(program, ProgramSpec):
-            raise TypeError("program must be a ProgramSpec")
-        if snapshot is None:
-            snapshot = SnapshotView()
-        elif not isinstance(snapshot, SnapshotView):
-            raise TypeError("snapshot must be SnapshotView")
+    @staticmethod
+    def _coerce_inputs(program: ProgramSpec, inputs) -> dict[str, Any]:
         inputs = {} if inputs is None else dict(inputs)
-        declared_inputs = {name for name, _ in program.inputs}
-        if set(inputs) - declared_inputs:
+        declared = {name for name, _ in program.inputs}
+        extra = set(inputs) - declared
+        if extra:
             raise ProgramError(
-                f"unknown program inputs: {sorted(set(inputs) - declared_inputs)}"
+                f"unknown program inputs: {sorted(extra)}"
             )
-        input_values = {}
+        values = {}
         for name, value_type in program.inputs:
             if name not in inputs:
                 raise ProgramError(f"missing program input: {name}")
             try:
-                input_values[name] = value_type.coerce(inputs[name])
+                values[name] = value_type.coerce(inputs[name])
             except ValueError as exc:
                 raise ProgramError(f"input {name}: {exc}") from exc
+        return values
 
+    def _run_frame(
+        self,
+        program: ProgramSpec,
+        inputs,
+        *,
+        snapshot: SnapshotView,
+        predictor,
+        residuals: Mapping[str, Any] | None,
+        call_resolver,
+        shared: _CallBudget,
+        depth: int,
+    ) -> _FrameOutcome:
+        input_values = self._coerce_inputs(program, inputs)
         labels = {
             item.label: index
             for index, item in enumerate(program.instructions)
@@ -643,20 +772,64 @@ class ProgramRuntime:
         temps: dict[str, Any] = {}
         loop_counts: dict[int, int] = {}
         pc = 0
-        steps = 0
-        cost = 0.0
+        local_steps = 0
+        local_cost = 0.0
         while pc < len(program.instructions):
-            if steps >= program.max_fuel:
+            if local_steps >= program.max_fuel or shared.steps >= shared.max_fuel:
                 raise ProgramError("program fuel exhausted")
             instruction = program.instructions[pc]
             spec = self.specs[instruction.opcode]
-            steps += 1
-            cost += spec.cost
+            local_steps += 1
+            shared.steps += 1
+            local_cost += spec.cost
+            shared.cost += spec.cost
             if (program.max_cost is not None
-                    and cost > program.max_cost + 1e-12):
+                    and local_cost > program.max_cost + 1e-12):
                 raise ProgramError("program cost cap exceeded")
-            context.steps = steps
-            context.cost = cost
+            if (shared.max_cost is not None
+                    and shared.cost > shared.max_cost + 1e-12):
+                raise ProgramError("program cost cap exceeded")
+            context.steps = local_steps
+            context.cost = local_cost
+            if instruction.opcode == "call":
+                callee = self._resolve_call(pc, instruction, call_resolver)
+                if depth + 1 > shared.max_depth:
+                    raise ProgramError("call depth exceeded")
+                callee_inputs = {}
+                for (name, value_type), operand in zip(
+                    callee.inputs, instruction.inputs,
+                ):
+                    value = self._resolve(
+                        operand, input_values, temps, snapshot,
+                    )
+                    try:
+                        callee_inputs[name] = value_type.coerce(value)
+                    except ValueError as exc:
+                        raise ProgramError(
+                            f"instruction {pc} (call) input {name}: {exc}"
+                        ) from exc
+                outcome = self._run_frame(
+                    callee,
+                    callee_inputs,
+                    snapshot=snapshot,
+                    predictor=predictor,
+                    residuals=context.residuals,
+                    call_resolver=call_resolver,
+                    shared=shared,
+                    depth=depth + 1,
+                )
+                for name, value in zip(
+                    instruction.outputs,
+                    (outcome.outputs[out] for out, _ in callee.outputs),
+                ):
+                    temps[name] = _copy(value)
+                context.staged_predictions.extend(outcome.staged_predictions)
+                context.staged_attributes.extend(outcome.staged_attributes)
+                context.staged_proposals.extend(outcome.staged_proposals)
+                context.staged_edge_updates.extend(outcome.staged_edge_updates)
+                context.staged_graph_edits.extend(outcome.staged_graph_edits)
+                pc += 1
+                continue
             resolved = []
             for operand, expected in zip(instruction.inputs, spec.inputs):
                 value = self._resolve(
@@ -744,24 +917,65 @@ class ProgramRuntime:
                 outputs[name] = value_type.coerce(value)
             except ValueError as exc:
                 raise ProgramError(f"output {name}: {exc}") from exc
-        return ProgramResult(
+        return _FrameOutcome(
             outputs=outputs,
-            cost=cost,
-            fuel_used=steps,
+            staged_predictions=tuple(context.staged_predictions),
+            staged_attributes=tuple(context.staged_attributes),
+            staged_proposals=tuple(context.staged_proposals),
+            staged_edge_updates=tuple(context.staged_edge_updates),
+            staged_graph_edits=tuple(context.staged_graph_edits),
+        )
+
+    def execute(
+        self,
+        program: ProgramSpec,
+        inputs: Mapping[str, Any] | None = None,
+        *,
+        snapshot: SnapshotView | None = None,
+        predictor=None,
+        residuals: Mapping[str, Any] | None = None,
+        call_resolver: Callable[[str, str | None], ProgramSpec] | None = None,
+    ) -> ProgramResult:
+        self.validate(program, call_resolver=call_resolver)
+        if not isinstance(program, ProgramSpec):
+            raise TypeError("program must be a ProgramSpec")
+        if snapshot is None:
+            snapshot = SnapshotView()
+        elif not isinstance(snapshot, SnapshotView):
+            raise TypeError("snapshot must be SnapshotView")
+        shared = _CallBudget(
+            max_fuel=program.max_fuel,
+            max_cost=program.max_cost,
+            max_depth=program.max_depth,
+        )
+        outcome = self._run_frame(
+            program,
+            inputs,
+            snapshot=snapshot,
+            predictor=predictor,
+            residuals=residuals,
+            call_resolver=call_resolver,
+            shared=shared,
+            depth=0,
+        )
+        return ProgramResult(
+            outputs=outcome.outputs,
+            cost=shared.cost,
+            fuel_used=shared.steps,
             staged_predictions=tuple(
-                _copy(item) for item in context.staged_predictions
+                _copy(item) for item in outcome.staged_predictions
             ),
             staged_attributes=tuple(
-                _copy(item) for item in context.staged_attributes
+                _copy(item) for item in outcome.staged_attributes
             ),
             staged_proposals=tuple(
-                _copy(item) for item in context.staged_proposals
+                _copy(item) for item in outcome.staged_proposals
             ),
             staged_edge_updates=tuple(
-                _copy(item) for item in context.staged_edge_updates
+                _copy(item) for item in outcome.staged_edge_updates
             ),
             staged_graph_edits=tuple(
-                _copy(item) for item in context.staged_graph_edits
+                _copy(item) for item in outcome.staged_graph_edits
             ),
         )
 

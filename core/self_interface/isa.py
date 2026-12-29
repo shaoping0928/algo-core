@@ -381,6 +381,7 @@ def default_instruction_specs() -> dict[str, InstructionSpec]:
         _spec("jump", (), ()),
         _spec("branch_if", (_BOOL,), ()),
         _spec("loop_bounded", (_BOOL,), ()),
+        _spec("call", (), ()),
         _spec("stop", (), ()),
         # System intrinsics (handled by intrinsics.default_intrinsics()).
         _spec("snapshot_read", (), (_ANY,), Effect.READ),

@@ -459,6 +459,12 @@ core/self_interface/
   - 未知 action、过期快照、低分、预算不足、候选溢出、执行失败均产生明确 receipt 和错误，不静默成功；
   - receipts 有界（`history_capacity`）。
 - `SelfInterface.begin_step` 集成：有 staged proposals 且 control 非 `off` 时运行控制策略，`StepReport.control_report` 返回选择/receipts；`reset_runtime_state` 清空 receipts；`control.set_mode` 支持显式切换 shadow/live/off。
+- 动态 `call` 指令：
+  - 语法：`Instruction("call", inputs=..., outputs=..., params={"capability_id": ..., "version": optional})`，输入/输出按被调程序声明顺序绑定；
+  - `ProgramRuntime.validate/execute` 支持 `call_resolver`，`CapabilityLibrary` 自动注入自身解析器；
+  - 静态检查：参数、arity、类型、效果上限、浅调用深度（`program.max_depth >= callee.max_depth + 1`）、直接/间接递归拒绝；
+  - 运行期共享顶层 fuel/cost 预算，检查调用深度，保留被调程序的 staged 输出、predictor 和 snapshot 透传；
+  - 指定版本时固定调用版本，未指定时解析当前最新版；未注册依赖在注册或执行时显式报错。
 - `graph.py`：`ProgramGraphStore / GraphEditReceipt / GraphCommitReport`：
   - `edge_update / bind_edge / unbind_edge` staged 输出按 `control.mode` 处理：`off` 忽略、`shadow` 只记录 receipt、`live` 提交到有界 overlay；
   - 校验 clock/state_version、key 合法性、step 编辑预算，未知/过期/超预算产生明确 rejected receipt；
@@ -469,11 +475,10 @@ core/self_interface/
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（3 项）、`tests/test_self_interface_graph_control.py`（4 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、图编辑提交、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（3 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、图编辑提交、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
-- 运行期动态 `call`（当前组合是静态内联宏；`max_depth` 在组合时校验）。
 - `PointerRetention._unified_choice` 与通用 `InternalController` 的收敛；目前规则池仍有自己的统一选择路径，控制器主要用于 ISA proposal/action 边界。
 - `evaluate` 生命周期：当前评估路径不运行 triggers（保持冻结），后续可增加隔离 shadow 副本诊断。
 - 检查点/回放与完整状态序列化。

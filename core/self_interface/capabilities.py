@@ -100,7 +100,9 @@ class CapabilityLibrary:
     def register(self, capability: CapabilitySpec) -> CapabilitySpec:
         if not isinstance(capability, CapabilitySpec):
             raise TypeError("capability must be a CapabilitySpec")
-        self.runtime.validate(capability.program)
+        self.runtime.validate(
+            capability.program, call_resolver=self.resolve,
+        )
         versions = self._entries.setdefault(capability.capability_id, {})
         if capability.version in versions:
             raise ValueError(
@@ -216,6 +218,7 @@ class CapabilityLibrary:
             snapshot=snapshot,
             predictor=predictor,
             residuals=residuals,
+            call_resolver=self.resolve,
         )
 
 
