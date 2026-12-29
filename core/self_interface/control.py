@@ -171,6 +171,59 @@ def _program_result_summary(result) -> dict[str, Any]:
     }
 
 
+def select_scored(
+    scores: Mapping[str, float],
+    *,
+    baseline: str,
+    margin: float = 0.0,
+    mode: str = "live",
+) -> dict[str, Any]:
+    """Select among scored internal candidates with mode/margin policy.
+
+    Shared by proposal controllers and retention-style paired policies so
+    off/shadow/live gating, deterministic argmax and the baseline margin live
+    in one place.
+    """
+    if mode not in CONTROL_MODES:
+        raise ValueError("mode must be off, shadow or live")
+    if not isinstance(scores, Mapping) or not scores:
+        raise ValueError("scores must be a nonempty mapping")
+    normalized: dict[str, float] = {}
+    for name, value in scores.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("score names must be nonempty strings")
+        normalized[name] = _number(value, f"score[{name}]")
+    if not isinstance(baseline, str) or baseline not in normalized:
+        raise ValueError("baseline must be present in scores")
+    margin_value = _number(margin, "margin", nonnegative=True)
+    if mode == "off":
+        return {
+            "mode": "off",
+            "baseline": baseline,
+            "selected": baseline,
+            "scores": normalized,
+            "applied": False,
+            "reason": "disabled",
+        }
+    best = max(normalized, key=lambda name: normalized[name])
+    selected = best
+    reason = None
+    if (
+        best != baseline
+        and normalized[best] <= normalized[baseline] + margin_value
+    ):
+        selected = baseline
+        reason = "margin"
+    return {
+        "mode": mode,
+        "baseline": baseline,
+        "selected": selected,
+        "scores": normalized,
+        "applied": mode == "live",
+        "reason": reason,
+    }
+
+
 class InternalController:
     """Deterministic bounded internal operation selector/executor."""
 
@@ -202,6 +255,22 @@ class InternalController:
 
     def clear_receipts(self) -> None:
         self._receipts.clear()
+
+    def select_scored(
+        self,
+        scores: Mapping[str, float],
+        *,
+        baseline: str,
+        margin: float = 0.0,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        selected_mode = self.mode if mode is None else mode
+        return select_scored(
+            scores,
+            baseline=baseline,
+            margin=margin,
+            mode=selected_mode,
+        )
 
     def __len__(self) -> int:
         return len(self._receipts)
@@ -440,4 +509,5 @@ __all__ = [
     "InternalControlConfig",
     "InternalController",
     "OperationReceipt",
+    "select_scored",
 ]

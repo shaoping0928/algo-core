@@ -371,19 +371,25 @@ class PointerRetention:
             utility=lambda predicted: _unified_pool_utility(frame.owner.bank, predicted),
             candidate_states=candidate_states,
         )
-        scores = result["scores"]
-        selected = result["action"]
-        if (selected != "keep"
-                and scores[selected] <= scores["keep"] + float(model.config.control_margin)):
-            selected = "keep"
-        frame.control = dict(
+        from ..self_interface.control import select_scored
+        decision = select_scored(
+            result["scores"],
+            baseline="keep",
+            margin=float(model.config.control_margin),
             mode=model.config.control_mode,
+        )
+        selected = decision["selected"]
+        frame.control = dict(
+            mode=decision["mode"],
             baseline_kind=choice.action.kind,
             baseline_preferred=bool(choice.preferred),
             selected=selected,
-            scores={name: float(value) for name, value in scores.items()},
+            scores={
+                name: float(value)
+                for name, value in decision["scores"].items()
+            },
         )
-        if model.config.control_mode == "shadow":
+        if not decision["applied"]:
             return choice
         if selected == "keep":
             action = choice.action

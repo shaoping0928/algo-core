@@ -29,6 +29,7 @@ from .control import (
     InternalControlConfig,
     InternalController,
     OperationReceipt,
+    select_scored,
 )
 from .graph import GraphCommitReport, GraphEditReceipt, ProgramGraphStore
 from .interface import SelfInterface, SelfInterfaceConfig
@@ -173,6 +174,7 @@ __all__ = [
     "residual_gate_program",
     "resolve_snapshot_ref",
     "scalar_change_program",
+    "select_scored",
     "self_monitor_program",
     "threshold_gate_program",
 ]

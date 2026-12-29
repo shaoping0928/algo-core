@@ -7,6 +7,7 @@ from core.self_interface.control import (
     InternalControlConfig,
     InternalController,
     OperationReceipt,
+    select_scored,
 )
 from core.self_interface.intrinsics import SnapshotView
 from core.self_interface.interface import SelfInterface, SelfInterfaceConfig
@@ -166,6 +167,68 @@ class InternalControlTests(unittest.TestCase):
             ControlReport("shadow", selected=("",))
         with self.assertRaises(TypeError):
             ControlReport("shadow", receipts=(object(),))
+
+    def test_select_scored_shared_policy_modes_margin_and_validation(self):
+        shadow = select_scored(
+            {"keep": 1.0, "swap": 1.5},
+            baseline="keep", margin=0.0, mode="shadow",
+        )
+        self.assertEqual(shadow["selected"], "swap")
+        self.assertEqual(shadow["mode"], "shadow")
+        self.assertFalse(shadow["applied"])
+        self.assertIsNone(shadow["reason"])
+
+        live = select_scored(
+            {"keep": 1.0, "swap": 1.5},
+            baseline="keep", margin=0.5, mode="live",
+        )
+        self.assertEqual(live["selected"], "keep")
+        self.assertEqual(live["reason"], "margin")
+        self.assertTrue(live["applied"])
+
+        live_apply = select_scored(
+            {"keep": 1.0, "swap": 1.6},
+            baseline="keep", margin=0.5, mode="live",
+        )
+        self.assertEqual(live_apply["selected"], "swap")
+        self.assertTrue(live_apply["applied"])
+        self.assertIsNone(live_apply["reason"])
+
+        off = select_scored(
+            {"keep": 1.0, "swap": 99.0},
+            baseline="keep", margin=0.0, mode="off",
+        )
+        self.assertEqual(off["selected"], "keep")
+        self.assertEqual(off["reason"], "disabled")
+        self.assertFalse(off["applied"])
+
+        controller = InternalController(InternalControlConfig(mode="shadow"))
+        delegated = controller.select_scored(
+            {"keep": 0.0, "swap": 1.0}, baseline="keep",
+        )
+        self.assertEqual(delegated["mode"], "shadow")
+        self.assertEqual(delegated["selected"], "swap")
+        overridden = controller.select_scored(
+            {"keep": 0.0, "swap": 1.0}, baseline="keep", mode="live",
+        )
+        self.assertTrue(overridden["applied"])
+
+        for kwargs in (
+            {"baseline": "keep", "mode": "bad"},
+            {"baseline": "missing"},
+            {"baseline": "keep", "margin": -1.0},
+            {"baseline": "keep", "margin": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                select_scored({"keep": 1.0, "swap": 2.0}, **kwargs)
+        with self.assertRaises(ValueError):
+            select_scored({}, baseline="keep")
+        with self.assertRaises(ValueError):
+            select_scored(
+                {"keep": 1.0, "swap": float("nan")}, baseline="keep",
+            )
+        with self.assertRaises(ValueError):
+            select_scored({"": 1.0}, baseline="")
 
     def test_off_shadow_live_selection_budgets_and_execution(self):
         _, registry, component = _registry_with_probe()
