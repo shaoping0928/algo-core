@@ -241,7 +241,7 @@ class CheckpointRestoreTests(unittest.TestCase):
         )
         self.assertEqual(
             interface2.edges.snapshot_edges(),
-            (EdgeView("2", "0", "association", 1.5),),
+            (EdgeView("0", "2", "association", 1.5),),
         )
         self.assertEqual(interface2.edges.receipts, interface1.edges.receipts)
         self.assertEqual(

@@ -143,6 +143,15 @@ class _CallBudget:
     max_depth: int = 0
 
 
+@dataclass(frozen=True)
+class _ValidatedCall:
+    """The exact program and registered version checked at a call site."""
+
+    program: ProgramSpec
+    origin: tuple[str, str]
+    calls: dict[int, _ValidatedCall]
+
+
 @dataclass
 class _FrameOutcome:
     outputs: dict[str, Any]
@@ -282,14 +291,11 @@ class ProgramRuntime:
         *,
         call_resolver: _CallResolver | None = None,
     ) -> ProgramSpec:
-        return self._validate(program, call_resolver=call_resolver, stack=set())
+        self._validate(program, call_resolver=call_resolver, stack=set(), bindings={})
+        return program
 
     @staticmethod
-    def _resolve_call(
-        index: int,
-        instruction,
-        call_resolver: _CallResolver | None,
-    ) -> tuple[ProgramSpec, tuple[str, str]]:
+    def _call_key(index: int, instruction) -> tuple[str, str | None]:
         params = instruction.params
         extra = set(params) - {"capability_id", "version"}
         if extra:
@@ -313,6 +319,15 @@ class ProgramRuntime:
             raise ProgramValidationError(
                 f"instruction {index} (call) version must be nonempty string or None"
             )
+        return capability_id, version
+
+    @staticmethod
+    def _resolve_call(
+        index: int,
+        key: tuple[str, str | None],
+        call_resolver: _CallResolver | None,
+    ) -> tuple[ProgramSpec, tuple[str, str]]:
+        capability_id, version = key
         if call_resolver is None:
             raise ProgramValidationError(
                 f"instruction {index} (call) requires a call resolver"
@@ -343,7 +358,8 @@ class ProgramRuntime:
         *,
         call_resolver,
         stack: set[int],
-    ) -> ProgramSpec:
+        bindings: dict[tuple[str, str | None], _ValidatedCall],
+    ) -> dict[int, _ValidatedCall]:
         if not isinstance(program, ProgramSpec):
             raise TypeError("program must be a ProgramSpec")
         if id(program) in stack:
@@ -357,7 +373,7 @@ class ProgramRuntime:
             }
             input_types = {name: value_type for name, value_type in program.inputs}
             temp_types: dict[str, ValueType] = {}
-            call_callees: dict[int, ProgramSpec] = {}
+            calls: dict[int, _ValidatedCall] = {}
             for index, instruction in enumerate(program.instructions):
                 spec = self.specs.get(instruction.opcode)
                 if spec is None:
@@ -365,7 +381,14 @@ class ProgramRuntime:
                         f"unknown instruction at {index}: {instruction.opcode}"
                     )
                 if instruction.opcode == "call":
-                    callee, _ = self._resolve_call(index, instruction, call_resolver)
+                    # Reuse shared subtrees but check the contract at every
+                    # call site, including each caller's authority and depth.
+                    key = self._call_key(index, instruction)
+                    target = bindings.get(key)
+                    if target is None:
+                        callee, origin = self._resolve_call(index, key, call_resolver)
+                    else:
+                        callee, origin = target.program, target.origin
                     if len(instruction.inputs) != len(callee.inputs):
                         raise ProgramValidationError(
                             f"instruction {index} (call) expects "
@@ -393,10 +416,14 @@ class ProgramRuntime:
                         raise ProgramValidationError(
                             "recursive program calls are not allowed"
                         )
-                    self._validate(
-                        callee, call_resolver=call_resolver, stack=stack,
-                    )
-                    call_callees[index] = callee
+                    if target is None:
+                        nested = self._validate(
+                            callee, call_resolver=call_resolver, stack=stack,
+                            bindings=bindings,
+                        )
+                        target = _ValidatedCall(callee, origin, nested)
+                        bindings[key] = target
+                    calls[index] = target
                     output_types = tuple(value_type for _, value_type in callee.outputs)
                 else:
                     if len(instruction.inputs) != len(spec.inputs):
@@ -501,7 +528,7 @@ class ProgramRuntime:
                 spec = self.specs[instruction.opcode]
                 if instruction.opcode == "call":
                     expected_inputs = tuple(
-                        value_type for _, value_type in call_callees[index].inputs
+                        value_type for _, value_type in calls[index].program.inputs
                     )
                 else:
                     expected_inputs = spec.inputs
@@ -529,7 +556,7 @@ class ProgramRuntime:
                     raise ProgramValidationError(
                         f"output {name} expects {output_type.kind}, got {actual.kind}"
                     )
-            return program
+            return calls
         finally:
             stack.discard(id(program))
 
@@ -855,7 +882,7 @@ class ProgramRuntime:
         snapshot: SnapshotView,
         predictor,
         residuals: Mapping[str, Any] | None,
-        call_resolver,
+        calls: Mapping[int, _ValidatedCall],
         shared: _CallBudget,
         depth: int,
         input_actions: Mapping[str, Any],
@@ -919,7 +946,8 @@ class ProgramRuntime:
             context.steps = local_steps
             context.cost = local_cost
             if instruction.opcode == "call":
-                callee, origin = self._resolve_call(pc, instruction, call_resolver)
+                call = calls[pc]
+                callee = call.program
                 if depth + 1 > shared.max_depth:
                     raise ProgramError("call depth exceeded")
                 callee_inputs = {}
@@ -943,11 +971,11 @@ class ProgramRuntime:
                     snapshot=snapshot,
                     predictor=predictor,
                     residuals=context.residuals,
-                    call_resolver=call_resolver,
+                    calls=call.calls,
                     shared=shared,
                     depth=depth + 1,
                     input_actions=callee_actions,
-                    capability_origin=origin,
+                    capability_origin=call.origin,
                     caller_action=control,
                 )
                 for name, (out, _) in zip(instruction.outputs, callee.outputs):
@@ -1042,13 +1070,20 @@ class ProgramRuntime:
                             for staged in records[start:]:
                                 staged["capability_id"] = cid
                                 staged["capability_version"] = version
-                    for staged in context.staged_predictions[starts[0]:]:
-                        if action is _AMBIGUOUS:
-                            raise ProgramError(
-                                f"instruction {pc} cannot emit a prediction with "
-                                "mixed or unsupported action IDs"
-                            )
+                    predictions = context.staged_predictions[starts[0]:]
+                    proposals = context.staged_proposals[starts[1]:]
+                    if action is _AMBIGUOUS and (predictions or proposals):
+                        raise ProgramError(
+                            f"instruction {pc} ({instruction.opcode}) cannot stage "
+                            "mixed or unsupported action IDs"
+                        )
+                    for staged in predictions:
                         staged["action_id"] = action
+                    # A proposal's guard and score determine whether the bound
+                    # program runs. Keep that condition separate from its inputs.
+                    if action is not None:
+                        for staged in proposals:
+                            staged["action_id"] = action
                 else:
                     result = self._builtin(
                         instruction.opcode, tuple(resolved), instruction.params,
@@ -1120,10 +1155,23 @@ class ProgramRuntime:
         residuals: Mapping[str, Any] | None = None,
         call_resolver: _CallResolver | None = None,
         capability_origin: tuple[str, str] | None = None,
+        caller_action: int | str | None = None,
     ) -> ProgramResult:
-        self.validate(program, call_resolver=call_resolver)
-        if not isinstance(program, ProgramSpec):
-            raise TypeError("program must be a ProgramSpec")
+        """Run a program under the action condition of its caller, if any.
+
+        A selected proposal guards the entire bound invocation, including
+        constant predictions and nested calls. Independently invoked programs
+        start unconditioned and acquire origins from their own data and branches.
+        """
+        # A predictor can change the library while running. Resolve again only
+        # on the next execution, never between validation and a nested call.
+        calls = self._validate(
+            program, call_resolver=call_resolver, stack=set(), bindings={},
+        )
+        if caller_action is not None:
+            caller_action = _prediction_action(caller_action)
+            if caller_action is _AMBIGUOUS or caller_action is None:
+                raise ProgramError("unsupported caller action ID")
         if snapshot is None:
             snapshot = SnapshotView()
         elif not isinstance(snapshot, SnapshotView):
@@ -1139,11 +1187,12 @@ class ProgramRuntime:
             snapshot=snapshot,
             predictor=predictor,
             residuals=residuals,
-            call_resolver=call_resolver,
+            calls=calls,
             shared=shared,
             depth=0,
             input_actions={},
             capability_origin=capability_origin,
+            caller_action=caller_action,
         )
         return ProgramResult(
             outputs=outcome.outputs,

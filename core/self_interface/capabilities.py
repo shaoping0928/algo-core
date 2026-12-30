@@ -216,6 +216,7 @@ class CapabilityLibrary:
         snapshot: SnapshotView | None = None,
         predictor: Any = None,
         residuals: Mapping[str, Any] | None = None,
+        caller_action: int | str | None = None,
     ) -> ProgramResult:
         capability = self.get(capability_id, version)
         return self.runtime.execute(
@@ -226,6 +227,7 @@ class CapabilityLibrary:
             residuals=residuals,
             call_resolver=self._resolve_versioned,
             capability_origin=(capability.capability_id, capability.version),
+            caller_action=caller_action,
         )
 
 

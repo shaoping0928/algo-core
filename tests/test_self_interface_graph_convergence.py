@@ -119,8 +119,9 @@ class EdgeBankExplicitTests(unittest.TestCase):
             bank.edges_of("association", source=0, target=1), [],
         )
         self.assertEqual(bank.summary()["blocked"], 1)
-        detached = bank.observe_association(0, 1)
-        self.assertEqual(detached.support, 1)
+        hidden = bank.observe_association(0, 1)
+        self.assertIs(hidden, original)
+        self.assertEqual(hidden.support, 3)
         self.assertEqual(
             bank.edges_of("association", source=0, target=1), [],
         )
@@ -128,7 +129,7 @@ class EdgeBankExplicitTests(unittest.TestCase):
         self.assertFalse(bank.unblock_edge(0, 1, "association"))
         restored = bank.edges_of("association", source=0, target=1)[0]
         self.assertIs(restored, original)
-        self.assertAlmostEqual(restored.weight, 2.0 / 3.0)
+        self.assertAlmostEqual(restored.weight, 3.0 / 4.0)
         self.assertEqual(bank.summary()["blocked"], 0)
 
         # Association keys are symmetric: explicit edits must canonicalize so
@@ -140,7 +141,7 @@ class EdgeBankExplicitTests(unittest.TestCase):
         self.assertAlmostEqual(reversed_override.fixed_weight, 0.4)
         self.assertEqual(len(bank.edges_of("association")), 1)
         self.assertTrue(bank.clear_explicit_edge(1, 0, "association"))
-        self.assertAlmostEqual(original.weight, 2.0 / 3.0)
+        self.assertAlmostEqual(original.weight, 3.0 / 4.0)
         self.assertEqual(original.sign, 1)
         self.assertTrue(bank.block_explicit_edge(1, 0, "association"))
         self.assertEqual(bank.edges_of("association"), [])
@@ -196,7 +197,7 @@ class GraphConvergenceTests(unittest.TestCase):
             (edge.src, edge.dst, edge.kind)
             for edge in store.snapshot_edges()
         }
-        self.assertIn(("world.norm", "pattern", "association"), snapshot_keys)
+        self.assertIn(("pattern", "world.norm", "association"), snapshot_keys)
         self.assertIn(("0", "1", "cooccur"), snapshot_keys)
         writeback = store.writeback_to_edge_bank()
         by_key = {
@@ -205,11 +206,11 @@ class GraphConvergenceTests(unittest.TestCase):
         }
         self.assertEqual(by_key[("0", "1", "association")].status, "applied")
         self.assertEqual(
-            by_key[("world.norm", "pattern", "association")].status,
+            by_key[("pattern", "world.norm", "association")].status,
             "skipped",
         )
         self.assertEqual(
-            by_key[("world.norm", "pattern", "association")].reason,
+            by_key[("pattern", "world.norm", "association")].reason,
             "unsupported_node",
         )
         self.assertEqual(by_key[("0", "1", "cooccur")].reason, "unsupported_kind")

@@ -164,6 +164,7 @@ class _Candidate:
     score: float
     cost: float
     params: Mapping[str, Any]
+    action_id: int | str | None
 
 
 def _program_result_summary(result) -> dict[str, Any]:
@@ -404,6 +405,7 @@ class InternalController:
                 score=score,
                 cost=cost,
                 params=_copy_value(dict(params)),
+                action_id=item.get("action_id"),
             ))
 
         ranked = sorted(
@@ -462,22 +464,18 @@ class InternalController:
                 )
                 if binding is not None:
                     capability_id, version = binding
+                    options = dict(
+                        snapshot=snapshot, predictor=predictor, residuals=residuals,
+                    )
+                    if candidate.action_id is not None:
+                        options["caller_action"] = candidate.action_id
                     if execute_capability is not None:
                         result = execute_capability(
-                            capability_id,
-                            candidate.params,
-                            version=version,
-                            snapshot=snapshot,
-                            predictor=predictor,
-                            residuals=residuals,
+                            capability_id, candidate.params, version=version, **options,
                         )
                     else:
                         result = registry.execute_action_program(
-                            candidate.qualified_action,
-                            candidate.params,
-                            snapshot=snapshot,
-                            predictor=predictor,
-                            residuals=residuals,
+                            candidate.qualified_action, candidate.params, **options,
                         )
                     result_summary = _program_result_summary(result)
                 else:

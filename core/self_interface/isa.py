@@ -49,13 +49,13 @@ MISSING = _Missing()
 
 def _finite_number(value) -> bool:
     if (
-        type(value) not in (int, float, np.integer, np.floating)
+        not isinstance(value, (int, float, np.integer, np.floating))
         or isinstance(value, (bool, np.bool_))
     ):
         return False
     try:
         return isfinite(float(value))
-    except (OverflowError, ValueError):
+    except (TypeError, OverflowError, ValueError):
         return False
 
 

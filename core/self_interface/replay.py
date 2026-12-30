@@ -7,7 +7,7 @@ trigger lifecycle without touching the original interface or environment.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from typing import Any, Mapping
 
@@ -62,7 +62,9 @@ class ReplaySignal:
     def __post_init__(self) -> None:
         for name in ("dopamine", "pain"):
             value = getattr(self, name)
-            if isinstance(value, bool) or type(value) not in (int, float):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, float, np.integer, np.floating)
+            ):
                 raise ValueError(f"{name} must be numeric")
             number = float(value)
             if not isfinite(number):
@@ -84,6 +86,8 @@ class ReplayStep:
     observation: Any = None
     next_observation: Any = None
     operations: tuple[InternalOperation, ...] = ()
+    # False for hosts that create a newly seeded environment per episode.
+    continued_env: bool = False
 
     def __post_init__(self) -> None:
         for name in ("episode", "step"):
@@ -92,6 +96,8 @@ class ReplayStep:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if type(self.action) is not int:
             raise ValueError("action must be an integer")
+        if type(self.continued_env) is not bool:
+            raise ValueError("continued_env must be boolean")
         if not isinstance(self.operations, (tuple, list)) or any(
             not isinstance(item, InternalOperation) for item in self.operations
         ):
@@ -265,6 +271,7 @@ def encode_replay_step(step: ReplayStep) -> dict:
         "before": encode_snapshot(step.before),
         "after": encode_snapshot(step.after),
         "seed": step.seed,
+        "continued_env": step.continued_env,
         "observation": _encode_optional(step.observation),
         "next_observation": _encode_optional(step.next_observation),
     }
@@ -306,6 +313,7 @@ def decode_replay_step(obj) -> ReplayStep:
         before=decode_snapshot(obj.get("before")),
         after=decode_snapshot(obj.get("after")),
         seed=obj.get("seed"),
+        continued_env=obj.get("continued_env", False),
         observation=(
             None if raw_observation is None
             else decode_checkpoint_value(raw_observation)
@@ -315,6 +323,11 @@ def decode_replay_step(obj) -> ReplayStep:
             else decode_checkpoint_value(raw_next_observation)
         ),
     )
+
+
+def _copy_step(step: ReplayStep) -> ReplayStep:
+    # ReplayStep also clones both observation buffers on construction.
+    return replace(step, before=_copy_snapshot(step.before), after=_copy_snapshot(step.after))
 
 
 class ReplayLog:
@@ -332,31 +345,19 @@ class ReplayLog:
 
     @property
     def entries(self) -> tuple[ReplayStep, ...]:
-        return tuple(self._entries)
+        return tuple(_copy_step(step) for step in self._entries)
 
     @property
     def latest(self) -> ReplayStep | None:
-        return self._entries[-1] if self._entries else None
+        return _copy_step(self._entries[-1]) if self._entries else None
 
     def append(self, step: ReplayStep) -> ReplayStep | None:
         if not isinstance(step, ReplayStep):
             raise TypeError("step must be a ReplayStep")
         if not self.enabled:
             return None
-        recorded = ReplayStep(
-            episode=step.episode,
-            step=step.step,
-            action=step.action,
-            operations=step.operations,
-            signal=step.signal,
-            before=_copy_snapshot(step.before),
-            after=_copy_snapshot(step.after),
-            seed=step.seed,
-            observation=step.observation,
-            next_observation=step.next_observation,
-        )
-        self._entries.append(recorded)
-        return recorded
+        self._entries.append(_copy_step(step))
+        return _copy_step(step)
 
     def record(
         self,
@@ -371,6 +372,7 @@ class ReplayLog:
         observation=None,
         next_observation=None,
         operations: tuple[InternalOperation, ...] = (),
+        continued_env: bool = False,
     ) -> ReplayStep | None:
         if not self.enabled:
             return None
@@ -407,6 +409,7 @@ class ReplayLog:
             before=before,
             after=after,
             seed=seed,
+            continued_env=continued_env,
             observation=observation,
             next_observation=next_observation,
         ))
@@ -435,7 +438,7 @@ class ReplayLog:
         for step in self._entries:
             if (
                 previous_episode is not None
-                and step.episode != previous_episode
+                and (step.episode != previous_episode or step.step == 0)
             ):
                 end_episode = getattr(target_interface, "end_episode", None)
                 if callable(end_episode):
@@ -484,7 +487,7 @@ class ReplayLog:
             raise ValueError("max_episodes must be a positive integer or None")
         groups: list[list[ReplayStep]] = []
         for step in self._entries:
-            if not groups or groups[-1][0].episode != step.episode:
+            if not groups or groups[-1][0].episode != step.episode or step.step == 0:
                 groups.append([step])
             else:
                 groups[-1].append(step)
@@ -519,30 +522,48 @@ class ReplayLog:
             )
 
         stop = False
-        for group in groups:
-            seed = group[0].seed
-            if seed is None:
-                raise ValueError(
-                    "environment replay requires a recorded episode seed"
-                )
-            if any(item.seed != seed for item in group):
-                raise ValueError(
-                    "environment replay episode has inconsistent seeds"
-                )
-            episodes += 1
-            env = env_factory(seed)
-            try:
+        env = None
+        prior_seed = None
+        try:
+            for group in groups:
+                seed = group[0].seed
+                if seed is None:
+                    raise ValueError("environment replay requires a recorded episode seed")
+                if any(item.seed != seed for item in group):
+                    raise ValueError("environment replay episode has inconsistent seeds")
+                if any(item.step != i or item.continued_env != group[0].continued_env
+                       for i, item in enumerate(group)):
+                    raise ValueError("environment replay requires a contiguous episode prefix")
+                if group[0].continued_env:
+                    if env is None or prior_seed != seed:
+                        raise ValueError("continuous environment replay requires the preceding episodes")
+                else:
+                    close = getattr(env, "close", None)
+                    env = None
+                    if callable(close):
+                        close()
+                    env = env_factory(seed)
+                prior_seed = seed
+                episodes += 1
                 # A host may reuse and overwrite one observation buffer on
                 # every step. Keep the previous value until it is verified.
-                obs = np.array(env.reset(), dtype=float, copy=True).reshape(-1)
+                initial = env.reset()
+                if initial is None:
+                    initial = env.obs()
+                obs = np.array(initial, dtype=float, copy=True).reshape(-1)
                 for step in group:
                     next_obs_raw, signal, done = env.step(step.action)
                     next_obs = np.array(
                         next_obs_raw, dtype=float, copy=True,
                     ).reshape(-1)
                     expected_done = bool(done or getattr(signal, "done", False))
-                    expected_dopamine = float(getattr(signal, "dopamine", 0.0))
-                    expected_pain = float(getattr(signal, "pain", 0.0))
+                    if np.isscalar(signal) and hasattr(env, "feedback"):
+                        feedback = env.feedback()
+                        expected_dopamine = float(feedback.get("dopamine", 0.0))
+                        expected_pain = float(feedback.get("pain", 0.0))
+                    else:
+                        expected_dopamine = float(getattr(signal, "dopamine", 0.0))
+                        expected_pain = float(getattr(signal, "pain", 0.0))
                     step_mismatch = False
                     if verify:
                         if (
@@ -563,13 +584,13 @@ class ReplayLog:
                                 step.next_observation, next_obs,
                             )
                             step_mismatch = True
-                        if abs(expected_dopamine - step.signal.dopamine) > 1e-12:
+                        if not isfinite(expected_dopamine) or abs(expected_dopamine - step.signal.dopamine) > 1e-12:
                             add_mismatch(
                                 step.episode, step.step, "dopamine",
                                 step.signal.dopamine, expected_dopamine,
                             )
                             step_mismatch = True
-                        if abs(expected_pain - step.signal.pain) > 1e-12:
+                        if not isfinite(expected_pain) or abs(expected_pain - step.signal.pain) > 1e-12:
                             add_mismatch(
                                 step.episode, step.step, "pain",
                                 step.signal.pain, expected_pain,
@@ -588,12 +609,12 @@ class ReplayLog:
                     if verify and step_mismatch and stop_on_mismatch:
                         stop = True
                         break
-            finally:
-                close = getattr(env, "close", None)
-                if callable(close):
-                    close()
-            if stop:
-                break
+                if stop:
+                    break
+        finally:
+            close = getattr(env, "close", None)
+            if callable(close):
+                close()
         return EnvironmentReplayResult(
             episodes=episodes,
             steps=total_steps,

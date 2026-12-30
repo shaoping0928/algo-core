@@ -31,6 +31,24 @@ def _edge_part_valid(value: Any) -> bool:
     )
 
 
+def _integer_node(value: str) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if str(parsed) == value else None
+
+
+def _graph_key(src: str, dst: str, kind: str) -> tuple[str, str, str]:
+    """Use the host's numeric association order, or lexical order for names."""
+    if kind == "association":
+        left, right = _integer_node(src), _integer_node(dst)
+        reverse = src > dst if left is None or right is None else left > right
+        if reverse:
+            src, dst = dst, src
+    return src, dst, kind
+
+
 def _finite_weight(value: Any, name: str = "weight") -> float:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be numeric")
@@ -223,11 +241,7 @@ class ProgramGraphStore:
                 return int(operator.index(resolved))
             except (TypeError, ValueError):
                 return None
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            return None
-        return parsed if str(parsed) == value else None
+        return _integer_node(value)
 
     def _resolve_host_key(self, key):
         src, dst, kind = key
@@ -252,10 +266,12 @@ class ProgramGraphStore:
         try:
             unblock = getattr(host, "unblock_edge", None)
             clear = getattr(host, "clear_explicit_edge", None)
-            if callable(unblock):
-                unblock(src_id, dst_id, kind)
+            # Discard a hidden program-only edge before restoring observations.
+            # Restoring it first could evict real evidence from a full bank.
             if callable(clear):
                 clear(src_id, dst_id, kind)
+            if callable(unblock):
+                unblock(src_id, dst_id, kind)
         except Exception:
             pass
 
@@ -499,7 +515,8 @@ class ProgramGraphStore:
                     weight=weight,
                 ))
                 return
-            key = (src, dst, kind)
+            # Receipts keep the submitted endpoints for attribution.
+            key = _graph_key(src, dst, kind)
             if op == "unbind":
                 changed = key not in self._blocked
                 self._store_block(key)
@@ -597,7 +614,7 @@ class ProgramGraphStore:
         for edge in base_edges:
             if not isinstance(edge, EdgeView):
                 raise TypeError("base_edges must contain EdgeView entries")
-            key = (edge.src, edge.dst, edge.kind)
+            key = _graph_key(edge.src, edge.dst, edge.kind)
             combined[key] = combined.get(key, 0.0) + float(edge.weight)
         for key in self._blocked:
             combined.pop(key, None)

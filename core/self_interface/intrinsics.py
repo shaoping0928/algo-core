@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from .isa import MISSING, InstructionSpec, default_instruction_specs
+from .isa import MISSING, InstructionSpec, _finite_number, default_instruction_specs
 
 
 def _copy(value):
@@ -141,7 +141,7 @@ DEFAULT_GRAPH_FANOUT = 64
 
 @dataclass(frozen=True)
 class EdgeView:
-    """One read-only directed typed relation in a snapshot graph."""
+    """A read-only typed relation. Associations are symmetric."""
 
     src: str
     dst: str
@@ -161,19 +161,11 @@ class EdgeView:
                 raise ValueError(
                     f"edge {label} must be a nonempty string without whitespace"
                 )
-        if (
-            isinstance(self.weight, (bool, np.bool_))
-            or type(self.weight) not in (int, float, np.integer, np.floating)
-            or not isfinite(float(self.weight))
-        ):
+        if not _finite_number(self.weight):
             raise ValueError("edge weight must be a finite number")
         object.__setattr__(self, "weight", float(self.weight))
         if self.value is not None:
-            if (
-                isinstance(self.value, (bool, np.bool_))
-                or type(self.value) not in (int, float, np.integer, np.floating)
-                or not isfinite(float(self.value))
-            ):
+            if not _finite_number(self.value):
                 raise ValueError("edge value must be a finite number or None")
             object.__setattr__(self, "value", float(self.value))
 
@@ -421,7 +413,11 @@ def _edge_weight_sum(edges: list[EdgeView], src: str, dst: str, kind: str):
     total = 0.0
     found = False
     for edge in edges:
-        if edge.src == src and edge.dst == dst and edge.kind == kind:
+        if edge.kind != kind:
+            continue
+        if (edge.src == src and edge.dst == dst) or (
+            kind == "association" and edge.src == dst and edge.dst == src
+        ):
             total += edge.weight
             found = True
     if not found:
@@ -456,11 +452,12 @@ def _neighbor_reduce(inputs, params, context):
     for edge in _snapshot_edges(context.snapshot):
         if edge.kind != kind:
             continue
-        if direction == "in" and edge.dst != node:
+        if kind == "association" or direction == "both":
+            if edge.src != node and edge.dst != node:
+                continue
+        elif direction == "in" and edge.dst != node:
             continue
-        if direction == "out" and edge.src != node:
-            continue
-        if direction == "both" and edge.src != node and edge.dst != node:
+        elif direction == "out" and edge.src != node:
             continue
         if field == "weight":
             value = edge.weight
@@ -505,11 +502,7 @@ def _edge_update(inputs, params, context):
     dst = _key_arg(inputs[1], "edge dst")
     kind = _key_arg(inputs[2], "edge kind")
     delta = inputs[3]
-    if (
-        isinstance(delta, (bool, np.bool_))
-        or type(delta) not in (int, float, np.integer, np.floating)
-        or not isfinite(float(delta))
-    ):
+    if not _finite_number(delta):
         raise ValueError("edge_update delta must be finite")
     previous = _edge_weight_sum(
         _snapshot_edges(context.snapshot), src, dst, kind,
@@ -536,11 +529,7 @@ def _bind_edge(inputs, params, context):
     dst = _key_arg(inputs[1], "edge dst")
     kind = _key_arg(inputs[2], "edge kind")
     weight = inputs[3]
-    if (
-        isinstance(weight, (bool, np.bool_))
-        or type(weight) not in (int, float, np.integer, np.floating)
-        or not isfinite(float(weight))
-    ):
+    if not _finite_number(weight):
         raise ValueError("bind_edge weight must be finite")
     context.staged_graph_edits.append({
         "op": "bind",

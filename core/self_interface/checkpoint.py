@@ -18,7 +18,7 @@ import numpy as np
 from .attributes import AttributeEntry
 from .audit import ProgramAuditEntry
 from .control import OperationReceipt
-from .graph import GraphEditReceipt
+from .graph import GraphEditReceipt, _graph_key
 from .isa import MISSING
 from .replay import decode_replay_step, encode_replay_step
 from .residual import PendingPrediction, ResidualReport, ResidualStats, _validate_origin
@@ -473,6 +473,28 @@ def _edge_key(obj, name: str) -> tuple[str, str, str]:
     return tuple(parts)
 
 
+def _canonical_graph_entries(weights, blocked, touched):
+    """Older saves may have a weight and a later reverse association block."""
+    latest = {}
+    for raw in (*weights, *blocked):
+        key = _graph_key(*raw)
+        previous = latest.get(key)
+        if previous is not None:
+            if (
+                raw not in touched or previous not in touched
+                or touched[raw] == touched[previous]
+            ):
+                raise ValueError("checkpoint association edit order is ambiguous")
+            if touched[raw] < touched[previous]:
+                continue
+        latest[key] = raw
+    return (
+        {key: weights[raw] for key, raw in latest.items() if raw in weights},
+        {key for key, raw in latest.items() if raw in blocked},
+        {key: touched[raw] for key, raw in latest.items() if raw in touched},
+    )
+
+
 def checkpoint_self_interface(interface) -> dict:
     """Return a JSON-safe snapshot of dynamic self-interface state."""
     if int(interface.clock) < 0:
@@ -654,6 +676,8 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     ]
     if len(pending) > residuals.max_pending:
         raise ValueError("checkpoint pending predictions exceed limit")
+    if any(item.action_verified and clock <= item.issued_clock for item in pending):
+        raise ValueError("checkpoint action verified before its transition")
     reports = [
         _report_from_obj(item)
         for item in _seq(residuals_data.get("reports"), "residuals.reports")
@@ -739,6 +763,7 @@ def restore_self_interface(interface, checkpoint_data) -> None:
         raise ValueError("checkpoint touched keys are not stored edges")
     if touched and sequence <= max(touched.values()):
         raise ValueError("checkpoint graph sequence is behind touched ticks")
+    weights, blocked, touched = _canonical_graph_entries(weights, blocked, touched)
     graph_receipts = [
         _graph_receipt_from_obj(item)
         for item in _seq(edges_data.get("receipts"), "edges.receipts")

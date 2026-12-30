@@ -13,6 +13,7 @@ by the probe; all learning and self-interface bookkeeping lives here.
 from __future__ import annotations
 
 from collections import Counter, deque
+from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Callable, Mapping, Sequence
@@ -616,13 +617,16 @@ class SelfInterfaceRuntime:
             self.interface.register_trigger(ProgramTrigger(
                 "use_linear", input_refs={"score": "self:policy.linear_gain"},
             ))
-        self.clock = 0
         self.triggered = 0
         self.failures = 0
         self.operations: tuple[InternalOperation, ...] = ()
         self.operation_counts = Counter()
         self.paired_forecasts = 0
         self.paired_gain_sum = 0.0
+
+    @property
+    def clock(self) -> int:
+        return self.interface.clock
 
     @property
     def linear_dynamics(self) -> bool:
@@ -633,15 +637,16 @@ class SelfInterfaceRuntime:
             and any(op.executed and op.action == "policy.use_linear" for op in self.operations)
         )
 
-    def snapshot(self, obs: np.ndarray, *, planned_action=None) -> SnapshotView:
+    def snapshot(self, obs: np.ndarray, *, planned_action=None, clock=None) -> SnapshotView:
+        clock = self.clock if clock is None else clock
         channels = self.components.read()
         if planned_action is not None:
             channels["policy.planned_action"] = int(planned_action)
         core = {str(i): float(value) for i, value in enumerate(obs)}
         core["observation"] = np.array(obs, dtype=float, copy=True)
         return SnapshotView(
-            clock=self.clock,
-            version=self.clock,
+            clock=clock,
+            version=clock,
             core=core,
             channels=channels,
             attributes=dict(self.interface.attributes.as_mapping()),
@@ -659,8 +664,7 @@ class SelfInterfaceRuntime:
         return snapshot
 
     def finish(self, next_obs: np.ndarray, *, executed_action: int | None = None) -> SnapshotView:
-        self.clock += 1
-        snapshot = self.snapshot(next_obs)
+        snapshot = self.snapshot(next_obs, clock=self.clock + 1)
         facts = self.interface.finish_step(snapshot, executed_action=executed_action)
         # A missed arm, different action, or different horizon is not a pair.
         errors = {}
@@ -706,6 +710,7 @@ class SelfInterfaceRuntime:
             before=before,
             after=after,
             seed=int(seed),
+            continued_env=episode > 0,
             observation=obs,
             next_observation=next_obs,
             operations=self.operations,
@@ -813,6 +818,9 @@ class OnlineSelfController:
         self.online_updates = 0
         self.episodes = 0
         self.linear_dynamics = False
+        # An unobserved axis has no known step scale. The first real movement
+        # supplies one, independently of the units and origin of that axis.
+        self._step_extent = np.zeros(self.obs_dim)
         n_actions = max(len(self.action_space), 1)
         horizon = 1
         while (
@@ -828,31 +836,36 @@ class OnlineSelfController:
             _one_hot(action, self.action_space),
         ))
 
-    def _predict_batch(self, obs: np.ndarray, action: int) -> tuple[np.ndarray, float]:
-        pred = self.model.predict(self.features(obs, action)[None, :])[0]
-        delta = pred[:self.obs_dim]
-        hazard = float(pred[self.obs_dim])
-        return delta, hazard
+    def _transition_batch(self, features: np.ndarray, *, head: str, with_hazard=False):
+        """One causal successor contract for planning and factual scoring."""
+        if head not in ("full", "linear"):
+            raise ValueError(f"unknown dynamics head: {head!r}")
+        full = self.model.predict(features) if with_hazard or head == "full" else None
+        prediction = full if head == "full" else self.model._linear(features)
+        # Constrain only simulated movement. Raw facts, including the targets
+        # for learning a new range of motion, never go through this projection.
+        bound = np.where(self._step_extent > 0., self._step_extent, np.inf)
+        delta = np.clip(prediction[:, :self.obs_dim], -bound, bound)
+        successor = features[:, :self.obs_dim] + delta
+        hazard = np.clip(full[:, self.obs_dim], 0., 2.) if with_hazard else None
+        return successor, hazard
 
     def forecast(self, snapshot, action, *, targets=None, horizon=1, head="full"):
         """Read a one-step observation forecast without consuming RNG or training."""
         actions = one_step_actions(self.action_space, action, horizon)
-        if head not in ("full", "linear"):
-            raise ValueError(f"unknown dynamics head: {head!r}")
         obs = np.asarray([snapshot.core[str(i)] for i in range(self.obs_dim)])
         features = np.stack([self.features(obs, a) for a in actions])
-        prediction = self.model.predict if head == "full" else self.model._linear
-        future = obs + prediction(features)[:, :self.obs_dim].mean(axis=0)
+        successors, _ = self._transition_batch(features, head=head)
+        future = successors.mean(axis=0)
         values = {f"core:{i}": float(value) for i, value in enumerate(future)}
         values["core:observation"] = future
         return values if targets is None else {target: values[target] for target in targets}
 
     def choose_action(self, obs: np.ndarray, *, explore: bool = True,
-                      epsilon: float = 0.0, horizon: int | None = None) -> int:
-        if explore and (not self.model.ready or self.rng.rand() < epsilon):
-            return int(self.action_space[self.rng.randint(len(self.action_space))])
-        if not self.model.ready:
-            return int(self.action_space[self.rng.randint(len(self.action_space))])
+                      epsilon: float = 0.0, horizon: int | None = None, rng=None) -> int:
+        rng = self.rng if rng is None else rng
+        if not self.model.ready or (explore and rng.rand() < epsilon):
+            return int(self.action_space[rng.randint(len(self.action_space))])
         if horizon is None:
             horizon = self.plan_horizon
         horizon = max(int(horizon), 1)
@@ -872,14 +885,12 @@ class OnlineSelfController:
             feats = np.empty((len(sequences), self.input_dim), dtype=float)
             for index, action in enumerate(actions):
                 feats[index] = self.features(cur_all[index], int(action))
-            pred = self.model.predict(feats)
             # Only the predicted state changes. The task objective, learned
             # hazard and branch budget stay identical across both readouts.
-            dynamics = self.model._linear(feats) if self.linear_dynamics else pred
-            delta = dynamics[:, :self.obs_dim]
-            hazard = np.clip(pred[:, self.obs_dim], 0.0, 2.0)
+            cur_all, hazard = self._transition_batch(
+                feats, head="linear" if self.linear_dynamics else "full", with_hazard=True,
+            )
             risk += (0.6 ** depth) * hazard
-            cur_all = np.clip(cur_all + delta, -10.0, 10.0)
         first = np.asarray([seq[0] for seq in sequences], dtype=int)
         for action in actions0:
             mask = first == action
@@ -903,10 +914,15 @@ class OnlineSelfController:
         step: int,
         operations: tuple[InternalOperation, ...] = (),
     ) -> None:
+        before = np.asarray(obs, dtype=float).reshape(self.obs_dim).copy()
+        after = np.asarray(next_obs, dtype=float).reshape(self.obs_dim).copy()
+        if not np.isfinite(before).all() or not np.isfinite(after).all():
+            raise ValueError("transition observations must be finite")
+        self._step_extent = np.maximum(self._step_extent, np.abs(after - before))
         self.pending_episode.append(TrainingFrame(
-            obs=np.asarray(obs, dtype=float).copy(),
+            obs=before,
             action=int(action),
-            next_obs=np.asarray(next_obs, dtype=float).copy(),
+            next_obs=after,
             pain=float(pain),
             dopamine=float(dopamine),
             episode=self.episodes,
@@ -985,6 +1001,8 @@ class OnlineSelfController:
         max_episode_steps: int = 500,
     ) -> dict[str, Any]:
         runtime = runtime or SelfInterfaceRuntime()
+        if int(fit_every) < 1:
+            raise ValueError("fit_every must be positive")
         self.linear_dynamics = False
         obs = _reset_env(env)
         if obs.size != self.obs_dim:
@@ -994,21 +1012,25 @@ class OnlineSelfController:
         step_in_episode = 0
         next_update_at = int(fit_every)
         episode_rows: list[dict[str, float]] = []
-        while frame_count < int(total_frames):
-            eps = max(0.05, 0.25 * (0.65 ** (frame_count // 500)))
-            action = self.choose_action(
-                obs, explore=True, epsilon=eps,
-            )
+
+        def sync_policy():
             runtime.policy_component.sync(
                 ready=self.model.ready,
                 updates=int(getattr(self.model, "updates", self.learn_updates)),
             )
+
+        sync_policy()
+        while frame_count < int(total_frames):
+            # Recheck live permission at the point of use, including revocation
+            # between the previous internal decision and this external action.
+            self.linear_dynamics = runtime.linear_dynamics
+            eps = max(0.05, 0.25 * (0.65 ** (frame_count // 500)))
+            action = self.choose_action(
+                obs, explore=True, epsilon=eps,
+            )
             before = runtime.begin(
                 obs, planned_action=action, predictor=self.forecast,
             )
-            # The current external action is already fixed. Only a live
-            # operation may select the dynamics for the next planning call.
-            self.linear_dynamics = runtime.linear_dynamics
             next_obs, reward, done = env.step(action)
             next_obs = np.asarray(next_obs, dtype=float).reshape(-1).copy()
             feedback = env.feedback() if hasattr(env, "feedback") else {}
@@ -1018,49 +1040,45 @@ class OnlineSelfController:
                 obs, action, next_obs,
                 pain=pain, done=bool(done), gamma=gamma,
             )
-            after = runtime.finish(next_obs, executed_action=action)
             self.observe_step(
                 obs, action, next_obs, pain=pain, dopamine=dopamine,
                 step=step_in_episode, operations=runtime.operations,
             )
-            if frame_count < int(total_frames):
-                runtime.record_step(
-                    episode=episode,
-                    step=step_in_episode,
-                    action=action,
-                    before=before,
-                    after=after,
-                    obs=obs,
-                    next_obs=next_obs,
-                    pain=pain,
-                    dopamine=dopamine,
-                    done=bool(done),
-                    seed=int(seed),
-                )
             frame_count += 1
+            episode_end = bool(done or step_in_episode + 1 >= int(max_episode_steps))
+            training_end = frame_count == int(total_frames)
+            if episode_end or training_end:
+                self.end_episode(gamma=gamma)
+                if frame_count >= next_update_at or training_end:
+                    self.learn_if_ready()
+                    while next_update_at <= frame_count:
+                        next_update_at += int(fit_every)
+            # The model update is observable now. Feedback computed by finish
+            # itself (e.g. the paired gain) first appears in the next decision.
+            sync_policy()
+            after = runtime.finish(next_obs, executed_action=action)
+            runtime.record_step(
+                episode=episode, step=step_in_episode, action=action,
+                before=before, after=after, obs=obs, next_obs=next_obs,
+                pain=pain, dopamine=dopamine, done=bool(done), seed=int(seed),
+            )
             step_in_episode += 1
             episode_rows.append({
                 "reward": float(reward),
                 "pain": pain,
                 "dopamine": dopamine,
             })
-            if done or step_in_episode >= int(max_episode_steps):
+            if episode_end:
                 runtime.end_episode("episode_end")
-                self.end_episode(gamma=gamma)
-                if frame_count >= next_update_at:
-                    self.learn_if_ready()
-                    while next_update_at <= frame_count:
-                        next_update_at += int(fit_every)
                 episode += 1
                 step_in_episode = 0
-                obs = _reset_env(env)
+                if not training_end:
+                    obs = _reset_env(env)
+            elif training_end:
+                runtime.end_episode("training_end")
             else:
                 obs = next_obs
-        # Ensure the final collected data is learned if it was not already.
-        if self.pending_episode:
-            runtime.end_episode("training_end")
-            self.end_episode(gamma=gamma)
-        self.learn_if_ready()
+        self.linear_dynamics = runtime.linear_dynamics
         return {
             "frames": int(frame_count),
             "episodes": int(episode),
@@ -1082,6 +1100,9 @@ class OnlineSelfController:
         max_steps: int = 500,
     ) -> dict[str, Any]:
         rows = []
+        # A cold model still samples. Never seed decisions from the test world
+        # or spend the controller's subsequent training draws on evaluation.
+        options = {} if self.model.ready else {"rng": deepcopy(self.rng)}
         for env_seed in seeds:
             env = env_factory(int(env_seed))
             obs = _reset_env(env)
@@ -1089,7 +1110,7 @@ class OnlineSelfController:
             total_pain = 0.0
             total_dopamine = 0.0
             while steps < int(max_steps):
-                action = self.choose_action(obs, explore=False)
+                action = self.choose_action(obs, explore=False, **options)
                 obs, _reward, done = env.step(action)
                 obs = np.asarray(obs, dtype=float).reshape(-1)
                 feedback = env.feedback() if hasattr(env, "feedback") else {}

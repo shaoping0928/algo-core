@@ -73,7 +73,7 @@ def _copy_maybe(value):
         return value
     if isinstance(value, np.ndarray):
         return _frozen_vector(np.asarray(value, dtype=float))
-    if type(value) in (int, float, np.integer, np.floating) and not isinstance(
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
         value, (bool, np.bool_),
     ):
         return float(value)
@@ -192,7 +192,7 @@ class ResidualReport:
             if value is not None:
                 if (
                     isinstance(value, (bool, np.bool_))
-                    or type(value) not in (int, float, np.integer, np.floating)
+                    or not isinstance(value, (int, float, np.integer, np.floating))
                 ):
                     raise ValueError(f"{name} must be numeric or None")
                 number = float(value)

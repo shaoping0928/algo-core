@@ -938,15 +938,13 @@ def build_search_system(
         planner.stage_forecasts = StageForecasts(stage_forecasts)
     unified_model = None
     if unified_self is not None:
-        internal_actions = (tuple(dict.fromkeys(
-            (*internal_transitions.actions, "skip")),
-        ) if internal_transitions is not None else ())
-        if component_registry is not None or program_triggers or internal_control.mode != "off":
-            # Fix the vocabulary before fitting, including the shadow/off arms.
-            component_actions = component_registry.actions if component_registry else ()
-            internal_actions = tuple(dict.fromkeys((
-                *internal_actions, *component_actions, "graph.bind", "graph.unbind", "graph.update",
-            )))
+        # Programs and live control can be enabled after the first fit. Reserve
+        # graph operations up front so every round uses the same feature columns.
+        host_actions = (*internal_transitions.actions, "skip") if internal_transitions else ()
+        component_actions = component_registry.actions if component_registry else ()
+        internal_actions = tuple(dict.fromkeys((
+            *host_actions, *component_actions, *UnifiedSelfModel.GRAPH_ACTIONS,
+        )))
         unified_model = UnifiedSelfModel(
             node_bank, edge_bank, env.action_space, internal_actions, unified_self,
         )

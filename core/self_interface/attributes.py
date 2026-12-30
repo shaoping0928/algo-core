@@ -14,7 +14,7 @@ from .isa import _copy_value
 def _finite_attribute(value, name: str) -> Any:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be numeric, not bool")
-    if type(value) in (int, float, np.integer, np.floating):
+    if isinstance(value, (int, float, np.integer, np.floating)):
         number = float(value)
         if not isfinite(number):
             raise ValueError(f"{name} must be finite")

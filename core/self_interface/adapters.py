@@ -32,11 +32,14 @@ def unified_forecast(model, state):
     """Bind the host's pre-decision state. No fitting, planning or component calls."""
     if model is None:
         return None
+    # Retain only the numeric inputs. A host may reuse its State or its arrays
+    # before a program calls the predictor (including through a bound action).
+    frozen = model.graph.decode(model.graph.encode(state))
 
     def forecast(snapshot, action, *, targets=None, horizon=1):
         choices = one_step_actions(model.external_actions, action, horizon)
         # No internal intervention has been chosen at trigger time.
-        values = np.mean([model.predict_values(state, a, None) for a in choices], axis=0)
+        values = np.mean([model.predict_values(frozen, a, None) for a in choices], axis=0)
         predicted = model.graph.decode(values)
         result = {"core:" + k: v for k, v in
                   _core_values(predicted, model.graph.node_bank).items()}
@@ -177,6 +180,7 @@ def build_snapshot_view(
     node_bank=None,
     components=None,
     component_context: Mapping[str, Any] | None = None,
+    component_values: Mapping[str, Any] | None = None,
     passive=None,
     program_attributes=None,
     program_edges=None,
@@ -195,9 +199,11 @@ def build_snapshot_view(
 
     core = _core_values(state, node_bank)
     channels: dict[str, Any] = {}
-    if components is not None:
+    if component_values is None and components is not None:
         context = {} if component_context is None else dict(component_context)
-        for name, value in components.read(context).items():
+        component_values = components.read(context)
+    if component_values is not None:
+        for name, value in component_values.items():
             if isinstance(value, np.ndarray):
                 channels[name] = _copy_value(
                     np.asarray(value, dtype=float).reshape(-1)

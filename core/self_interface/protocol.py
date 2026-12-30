@@ -591,6 +591,7 @@ class ComponentRegistry:
         snapshot=None,
         predictor=None,
         residuals: Mapping[str, Any] | None = None,
+        caller_action: int | str | None = None,
     ) -> ProgramResult:
         if qualified_action not in self._actions:
             raise KeyError(f"unknown component action: {qualified_action}")
@@ -607,6 +608,7 @@ class ComponentRegistry:
             snapshot=snapshot,
             predictor=predictor,
             residuals=residuals,
+            caller_action=caller_action,
         )
 
     def program_spec(
@@ -761,6 +763,12 @@ class ComponentRegistry:
         self, state: State, context: Mapping[str, Any] | None = None,
     ) -> State:
         """Return a State copy with component channels in ``node_values``."""
+        return self.read_state(state, context)[0]
+
+    def read_state(
+        self, state: State, context: Mapping[str, Any] | None = None,
+    ) -> tuple[State, Dict[str, Any]]:
+        """Sample once for both bound input nodes and the named ISA channels."""
         if self._bound_bank is None:
             raise RuntimeError("bind_node_bank() must be called before annotate()")
         values = self.read(context)
@@ -772,7 +780,7 @@ class ComponentRegistry:
             else:
                 for name, item in zip(names, value):
                     node_values[name] = float(item)
-        return self._bound_bank.annotate_inputs(state, node_values)
+        return self._bound_bank.annotate_inputs(state, node_values), values
 
     def unregister(self, component: str) -> None:
         """Remove a component; its channels/actions/programs disappear."""

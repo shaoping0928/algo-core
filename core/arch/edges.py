@@ -44,8 +44,8 @@ class Edge:
     sign: int = 1
     outcome: Dict[str, float] = field(default_factory=dict)
     mean_delta: Optional[np.ndarray] = None
-    # Controlled program-graph overrides.  ``fixed_weight`` stores the
-    # nonnegative magnitude; ``sign`` carries the effective direction.
+    # While fixed, sign and weight drive readers. Host observations continue
+    # to update host_sign, support, outcome and mean_delta independently.
     fixed_weight: Optional[float] = None
     program_created: bool = False
     host_sign: Optional[int] = None
@@ -98,9 +98,10 @@ class EdgeBank:
     def _key(source: int, target: int, kind: str,
              action: Optional[int], lag: int,
              region: Optional[int] = None):
-        return (
-            int(source), int(target), str(kind), action, int(lag), region,
-        )
+        source, target = int(source), int(target)
+        if kind == "association" and source > target:
+            source, target = target, source
+        return source, target, str(kind), action, int(lag), region
 
     @staticmethod
     def _group_key(
@@ -114,9 +115,11 @@ class EdgeBank:
     def _group(self, edge: Edge) -> List[Edge]:
         return self._groups.get(self._group_key(edge), [])
 
-    def _refresh(self, edge: Edge) -> None:
+    def _refresh(self, edge: Edge, *, hidden: bool = False) -> None:
         if edge.kind in ("transition", "action"):
-            group = self._group(edge)
+            # A hidden observation is not an outgoing choice for readers.
+            # On restore the whole visible group is normalized again.
+            group = [edge] if hidden else self._group(edge)
             total = sum(
                 max(item.support, 0)
                 for item in group
@@ -154,15 +157,20 @@ class EdgeBank:
             victim.source, victim.target, victim.kind,
             victim.action, victim.lag, victim.region,
         )
-        edge = self.edges.pop(key)
-        group = self._groups.get(self._group_key(edge))
-        if group is not None and edge in group:
-            group.remove(edge)
-        if group is not None and not group:
-            self._groups.pop(self._group_key(edge), None)
-        elif group:
-            self._refresh(group[0])
+        self._remove_visible(key)
         return True
+
+    def _remove_visible(self, key) -> Optional[Edge]:
+        edge = self.edges.pop(key, None)
+        if edge is not None:
+            group = self._group(edge)
+            if edge in group:
+                group.remove(edge)
+            if group:
+                self._refresh(group[0])
+            else:
+                self._groups.pop(self._group_key(edge), None)
+        return edge
 
     def observe(
         self,
@@ -180,33 +188,26 @@ class EdgeBank:
         if kind not in EDGE_KINDS:
             raise ValueError("unknown edge kind: %s" % kind)
         key = self._key(source, target, kind, action, lag, region)
-        if key in self._blocked:
-            support = max(int(amount), 0)
-            edge = Edge(
-                source=int(source), target=int(target), kind=str(kind),
-                action=action, lag=int(lag), region=region, sign=int(sign),
-                support=support,
-            )
-            support_float = float(support)
-            edge.uncertainty = 1.0 / (1.0 + support_float)
-            if edge.kind in ("transition", "action"):
-                edge.weight = 1.0 if support > 0 else 0.0
-            else:
-                edge.weight = support_float / (1.0 + support_float)
-            return edge
-        edge = self.edges.get(key)
+        hidden = key in self._blocked
+        edge = self._blocked[key] if hidden else self.edges.get(key)
         if edge is None:
-            if len(self.edges) >= self.max_edges:
-                self._evict_one(feedback_only=source < 0 or target < 0)
-            edge = Edge(
-                source=int(source), target=int(target), kind=str(kind),
-                action=action, lag=int(lag), region=region, sign=int(sign),
-            )
-            if len(self.edges) < self.max_edges:
-                self.edges[key] = edge
-                self._groups.setdefault(self._group_key(edge), []).append(edge)
-        edge.support += max(int(amount), 0)
-        edge.sign = int(sign)
+            edge = Edge(*key, sign=int(sign))
+            if hidden:
+                self._blocked[key] = edge
+            else:
+                if len(self.edges) >= self.max_edges:
+                    self._evict_one(feedback_only=source < 0 or target < 0)
+                if len(self.edges) < self.max_edges:
+                    self.edges[key] = edge
+                    self._groups.setdefault(self._group_key(edge), []).append(edge)
+        count = max(int(amount), 0)
+        edge.support += count
+        if count:
+            if edge.fixed_weight is None:
+                edge.sign = int(sign)
+            else:
+                edge.host_sign = int(sign)
+                edge.program_created = False
         if outcome:
             for name, value in outcome.items():
                 previous = float(edge.outcome.get(name, 0.0))
@@ -221,18 +222,15 @@ class EdgeBank:
                 edge.mean_delta += (
                     vector - edge.mean_delta
                 ) / float(max(edge.support, 1))
-        if key in self.edges:
-            self._refresh(edge)
+        if hidden or key in self.edges:
+            self._refresh(edge, hidden=hidden)
         return edge
 
     def observe_association(self, first: int, second: int,
                             amount: int = 1) -> Edge:
         if int(first) == int(second):
             raise ValueError("association requires two distinct nodes")
-        source, target = sorted((int(first), int(second)))
-        return self.observe(
-            source, target, "association", amount=amount,
-        )
+        return self.observe(first, second, "association", amount=amount)
 
     def observe_transition(
         self, source: int, target: int, action: Optional[int] = None,
@@ -257,19 +255,16 @@ class EdgeBank:
         instead of the running average.  It is only called by the opt-in
         prediction-error loop.
         """
+        vector = np.asarray(error, dtype=float).reshape(-1)
         edge = self.observe(
             source, target, kind, action=action, lag=lag, region=region,
-            amount=0,
         )
-        vector = np.asarray(error, dtype=float).reshape(-1)
         if edge.mean_delta is None or edge.mean_delta.size != vector.size:
             edge.mean_delta = np.zeros_like(vector)
         edge.mean_delta = (
             np.asarray(edge.mean_delta, dtype=float)
             + float(rate) * vector
         )
-        edge.support += 1
-        self._refresh(edge)
         return edge
 
     def observe_derivation(self, source: int, target: int,
@@ -414,7 +409,7 @@ class EdgeBank:
         For all other edge types the stored order is meaningful.
         """
         for edge in self.edges.values():
-            if edge.support <= 0:
+            if edge.support <= 0 and edge.fixed_weight is None:
                 continue
             yield edge.source, edge.target, edge
             if edge.kind == "association" and edge.source != edge.target:
@@ -434,14 +429,10 @@ class EdgeBank:
         target = self._explicit_node(target, "target")
         if kind not in EDGE_KINDS:
             raise ValueError("unknown edge kind: %s" % kind)
-        if kind == "association" and source != target and source > target:
-            source, target = target, source
         action = None if action is None else int(action)
         lag = int(lag)
         region = None if region is None else int(region)
-        return self._key(source, target, kind, action, lag, region), (
-            source, target, kind, action, lag, region,
-        )
+        return self._key(source, target, kind, action, lag, region)
 
     def set_explicit_edge(
         self,
@@ -459,12 +450,12 @@ class EdgeBank:
         The override is independent of support-based normalization and is
         visible to all EdgeBank readers through the normal Edge object.  A
         tombstone on the same key is lifted and the saved host edge restored
-        before applying the override.
+        before applying the override. A new override cannot evict an observed
+        relation if the bank is already full.
         """
-        key, parts = self._explicit_key(
+        key = self._explicit_key(
             source, target, kind, action=action, lag=lag, region=region,
         )
-        source, target, kind, action, lag, region = parts
         if isinstance(weight, (bool, np.bool_)) or type(weight) not in (
             int, float, np.integer, np.floating,
         ):
@@ -474,43 +465,21 @@ class EdgeBank:
             raise ValueError("explicit edge weight must be finite")
         sign = -1 if number < 0.0 else 1
         magnitude = abs(number)
-        restored = None
+        if key not in self.edges and len(self.edges) >= self.max_edges:
+            raise OverflowError("no edge capacity for a program override")
         if key in self._blocked:
-            restored = self._blocked.pop(key)
-        edge = self.edges.get(key)
-        if edge is None and restored is not None:
-            if len(self.edges) >= self.max_edges:
-                self._evict_one()
-            if len(self.edges) < self.max_edges:
-                edge = restored
-                self.edges[key] = edge
-                self._groups.setdefault(self._group_key(edge), []).append(edge)
-        if edge is None:
-            if len(self.edges) >= self.max_edges:
-                self._evict_one()
-            edge = Edge(
-                source=source, target=target, kind=kind,
-                action=action, lag=lag, region=region,
-                support=1, sign=sign, fixed_weight=magnitude,
-                program_created=True,
+            self.unblock_edge(
+                source, target, kind, action=action, lag=lag, region=region,
             )
-            if len(self.edges) < self.max_edges:
-                self.edges[key] = edge
-                self._groups.setdefault(self._group_key(edge), []).append(edge)
-            self._refresh(edge)
-            return edge
-        if (
-            getattr(edge, "fixed_weight", None) is None
-            and getattr(edge, "host_sign", None) is None
-        ):
+        edge = self.edges.get(key)
+        if edge is None:
+            edge = Edge(*key, program_created=True)
+            self.edges[key] = edge
+            self._groups.setdefault(self._group_key(edge), []).append(edge)
+        elif edge.fixed_weight is None:
             edge.host_sign = int(edge.sign)
         edge.fixed_weight = magnitude
         edge.sign = sign
-        edge.support = max(1, int(edge.support))
-        group = self._group(edge)
-        if edge not in group:
-            group.append(edge)
-            self._groups[self._group_key(edge)] = group
         self._refresh(edge)
         return edge
 
@@ -525,24 +494,14 @@ class EdgeBank:
         region: Optional[int] = None,
     ) -> bool:
         """Hide an edge with a controlled tombstone, saving it for restore."""
-        key, _ = self._explicit_key(
+        key = self._explicit_key(
             source, target, kind, action=action, lag=lag, region=region,
         )
         if key in self._blocked:
             return False
-        edge = self.edges.pop(key, None)
-        if edge is not None:
-            group = self._group(edge)
-            if edge in group:
-                group.remove(edge)
-            if group:
-                self._refresh(group[0])
-            else:
-                self._groups.pop(self._group_key(edge), None)
-        while len(self._blocked) >= max(int(self.max_edges), 1):
-            oldest = next(iter(self._blocked))
-            self._blocked.pop(oldest, None)
-        self._blocked[key] = edge
+        if len(self._blocked) >= self.max_edges:
+            raise OverflowError("no capacity for another blocked edge")
+        self._blocked[key] = self._remove_visible(key)
         return True
 
     def unblock_edge(
@@ -555,7 +514,7 @@ class EdgeBank:
         lag: int = 0,
         region: Optional[int] = None,
     ) -> bool:
-        key, _ = self._explicit_key(
+        key = self._explicit_key(
             source, target, kind, action=action, lag=lag, region=region,
         )
         if key not in self._blocked:
@@ -581,27 +540,24 @@ class EdgeBank:
         region: Optional[int] = None,
     ) -> bool:
         """Remove a program override, restoring host evidence if present."""
-        key, _ = self._explicit_key(
+        key = self._explicit_key(
             source, target, kind, action=action, lag=lag, region=region,
         )
-        edge = self.edges.get(key)
-        if edge is None or getattr(edge, "fixed_weight", None) is None:
+        hidden = key in self._blocked
+        edge = self._blocked[key] if hidden else self.edges.get(key)
+        if edge is None or edge.fixed_weight is None:
             return False
-        if getattr(edge, "program_created", False):
-            self.edges.pop(key, None)
-            group = self._group(edge)
-            if edge in group:
-                group.remove(edge)
-            if group:
-                self._refresh(group[0])
+        if edge.program_created and edge.support == 0:
+            if hidden:
+                self._blocked[key] = None
             else:
-                self._groups.pop(self._group_key(edge), None)
+                self._remove_visible(key)
         else:
             edge.fixed_weight = None
-            if getattr(edge, "host_sign", None) is not None:
+            if edge.host_sign is not None:
                 edge.sign = int(edge.host_sign)
                 edge.host_sign = None
-            self._refresh(edge)
+            self._refresh(edge, hidden=hidden)
         return True
 
     def edges_of(self, kind: Optional[str] = None,
@@ -609,14 +565,23 @@ class EdgeBank:
                  target: Optional[int] = None,
                  action: Optional[int] = None,
                  region: Optional[int] = None) -> List[Edge]:
+        """Match either orientation of an association and return it once."""
+        source = None if source is None else int(source)
+        target = None if target is None else int(target)
         result = []
         for edge in self.edges.values():
             if kind is not None and edge.kind != kind:
                 continue
-            if source is not None and edge.source != int(source):
-                continue
-            if target is not None and edge.target != int(target):
-                continue
+            if (
+                (source is not None and edge.source != source)
+                or (target is not None and edge.target != target)
+            ):
+                if edge.kind != "association":
+                    continue
+                if source is not None and edge.target != source:
+                    continue
+                if target is not None and edge.source != target:
+                    continue
             if action is not None and edge.action != int(action):
                 continue
             if region is not None and edge.region != int(region):
@@ -674,7 +639,7 @@ class EdgeBank:
         victims = []
         affected = set()
         for key, edge in self.edges.items():
-            if edge.support >= int(min_support):
+            if edge.fixed_weight is not None or edge.support >= int(min_support):
                 continue
             victims.append(key)
             affected.add(self._group_key(edge))

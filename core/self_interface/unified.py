@@ -504,6 +504,8 @@ class UnifiedSelfModel:
     a step without an internal operation.
     """
 
+    GRAPH_ACTIONS = ("graph.bind", "graph.unbind", "graph.update")
+
     def __init__(
         self,
         node_bank,
@@ -526,7 +528,7 @@ class UnifiedSelfModel:
             names = (*names, "none")
         self.internal_actions = names
         self.config = config or UnifiedSelfConfig()
-        self.replay: deque[UnifiedTransition] = deque(maxlen=self.config.capacity)
+        self._replay: deque[UnifiedTransition] = deque(maxlen=self.config.capacity)
         self.predictor: LayeredTransitionPredictor | None = None
         self.linear_weights: np.ndarray | None = None
         self.linear_mean_x: np.ndarray | None = None
@@ -537,14 +539,22 @@ class UnifiedSelfModel:
 
     def __setstate__(self, state) -> None:
         self.__dict__.update(state)
-        self.__dict__.setdefault("replay", deque(maxlen=self.config.capacity))
+        # Checkpoints predating isolated replay stored the deque under 'replay'.
+        legacy = self.__dict__.pop("replay", None)
+        if "_replay" not in self.__dict__:
+            self._replay = deque(legacy or (), maxlen=self.config.capacity)
         self.__dict__.setdefault("predictor", None)
         self.__dict__.setdefault("linear_weights", None)
         self.__dict__.setdefault("linear_mean_x", None)
         self.__dict__.setdefault("linear_scale_x", None)
         self.__dict__.setdefault("linear_mean_y", None)
-        self.__dict__.setdefault("count", len(self.replay))
+        self.__dict__.setdefault("count", len(self._replay))
         self.__dict__.setdefault("fitted", self.predictor is not None)
+
+    @property
+    def replay(self) -> deque[UnifiedTransition]:
+        """Return a detached snapshot, including the mutable states and metadata."""
+        return deepcopy(self._replay)
 
     # ---- action encoding -------------------------------------------------
     def _external_index(self, action: int) -> int:
@@ -560,6 +570,26 @@ class UnifiedSelfModel:
             return self.internal_actions.index(name)
         except ValueError as exc:
             raise ValueError(f"unknown internal action: {name!r}") from exc
+
+    def validate_program_actions(self, proposals, components, updates, edits) -> None:
+        """Check the live batch before a component or graph can change.
+
+        The controller rejects unregistered operations without invoking them.
+        A registered program binding can itself emit any supported graph edit.
+        """
+        if updates:
+            self._internal_index("graph.update")
+        for edit in edits:
+            self._internal_index(f"graph.{edit['op']}")
+        if components is not None and proposals:
+            registered = components.actions
+            for proposal in proposals:
+                name = f"{proposal['component']}.{proposal['operation']}"
+                if name in registered:
+                    self._internal_index(name)
+                    if components.action_program(name) is not None:
+                        for action in self.GRAPH_ACTIONS:
+                            self._internal_index(action)
 
     def action_onehot(
         self, external_action: int, internal_action: str | tuple[str, ...] | None,
@@ -615,12 +645,12 @@ class UnifiedSelfModel:
             step=int(step),
             operations=operations,
         )
-        self.replay.append(record)
+        self._replay.append(record)
         self.count += 1
-        return record
+        return deepcopy(record)
 
     def reset(self) -> None:
-        self.replay.clear()
+        self._replay.clear()
         self.predictor = None
         self.linear_weights = None
         self.linear_mean_x = None
@@ -639,7 +669,7 @@ class UnifiedSelfModel:
         return bool(
             self.fitted
             and self.predictor is not None
-            and len(self.replay) >= self.config.control_warmup
+            and len(self._replay) >= self.config.control_warmup
         )
 
     def _fit_linear_skip(self, features: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -667,7 +697,7 @@ class UnifiedSelfModel:
         return normalized @ self.linear_weights + self.linear_mean_y
 
     def fit(self, rows: Iterable[UnifiedTransition] | None = None) -> "UnifiedSelfModel":
-        data = list(self.replay if rows is None else rows)
+        data = list(self._replay if rows is None else rows)
         if not data:
             return self
         features = np.stack([
@@ -782,7 +812,7 @@ class UnifiedSelfModel:
 
     # ---- diagnostics -----------------------------------------------------
     def evaluate(self, rows: Iterable[UnifiedTransition] | None = None) -> dict:
-        data = list(self.replay if rows is None else rows)
+        data = list(self._replay if rows is None else rows)
         if not data:
             return {"count": 0, "fitted": bool(self.fitted)}
         predicted_values = []

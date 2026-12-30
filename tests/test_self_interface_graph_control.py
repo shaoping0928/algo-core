@@ -120,7 +120,7 @@ class ProgramGraphStoreTests(unittest.TestCase):
         self.assertEqual(
             [(edge.src, edge.dst, edge.kind, edge.weight) for edge in merged],
             [
-                ("2", "0", "association", 2.0),
+                ("0", "2", "association", 2.0),
                 ("0", "1", "association", 1.5),
             ],
         )

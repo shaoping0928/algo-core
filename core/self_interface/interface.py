@@ -199,6 +199,7 @@ class SelfInterface:
         snapshot: SnapshotView | None = None,
         predictor: Any = None,
         residuals: Mapping[str, Any] | None = None,
+        caller_action: int | str | None = None,
     ) -> ProgramResult:
         """Execute one registered capability and record bounded audit state."""
         if snapshot is None:
@@ -214,6 +215,7 @@ class SelfInterface:
                 snapshot=snapshot,
                 predictor=predictor,
                 residuals=residuals,
+                caller_action=caller_action,
             )
         except Exception as exc:
             self.audit.append(ProgramAuditEntry.from_error(
@@ -301,6 +303,10 @@ class SelfInterface:
         # Validate the entire trigger batch before invoking any live component.
         # The program outputs are still private until the action batch passes.
         issued = self.residuals.validate_issue(staged_predictions, snapshot)
+        if self.unified is not None and self.control.mode == "live":
+            self.unified.validate_program_actions(
+                staged_proposals, self.components, staged_edge_updates, staged_graph_edits,
+            )
         if staged_proposals and self.control.mode == "live":
             self.attributes.validate_commit(staged_attributes)
             if staged_edge_updates or staged_graph_edits:
@@ -402,9 +408,10 @@ class SelfInterface:
             raise ValueError("snapshot clock must be a nonnegative integer")
         if snapshot.clock < self.clock:
             raise ValueError("snapshot clock moved backwards")
+        reports = self.residuals.settle(snapshot, executed_action=executed_action)
         self.clock = snapshot.clock
         self.attributes.settle_before(snapshot.clock)
-        return self.residuals.settle(snapshot, executed_action=executed_action)
+        return reports
 
     def end_episode(self, reason: str = "episode_end") -> tuple[ResidualReport, ...]:
         """Cancel predictions that can no longer be settled this episode."""

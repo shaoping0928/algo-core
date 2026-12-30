@@ -570,6 +570,12 @@ class System:
             )
         return self._annotate(State(vector))
 
+    def _read_self_state(self, state, context):
+        components = getattr(self, "component_registry", None)
+        if components is None:
+            return state, {}
+        return components.read_state(state, context)
+
     def build_self_snapshot(
         self,
         state,
@@ -578,6 +584,7 @@ class System:
         version: int = 0,
         residuals=None,
         component_context=None,
+        component_values=None,
         max_edges: int = 512,
         interface=None,
     ):
@@ -587,6 +594,8 @@ class System:
             getattr(self, "self_interface", None)
             if interface is None else interface
         )
+        if component_values is None:
+            state, component_values = self._read_self_state(state, component_context)
         if residuals is None and active_interface is not None:
             residuals = active_interface.residuals.snapshot()
         program_attributes = (
@@ -602,8 +611,7 @@ class System:
             clock=clock,
             version=version,
             node_bank=self.node_bank,
-            components=getattr(self, "component_registry", None),
-            component_context=component_context,
+            component_values=component_values,
             passive=getattr(self, "passive_attributes", None),
             program_attributes=program_attributes,
             program_edges=program_edges,
@@ -638,12 +646,13 @@ class System:
         interface = getattr(self, "self_interface", None)
         if interface is None:
             raise ValueError("self interface is not enabled")
+        state, component_values = self._read_self_state(state, component_context)
         snapshot = self.build_self_snapshot(
             state,
             clock=clock,
             version=state_version,
             residuals=residuals,
-            component_context=component_context,
+            component_values=component_values,
             max_edges=max_edges,
         )
         return interface.execute_capability(
@@ -874,6 +883,7 @@ class System:
                 inquiry_budget = int(getattr(self, "active_inquiry_budget", 0))
                 for step in range(self.config.max_episode_steps):
                     self_next_state = None
+                    component_values = next_component_values = None
                     self_step_report = None
                     self_snapshot = None
                     snapshot = self._replay_snapshot()
@@ -891,7 +901,7 @@ class System:
                             last_transition.info["next_register_read"] = decision.read
                             last_transition.info["next_register_second_read"] = decision.second_read
                     if components is not None:
-                        state = components.annotate(state, {
+                        state, component_values = components.read_state(state, {
                             "state": state,
                             "episode": episode,
                             "step": step,
@@ -908,11 +918,7 @@ class System:
                             state,
                             clock=interface.clock,
                             version=interface.clock,
-                            component_context={
-                                "state": state,
-                                "episode": episode,
-                                "step": step,
-                            },
+                            component_values=component_values,
                         )
                         if getattr(interface, "has_lifecycle", False):
                             self_step_report = interface.begin_step(
@@ -1304,7 +1310,7 @@ class System:
                                 observed_next, signal=signal,
                             )
                             if components is not None:
-                                next_unified = components.annotate(next_unified, {
+                                next_unified, next_component_values = components.read_state(next_unified, {
                                     "state": next_unified,
                                     "episode": episode,
                                     "step": step + 1,
@@ -1356,7 +1362,7 @@ class System:
                                 observed_next, signal=signal,
                             )
                             if components is not None:
-                                next_state = components.annotate(next_state, {
+                                next_state, next_component_values = components.read_state(next_state, {
                                     "state": next_state,
                                     "episode": episode,
                                     "step": step + 1,
@@ -1366,11 +1372,7 @@ class System:
                             next_state,
                             clock=next_clock,
                             version=next_clock,
-                            component_context={
-                                "state": next_state,
-                                "episode": episode,
-                                "step": step + 1,
-                            },
+                            component_values=next_component_values,
                         )
                         settled = interface.finish_step(
                             next_snapshot, executed_action=int(action),
@@ -1869,6 +1871,11 @@ class System:
                     for region in regions
                 }
                 self.edge_bank.retain_regions(live)
+            # The refresh rebuilt observation statistics and cleared explicit
+            # overrides. Restore live program weights and blocks before fitting.
+            graph = getattr(getattr(self, "self_interface", None), "edges", None)
+            if graph is not None and graph.host_bound:
+                graph.writeback_to_edge_bank()
         # Failure-biased sampling belongs to value/risk only.
         value_encoded = encoded if value_rows is None else self.encode_transitions(
             value_rows, observe_regions=False, observe_edges=False,
@@ -2294,8 +2301,9 @@ class System:
                         self.event_guard.intervened = False
                     state = self._state_from_observed(observed, signal=last_signal)
                     components = getattr(self, "component_registry", None)
+                    component_values = None
                     if components is not None:
-                        state = components.annotate(state, {
+                        state, component_values = components.read_state(state, {
                             "state": state, "episode": world, "step": steps,
                         })
                     if observer is not None:
@@ -2309,11 +2317,7 @@ class System:
                             state,
                             clock=shadow_interface.clock,
                             version=shadow_interface.clock,
-                            component_context={
-                                "state": state,
-                                "episode": world,
-                                "step": steps,
-                            },
+                            component_values=component_values,
                             interface=shadow_interface,
                         )
                         shadow_step_report = shadow_interface.begin_step(
@@ -2481,15 +2485,6 @@ class System:
                         next_eval_state = self._state_from_observed(
                             observed_next, signal=signal,
                         )
-                        if components is not None:
-                            next_eval_state = components.annotate(
-                                next_eval_state,
-                                {
-                                    "state": next_eval_state,
-                                    "episode": world,
-                                    "step": steps,
-                                },
-                            )
                         next_eval_snapshot = self.build_self_snapshot(
                             next_eval_state,
                             clock=shadow_interface.clock + 1,
