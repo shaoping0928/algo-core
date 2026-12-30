@@ -417,6 +417,18 @@ residual、replay 均 0 失败；`self_interface` 资源容量均有界。
   改变了预测器容量（MLP→线性 RLS）与 hazard 目标（episode 反算→TD bootstrap），
   因此不能单独归因为“逐帧频率”本身。
 
+退化原因诊断（`probes/standalone_update_diagnosis.py`，seed 0）：
+- `batch_current`（线性 ridge + MLP）：CartPole `455.25` / Flappy `500.00`
+- `batch_linear`（仅线性 ridge，无 MLP）：CartPole `9.38` / Flappy `25.00`
+- `online_episode`（逐帧 RLS + episode hazard）：CartPole `9.38` / Flappy `25.00`
+- `online_td`（逐帧 RLS + TD hazard）：CartPole `12.00` / Flappy `25.00`
+- `online_td_std`（逐帧 RLS + 标准化特征）：CartPole `30.25` / Flappy `25.00`
+- `online_td_no_forget`（逐帧 RLS + 无遗忘）：CartPole `12.62` / Flappy `25.00`
+
+结论：CartPole/Flappy 的主要退化来自**把带非线性 MLP 残差的预测器换成了纯线性 RLS**，
+不是逐帧更新频率、episode/TD hazard 目标或特征标准化本身；只保留线性模型时，无论
+batch 还是逐帧都学到同样的低水平结果（CartPole ~9-30 步，Flappy 25 步）。
+
 ---
 
 ## 5. 已知边界与待完成项
