@@ -6,6 +6,7 @@ Variants on CartPole and Flappy seed 0:
   online_episode  : per-frame RLS linear, episode hazard labels (delayed)
   online_td       : per-frame RLS linear, TD hazard target (current online)
   online_td_std   : per-frame RLS linear with standardized features, TD hazard
+  online_mlp      : per-frame online MLP residual with MC episode labels
 """
 from __future__ import annotations
 
@@ -124,7 +125,52 @@ class StandardizedOnlineLinearModel(OnlineLinearModel):
         return z @ self.weights
 
 
-class EpisodeHazardOnlineController(OnlineSelfController):
+class LinearOnlineController(OnlineSelfController):
+    """Legacy per-frame linear RLS controller used by the diagnosis variants."""
+
+    def __init__(self, *, obs_dim, action_space, seed, forgetting=0.999):
+        super().__init__(
+            obs_dim=obs_dim, action_space=action_space, epochs=16,
+            seed=seed, update_mode="batch",
+        )
+        self.update_mode = "online"
+        self.model = OnlineLinearModel(
+            self.input_dim, self.output_dim, forgetting=forgetting,
+        )
+
+    def end_episode(self, *, gamma=0.85):
+        if not self.pending_episode:
+            return
+        running = 0.0
+        for frame in reversed(self.pending_episode):
+            running = max(frame.pain, gamma * running)
+            frame.hazard = float(running)
+        self.replay.extend(self.pending_episode)
+        self.pending_episode = []
+        self.episodes += 1
+
+    def _online_update(
+        self, obs, action, next_obs, *, pain, done, gamma,
+    ):
+        if done:
+            hazard_target = float(pain)
+        else:
+            next_hazards = []
+            for next_action in self.action_space:
+                pred = self.model.predict(
+                    self.features(next_obs, int(next_action))[None, :],
+                )[0]
+                next_hazards.append(float(pred[self.obs_dim]))
+            hazard_target = float(pain) + gamma * min(next_hazards)
+        target = np.concatenate((
+            next_obs - obs,
+            np.asarray([hazard_target]),
+        ))
+        self.model.update(self.features(obs, action), target)
+        self.online_updates += 1
+
+
+class EpisodeHazardOnlineController(LinearOnlineController):
     """Per-frame RLS updates using episode-end hazard labels."""
 
     def _online_update(self, *args, **kwargs):
@@ -157,14 +203,18 @@ def run_variant(task, variant, seed=0, frames=5000):
         c = OnlineSelfController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed)
         c.model = BatchRidgeModel(c.input_dim, c.output_dim)
     elif variant == "online_episode":
-        c = EpisodeHazardOnlineController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed, update_mode="online")
+        c = EpisodeHazardOnlineController(obs_dim=obs_dim, action_space=actions, seed=seed)
     elif variant == "online_td":
-        c = OnlineSelfController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed, update_mode="online")
+        c = LinearOnlineController(obs_dim=obs_dim, action_space=actions, seed=seed)
     elif variant == "online_td_std":
-        c = OnlineSelfController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed, update_mode="online")
+        c = LinearOnlineController(obs_dim=obs_dim, action_space=actions, seed=seed)
         c.model = StandardizedOnlineLinearModel(c.input_dim, c.output_dim)
     elif variant == "online_td_no_forget":
-        c = OnlineSelfController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed, update_mode="online", forgetting=1.0)
+        c = LinearOnlineController(
+            obs_dim=obs_dim, action_space=actions, seed=seed, forgetting=1.0,
+        )
+    elif variant == "online_mlp":
+        c = OnlineSelfController(obs_dim=obs_dim, action_space=actions, epochs=16, seed=seed, update_mode="online")
     else:
         raise ValueError(variant)
     rt = SelfInterfaceRuntime()
@@ -191,6 +241,7 @@ def main():
     variants = [
         "batch_current", "batch_linear", "online_episode",
         "online_td", "online_td_std", "online_td_no_forget",
+        "online_mlp",
     ]
     rows = []
     for task in ("cartpole", "flappy"):

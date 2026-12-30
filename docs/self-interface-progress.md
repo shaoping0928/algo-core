@@ -424,10 +424,35 @@ residual、replay 均 0 失败；`self_interface` 资源容量均有界。
 - `online_td`（逐帧 RLS + TD hazard）：CartPole `12.00` / Flappy `25.00`
 - `online_td_std`（逐帧 RLS + 标准化特征）：CartPole `30.25` / Flappy `25.00`
 - `online_td_no_forget`（逐帧 RLS + 无遗忘）：CartPole `12.62` / Flappy `25.00`
+- `online_mlp`（逐帧在线 MLP 残差）：CartPole `299.75` / Flappy `289.00`
 
 结论：CartPole/Flappy 的主要退化来自**把带非线性 MLP 残差的预测器换成了纯线性 RLS**，
 不是逐帧更新频率、episode/TD hazard 目标或特征标准化本身；只保留线性模型时，无论
 batch 还是逐帧都学到同样的低水平结果（CartPole ~9-30 步，Flappy 25 步）。
+
+修复后的逐帧在线 MLP 残差实现（`OnlineMLPResidualModel`）：
+- 保留 `LayeredTransitionPredictor` 的 MLP 残差，新增
+  `configure_online_normalization` / `online_update`：在每个真实环境帧上从有界 replay
+  采样 mini-batch 做 Adam 更新，不再每 500 帧调用批量 `fit`；
+- 默认在线配置：`online_learning_rate=0.004`、`online_batch_size=64`、
+  `online_steps_per_frame=2`、`online_min_updates=512`、`online_weight_decay=0.001`；
+- 线性 skip 用 RLS 在线更新；hazard 标签在 episode 结束时按 MC 折扣回报写入 replay
+  （容量 5000），随后逐帧训练 MLP 残差；不使用 V2 `System.fit`；
+- 3 种子 × 8 独立 held-out 世界结果
+  （`results/self_interface/multitask_standalone_online_mlp.json`）：
+
+| 任务 | 逐帧 RLS 线性（旧） | 逐帧在线 MLP 残差（修复后） | 批量更新对照 |
+| --- | ---: | ---: | ---: |
+| DelayedCartPole | 11.2 | 433.3 | 483.7 |
+| DelayedPendulum | 204.3 | 81.9 | 62.0 |
+| Flappy | 25.9 | 293.5 | 318.0 |
+| DelayedMountainCar | 200.0 | 179.9（seed2 8/8 到达目标） | 200.0 |
+
+- 在线模式下 `learn_updates=0`；CartPole 三个种子 `online_updates` 为
+  `4986/4989/4975` 帧，`online_gradient_steps` 为 `9972/9978/9950`（每帧 2 个
+  mini-batch Adam step）；
+- 12 组运行中 standalone runtime 的 ISA trigger、live control、graph edit、residual、
+  replay 均 0 失败；`self_interface` 资源容量均有界。
 
 ---
 

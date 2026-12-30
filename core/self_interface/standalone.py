@@ -112,6 +112,190 @@ class OnlineLinearModel:
         self.updates += 1
 
 
+class OnlineMLPResidualModel:
+    """Online linear skip + ``LayeredTransitionPredictor`` MLP residual.
+
+    The linear skip is updated with recursive least squares whenever an
+    episode's Monte Carlo hazard labels arrive.  The MLP residual is updated
+    online by ``LayeredTransitionPredictor.online_update`` on mini-batches
+    drawn from a bounded replay buffer; ``step`` is called on every real
+    environment frame, so no periodic batch re-fit is required.
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        *,
+        hidden_dims: Sequence[int] = (32, 16),
+        learning_rate: float = 0.004,
+        batch_size: int = 64,
+        steps_per_frame: int = 2,
+        min_updates: int = 512,
+        forgetting: float = 0.999,
+        weight_decay: float = 1e-3,
+        seed: int = 0,
+        buffer_capacity: int = 5000,
+        min_x_scale: float = 0.05,
+        min_y_scale: float = 0.02,
+    ) -> None:
+        if input_dim < 1 or output_dim < 1:
+            raise ValueError("input_dim and output_dim must be positive")
+        if learning_rate <= 0.0 or not isfinite(float(learning_rate)):
+            raise ValueError("learning_rate must be positive and finite")
+        if batch_size < 1 or steps_per_frame < 1 or min_updates < 1:
+            raise ValueError("batch_size, steps_per_frame and min_updates must be positive")
+        if forgetting <= 0.0 or forgetting > 1.0:
+            raise ValueError("forgetting must lie in (0, 1]")
+        if weight_decay < 0.0 or not isfinite(float(weight_decay)):
+            raise ValueError("weight_decay must be finite and nonnegative")
+        if buffer_capacity < 1:
+            raise ValueError("buffer_capacity must be positive")
+        if min_x_scale <= 0.0 or min_y_scale <= 0.0:
+            raise ValueError("minimum normalization scales must be positive")
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.hidden_dims = tuple(int(h) for h in hidden_dims)
+        self.learning_rate = float(learning_rate)
+        self.batch_size = int(batch_size)
+        self.steps_per_frame = int(steps_per_frame)
+        self.min_updates = int(min_updates)
+        self.forgetting = float(forgetting)
+        self.weight_decay = float(weight_decay)
+        self.seed = int(seed)
+        self.capacity = int(buffer_capacity)
+        self.min_x_scale = float(min_x_scale)
+        self.min_y_scale = float(min_y_scale)
+        self.rng = np.random.RandomState(self.seed + 7)
+
+        self.predictor = LayeredTransitionPredictor(
+            self.input_dim,
+            self.output_dim,
+            self.hidden_dims,
+            learning_rate=self.learning_rate,
+            epochs=1,
+            batch_size=self.batch_size,
+            weight_decay=self.weight_decay,
+            seed=self.seed,
+        )
+        self.dimension = self.input_dim + 1
+        self.linear_weights = np.zeros(
+            (self.dimension, self.output_dim), dtype=float,
+        )
+        self.linear_covariance = np.eye(self.dimension, dtype=float)
+        self.linear_updates = 0
+
+        self.buffer_x = np.zeros((self.capacity, self.input_dim), dtype=float)
+        self.buffer_y = np.zeros((self.capacity, self.output_dim), dtype=float)
+        self.buffer_count = 0
+        self.buffer_pos = 0
+        self.updates = 0
+        self.frames_observed = 0
+        self.last_loss = 0.0
+        self.last_batch_size = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.updates >= self.min_updates
+
+    def _linear(self, features: np.ndarray) -> np.ndarray:
+        augmented = np.column_stack((
+            np.ones(len(features), dtype=float), features,
+        ))
+        return augmented @ self.linear_weights
+
+    def _sync_predictor_normalization(self) -> None:
+        if self.buffer_count < 2:
+            return
+        features = self.buffer_x[:self.buffer_count]
+        targets = self.buffer_y[:self.buffer_count]
+        x_mean = features.mean(axis=0)
+        x_std = features.std(axis=0)
+        x_scale = np.maximum(x_std, self.min_x_scale)
+        linear = self._linear(features)
+        residual = targets - linear
+        residual_std = residual.std(axis=0)
+        y_scale = np.maximum(residual_std, self.min_y_scale)
+        self.predictor.configure_online_normalization(
+            x_mean,
+            x_scale,
+            np.zeros(self.output_dim, dtype=float),
+            y_scale,
+        )
+
+    def enqueue_labeled(self, features, targets) -> int:
+        x = np.asarray(features, dtype=float)
+        y = np.asarray(targets, dtype=float)
+        if x.ndim == 1:
+            x = x[None, :]
+        if y.ndim == 1:
+            y = y[None, :]
+        if x.ndim != 2 or y.ndim != 2:
+            raise ValueError("features and targets must be two-dimensional")
+        if len(x) != len(y):
+            raise ValueError("features and targets must have equal length")
+        if x.shape[1:] != (self.input_dim,) or y.shape[1:] != (self.output_dim,):
+            raise ValueError("labeled batch shape mismatch")
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise ValueError("labeled batch must be finite")
+        for feature, target in zip(x, y):
+            augmented = np.concatenate(([1.0], feature))
+            error = target - augmented @ self.linear_weights
+            covariance_times_x = self.linear_covariance @ augmented
+            denominator = self.forgetting + float(
+                augmented @ covariance_times_x
+            )
+            gain = covariance_times_x / denominator
+            candidate = self.linear_weights + np.outer(gain, error)
+            covariance = (
+                self.linear_covariance
+                - np.outer(gain, covariance_times_x)
+            ) / self.forgetting
+            if np.isfinite(candidate).all() and np.isfinite(covariance).all():
+                self.linear_weights = candidate
+                self.linear_covariance = 0.5 * (covariance + covariance.T)
+            self.linear_updates += 1
+
+            self.buffer_x[self.buffer_pos] = feature
+            self.buffer_y[self.buffer_pos] = target
+            self.buffer_pos = (self.buffer_pos + 1) % self.capacity
+            self.buffer_count = min(self.buffer_count + 1, self.capacity)
+            self.frames_observed += 1
+        self._sync_predictor_normalization()
+        return len(x)
+
+    def _sample_batch(self) -> tuple[np.ndarray, np.ndarray]:
+        batch = min(self.batch_size, self.buffer_count)
+        indices = self.rng.randint(0, self.buffer_count, size=batch)
+        return self.buffer_x[indices], self.buffer_y[indices]
+
+    def step(self) -> bool:
+        if self.buffer_count < 2:
+            return False
+        for _ in range(self.steps_per_frame):
+            features, targets = self._sample_batch()
+            residual = targets - self._linear(features)
+            self.last_loss = self.predictor.online_update(
+                features, residual, learning_rate=self.learning_rate,
+            )
+            self.last_batch_size = len(features)
+            self.updates += 1
+        return True
+
+    def predict(self, features) -> np.ndarray:
+        x = np.asarray(features, dtype=float)
+        if x.ndim == 1:
+            x = x[None, :]
+        if x.ndim != 2 or x.shape[1] != self.input_dim:
+            raise ValueError("prediction shape mismatch")
+        if not np.isfinite(x).all():
+            raise ValueError("prediction inputs must be finite")
+        output = self._linear(x)
+        if self.predictor.fitted_:
+            output = output + self.predictor.predict(x)
+        return output
+
+
 class OnlineTransitionModel:
     """Small linear + neural transition/risk model inside the new package."""
 
@@ -510,6 +694,11 @@ class OnlineSelfController:
         max_plan_sequences: int = 32,
         update_mode: str = "batch",
         forgetting: float = 0.999,
+        online_learning_rate: float = 0.004,
+        online_batch_size: int = 64,
+        online_steps_per_frame: int = 2,
+        online_min_updates: int = 512,
+        online_weight_decay: float = 1e-3,
     ) -> None:
         if update_mode not in ("batch", "online"):
             raise ValueError("update_mode must be batch or online")
@@ -519,10 +708,17 @@ class OnlineSelfController:
         self.output_dim = self.obs_dim + 1
         self.update_mode = update_mode
         if update_mode == "online":
-            self.model = OnlineLinearModel(
+            self.model = OnlineMLPResidualModel(
                 self.input_dim,
                 self.output_dim,
+                hidden_dims=hidden_dims,
+                learning_rate=online_learning_rate,
+                batch_size=online_batch_size,
+                steps_per_frame=online_steps_per_frame,
+                min_updates=online_min_updates,
                 forgetting=forgetting,
+                weight_decay=online_weight_decay,
+                seed=seed,
             )
         else:
             self.model = OnlineTransitionModel(
@@ -624,11 +820,24 @@ class OnlineSelfController:
     def end_episode(self, *, gamma: float = 0.85) -> None:
         if not self.pending_episode:
             return
+        frames = self.pending_episode
         running = 0.0
-        for frame in reversed(self.pending_episode):
+        for frame in reversed(frames):
             running = max(frame.pain, gamma * running)
             frame.hazard = float(running)
-        self.replay.extend(self.pending_episode)
+        self.replay.extend(frames)
+        if self.update_mode == "online":
+            features = np.stack([
+                self.features(frame.obs, frame.action) for frame in frames
+            ])
+            targets = np.stack([
+                np.concatenate((
+                    frame.next_obs - frame.obs,
+                    np.asarray([frame.hazard]),
+                ))
+                for frame in frames
+            ])
+            self.model.enqueue_labeled(features, targets)
         self.pending_episode = []
         self.episodes += 1
 
@@ -664,22 +873,8 @@ class OnlineSelfController:
     ) -> None:
         if self.update_mode != "online":
             return
-        if done:
-            hazard_target = float(pain)
-        else:
-            next_hazards = []
-            for next_action in self.action_space:
-                pred = self.model.predict(
-                    self.features(next_obs, int(next_action))[None, :],
-                )[0]
-                next_hazards.append(float(pred[self.obs_dim]))
-            hazard_target = float(pain) + gamma * min(next_hazards)
-        target = np.concatenate((
-            next_obs - obs,
-            np.asarray([hazard_target]),
-        ))
-        self.model.update(self.features(obs, action), target)
-        self.online_updates += 1
+        if self.model.step():
+            self.online_updates += 1
 
     def train(
         self,
@@ -707,7 +902,8 @@ class OnlineSelfController:
                 obs, explore=True, epsilon=eps,
             )
             runtime.policy_component.sync(
-                ready=self.model.ready, updates=self.learn_updates,
+                ready=self.model.ready,
+                updates=int(getattr(self.model, "updates", self.learn_updates)),
             )
             before = runtime.begin(obs)
             next_obs, reward, done = env.step(action)
@@ -769,6 +965,10 @@ class OnlineSelfController:
             "runtime": runtime.summary(),
             "update_mode": self.update_mode,
             "online_updates": int(self.online_updates),
+            "online_gradient_steps": int(
+                getattr(self.model, "updates", 0)
+                if self.update_mode == "online" else 0
+            ),
         }
 
     def evaluate(

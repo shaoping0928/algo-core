@@ -81,7 +81,14 @@ def _random_baseline(task: str, seeds=EVAL_SEEDS) -> dict:
 
 
 def _run_task(task: str, seed: int, *, eval_worlds: int = 8,
-              update_mode: str = "batch") -> dict:
+              update_mode: str = "batch",
+              online_learning_rate: float = 0.004,
+              online_batch_size: int = 64,
+              online_steps_per_frame: int = 2,
+              online_min_updates: int = 512,
+              online_forgetting: float = 0.999,
+              online_weight_decay: float = 1e-3,
+              hidden_dims: tuple[int, ...] = (32, 16)) -> dict:
     spec = TASKS[task]
     started = time.perf_counter()
     runtime = SelfInterfaceRuntime()
@@ -90,7 +97,14 @@ def _run_task(task: str, seed: int, *, eval_worlds: int = 8,
         action_space=spec["actions"],
         epochs=16,
         seed=int(seed),
+        hidden_dims=hidden_dims,
         update_mode=update_mode,
+        forgetting=online_forgetting,
+        online_weight_decay=online_weight_decay,
+        online_learning_rate=online_learning_rate,
+        online_batch_size=online_batch_size,
+        online_steps_per_frame=online_steps_per_frame,
+        online_min_updates=online_min_updates,
     )
     env = spec["factory"](seed)
     training = controller.train(
@@ -133,6 +147,7 @@ def _run_task(task: str, seed: int, *, eval_worlds: int = 8,
         },
         "model_updates": int(controller.learn_updates),
         "online_updates": int(controller.online_updates),
+        "online_gradient_steps": int(training.get("online_gradient_steps", 0)),
         "update_mode": update_mode,
         "runtime": runtime.summary(),
         "evaluation": evaluation,
@@ -140,13 +155,17 @@ def _run_task(task: str, seed: int, *, eval_worlds: int = 8,
         "replay": replay_result,
         "elapsed_seconds": round(time.perf_counter() - started, 2),
     }
+    update_count = (
+        int(training.get("online_gradient_steps", 0))
+        if update_mode == "online" else int(controller.learn_updates)
+    )
     print(
         "%-12s seed=%d train=%d eval_steps=%.1f (random=%.1f) "
         "passed=%.2f updates=%d elapsed=%.1fs"
         % (
             task, seed, result["training"]["frames"],
             evaluation["mean_steps"], baseline["mean_steps"],
-            evaluation["mean_passed"], controller.learn_updates,
+            evaluation["mean_passed"], update_count,
             result["elapsed_seconds"],
         ),
         flush=True,
@@ -160,6 +179,13 @@ def main(argv=None):
     parser.add_argument("--seeds", default="0")
     parser.add_argument("--eval-worlds", type=int, default=8)
     parser.add_argument("--update-mode", choices=("batch", "online"), default="batch")
+    parser.add_argument("--online-learning-rate", type=float, default=0.004)
+    parser.add_argument("--online-batch-size", type=int, default=64)
+    parser.add_argument("--online-steps-per-frame", type=int, default=2)
+    parser.add_argument("--online-min-updates", type=int, default=512)
+    parser.add_argument("--online-forgetting", type=float, default=0.999)
+    parser.add_argument("--online-weight-decay", type=float, default=1e-3)
+    parser.add_argument("--hidden-dims", default="32,16")
     parser.add_argument(
         "--out", default="results/self_interface/multitask_standalone.json",
     )
@@ -167,8 +193,17 @@ def main(argv=None):
     tasks = [x.strip() for x in args.tasks.split(",") if x.strip()]
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     results = [
-        _run_task(task, seed, eval_worlds=args.eval_worlds,
-                  update_mode=args.update_mode)
+        _run_task(
+            task, seed, eval_worlds=args.eval_worlds,
+            update_mode=args.update_mode,
+            online_learning_rate=args.online_learning_rate,
+            online_batch_size=args.online_batch_size,
+            online_steps_per_frame=args.online_steps_per_frame,
+            online_min_updates=args.online_min_updates,
+            online_forgetting=args.online_forgetting,
+            online_weight_decay=args.online_weight_decay,
+            hidden_dims=tuple(int(x) for x in args.hidden_dims.split(",") if x),
+        )
         for task in tasks for seed in seeds
     ]
     output = {
@@ -177,6 +212,11 @@ def main(argv=None):
             "train_frames": TRAIN_FRAMES,
             "fit_every": FIT_EVERY,
             "update_mode": args.update_mode,
+            "online_learning_rate": args.online_learning_rate,
+            "online_batch_size": args.online_batch_size,
+            "online_steps_per_frame": args.online_steps_per_frame,
+            "online_min_updates": args.online_min_updates,
+            "online_forgetting": args.online_forgetting,
             "seeds": seeds,
             "eval_seeds": list(EVAL_SEEDS[:int(args.eval_worlds)]),
             "legacy_host": False,
@@ -196,6 +236,8 @@ def main(argv=None):
                 "eval_median_steps": row["evaluation"]["median_steps"],
                 "eval_mean_passed": row["evaluation"]["mean_passed"],
                 "random_mean_steps": row["random_baseline"]["mean_steps"],
+                "online_updates": row["online_updates"],
+                "online_gradient_steps": row["online_gradient_steps"],
                 "runtime_failures": row["runtime"]["failures"],
                 "control_receipts": row["runtime"]["control_receipts"],
                 "graph_receipts": row["runtime"]["graph_receipts"],

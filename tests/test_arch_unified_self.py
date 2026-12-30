@@ -91,6 +91,58 @@ class LayeredTransitionPredictorTests(unittest.TestCase):
         baseline = np.mean((y[test] - y[test].mean(axis=0)) ** 2)
         self.assertLess(split_score, baseline * 0.25)
 
+    def test_online_update_learns_without_resetting_predictor(self):
+        rng = np.random.RandomState(7)
+        x = rng.uniform(-1.0, 1.0, size=(320, 2))
+        y = np.column_stack((
+            x[:, 0] * x[:, 1],
+            np.tanh(x[:, 1]) - 0.5 * x[:, 0],
+        ))
+        train, test = np.arange(240), np.arange(240, 320)
+        model = LayeredTransitionPredictor(
+            x.shape[1], y.shape[1], hidden_dims=(16, 8),
+            learning_rate=0.01, batch_size=32, seed=3,
+        )
+        model.configure_online_normalization(
+            x[train].mean(axis=0), x[train].std(axis=0),
+            y[train].mean(axis=0), y[train].std(axis=0),
+        )
+        sample_rng = np.random.RandomState(0)
+        losses = []
+        for _ in range(300):
+            indices = sample_rng.randint(0, len(train), size=32)
+            losses.append(model.online_update(x[indices], y[indices]))
+        self.assertTrue(model.fitted_)
+        self.assertTrue(np.isfinite(model.predict(x[test])).all())
+        self.assertLess(np.mean(losses[-20:]), np.mean(losses[:20]))
+        baseline = np.mean((y[test] - y[test].mean(axis=0)) ** 2)
+        self.assertLess(model.score(x[test], y[test]), baseline * 0.5)
+
+    def test_online_update_validates_normalization_and_shapes(self):
+        model = LayeredTransitionPredictor(2, 1, hidden_dims=(4,), seed=0)
+        with self.assertRaises(ValueError):
+            model.configure_online_normalization([0.0], [1.0], [0.0], [1.0])
+        with self.assertRaises(ValueError):
+            model.configure_online_normalization(
+                [0.0, 0.0], [0.0, 1.0], [0.0], [1.0],
+            )
+        with self.assertRaises(ValueError):
+            model.configure_online_normalization(
+                [0.0, 0.0], [1.0, 1.0], [0.0], [float("nan")],
+            )
+        model.configure_online_normalization(
+            [0.0, 0.0], [1.0, 1.0], [0.0], [1.0],
+        )
+        with self.assertRaises(ValueError):
+            model.online_update(np.zeros((2, 3)), np.zeros((2, 1)))
+        with self.assertRaises(ValueError):
+            model.online_update(np.zeros((0, 2)), np.zeros((0, 1)))
+        with self.assertRaises(ValueError):
+            model.online_update(np.zeros((1, 2)), np.zeros((1, 1)),
+                                learning_rate=0.0)
+        with self.assertRaises(ValueError):
+            model.online_update(np.full((1, 2), np.nan), np.zeros((1, 1)))
+
 
 class UnifiedSelfModelTests(unittest.TestCase):
     def _bank(self):

@@ -203,10 +203,11 @@ class UnifiedNodeGraph:
 class LayeredTransitionPredictor:
     """Small deterministic tanh MLP trained by mini-batch Adam.
 
-    The predictor standardizes inputs and targets, uses a linear output and
-    at least one tanh hidden layer, and exposes only finite float predictions.
-    It is intentionally compact so the controller can be used on CPU during a
-    running host stream.
+    The predictor supports one-shot batch ``fit`` and persistent per-step
+    ``online_update`` calls.  It standardizes inputs and targets, uses a linear
+    output and at least one tanh hidden layer, and exposes only finite float
+    predictions.  It is intentionally compact so the controller can be used on
+    CPU during a running host stream.
     """
 
     def __init__(
@@ -242,7 +243,11 @@ class LayeredTransitionPredictor:
         self.weights: list[np.ndarray] = []
         self.biases: list[np.ndarray] = []
         self.fitted_ = False
+        self._online_steps = 0
+        self._online_first_moments: list[np.ndarray] = []
+        self._online_second_moments: list[np.ndarray] = []
         self._init_weights()
+        self._reset_online_optimizer()
 
     def _dims(self) -> list[int]:
         return [self.input_dim, *self.hidden_dims, self.output_dim]
@@ -256,6 +261,12 @@ class LayeredTransitionPredictor:
             limit = sqrt(6.0 / max(1, fan_in + fan_out))
             self.weights.append(rng.uniform(-limit, limit, (fan_in, fan_out)))
             self.biases.append(np.zeros(fan_out, dtype=float))
+
+    def _reset_online_optimizer(self) -> None:
+        params = list(self.weights) + list(self.biases)
+        self._online_first_moments = [np.zeros_like(p) for p in params]
+        self._online_second_moments = [np.zeros_like(p) for p in params]
+        self._online_steps = 0
 
     def _scale_for(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mean = values.mean(axis=0)
@@ -295,6 +306,7 @@ class LayeredTransitionPredictor:
         xs = (x - self.x_mean) / self.x_scale
         ys = (y - self.y_mean) / self.y_scale
         self._init_weights()
+        self._reset_online_optimizer()
 
         params = list(self.weights) + [b for b in self.biases]
         first_moments = [np.zeros_like(param) for param in params]
@@ -344,6 +356,107 @@ class LayeredTransitionPredictor:
                 self.biases = params[len(self.weights):]
         self.fitted_ = True
         return self
+
+    def configure_online_normalization(
+        self,
+        x_mean,
+        x_scale,
+        y_mean,
+        y_scale,
+    ) -> None:
+        """Set running input/target statistics for incremental updates."""
+        values = []
+        for raw, width, name in (
+            (x_mean, self.input_dim, "x_mean"),
+            (x_scale, self.input_dim, "x_scale"),
+            (y_mean, self.output_dim, "y_mean"),
+            (y_scale, self.output_dim, "y_scale"),
+        ):
+            array = np.asarray(raw, dtype=float).reshape(-1)
+            if array.size != width:
+                raise ValueError(f"{name} width does not match predictor")
+            if not np.isfinite(array).all():
+                raise ValueError(f"{name} must contain finite values")
+            values.append(array.copy())
+        x_mean_value, x_scale_value, y_mean_value, y_scale_value = values
+        if np.any(x_scale_value <= 0.0) or np.any(y_scale_value <= 0.0):
+            raise ValueError("normalization scales must be positive")
+        self.x_mean = x_mean_value
+        self.x_scale = x_scale_value
+        self.y_mean = y_mean_value
+        self.y_scale = y_scale_value
+
+    def online_update(
+        self,
+        inputs,
+        targets,
+        *,
+        learning_rate: float | None = None,
+    ) -> float:
+        """Apply one mini-batch Adam step without resetting learned weights."""
+        x = np.asarray(inputs, dtype=float)
+        y = np.asarray(targets, dtype=float)
+        if x.ndim == 1:
+            x = x[None, :]
+        if y.ndim == 1:
+            y = y[None, :]
+        if x.ndim != 2 or y.ndim != 2:
+            raise ValueError("inputs and targets must be two-dimensional")
+        if len(x) != len(y) or len(x) == 0:
+            raise ValueError("inputs and targets must have equal nonzero length")
+        if x.shape[1] != self.input_dim or y.shape[1] != self.output_dim:
+            raise ValueError("input or target width does not match predictor")
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("online update data must be finite")
+        lr = self.learning_rate if learning_rate is None else float(learning_rate)
+        if not isfinite(lr) or lr <= 0.0:
+            raise ValueError("learning_rate must be positive and finite")
+        if (
+            not hasattr(self, "_online_steps")
+            or len(self._online_first_moments) != len(self.weights) + len(self.biases)
+            or len(self._online_second_moments) != len(self.weights) + len(self.biases)
+        ):
+            self._reset_online_optimizer()
+
+        xs = (x - self.x_mean) / self.x_scale
+        ys = (y - self.y_mean) / self.y_scale
+        prediction, activations = self._forward(xs)
+        delta = (2.0 / (len(xs) * self.output_dim)) * (prediction - ys)
+        weight_grads = [None] * len(self.weights)
+        bias_grads = [None] * len(self.biases)
+        for layer in range(len(self.weights) - 1, -1, -1):
+            previous = activations[layer]
+            weight_grads[layer] = previous.T @ delta
+            bias_grads[layer] = delta.sum(axis=0)
+            if layer:
+                delta = (
+                    delta @ self.weights[layer].T
+                ) * (1.0 - previous * previous)
+        self._online_steps += 1
+        step = self._online_steps
+        beta1, beta2, epsilon = 0.9, 0.999, 1e-8
+        params = list(self.weights) + list(self.biases)
+        grads = list(weight_grads) + list(bias_grads)
+        for index, (param, grad) in enumerate(zip(params, grads)):
+            if index < len(self.weights) - 1 and self.weight_decay:
+                grad = grad + self.weight_decay * param
+            first = (
+                beta1 * self._online_first_moments[index]
+                + (1.0 - beta1) * grad
+            )
+            second = (
+                beta2 * self._online_second_moments[index]
+                + (1.0 - beta2) * grad * grad
+            )
+            self._online_first_moments[index] = first
+            self._online_second_moments[index] = second
+            m_hat = first / (1.0 - beta1 ** step)
+            v_hat = second / (1.0 - beta2 ** step)
+            param -= lr * m_hat / (np.sqrt(v_hat) + epsilon)
+        self.weights = params[:len(self.weights)]
+        self.biases = params[len(self.weights):]
+        self.fitted_ = True
+        return float(np.mean((prediction - ys) ** 2))
 
     def predict(self, inputs) -> np.ndarray:
         x = np.asarray(inputs, dtype=float)
