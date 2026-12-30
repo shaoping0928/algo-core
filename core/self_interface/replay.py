@@ -11,10 +11,26 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Mapping
 
+import numpy as np
+
 from .intrinsics import EdgeView, SnapshotView
 from .isa import _copy_value
 from .residual import ResidualReport
 from .session import StepReport
+
+
+def _copy_observation(value, name: str):
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be numeric, not bool")
+    try:
+        array = np.asarray(value, dtype=float).reshape(-1)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a numeric array") from exc
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} must be finite")
+    return array.copy()
 
 
 def _copy_snapshot(snapshot: SnapshotView) -> SnapshotView:
@@ -64,6 +80,9 @@ class ReplayStep:
     signal: ReplaySignal
     before: SnapshotView
     after: SnapshotView
+    seed: int | None = None
+    observation: Any = None
+    next_observation: Any = None
 
     def __post_init__(self) -> None:
         for name in ("episode", "step"):
@@ -80,6 +99,18 @@ class ReplayStep:
             raise TypeError("after must be a SnapshotView")
         if self.after.clock != self.before.clock + 1:
             raise ValueError("after snapshot clock must equal before clock + 1")
+        if self.seed is not None and (
+            type(self.seed) is not int or self.seed < 0
+        ):
+            raise ValueError("seed must be a nonnegative integer or None")
+        object.__setattr__(
+            self, "observation",
+            _copy_observation(self.observation, "observation"),
+        )
+        object.__setattr__(
+            self, "next_observation",
+            _copy_observation(self.next_observation, "next_observation"),
+        )
 
 
 @dataclass(frozen=True)
@@ -88,6 +119,51 @@ class ReplayResult:
     begin_reports: tuple[StepReport, ...] = ()
     settle_reports: tuple[tuple[ResidualReport, ...], ...] = ()
     end_reports: tuple[ResidualReport, ...] = ()
+
+
+@dataclass(frozen=True)
+class EnvironmentReplayMismatch:
+    episode: int
+    step: int
+    field: str
+    expected: Any = None
+    actual: Any = None
+
+    def __post_init__(self) -> None:
+        for name in ("episode", "step"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if not isinstance(self.field, str) or not self.field:
+            raise ValueError("mismatch field must be a nonempty string")
+
+
+@dataclass(frozen=True)
+class EnvironmentReplayResult:
+    episodes: int
+    steps: int
+    matched_steps: int
+    mismatches: tuple[EnvironmentReplayMismatch, ...] = ()
+    verified: bool = True
+
+    def __post_init__(self) -> None:
+        for name in ("episodes", "steps", "matched_steps"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.matched_steps > self.steps:
+            raise ValueError("matched_steps cannot exceed steps")
+        if any(
+            not isinstance(item, EnvironmentReplayMismatch)
+            for item in self.mismatches
+        ):
+            raise TypeError("mismatches must contain EnvironmentReplayMismatch")
+        if not isinstance(self.verified, bool):
+            raise TypeError("verified must be a boolean")
+
+    @property
+    def ok(self) -> bool:
+        return self.verified and not self.mismatches
 
 
 def encode_snapshot(snapshot: SnapshotView) -> dict:
@@ -166,6 +242,10 @@ def decode_snapshot(obj) -> SnapshotView:
 def encode_replay_step(step: ReplayStep) -> dict:
     if not isinstance(step, ReplayStep):
         raise TypeError("step must be a ReplayStep")
+    def _encode_optional(value):
+        from .checkpoint import encode_checkpoint_value
+        return None if value is None else encode_checkpoint_value(value)
+
     return {
         "episode": step.episode,
         "step": step.step,
@@ -177,6 +257,9 @@ def encode_replay_step(step: ReplayStep) -> dict:
         },
         "before": encode_snapshot(step.before),
         "after": encode_snapshot(step.after),
+        "seed": step.seed,
+        "observation": _encode_optional(step.observation),
+        "next_observation": _encode_optional(step.next_observation),
     }
 
 
@@ -199,6 +282,9 @@ def decode_replay_step(obj) -> ReplayStep:
             raise ValueError(f"replay step {name} must be nonnegative int")
     if type(action) is not int:
         raise ValueError("replay step action must be an integer")
+    from .checkpoint import decode_checkpoint_value
+    raw_observation = obj.get("observation")
+    raw_next_observation = obj.get("next_observation")
     return ReplayStep(
         episode=episode,
         step=step,
@@ -206,6 +292,15 @@ def decode_replay_step(obj) -> ReplayStep:
         signal=signal,
         before=decode_snapshot(obj.get("before")),
         after=decode_snapshot(obj.get("after")),
+        seed=obj.get("seed"),
+        observation=(
+            None if raw_observation is None
+            else decode_checkpoint_value(raw_observation)
+        ),
+        next_observation=(
+            None if raw_next_observation is None
+            else decode_checkpoint_value(raw_next_observation)
+        ),
     )
 
 
@@ -242,6 +337,9 @@ class ReplayLog:
             signal=step.signal,
             before=_copy_snapshot(step.before),
             after=_copy_snapshot(step.after),
+            seed=step.seed,
+            observation=step.observation,
+            next_observation=step.next_observation,
         )
         self._entries.append(recorded)
         return recorded
@@ -255,6 +353,9 @@ class ReplayLog:
         signal,
         before: SnapshotView,
         after: SnapshotView,
+        seed: int | None = None,
+        observation=None,
+        next_observation=None,
     ) -> ReplayStep | None:
         if not self.enabled:
             return None
@@ -273,6 +374,9 @@ class ReplayLog:
             signal=replay_signal,
             before=before,
             after=after,
+            seed=seed,
+            observation=observation,
+            next_observation=next_observation,
         ))
 
     def replay(
@@ -323,6 +427,147 @@ class ReplayLog:
             end_reports=tuple(end_reports),
         )
 
+    def replay_environment(
+        self,
+        env_factory,
+        *,
+        verify: bool = True,
+        stop_on_mismatch: bool = False,
+        max_episodes: int | None = None,
+    ) -> EnvironmentReplayResult:
+        """Re-drive the recorded actions through ``env_factory(seed)``.
+
+        The environment is only replayed from recorded actions and episode
+        seeds; recorded observations/signals are compared when ``verify``.
+        """
+        if not callable(env_factory):
+            raise TypeError("env_factory must be callable")
+        if type(verify) is not bool:
+            raise TypeError("verify must be a boolean")
+        if type(stop_on_mismatch) is not bool:
+            raise TypeError("stop_on_mismatch must be a boolean")
+        if max_episodes is not None and (
+            type(max_episodes) is not int or max_episodes < 1
+        ):
+            raise ValueError("max_episodes must be a positive integer or None")
+        groups: list[list[ReplayStep]] = []
+        for step in self._entries:
+            if not groups or groups[-1][0].episode != step.episode:
+                groups.append([step])
+            else:
+                groups[-1].append(step)
+        if max_episodes is not None:
+            groups = groups[:max_episodes]
+        mismatches: list[EnvironmentReplayMismatch] = []
+        episodes = 0
+        total_steps = 0
+        matched_steps = 0
+
+        def normalize(value):
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            if isinstance(value, np.generic):
+                return value.item()
+            return value
+
+        def add_mismatch(episode, step_id, field, expected, actual):
+            mismatches.append(EnvironmentReplayMismatch(
+                episode=int(episode),
+                step=int(step_id),
+                field=field,
+                expected=normalize(expected),
+                actual=normalize(actual),
+            ))
+
+        def arrays_differ(left, right) -> bool:
+            a = np.asarray(left, dtype=float).reshape(-1)
+            b = np.asarray(right, dtype=float).reshape(-1)
+            return a.shape != b.shape or not np.allclose(
+                a, b, rtol=0.0, atol=1e-12,
+            )
+
+        stop = False
+        for group in groups:
+            seed = group[0].seed
+            if seed is None:
+                raise ValueError(
+                    "environment replay requires a recorded episode seed"
+                )
+            if any(item.seed != seed for item in group):
+                raise ValueError(
+                    "environment replay episode has inconsistent seeds"
+                )
+            episodes += 1
+            env = env_factory(seed)
+            obs = np.asarray(env.reset(), dtype=float).reshape(-1)
+            try:
+                for step in group:
+                    next_obs_raw, signal, done = env.step(step.action)
+                    next_obs = np.asarray(
+                        next_obs_raw, dtype=float,
+                    ).reshape(-1)
+                    expected_done = bool(done or getattr(signal, "done", False))
+                    expected_dopamine = float(getattr(signal, "dopamine", 0.0))
+                    expected_pain = float(getattr(signal, "pain", 0.0))
+                    step_mismatch = False
+                    if verify:
+                        if (
+                            step.observation is not None
+                            and arrays_differ(step.observation, obs)
+                        ):
+                            add_mismatch(
+                                step.episode, step.step, "observation",
+                                step.observation, obs,
+                            )
+                            step_mismatch = True
+                        if (
+                            step.next_observation is not None
+                            and arrays_differ(step.next_observation, next_obs)
+                        ):
+                            add_mismatch(
+                                step.episode, step.step, "next_observation",
+                                step.next_observation, next_obs,
+                            )
+                            step_mismatch = True
+                        if abs(expected_dopamine - step.signal.dopamine) > 1e-12:
+                            add_mismatch(
+                                step.episode, step.step, "dopamine",
+                                step.signal.dopamine, expected_dopamine,
+                            )
+                            step_mismatch = True
+                        if abs(expected_pain - step.signal.pain) > 1e-12:
+                            add_mismatch(
+                                step.episode, step.step, "pain",
+                                step.signal.pain, expected_pain,
+                            )
+                            step_mismatch = True
+                        if expected_done != bool(step.signal.done):
+                            add_mismatch(
+                                step.episode, step.step, "done",
+                                step.signal.done, expected_done,
+                            )
+                            step_mismatch = True
+                    total_steps += 1
+                    if verify and not step_mismatch:
+                        matched_steps += 1
+                    obs = next_obs
+                    if verify and step_mismatch and stop_on_mismatch:
+                        stop = True
+                        break
+            finally:
+                close = getattr(env, "close", None)
+                if callable(close):
+                    close()
+            if stop:
+                break
+        return EnvironmentReplayResult(
+            episodes=episodes,
+            steps=total_steps,
+            matched_steps=matched_steps,
+            mismatches=tuple(mismatches),
+            verified=bool(verify),
+        )
+
     def clear(self) -> None:
         self._entries.clear()
 
@@ -331,6 +576,8 @@ class ReplayLog:
 
 
 __all__ = [
+    "EnvironmentReplayMismatch",
+    "EnvironmentReplayResult",
     "ReplayLog",
     "ReplayResult",
     "ReplaySignal",

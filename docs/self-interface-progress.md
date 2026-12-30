@@ -182,11 +182,12 @@
 
 `replay.py`：
 
-- `ReplaySignal / ReplayStep / ReplayResult / ReplayLog`；
-- `ReplayStep` 保存 episode/step/action/signal + 克隆的 before/after `SnapshotView`；
+- `ReplaySignal / ReplayStep / ReplayResult / ReplayLog / EnvironmentReplayMismatch / EnvironmentReplayResult`；
+- `ReplayStep` 保存 episode/step/action/signal、seed、可选 raw observation/next_observation + 克隆的 before/after `SnapshotView`；
 - `ReplayLog` 固定容量，capacity=0 禁用；append/record 深拷贝隔离；
 - `ReplayLog.replay(target_interface)` 在隔离目标（如 `evaluation_shadow()`）上重放 `begin_step/finish_step`，在 episode 边界和回放结束调用 `end_episode`；
-- 快照/step 支持 JSON-safe 编解码并纳入 checkpoint。
+- `ReplayLog.replay_environment(env_factory, verify=True, stop_on_mismatch=False, max_episodes=None)` 用记录 seed 重新构造环境并按记录 action 重放，比较 observation/next_observation/dopamine/pain/done，输出 `EnvironmentReplayResult`（支持 `ok`、mismatch 明细、verified=False 仅重放）；
+- 快照/step 支持 JSON-safe 编解码并纳入 checkpoint；`collect_round(replay_capacity>0)` 记录 seed 与 raw observations。
 
 `evaluate(details=True)`：
 
@@ -228,7 +229,7 @@
 
 ## 4. 测试与验证矩阵
 
-当前相关回归命令共 **149 项测试通过**。其中本轮 self-interface 专项测试 74 项：
+当前相关回归命令共 **151 项测试通过**。其中本轮 self-interface 专项测试 76 项：
 
 | 测试文件 | 项数 | 覆盖重点 |
 | --- | ---: | --- |
@@ -243,7 +244,7 @@
 | `tests/test_self_interface_dynamic_call.py` | 3 | 动态调用预算/深度/递归/类型/effect、能力库解析、staging 透传 |
 | `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
 | `tests/test_self_interface_evaluation.py` | 3 | evaluation_shadow 隔离、details shadow 诊断、无副作用验证 |
-| `tests/test_self_interface_replay.py` | 4 | replay step/codec、容量/克隆、collect_round 回放一致性、checkpoint 集成 |
+| `tests/test_self_interface_replay.py` | 6 | replay step/codec、容量/克隆、collect_round 回放一致性、环境 seed/action 回放与 mismatch、checkpoint 集成 |
 | `tests/test_self_interface_package.py` | 3 | 新包导出、旧 wrapper 兼容、单入口配置、共享能力库 |
 
 此外以下既有回归测试仍通过：
@@ -288,7 +289,7 @@
   tests.test_operation_system -q
 ```
 
-结果：`Ran 149 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+结果：`Ran 151 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
 
 补充：`tests.test_architecture`（100 项）同样通过。
 
@@ -323,8 +324,9 @@
    - 后续可将候选与执行进一步收敛到组件协议。
 
 3. **回放范围**
-   - `ReplayLog` 重放的是真实 step 的 `SnapshotView` 与 SelfInterface 生命周期；
-   - 不重新驱动外部环境；若要环境级回放，需要记录 seed/action 或环境状态并单独支持。
+   - `ReplayLog.replay` 重放真实 step 的 `SnapshotView` 与 SelfInterface 生命周期；
+   - `ReplayLog.replay_environment` 已支持用记录 seed/action 重新驱动 `env_factory` 并校验 observation/next_observation/signal/done；
+   - 仍要求环境按 seed/action 确定性可复现，不保存/恢复任意环境内部可变状态。
 
 4. **评测 shadow 诊断范围**
    - 当前仅普通 `evaluate(details=True)` 启用；
@@ -346,15 +348,15 @@
 - 新增测试：
   - `tests/test_self_interface_control.py::test_live_action_staged_outputs_commit_without_recursive_control`
   - `tests/test_self_interface_graph_convergence.py`（3 项）
+- 环境级回放：`ReplayLog` 记录 seed 与 raw observations；`replay_environment` 可重新驱动环境并报告 mismatch；对应 `tests/test_self_interface_replay.py` 新增 2 项。
 
 ---
 
 ## 6. 建议的后续实施顺序
 
 1. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
-2. **P2：环境级回放**：在现有 `ReplayLog` 之上记录外部 seed/action/obs/frame，支持确定性实验回放。
-3. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
-4. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
+2. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
+3. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
 
 ---
 

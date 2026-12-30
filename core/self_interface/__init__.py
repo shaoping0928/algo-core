@@ -94,6 +94,8 @@ from .protocol import (
     WorldModelComponent,
 )
 from .replay import (
+    EnvironmentReplayMismatch,
+    EnvironmentReplayResult,
     ReplayLog,
     ReplayResult,
     ReplaySignal,
@@ -126,6 +128,8 @@ __all__ = [
     "EdgeView",
     "Effect",
     "EncoderComponent",
+    "EnvironmentReplayMismatch",
+    "EnvironmentReplayResult",
     "GraphCommitReport",
     "GraphEditReceipt",
     "GraphWritebackReceipt",

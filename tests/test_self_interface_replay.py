@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from core.arch import SystemConfig, build_search_system
+from core.arch.types import Signal
 from core.self_interface.attributes import ProgramAttributeStore
 from core.self_interface.audit import ProgramAuditLog
 from core.self_interface.capabilities import CapabilityLibrary
@@ -27,6 +28,8 @@ from core.self_interface.isa import (
 from core.self_interface.programs import self_monitor_program
 from core.self_interface.protocol import ComponentRegistry
 from core.self_interface.replay import (
+    EnvironmentReplayMismatch,
+    EnvironmentReplayResult,
     ReplayLog,
     ReplaySignal,
     ReplayStep,
@@ -38,6 +41,31 @@ from core.self_interface.replay import (
 from core.self_interface.residual import ResidualTracker
 from core.self_interface.session import ProgramTrigger
 from tests.test_stage_recall import Stream
+
+
+class _SeedEnv:
+    action_space = (0, 1)
+    obs_dim = 1
+
+    def __init__(self, seed):
+        self.seed = int(seed)
+        self.reset()
+
+    def reset(self):
+        self.step_id = 0
+        self.value = float(self.seed % 7) + 1.0
+        return np.asarray([self.value], dtype=float)
+
+    def step(self, action):
+        self.step_id += 1
+        self.value = self.value + 0.5 + 0.25 * float(action)
+        done = self.step_id >= 3
+        signal = Signal(
+            dopamine=float(self.value),
+            pain=1.0 if done else 0.0,
+            done=done,
+        )
+        return np.asarray([self.value], dtype=float), signal, done
 
 
 def _snapshot(clock=0, value=1.0):
@@ -124,15 +152,22 @@ class ReplayValueTests(unittest.TestCase):
         step = ReplayStep(
             episode=3, step=4, action=1, signal=signal,
             before=before, after=after,
+            seed=7,
+            observation=np.asarray([1.0, 2.0]),
+            next_observation=np.asarray([2.0, 3.0]),
         )
         encoded = encode_replay_step(step)
         self.assertEqual(encoded["episode"], 3)
         self.assertEqual(encoded["action"], 1)
+        self.assertEqual(encoded["seed"], 7)
         decoded = decode_replay_step(json.loads(json.dumps(encoded)))
         self.assertEqual(decoded.episode, 3)
         self.assertEqual(decoded.step, 4)
         self.assertEqual(decoded.action, 1)
         self.assertEqual(decoded.signal, signal)
+        self.assertEqual(decoded.seed, 7)
+        np.testing.assert_array_equal(decoded.observation, [1.0, 2.0])
+        np.testing.assert_array_equal(decoded.next_observation, [2.0, 3.0])
         self.assertEqual(decoded.before.clock, 0)
         self.assertEqual(decoded.after.clock, 1)
         self.assertEqual(decoded.before.core["0"], 1.0)
@@ -159,6 +194,11 @@ class ReplayValueTests(unittest.TestCase):
              "before": before, "after": after},
             {"episode": 0, "step": 0, "action": 0, "signal": signal,
              "before": before, "after": before},
+            {"episode": 0, "step": 0, "action": 0, "signal": signal,
+             "before": before, "after": after, "seed": -1},
+            {"episode": 0, "step": 0, "action": 0, "signal": signal,
+             "before": before, "after": after,
+             "observation": [float("nan")]},
         ):
             with self.assertRaises((ValueError, TypeError)):
                 ReplayStep(**bad)
@@ -320,6 +360,114 @@ class ReplayLifecycleTests(unittest.TestCase):
 
         system.reset_run_state()
         self.assertEqual(len(source.replay), 0)
+
+    def test_collect_round_records_env_context_and_replays_environment(self):
+        system = build_search_system(
+            _SeedEnv,
+            SystemConfig(max_episode_steps=3, steps_per_round=3,
+                         horizon=1, epsilon=0.0, seed=4),
+            node_circuit_gpu=False, n_trees=2, ensemble_rounds=1,
+            self_interface=SelfInterfaceConfig(
+                components=True,
+                replay_capacity=8,
+            ),
+        )
+        rows = system.collect_round(3)
+        self.assertEqual(len(rows), 3)
+        replay = system.self_interface.replay
+        self.assertEqual(len(replay), 3)
+        for index, (row, step) in enumerate(zip(rows, replay.entries)):
+            self.assertEqual(step.episode, row.episode)
+            self.assertEqual(step.step, row.step)
+            self.assertEqual(step.action, int(row.action))
+            self.assertEqual(step.seed, system.config.seed + row.episode)
+            np.testing.assert_allclose(step.observation, row.obs)
+            np.testing.assert_allclose(step.next_observation, row.next_obs)
+            self.assertIsNotNone(step.before)
+            self.assertIsNotNone(step.after)
+        result = replay.replay_environment(_SeedEnv)
+        self.assertIsInstance(result, EnvironmentReplayResult)
+        self.assertEqual(result.episodes, 1)
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(result.matched_steps, 3)
+        self.assertEqual(result.mismatches, ())
+        self.assertTrue(result.verified)
+        self.assertTrue(result.ok)
+
+        unverified = replay.replay_environment(_SeedEnv, verify=False)
+        self.assertEqual(unverified.steps, 3)
+        self.assertEqual(unverified.matched_steps, 0)
+        self.assertFalse(unverified.verified)
+        self.assertFalse(unverified.ok)
+        self.assertEqual(unverified.mismatches, ())
+        with self.assertRaises(TypeError):
+            replay.replay_environment(object())
+        with self.assertRaises(TypeError):
+            replay.replay_environment(_SeedEnv, verify=1)
+        with self.assertRaises(ValueError):
+            replay.replay_environment(_SeedEnv, max_episodes=0)
+        system.reset_run_state()
+        self.assertEqual(len(replay), 0)
+
+    def test_environment_replay_mismatch_and_validation(self):
+        env = _SeedEnv(5)
+        obs0 = env.reset()
+        obs1, signal, done = env.step(0)
+        signal = ReplaySignal(
+            dopamine=float(signal.dopamine),
+            pain=float(signal.pain),
+            done=bool(done),
+        )
+        step = ReplayStep(
+            episode=0, step=0, action=0, signal=signal,
+            before=_snapshot(0, 1.0), after=_snapshot(1, 2.0),
+            seed=5, observation=obs0, next_observation=obs1,
+        )
+        log = ReplayLog(capacity=2)
+        log.append(step)
+        result = log.replay_environment(_SeedEnv)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.matched_steps, 1)
+
+        tampered = ReplayStep(
+            episode=0, step=0, action=1, signal=signal,
+            before=step.before, after=step.after,
+            seed=5, observation=obs0, next_observation=obs1,
+        )
+        bad_log = ReplayLog(capacity=2)
+        bad_log.append(tampered)
+        mismatch = bad_log.replay_environment(_SeedEnv)
+        self.assertFalse(mismatch.ok)
+        self.assertEqual(mismatch.matched_steps, 0)
+        fields = {item.field for item in mismatch.mismatches}
+        self.assertIn("next_observation", fields)
+        self.assertIn("dopamine", fields)
+        self.assertTrue(all(
+            isinstance(item, EnvironmentReplayMismatch)
+            for item in mismatch.mismatches
+        ))
+        stopped = bad_log.replay_environment(_SeedEnv, stop_on_mismatch=True)
+        self.assertEqual(stopped.steps, 1)
+
+        no_seed = ReplayStep(
+            episode=0, step=0, action=0, signal=signal,
+            before=step.before, after=step.after,
+            seed=None, observation=obs0, next_observation=obs1,
+        )
+        missing_log = ReplayLog(capacity=2)
+        missing_log.append(no_seed)
+        with self.assertRaises(ValueError):
+            missing_log.replay_environment(_SeedEnv)
+
+        inconsistent = ReplayLog(capacity=2)
+        inconsistent.append(step)
+        inconsistent.append(ReplayStep(
+            episode=0, step=1, action=0, signal=ReplaySignal(),
+            before=_snapshot(1, 2.0), after=_snapshot(2, 3.0),
+            seed=6, observation=obs1, next_observation=obs1,
+        ))
+        with self.assertRaises(ValueError):
+            inconsistent.replay_environment(_SeedEnv)
 
     def test_replay_checkpoint_roundtrip_and_restore_validation(self):
         interface = SelfInterface(

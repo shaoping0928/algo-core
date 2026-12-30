@@ -1381,6 +1381,9 @@ class System:
                                 signal=signal,
                                 before=self_snapshot,
                                 after=next_snapshot,
+                                seed=seed,
+                                observation=obs,
+                                next_observation=next_obs,
                             )
                     transitions.append(transition)
                     if (done and registers is not None and
