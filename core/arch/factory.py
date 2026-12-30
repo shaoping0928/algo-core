@@ -961,6 +961,8 @@ def build_search_system(
             unified_model, passive_field, component_registry,
         )) else None
     )
+    if self_handle is not None:
+        self_handle.edges.bind_edge_bank(edge_bank, sync=False)
     system = System(
         env_factory=env_factory,
         encoder=encoder,

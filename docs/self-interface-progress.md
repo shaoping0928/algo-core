@@ -151,13 +151,21 @@
 
 `graph.py`：
 
-- `ProgramGraphStore / GraphEditReceipt / GraphCommitReport`；
+- `ProgramGraphStore / GraphEditReceipt / GraphCommitReport / GraphWritebackReceipt / GraphWritebackReport`；
 - `edge_update / bind_edge / unbind_edge` 的 staged 输出按 control mode 处理：
   - `off` 忽略；
   - `shadow` 只记录 receipt；
   - `live` 写入有界 overlay；
 - 支持权重覆盖、tombstone unbind、重新 bind 清除 tombstone、确定性容量淘汰；
-- `snapshot_edges(base_edges)` 合并进快照图；`build_snapshot_view(..., program_edges=...)` 与 `System.build_self_snapshot` 已接入。
+- `snapshot_edges(base_edges)` 合并进快照图；`build_snapshot_view(..., program_edges=...)` 与 `System.build_self_snapshot` 已接入；
+- **EdgeBank 统一写回/回写**：
+  - `EdgeBank` 新增受控 explicit-edge API：`set_explicit_edge / block_explicit_edge / unblock_edge / clear_explicit_edge`；
+  - 显式边使用 `fixed_weight` 与 `sign`（权重可超过 1、可为负），不参与 support 归一化；清除 override 时恢复原始 host 权重与 sign；
+  - tombstone 保存被隐藏的 host edge，unblock 时恢复原对象与统计；
+  - `ProgramGraphStore.bind_edge_bank(edge_bank)` 绑定 host；live commit 自动把可表达的边镜像到 EdgeBank（整数节点 key + `EDGE_KINDS`），shadow/off 仍不写 host；
+  - 不可表达的 key/kind（组件通道名或自定义 kind）保持 overlay-only，可由 `writeback_to_edge_bank()` 返回 `applied/skipped` 明细；
+  - factory 自动把 `self_interface.edges` 绑定到 `system.edge_bank`，因此 V2 内部算法（NodeFeatureMap、planner 等）也能看到受控程序图编辑；
+  - `reset_runtime_state` / `clear_edges` 会清理本 store 写回的 host override 与 tombstone；checkpoint 恢复时先清理旧 override，再按恢复的 overlay 重新同步 host。
 
 ### 2.6 检查点、回放与评测诊断
 
@@ -220,7 +228,7 @@
 
 ## 4. 测试与验证矩阵
 
-当前相关回归命令共 **138 项测试通过**。其中本轮 self-interface 专项测试 71 项：
+当前相关回归命令共 **149 项测试通过**。其中本轮 self-interface 专项测试 74 项：
 
 | 测试文件 | 项数 | 覆盖重点 |
 | --- | ---: | --- |
@@ -231,6 +239,7 @@
 | `tests/test_self_interface_lifecycle.py` | 8 | 属性提交、残差结算、begin/finish 生命周期、冻结快照隔离、loop trigger 集成 |
 | `tests/test_self_interface_control.py` | 5 | off/shadow/live、预算、receipt、失败隔离、共享打分选择策略、live action staged 输出提交 |
 | `tests/test_self_interface_graph_control.py` | 4 | 图 overlay 提交、shadow/live、tombstone、容量、快照合并、loop 集成 |
+| `tests/test_self_interface_graph_convergence.py` | 3 | EdgeBank explicit override/block 恢复、ProgramGraphStore 绑定/写回/清理、factory 与 checkpoint 同步 |
 | `tests/test_self_interface_dynamic_call.py` | 3 | 动态调用预算/深度/递归/类型/effect、能力库解析、staging 透传 |
 | `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
 | `tests/test_self_interface_evaluation.py` | 3 | evaluation_shadow 隔离、details shadow 诊断、无副作用验证 |
@@ -242,11 +251,14 @@
 - `tests.test_arch_component_protocol`
 - `tests.test_arch_unified_self`
 - `tests.test_arch_passive_attributes`
+- `tests.test_arch_relationships`
 - `tests.test_internal_transitions`
 - `tests.test_input_nodes`
 - `tests.test_pointer_retention`
 - `tests.test_pointer_search`
 - `tests.test_operation_system`
+
+另外单独运行 `tests.test_architecture` 共 100 项通过（EdgeBank / NodeBank / feature 核心回归）。
 
 最近一次综合验证命令：
 
@@ -259,6 +271,7 @@
   tests.test_self_interface_lifecycle `
   tests.test_self_interface_control `
   tests.test_self_interface_graph_control `
+  tests.test_self_interface_graph_convergence `
   tests.test_self_interface_dynamic_call `
   tests.test_self_interface_checkpoint `
   tests.test_self_interface_evaluation `
@@ -267,6 +280,7 @@
   tests.test_arch_component_protocol `
   tests.test_arch_unified_self `
   tests.test_arch_passive_attributes `
+  tests.test_arch_relationships `
   tests.test_internal_transitions `
   tests.test_input_nodes `
   tests.test_pointer_retention `
@@ -274,7 +288,9 @@
   tests.test_operation_system -q
 ```
 
-结果：`Ran 138 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+结果：`Ran 149 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+
+补充：`tests.test_architecture`（100 项）同样通过。
 
 ### 契约不变量对应关系
 
@@ -295,10 +311,11 @@
 
 ## 5. 已知边界与待完成项
 
-1. **Graph overlay 与 EdgeBank 尚未统一**
-   - `ProgramGraphStore` 在快照构建时覆盖 base edges；
-   - 不回写 `EdgeBank`；`EdgeBank` 内部算法只看到自身边；
-   - 后续需要统一存储/回写策略或明确 overlay 的持久化边界。
+1. **Graph overlay 与 EdgeBank 的写回边界**
+   - 已通过 `bind_edge_bank` 把可表达的 live 程序图编辑镜像进 EdgeBank，并由 factory 自动绑定；
+   - 仅整数节点 key（或显式 `node_resolver`）和 `EDGE_KINDS` 支持的 kind 会写回；组件通道名/自定义 kind 仍保持 overlay-only，由快照合并层读取；
+   - `EdgeBank` 自身容量淘汰可能移除已镜像边，而 overlay 仍保存该编辑；后续可增加 host 淘汰回执/同步；
+   - `EdgeBank.fixed_weight` 显式边不参与 support 归一化，清除 override 时恢复原始 host 权重与 sign。
 
 2. **`PointerRetention` 仍未完全组件化**
    - 选择策略已共享 `select_scored`；
@@ -325,18 +342,19 @@
 
 - 控制层 live 绑定 capability 动作的 staged attributes / predictions / graph edits 会在同一 snapshot 边界提交；
 - 动作自身的 staged proposals 只进入 `StepReport.staged_proposals`，不在同一步递归再次控制；
-- 该路径已由 `tests/test_self_interface_control.py::test_live_action_staged_outputs_commit_without_recursive_control` 覆盖。
+- ProgramGraphStore live 编辑可写回 EdgeBank（explicit override/tombstone/recovery），factory 自动绑定，checkpoint 恢复时重新同步 host；
+- 新增测试：
+  - `tests/test_self_interface_control.py::test_live_action_staged_outputs_commit_without_recursive_control`
+  - `tests/test_self_interface_graph_convergence.py`（3 项）
 
 ---
 
 ## 6. 建议的后续实施顺序
 
-1. **P0：图存储收敛**：明确 `ProgramGraphStore` 与 `EdgeBank` 的读写/合并关系，统一快照边的权威来源。
-2. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
-3. **P1：live action staged 输出提交**：定义控制动作内 `emit_prediction / emit_attribute` 的事务提交与残差结算语义。
-4. **P2：环境级回放**：在现有 `ReplayLog` 之上记录外部 seed/action/obs/frame，支持确定性实验回放。
-5. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
-6. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
+1. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
+2. **P2：环境级回放**：在现有 `ReplayLog` 之上记录外部 seed/action/obs/frame，支持确定性实验回放。
+3. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
+4. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
 
 ---
 

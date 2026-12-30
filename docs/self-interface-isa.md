@@ -478,13 +478,14 @@ core/self_interface/
   - 静态检查：参数、arity、类型、效果上限、浅调用深度（`program.max_depth >= callee.max_depth + 1`）、直接/间接递归拒绝；
   - 运行期共享顶层 fuel/cost 预算，检查调用深度，保留被调程序的 staged 输出、predictor 和 snapshot 透传；
   - 指定版本时固定调用版本，未指定时解析当前最新版；未注册依赖在注册或执行时显式报错。
-- `graph.py`：`ProgramGraphStore / GraphEditReceipt / GraphCommitReport`：
+- `graph.py`：`ProgramGraphStore / GraphEditReceipt / GraphCommitReport / GraphWritebackReceipt / GraphWritebackReport`：
   - `edge_update / bind_edge / unbind_edge` staged 输出按 `control.mode` 处理：`off` 忽略、`shadow` 只记录 receipt、`live` 提交到有界 overlay；
   - 校验 clock/state_version、key 合法性、step 编辑预算，未知/过期/超预算产生明确 rejected receipt；
   - `edge_update` 使用 staged `candidate_weight`，`bind` 覆盖权重，`unbind` 写 tombstone 隐藏 base edge，新 bind 可清除 tombstone；
   - overlay 容量有界（`edge_capacity`）、历史 receipt 有界（`edge_receipt_capacity`），确定性淘汰；
   - `snapshot_edges(base_edges)` 将 overlay 合并进快照图，`build_snapshot_view(..., program_edges=...)` 与 `System.build_self_snapshot` 已接入；
-  - `StepReport.graph_report` 汇总每步图编辑结果。
+  - `StepReport.graph_report` 汇总每步图编辑结果；
+  - **EdgeBank 收敛**：`ProgramGraphStore.bind_edge_bank(edge_bank)` 绑定 host，live commit 将整数节点 key + `EDGE_KINDS` 的边镜像到 EdgeBank 的 explicit-edge API（`set_explicit_edge / block_explicit_edge / unblock_edge / clear_explicit_edge`），支持 `fixed_weight / sign`、tombstone 恢复原始 host edge、清除 override 恢复 host 权重；不可表达 key/kind 保持 overlay-only，`writeback_to_edge_bank()` 汇报 `applied/skipped`；factory 自动绑定 `self_interface.edges` 到 `system.edge_bank`；`clear_edges/reset` 清理本 store 写回的 host 状态；checkpoint 恢复后重新同步 host。
 - `checkpoint.py`：`SelfInterface.checkpoint()` / `load_checkpoint()` 与 `checkpoint_self_interface / restore_self_interface`：
   - JSON-safe tagged 编码支持 `MISSING / numpy 数组 / tuple / map`，拒绝非有限值；
   - 保存 clock、triggers、capabilities 签名、audit、attributes、residual pending/reports/stats、graph weights/blocked/touched/receipts、control receipts、replay log；
@@ -500,11 +501,11 @@ core/self_interface/
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_replay.py`（4 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、检查点恢复、真实 step 回放、evaluate shadow 诊断、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_graph_convergence.py`（3 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_replay.py`（4 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、EdgeBank 写回/恢复、检查点恢复、真实 step 回放、evaluate shadow 诊断、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
 - `PointerRetention` 的候选生成、配对 trial 与规则池应用仍作为规则池适配器保留；选择策略已共享 `select_scored`，后续可继续组件化。
-- `ProgramGraphStore` 与 `EdgeBank` 的完整合并/回写策略：当前 overlay 在快照构建时覆盖 base edges，不回写 `EdgeBank`；`EdgeBank` 内部算法仍只看到自身边。
+- `ProgramGraphStore` 写回仅覆盖整数节点 key（或自定义 `node_resolver`）与 `EDGE_KINDS`；其他 key/kind 仍为 overlay-only；`EdgeBank` 容量淘汰暂不回告 overlay。
 - `_evaluate` 的 review/paired 路径暂不运行 shadow 诊断（只覆盖常规 `details=True` 评测）。
 - 回放目前重放已记录的 SelfInterface 生命周期与快照，不重新驱动外部环境；外部环境重放需要结合 seed/action 另行实现。

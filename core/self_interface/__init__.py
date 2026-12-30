@@ -31,7 +31,13 @@ from .control import (
     OperationReceipt,
     select_scored,
 )
-from .graph import GraphCommitReport, GraphEditReceipt, ProgramGraphStore
+from .graph import (
+    GraphCommitReport,
+    GraphEditReceipt,
+    GraphWritebackReceipt,
+    GraphWritebackReport,
+    ProgramGraphStore,
+)
 from .interface import SelfInterface, SelfInterfaceConfig
 from .intrinsics import (
     ATTRIBUTE_LAYERS,
@@ -122,6 +128,8 @@ __all__ = [
     "EncoderComponent",
     "GraphCommitReport",
     "GraphEditReceipt",
+    "GraphWritebackReceipt",
+    "GraphWritebackReport",
     "INTRINSIC_OPCODES",
     "Instruction",
     "InstructionSpec",

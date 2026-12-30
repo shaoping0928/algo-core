@@ -7,10 +7,11 @@ bounded receipts, and exposes committed edges to snapshot construction.
 """
 from __future__ import annotations
 
+import operator
 from collections import deque
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .intrinsics import EdgeView, SnapshotView
 from .isa import _copy_value
@@ -107,8 +108,62 @@ class GraphCommitReport:
             raise TypeError("reason must be a string or None")
 
 
+@dataclass(frozen=True)
+class GraphWritebackReceipt:
+    """Result of mirroring one overlay key to the host EdgeBank."""
+
+    op: str
+    src: str
+    dst: str
+    kind: str
+    status: str
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.op not in ("weight", "block"):
+            raise ValueError("writeback op must be weight or block")
+        for name in ("src", "dst", "kind"):
+            _edge_part(getattr(self, name), name)
+        if self.status not in ("applied", "skipped"):
+            raise ValueError("writeback status must be applied or skipped")
+        if self.status == "skipped":
+            if not isinstance(self.reason, str) or not self.reason:
+                raise ValueError("skipped writeback receipts require a reason")
+        elif self.reason is not None:
+            raise ValueError("applied writeback receipts cannot carry a reason")
+
+
+@dataclass(frozen=True)
+class GraphWritebackReport:
+    """Summary of a ProgramGraphStore -> EdgeBank writeback pass."""
+
+    applied: int = 0
+    skipped: int = 0
+    receipts: tuple[GraphWritebackReceipt, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.applied) is not int or self.applied < 0:
+            raise ValueError("applied must be a nonnegative integer")
+        if type(self.skipped) is not int or self.skipped < 0:
+            raise ValueError("skipped must be a nonnegative integer")
+        if any(
+            not isinstance(item, GraphWritebackReceipt)
+            for item in self.receipts
+        ):
+            raise TypeError(
+                "receipts must contain GraphWritebackReceipt entries"
+            )
+
+
 class ProgramGraphStore:
-    """Bounded graph overlay merged over base EdgeView snapshots."""
+    """Bounded graph overlay merged over base EdgeView snapshots.
+
+    A store may be bound to a host ``EdgeBank``.  In that mode live commits
+    are mirrored through EdgeBank's controlled explicit-edge API when keys are
+    representable (integer node ids + known EdgeBank edge kinds); other keys
+    remain overlay-only and are reported as skipped by ``writeback_to_edge_bank``.
+    Clearing/resetting the store removes the overrides it applied to the host.
+    """
 
     def __init__(
         self,
@@ -127,6 +182,159 @@ class ProgramGraphStore:
         self._sequence = 0
         self._receipts: deque[GraphEditReceipt] = deque(
             maxlen=history_capacity,
+        )
+        self._host_edge_bank = None
+        self._node_resolver: Callable[[str], Any] | None = None
+        self._host_applied: set[tuple[str, str, str]] = set()
+
+    @property
+    def host_bound(self) -> bool:
+        return self._host_edge_bank is not None
+
+    def _resolve_host_node(self, value: str):
+        if self._node_resolver is not None:
+            try:
+                resolved = self._node_resolver(value)
+            except Exception:
+                return None
+            if resolved is None or isinstance(resolved, (bool,)):
+                return None
+            try:
+                return int(operator.index(resolved))
+            except (TypeError, ValueError):
+                return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if str(parsed) == value else None
+
+    def _resolve_host_key(self, key):
+        src, dst, kind = key
+        from ..arch.edges import EDGE_KINDS
+        if kind not in EDGE_KINDS:
+            return None
+        src_id = self._resolve_host_node(src)
+        dst_id = self._resolve_host_node(dst)
+        if src_id is None or dst_id is None:
+            return None
+        return src_id, dst_id, kind
+
+    def _cleanup_host_key(self, key: tuple[str, str, str]) -> None:
+        if self._host_edge_bank is None or key not in self._host_applied:
+            return
+        self._host_applied.discard(key)
+        resolved = self._resolve_host_key(key)
+        if resolved is None:
+            return
+        src_id, dst_id, kind = resolved
+        host = self._host_edge_bank
+        try:
+            unblock = getattr(host, "unblock_edge", None)
+            clear = getattr(host, "clear_explicit_edge", None)
+            if callable(unblock):
+                unblock(src_id, dst_id, kind)
+            if callable(clear):
+                clear(src_id, dst_id, kind)
+        except Exception:
+            pass
+
+    def bind_edge_bank(
+        self,
+        edge_bank,
+        *,
+        node_resolver: Callable[[str], Any] | None = None,
+        sync: bool = True,
+    ) -> "GraphWritebackReport":
+        if (
+            not callable(getattr(edge_bank, "set_explicit_edge", None))
+            or not callable(getattr(edge_bank, "block_explicit_edge", None))
+        ):
+            raise TypeError(
+                "edge_bank must expose set_explicit_edge and block_explicit_edge"
+            )
+        if node_resolver is not None and not callable(node_resolver):
+            raise TypeError("node_resolver must be callable or None")
+        if (
+            self._host_edge_bank is not None
+            and self._host_edge_bank is not edge_bank
+        ):
+            raise RuntimeError("graph store is already bound to another edge bank")
+        self._host_edge_bank = edge_bank
+        self._node_resolver = node_resolver
+        if sync:
+            return self.writeback_to_edge_bank()
+        return GraphWritebackReport()
+
+    def unbind_edge_bank(self, *, cleanup: bool = False) -> None:
+        if cleanup:
+            for key in sorted(self._host_applied):
+                self._cleanup_host_key(key)
+        self._host_edge_bank = None
+        self._node_resolver = None
+        self._host_applied.clear()
+
+    def _writeback_one(
+        self,
+        host,
+        key: tuple[str, str, str],
+        *,
+        blocked: bool,
+        track: bool,
+    ) -> GraphWritebackReceipt:
+        src, dst, kind = key
+        op = "block" if blocked else "weight"
+        from ..arch.edges import EDGE_KINDS
+        if kind not in EDGE_KINDS:
+            return GraphWritebackReceipt(
+                op, src, dst, kind, "skipped", "unsupported_kind",
+            )
+        src_id = self._resolve_host_node(src)
+        dst_id = self._resolve_host_node(dst)
+        if src_id is None or dst_id is None:
+            return GraphWritebackReceipt(
+                op, src, dst, kind, "skipped", "unsupported_node",
+            )
+        try:
+            if blocked:
+                host.block_explicit_edge(src_id, dst_id, kind)
+            else:
+                host.set_explicit_edge(
+                    src_id, dst_id, kind, float(self._weights[key]),
+                )
+        except Exception as exc:
+            return GraphWritebackReceipt(
+                op, src, dst, kind, "skipped",
+                f"host_error:{type(exc).__name__}",
+            )
+        if track:
+            self._host_applied.add(key)
+        return GraphWritebackReceipt(op, src, dst, kind, "applied")
+
+    def writeback_to_edge_bank(self, edge_bank=None) -> GraphWritebackReport:
+        host = self._host_edge_bank if edge_bank is None else edge_bank
+        if host is None:
+            raise RuntimeError("no host edge bank is bound")
+        if (
+            not callable(getattr(host, "set_explicit_edge", None))
+            or not callable(getattr(host, "block_explicit_edge", None))
+        ):
+            raise TypeError(
+                "edge_bank must expose set_explicit_edge and block_explicit_edge"
+            )
+        track = host is self._host_edge_bank
+        keys = sorted(set(self._weights) | set(self._blocked))
+        receipts = []
+        for key in keys:
+            receipts.append(self._writeback_one(
+                host, key,
+                blocked=key in self._blocked,
+                track=track,
+            ))
+        applied = sum(1 for item in receipts if item.status == "applied")
+        skipped = len(receipts) - applied
+        return GraphWritebackReport(
+            applied=applied, skipped=skipped, receipts=tuple(receipts),
         )
 
     @property
@@ -154,6 +362,7 @@ class ProgramGraphStore:
             ),
         )
         for key in candidates[:needed]:
+            self._cleanup_host_key(key)
             self._weights.pop(key, None)
             self._blocked.discard(key)
             self._touched.pop(key, None)
@@ -275,6 +484,12 @@ class ProgramGraphStore:
             else:
                 assert weight is not None
                 self._store_weight(key, weight)
+            if self._host_edge_bank is not None:
+                self._writeback_one(
+                    self._host_edge_bank, key,
+                    blocked=(op == "unbind"),
+                    track=True,
+                )
             receipts.append(GraphEditReceipt(
                 clock=snapshot.clock,
                 state_version=snapshot.version,
@@ -368,6 +583,9 @@ class ProgramGraphStore:
         return tuple(edges)
 
     def clear_edges(self) -> None:
+        for key in sorted(self._host_applied):
+            self._cleanup_host_key(key)
+        self._host_applied.clear()
         self._weights.clear()
         self._blocked.clear()
         self._touched.clear()
@@ -384,5 +602,7 @@ class ProgramGraphStore:
 __all__ = [
     "GraphCommitReport",
     "GraphEditReceipt",
+    "GraphWritebackReceipt",
+    "GraphWritebackReport",
     "ProgramGraphStore",
 ]

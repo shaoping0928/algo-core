@@ -709,11 +709,17 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     residuals._error_ema = error_ema
     residuals._baseline_ema = baseline_ema
     residuals._counts = counts
+    old_host_applied = tuple(getattr(graph, "_host_applied", ()))
     graph._weights = weights
     graph._blocked = blocked
     graph._touched = touched
     graph._sequence = sequence
     graph._receipts = deque(graph_receipts, maxlen=history_capacity)
+    if hasattr(graph, "_host_edge_bank") and graph._host_edge_bank is not None:
+        for key in old_host_applied:
+            graph._cleanup_host_key(key)
+        graph._host_applied.clear()
+        graph.writeback_to_edge_bank()
     interface.control._receipts = deque(
         control_receipts,
         maxlen=interface.control.config.history_capacity,
