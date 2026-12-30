@@ -12,6 +12,7 @@
 - [self-interface-detailed-design.md](self-interface-detailed-design.md)：分层、生命周期与接口详细设计
 - [self-interface-isa.md](self-interface-isa.md)：能力汇编层（ISA）设计与实现细节
 - [self-interface-architecture.md](self-interface-architecture.md)：V2 架构收敛目标
+- [自身接口闭环审查](self-interface-wiring-audit.md) 记录独立入口和 V2 宿主的动作对照、反馈归因缺口及复现方法。
 
 ---
 

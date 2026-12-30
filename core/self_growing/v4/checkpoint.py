@@ -632,9 +632,15 @@ def _dec_deferred(record: Mapping[str, Any]) -> _DeferredPrediction:
 
 def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Sequence[OperationRef] = ()) -> Dict[str, Any]:
     kernel.ensure_ready()
-    if not isinstance(kernel.contract, StandardOutcomeContract):
+    # A subclass may override loss/bounded. Saving just the dataclass fields
+    # would silently replace that behavior with the standard scorer on load.
+    if type(kernel.contract) is not StandardOutcomeContract:
         raise ValueError("Checkpointing custom outcome contracts is not supported yet")
     config = asdict(kernel.config)
+    overrides = {}
+    if (kernel.contract.probability_ports != kernel.config.probability_ports
+            or kernel.contract.output_bounds != kernel.config.output_bounds):
+        overrides["outcome_contract"] = asdict(kernel.contract)
     # Preserve the serialized identity of previously frozen learning cores.
     if not config["enable_split_recombination"]:
         del config["enable_split_recombination"]
@@ -647,6 +653,7 @@ def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Seque
             del config[key]
     return {
         "config": config,
+        **overrides,
         "use_shadow_evidence": bool(kernel.use_shadow_evidence),
         "step_clock": int(kernel.step_clock),
         "_next_deferred_id": kernel._next_deferred_id,
@@ -665,12 +672,19 @@ def _enc_kernel(kernel: UnifiedKernel, *, keep_from: int = 0, extra_roots: Seque
 
 def _dec_kernel(data: Mapping[str, Any], graph: UnifiedGraph) -> UnifiedKernel:
     kcfg = UnifiedKernelConfig(**data["config"])
+    contract = None
+    if "outcome_contract" in data:
+        fields = data["outcome_contract"]
+        if not isinstance(fields, Mapping) or set(fields) != {"probability_ports", "output_bounds"}:
+            raise ValueError("Invalid checkpoint outcome contract")
+        contract = StandardOutcomeContract(**fields)
     led = _dec_ledger(data["ledger"])
     kernel = UnifiedKernel(
         graph,
         kcfg,
         stream=led.stream,
         use_shadow_evidence=bool(data["use_shadow_evidence"]),
+        outcome_contract=contract,
     )
     kernel.ledger = led
     kernel.step_clock = int(data["step_clock"])
@@ -972,19 +986,20 @@ def _enc_meta_control(meta: MetaControlAgent) -> Dict[str, Any]:
 
 
 def _dec_meta_control(data: Mapping[str, Any]) -> MetaControlAgent:
-    from dataclasses import replace
-
     cfg = MetaControlConfig(**data["config"])
     meta = MetaControlAgent(cfg)
     meta.rng = _dec_rng(data["rng"])
     bounds = meta.meta_agent.kernel.config.output_bounds
-    meta.meta_agent = _dec_streaming_agent(data["meta_agent"])
+    # Upgrade old bounds before the kernel derives its scoring contract.
+    agent_data = data["meta_agent"]
+    kernel_data = agent_data["kernel"]
+    if bounds and not kernel_data["config"].get("output_bounds"):
+        config = {**kernel_data["config"], "output_bounds": bounds}
+        agent_data = {**agent_data, "kernel": {**kernel_data, "config": config}}
+    meta.meta_agent = _dec_streaming_agent(agent_data)
     # Meta-control inputs are a fixed named feature vector; absent legacy
     # feature keys mean "no signal" for that row, not the main public API.
     meta.meta_agent.sparse_inputs = True
-    kernel = meta.meta_agent.kernel
-    if not kernel.config.output_bounds and bounds:
-        kernel.config = replace(kernel.config, output_bounds=bounds)
     # Internal channels are append-only. Existing expressions use named inputs and
     # retain their meaning. Historical rows stay sparse: an unseen signal is not zero.
     graph = meta.meta_agent.graph
