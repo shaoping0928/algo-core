@@ -366,6 +366,20 @@
 `state_mae` 分别为 0.01913 / 0.01080 / 0.01298（对照 baseline 0.29311 / 0.34706 / 0.02299）；
 最终 `evaluate(details=True)` 隔离 shadow 在三个任务上均 0 failure。
 
+最新 self-interface 实时层 Flappy 5000 帧测试（`probes/flappy_5000_self_interface.py`，
+10 轮 × 500 帧，真实自操控反馈，canonical Flappy 配置，held-out seeds 200..204）：
+- 启用 `components + passive + unified`、4 个 ISA trigger、live 内部控制、live 图编辑和 replay；
+- 5000 帧真实训练中 20000 次 trigger 全部成功，0 failure；5000 次 prediction 全部
+  `settled`（平均误差 0.01432），5000 次 attribute 提交，5000 次 live control receipt
+  全部 `executed`，5000 次 live graph receipt 全部 `applied`；replay 512/512；
+- `UnifiedSelfModel` 拟合 4096 样本，`state_mae=0.00998`，对照基线 0.15530；
+- 5 个 held-out 世界评测：平均 `630.2` 帧、中位 `552` 帧、平均通过 `7.0` 管道，
+  0 个达到 2000 帧 cap，5 个死亡；对比同配置未启用 live 自身层的 canonical 结果
+  `1239.6` 帧，说明当前选定的 live graph/control 程序在 Flappy 上产生了明显负向
+  影响，但自身层生命周期、预算、审计、残差、回放和 shadow 诊断链路无失败；
+- 最终 `evaluate(details=True)` 隔离 shadow：3 worlds / 2696 steps / 10784 triggers /
+  0 failures / 2696 valid predictions。
+
 ---
 
 ## 5. 已知边界与待完成项
