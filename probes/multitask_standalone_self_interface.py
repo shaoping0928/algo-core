@@ -80,7 +80,8 @@ def _random_baseline(task: str, seeds=EVAL_SEEDS) -> dict:
     }
 
 
-def _run_task(task: str, seed: int, *, eval_worlds: int = 8) -> dict:
+def _run_task(task: str, seed: int, *, eval_worlds: int = 8,
+              update_mode: str = "batch") -> dict:
     spec = TASKS[task]
     started = time.perf_counter()
     runtime = SelfInterfaceRuntime()
@@ -89,6 +90,7 @@ def _run_task(task: str, seed: int, *, eval_worlds: int = 8) -> dict:
         action_space=spec["actions"],
         epochs=16,
         seed=int(seed),
+        update_mode=update_mode,
     )
     env = spec["factory"](seed)
     training = controller.train(
@@ -130,6 +132,8 @@ def _run_task(task: str, seed: int, *, eval_worlds: int = 8) -> dict:
             **action_means,
         },
         "model_updates": int(controller.learn_updates),
+        "online_updates": int(controller.online_updates),
+        "update_mode": update_mode,
         "runtime": runtime.summary(),
         "evaluation": evaluation,
         "random_baseline": baseline,
@@ -155,6 +159,7 @@ def main(argv=None):
     parser.add_argument("--tasks", default="cartpole,pendulum,flappy,mountaincar")
     parser.add_argument("--seeds", default="0")
     parser.add_argument("--eval-worlds", type=int, default=8)
+    parser.add_argument("--update-mode", choices=("batch", "online"), default="batch")
     parser.add_argument(
         "--out", default="results/self_interface/multitask_standalone.json",
     )
@@ -162,7 +167,8 @@ def main(argv=None):
     tasks = [x.strip() for x in args.tasks.split(",") if x.strip()]
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     results = [
-        _run_task(task, seed, eval_worlds=args.eval_worlds)
+        _run_task(task, seed, eval_worlds=args.eval_worlds,
+                  update_mode=args.update_mode)
         for task in tasks for seed in seeds
     ]
     output = {
@@ -170,6 +176,7 @@ def main(argv=None):
         "protocol": {
             "train_frames": TRAIN_FRAMES,
             "fit_every": FIT_EVERY,
+            "update_mode": args.update_mode,
             "seeds": seeds,
             "eval_seeds": list(EVAL_SEEDS[:int(args.eval_worlds)]),
             "legacy_host": False,

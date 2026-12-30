@@ -405,6 +405,18 @@
 所有任务与种子上：新包 standalone runtime 的 ISA trigger、live control、graph edit、
 residual、replay 均 0 失败；`self_interface` 资源容量均有界。
 
+逐帧在线更新对照（`--update-mode online`，同一 5000 帧预算）：
+- 将每 500 帧的批量线性 ridge + MLP 重训改为逐帧 RLS 线性更新 + TD hazard
+  目标，每任务实际 `online_updates=5000`；
+- 3 种子 held-out 平均步数变化：
+  - CartPole：`483.7 → 11.2`（显著退化）
+  - Pendulum：`62.0 → 204.3`（种子 0 达 400 cap，但种子间方差仍大）
+  - Flappy：`318.0 → 25.9`（显著退化）
+  - MountainCar：`200.0 → 200.0`（仍未解决）
+- 单任务耗时约 `3.4~4.5s`，相比批量版 `4.3~8.2s` 有所下降；但该对照同时
+  改变了预测器容量（MLP→线性 RLS）与 hazard 目标（episode 反算→TD bootstrap），
+  因此不能单独归因为“逐帧频率”本身。
+
 ---
 
 ## 5. 已知边界与待完成项

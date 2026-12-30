@@ -41,6 +41,77 @@ from .session import ProgramTrigger
 from .unified import LayeredTransitionPredictor
 
 
+class OnlineLinearModel:
+    """Recursive-least-squares model updated on every real environment frame."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        *,
+        forgetting: float = 0.999,
+        initial_covariance: float = 1.0,
+        min_samples: int = 64,
+    ) -> None:
+        if forgetting <= 0.0 or forgetting > 1.0:
+            raise ValueError("forgetting must lie in (0, 1]")
+        if initial_covariance <= 0.0:
+            raise ValueError("initial_covariance must be positive")
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.forgetting = float(forgetting)
+        self.min_samples = int(min_samples)
+        self.dimension = self.input_dim + 1  # extra bias coordinate
+        self.weights = np.zeros((self.dimension, self.output_dim), dtype=float)
+        self.covariance = float(initial_covariance) * np.eye(
+            self.dimension, dtype=float,
+        )
+        self.updates = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.updates >= self.min_samples
+
+    @staticmethod
+    def _augmented(features) -> np.ndarray:
+        x = np.asarray(features, dtype=float)
+        if x.ndim == 1:
+            x = x[None, :]
+        if x.ndim != 2:
+            raise ValueError("features must be 1-D or 2-D")
+        return np.column_stack((np.ones(len(x), dtype=float), x))
+
+    def predict(self, features) -> np.ndarray:
+        x = self._augmented(features)
+        if x.shape[1] != self.dimension:
+            raise ValueError("prediction shape mismatch")
+        if not np.isfinite(x).all():
+            raise ValueError("prediction inputs must be finite")
+        return x @ self.weights
+
+    def update(self, feature, target) -> None:
+        x = self._augmented(feature)[0]
+        y = np.asarray(target, dtype=float).reshape(-1)
+        if x.shape[0] != self.dimension or y.shape[0] != self.output_dim:
+            raise ValueError("online update shape mismatch")
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise ValueError("online update data must be finite")
+        predicted = float(0.0) + x @ self.weights
+        error = y - predicted
+        px = self.covariance @ x
+        denom = self.forgetting + float(x @ px)
+        gain = px / denom
+        candidate = self.weights + np.outer(gain, error)
+        cov = (
+            self.covariance - np.outer(gain, px)
+        ) / self.forgetting
+        if not (np.isfinite(candidate).all() and np.isfinite(cov).all()):
+            return
+        self.weights = candidate
+        self.covariance = 0.5 * (cov + cov.T)
+        self.updates += 1
+
+
 class OnlineTransitionModel:
     """Small linear + neural transition/risk model inside the new package."""
 
@@ -437,22 +508,35 @@ class OnlineSelfController:
         epochs: int = 16,
         seed: int = 0,
         max_plan_sequences: int = 32,
+        update_mode: str = "batch",
+        forgetting: float = 0.999,
     ) -> None:
+        if update_mode not in ("batch", "online"):
+            raise ValueError("update_mode must be batch or online")
         self.action_space = tuple(int(a) for a in action_space)
         self.obs_dim = int(obs_dim)
         self.input_dim = self.obs_dim + len(self.action_space)
         self.output_dim = self.obs_dim + 1
-        self.model = OnlineTransitionModel(
-            self.input_dim,
-            self.output_dim,
-            hidden_dims=hidden_dims,
-            epochs=epochs,
-            seed=seed,
-        )
+        self.update_mode = update_mode
+        if update_mode == "online":
+            self.model = OnlineLinearModel(
+                self.input_dim,
+                self.output_dim,
+                forgetting=forgetting,
+            )
+        else:
+            self.model = OnlineTransitionModel(
+                self.input_dim,
+                self.output_dim,
+                hidden_dims=hidden_dims,
+                epochs=epochs,
+                seed=seed,
+            )
         self.replay: deque[TrainingFrame] = deque(maxlen=5000)
         self.pending_episode: list[TrainingFrame] = []
         self.rng = np.random.RandomState(int(seed))
         self.learn_updates = 0
+        self.online_updates = 0
         self.episodes = 0
         n_actions = max(len(self.action_space), 1)
         horizon = 1
@@ -549,6 +633,8 @@ class OnlineSelfController:
         self.episodes += 1
 
     def learn_if_ready(self, min_frames: int = 32) -> bool:
+        if self.update_mode == "online":
+            return False
         if len(self.replay) < min_frames:
             return False
         frames = list(self.replay)
@@ -565,6 +651,35 @@ class OnlineSelfController:
         self.model.learn(features, targets)
         self.learn_updates += 1
         return True
+
+    def _online_update(
+        self,
+        obs: np.ndarray,
+        action: int,
+        next_obs: np.ndarray,
+        *,
+        pain: float,
+        done: bool,
+        gamma: float,
+    ) -> None:
+        if self.update_mode != "online":
+            return
+        if done:
+            hazard_target = float(pain)
+        else:
+            next_hazards = []
+            for next_action in self.action_space:
+                pred = self.model.predict(
+                    self.features(next_obs, int(next_action))[None, :],
+                )[0]
+                next_hazards.append(float(pred[self.obs_dim]))
+            hazard_target = float(pain) + gamma * min(next_hazards)
+        target = np.concatenate((
+            next_obs - obs,
+            np.asarray([hazard_target]),
+        ))
+        self.model.update(self.features(obs, action), target)
+        self.online_updates += 1
 
     def train(
         self,
@@ -600,6 +715,10 @@ class OnlineSelfController:
             feedback = env.feedback() if hasattr(env, "feedback") else {}
             pain = float(feedback.get("pain", 0.0))
             dopamine = float(feedback.get("dopamine", 0.0))
+            self._online_update(
+                obs, action, next_obs,
+                pain=pain, done=bool(done), gamma=gamma,
+            )
             after = runtime.finish(next_obs)
             self.observe_step(
                 obs, action, next_obs, pain=pain, dopamine=dopamine,
@@ -648,6 +767,8 @@ class OnlineSelfController:
             "episodes": int(episode),
             "episode_rows": episode_rows,
             "runtime": runtime.summary(),
+            "update_mode": self.update_mode,
+            "online_updates": int(self.online_updates),
         }
 
     def evaluate(
