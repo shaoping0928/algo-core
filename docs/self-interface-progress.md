@@ -237,6 +237,7 @@
 | `ecbde04` | bounded real-step replay log and lifecycle replay |
 | `f3e36ef` | shadow diagnostics for review and paired evaluations |
 | `15a0095` | componentized retention policy and exposed retention state/actions |
+| `44a04ca` | fix edge canonicalization, review bookkeeping, and replay validation |
 
 更早的原型检查点：`d4a5008`。
 
