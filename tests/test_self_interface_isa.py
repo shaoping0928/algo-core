@@ -717,6 +717,7 @@ class SelfInterfaceIntrinsicTests(unittest.TestCase):
         self.assertEqual(result.staged_predictions, ({
             "clock": 7,
             "state_version": 3,
+            "action_id": None,
             "target": "core:0",
             "value": 2.5,
             "source": "passive",

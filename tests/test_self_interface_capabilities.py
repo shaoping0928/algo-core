@@ -199,6 +199,9 @@ class BuiltinProgramTests(unittest.TestCase):
         self.assertEqual(result.staged_predictions, ({
             "clock": 4,
             "state_version": 9,
+            "action_id": None,
+            "capability_id": spec.capability_id,
+            "capability_version": spec.version,
             "target": "core:0",
             "value": 2.5,
             "source": "passive",

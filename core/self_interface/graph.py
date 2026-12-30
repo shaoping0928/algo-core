@@ -44,7 +44,11 @@ def _finite_weight(value: Any, name: str = "weight") -> float:
 
 @dataclass(frozen=True)
 class GraphEditReceipt:
-    """One staged graph edit decision or application."""
+    """Decision on an overlay edit and, separately, its host writeback.
+
+    ``changed`` describes the overlay weight or tombstone, excluding access
+    timestamps. Host fields are unset when no writeback was attempted.
+    """
 
     clock: int
     state_version: int
@@ -56,6 +60,9 @@ class GraphEditReceipt:
     status: str
     weight: float | None = None
     reason: str | None = None
+    changed: bool | None = None
+    host_status: str | None = None
+    host_reason: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("clock", "state_version"):
@@ -70,6 +77,19 @@ class GraphEditReceipt:
             raise ValueError("graph receipt mode must be shadow or live")
         if self.status not in ("applied", "shadow", "rejected"):
             raise ValueError(f"unsupported graph receipt status: {self.status!r}")
+        if self.changed is not None and type(self.changed) is not bool:
+            raise TypeError("changed must be bool or None")
+        if self.status != "applied" and (
+            self.changed is not None or self.host_status is not None
+        ):
+            raise ValueError("only applied edits can report an effect")
+        if self.host_status not in (None, "applied", "skipped"):
+            raise ValueError("unsupported host writeback status")
+        if self.host_status == "skipped":
+            if not isinstance(self.host_reason, str) or not self.host_reason:
+                raise ValueError("skipped host writebacks require a reason")
+        elif self.host_reason is not None:
+            raise ValueError("only skipped host writebacks can carry a reason")
         if self.weight is not None:
             object.__setattr__(
                 self, "weight", _finite_weight(self.weight, "weight"),
@@ -416,6 +436,7 @@ class ProgramGraphStore:
         snapshot: SnapshotView,
         mode: str = "off",
         max_edits: int | None = None,
+        validate_only: bool = False,
     ) -> GraphCommitReport:
         if not isinstance(snapshot, SnapshotView):
             raise TypeError("snapshot must be a SnapshotView")
@@ -480,12 +501,15 @@ class ProgramGraphStore:
                 return
             key = (src, dst, kind)
             if op == "unbind":
+                changed = key not in self._blocked
                 self._store_block(key)
             else:
                 assert weight is not None
+                changed = self._weights.get(key) != weight
                 self._store_weight(key, weight)
+            host = None
             if self._host_edge_bank is not None:
-                self._writeback_one(
+                host = self._writeback_one(
                     self._host_edge_bank, key,
                     blocked=(op == "unbind"),
                     track=True,
@@ -498,10 +522,14 @@ class ProgramGraphStore:
                 mode=mode,
                 status="applied",
                 weight=weight,
+                changed=changed,
+                host_status=host.status if host is not None else None,
+                host_reason=host.reason if host is not None else None,
             ))
 
         limit = max_edits
         processed = 0
+        prepared = []
         for record_kind, item in records:
             if not isinstance(item, Mapping):
                 raise TypeError("staged graph edits must be mappings")
@@ -542,12 +570,17 @@ class ProgramGraphStore:
             limit_reached = limit is not None and processed >= limit
             if not stale and valid_key and not limit_reached:
                 processed += 1
-            process(
+            prepared.append(dict(
                 op=op, src=src, dst=dst, kind=kind,
                 weight=weight, stale=stale, valid_key=valid_key,
                 limit_reached=limit_reached,
-            )
+            ))
 
+        # Reject malformed batches before the first overlay or host mutation.
+        if validate_only:
+            return GraphCommitReport(mode=mode, considered=len(records))
+        for record in prepared:
+            process(**record)
         for receipt in receipts:
             self._receipts.append(receipt)
         return GraphCommitReport(

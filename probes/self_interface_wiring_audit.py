@@ -30,9 +30,12 @@ def _diff(left, right):
 
 
 def _standalone(job):
-    seed, variant = job
-    spec = TASKS["flappy"]
-    runtime = SelfInterfaceRuntime(control_mode="off" if variant == "control_off" else "live")
+    task, seed, variant = job
+    spec = TASKS[task]
+    runtime = SelfInterfaceRuntime(
+        control_mode={"control_off": "off", "shadow": "shadow"}.get(variant, "live"),
+        forecast_choice=variant != "legacy",
+    )
     if variant == "no_triggers":
         runtime.interface.clear_triggers()
     controller = OnlineSelfController(
@@ -40,37 +43,94 @@ def _standalone(job):
     )
     actions = []
     choose = controller.choose_action
+    contrasts = Counter()
+    first_difference = None
+    factual = Counter()
+    finish_step = runtime.interface.finish_step
+    used_linear = ready = False
 
-    def trace(*args, **kwargs):
-        action = choose(*args, **kwargs)
+    def settle(snapshot, **kwargs):
+        reports = finish_step(snapshot, **kwargs)
+        pair = {r.capability_id: r.error for r in reports
+                if r.status == "settled" and r.target == "core:observation"}
+        if ready and "forecast_full" in pair and "forecast_linear" in pair:
+            # Score the choice made BEFORE the current observation arrived.
+            # Both forecasts condition on the one external action actually sent.
+            full, linear = pair["forecast_full"], pair["forecast_linear"]
+            factual["steps"] += 1
+            factual["full_error"] += full
+            factual["selected_error"] += linear if used_linear else full
+            if first_difference and first_difference["frame"] == len(actions) - 1:
+                first_difference["actual_action_errors"] = {"linear": linear, "full": full}
+        return reports
+
+    def trace(obs, **kwargs):
+        nonlocal first_difference, used_linear, ready
+        used_linear, ready = controller.linear_dynamics, controller.model.ready
+        action = choose(obs, **kwargs)
+        if kwargs.get("explore") and controller.linear_dynamics and controller.model.ready:
+            # Same pre-action model, observation and planning budget. Do not
+            # consume the exploration RNG or feed an alternative into training.
+            linear = choose(obs, explore=False)
+            controller.linear_dynamics = False
+            try:
+                full = choose(obs, explore=False)
+            finally:
+                controller.linear_dynamics = True
+            contrasts["compared"] += 1
+            contrasts["different"] += int(linear != full)
+            if linear != full and first_difference is None:
+                first_difference = {
+                    "frame": len(actions), "linear": linear, "full": full,
+                    "actual": action, "obs": obs.tolist(),
+                    "previous_selection": [
+                        [op.action, op.score, op.status] for op in runtime.operations
+                    ],
+                }
         actions.append(action)
         return action
 
     controller.choose_action = trace
+    runtime.interface.finish_step = settle
     controller.train(spec["factory"](seed), runtime=runtime, seed=seed,
                      total_frames=TRAIN_FRAMES, max_episode_steps=spec["cap"])
     training = list(actions)
     actions.clear()
     ev = controller.evaluate(spec["factory"], seeds=EVAL_SEEDS, max_steps=spec["cap"])
+    frozen_linear = controller.linear_dynamics
+    # Separate the change in training trajectory from inference-time routing.
+    if frozen_linear:
+        controller.choose_action = choose
+        controller.linear_dynamics = False
+        full_eval = controller.evaluate(spec["factory"], seeds=EVAL_SEEDS, max_steps=spec["cap"])
+    else:
+        full_eval = ev
     summary = runtime.summary()
+    errors = ({key: factual[key] / factual["steps"] for key in ("full_error", "selected_error")}
+              if factual["steps"] else {})
     return {
-        "seed": seed, "variant": variant, "train": training, "eval": actions,
-        "worlds": ev["rows"], "mean_steps": ev["mean_steps"],
-        **{key: summary[key] for key in ("triggered", "failures", "policy_ticks", "graph_overlay_edges")},
+        "task": task, "seed": seed, "variant": variant, "train": training, "eval": actions,
+        "worlds": ev["rows"], "mean_steps": ev["mean_steps"], "frozen_linear": frozen_linear,
+        "steps_per_world": [r["steps"] for r in ev["rows"]],
+        "full_eval_steps": full_eval["mean_steps"],
+        "ready_steps_with_pair": factual["steps"], "ready_mae": errors,
+        "contrasts": dict(contrasts), "first_difference": first_difference,
+        **{key: summary[key] for key in ("triggered", "failures", "policy_ticks",
+          "graph_overlay_edges", "operation_counts", "paired_forecasts", "mean_linear_gain")},
     }
 
 
 def _standalone_audit(workers):
-    jobs = [(seed, variant) for seed in range(3)
-            for variant in ("live", "control_off", "no_triggers")]
+    jobs = [(task, seed, variant) for task in ("flappy", "cartpole") for seed in range(3)
+            for variant in ("live", "shadow", "control_off", "no_triggers", "legacy")]
     with ProcessPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(_standalone, jobs))
-    baselines = {r["seed"]: r for r in rows if r["variant"] == "live"}
+    baselines = {(r["task"], r["seed"]): r for r in rows if r["variant"] == "legacy"}
     for row in rows:
         for key in ("train", "eval", "worlds"):
             values = row[key]
             row[key + "_n"] = len(values)
-            row[key + "_diff"] = _diff(baselines[row["seed"]][key], values)
+            row[key + "_diff"] = _diff(baselines[row["task"], row["seed"]][key], values)
     return [{k: v for k, v in r.items() if k not in ("train", "eval", "worlds")} for r in rows]
 
 
@@ -113,6 +173,13 @@ def _host_audit():
                                               for r in interface.control.receipts)),
             "has_bias": getattr(system.world, "residual_bias", None) is not None,
             "internal_labels": dict(Counter(r.internal_action for r in system.unified_self.replay)),
+            "joint_labels": dict(Counter(
+                "+".join(r.action_set) for r in system.unified_self.replay
+            )),
+            "effects": dict(Counter(
+                f"{op.action}/{op.status}/{op.host_status}"
+                for r in system.unified_self.replay for op in r.operations
+            )),
             "graph_edges": len(interface.edges),
             "recent_gains": dict(Counter(str(r.gain) for r in interface.residuals.reports)),
         }
@@ -125,6 +192,7 @@ def _host_audit():
                 "fitted": bool(system.unified_self.fitted),
                 "failures": sum(r.info["self_interface"]["failed"] for r in extra),
                 "last_error": interface.audit.entries[-1].error,
+                "settlements": [r.info.get("self_interface_settled", ()) for r in extra],
             }
         out["without_" + remove if remove else "live"] = record
     return out
@@ -172,10 +240,11 @@ def _prediction_audit(order, actual_clock=1):
                                   raise_errors=True)
     # Only action 0 was executed. Its deterministic observation is 0.
     reports = interface.finish_step(SnapshotView(clock=actual_clock, version=actual_clock,
-                                                 core={"0": 0.0}))
+                                                 core={"0": 0.0}), executed_action=0)
     return {
         "issued": issued.issued_predictions, "actual_action": 0,
         "reports": [dict(source=r.source, status=r.status, due=r.due_clock,
+                         action_id=r.action_id, capability_id=r.capability_id, reason=r.reason,
                          settled=r.settled_clock, gain=r.gain) for r in reports],
         "ema": interface.residuals.error_ema("core:0"),
     }

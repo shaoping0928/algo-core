@@ -18,6 +18,7 @@ unless a ``UnifiedSelfConfig`` is explicitly attached.
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from math import isfinite, sqrt
 from typing import Callable, Iterable, Mapping, Sequence
@@ -25,6 +26,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 import numpy as np
 
 from ..arch.types import Signal, State
+from .session import InternalOperation
 
 
 def _finite_vector(values, name: str) -> np.ndarray:
@@ -115,6 +117,14 @@ class UnifiedTransition:
     signal: Signal
     episode: int = 0
     step: int = 0
+    operations: tuple[InternalOperation, ...] = ()
+
+    @property
+    def action_set(self) -> tuple[str, ...]:
+        """Inputs are invocations, never their measured effect or later reward."""
+        return tuple(dict.fromkeys((
+            self.internal_action, *(o.action for o in self.operations if o.executed),
+        )))
 
 
 class UnifiedNodeGraph:
@@ -551,14 +561,20 @@ class UnifiedSelfModel:
         except ValueError as exc:
             raise ValueError(f"unknown internal action: {name!r}") from exc
 
-    def action_onehot(self, external_action: int, internal_action: str | None) -> np.ndarray:
+    def action_onehot(
+        self, external_action: int, internal_action: str | tuple[str, ...] | None,
+    ) -> np.ndarray:
+        """One external choice and a multi-hot set of co-executed operations."""
         external = np.zeros(len(self.external_actions), dtype=float)
         internal = np.zeros(len(self.internal_actions), dtype=float)
         external[self._external_index(external_action)] = 1.0
-        internal[self._internal_index(internal_action)] = 1.0
+        names = internal_action if isinstance(internal_action, tuple) else (internal_action,)
+        for name in names or ("none",):
+            internal[self._internal_index(name)] = 1.0
         return np.concatenate((external, internal), axis=0)
 
-    def _features(self, state: State, external_action: int, internal_action: str | None) -> np.ndarray:
+    def _features(self, state: State, external_action: int,
+                  internal_action: str | tuple[str, ...] | None) -> np.ndarray:
         values = self.graph.encode(state)
         return np.concatenate(
             (values, self.action_onehot(external_action, internal_action)),
@@ -576,20 +592,28 @@ class UnifiedSelfModel:
         signal: Signal | None = None,
         episode: int = 0,
         step: int = 0,
+        operations: Sequence[InternalOperation] = (),
     ) -> UnifiedTransition:
         self._external_index(external_action)
+        operations = tuple(operations)
+        invoked = [op.action for op in operations if op.executed]
+        for name in invoked:
+            self._internal_index(name)
         internal_name = "none" if internal_action is None else str(internal_action)
+        if internal_name == "none" and invoked:
+            internal_name = invoked[0]
         self._internal_index(internal_name)
         self.graph.encode(state)
         self.graph.encode(next_state)
         record = UnifiedTransition(
-            state=state,
-            next_state=next_state,
+            state=deepcopy(state),
+            next_state=deepcopy(next_state),
             external_action=int(external_action),
             internal_action=internal_name,
-            signal=signal or Signal(),
+            signal=deepcopy(signal) if signal is not None else Signal(),
             episode=int(episode),
             step=int(step),
+            operations=operations,
         )
         self.replay.append(record)
         self.count += 1
@@ -648,7 +672,7 @@ class UnifiedSelfModel:
             return self
         features = np.stack([
             self._features(
-                row.state, row.external_action, row.internal_action,
+                row.state, row.external_action, row.action_set,
             )
             for row in data
         ])
@@ -675,7 +699,7 @@ class UnifiedSelfModel:
 
     # ---- prediction ------------------------------------------------------
     def predict_values(
-        self, state: State, external_action: int, internal_action: str | None,
+        self, state: State, external_action: int, internal_action: str | tuple[str, ...] | None,
     ) -> np.ndarray:
         current = self.graph.encode(state)
         if self.predictor is None or not self.fitted:
@@ -688,7 +712,7 @@ class UnifiedSelfModel:
         return result
 
     def predict(
-        self, state: State, external_action: int, internal_action: str | None,
+        self, state: State, external_action: int, internal_action: str | tuple[str, ...] | None,
     ) -> State:
         return self.graph.decode(
             self.predict_values(state, external_action, internal_action),
@@ -768,7 +792,7 @@ class UnifiedSelfModel:
             current_values.append(self.graph.encode(row.state))
             actual_values.append(self.graph.encode(row.next_state))
             predicted_values.append(self.predict_values(
-                row.state, row.external_action, row.internal_action,
+                row.state, row.external_action, row.action_set,
             ))
         predicted = np.stack(predicted_values)
         current = np.stack(current_values)

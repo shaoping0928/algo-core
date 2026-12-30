@@ -15,6 +15,44 @@ import numpy as np
 from .intrinsics import EdgeView, SnapshotView
 
 
+def one_step_actions(action_space, action, horizon):
+    """No action means a uniform one-step marginal, never the future action."""
+    if horizon != 1:
+        raise ValueError("host prediction requires horizon=1")
+    if action is None:
+        if not action_space:
+            raise ValueError("no available external actions")
+        return action_space
+    if type(action) is not int or action not in action_space:
+        raise ValueError(f"unknown forecast action {action!r}")
+    return (action,)
+
+
+def unified_forecast(model, state):
+    """Bind the host's pre-decision state. No fitting, planning or component calls."""
+    if model is None:
+        return None
+
+    def forecast(snapshot, action, *, targets=None, horizon=1):
+        choices = one_step_actions(model.external_actions, action, horizon)
+        # No internal intervention has been chosen at trigger time.
+        values = np.mean([model.predict_values(state, a, None) for a in choices], axis=0)
+        predicted = model.graph.decode(values)
+        result = {"core:" + k: v for k, v in
+                  _core_values(predicted, model.graph.node_bank).items()}
+        inputs = dict(zip(model.graph.input_names, values[model.graph.state_dim:]))
+        for name, current in snapshot.channels.items():
+            if name in inputs:
+                result["self:" + name] = float(inputs[name])
+            elif isinstance(current, np.ndarray):
+                names = [f"{name}.{i}" for i in range(current.size)]
+                if all(key in inputs for key in names):
+                    result["self:" + name] = np.asarray([inputs[key] for key in names])
+        return result if targets is None else {key: result[key] for key in targets}
+
+    return forecast
+
+
 def _copy_value(value):
     if isinstance(value, (bool, np.bool_)):
         raise ValueError("snapshot values must be numeric, not bool")

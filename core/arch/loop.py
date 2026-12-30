@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations
 from typing import Callable, Dict, List, Sequence
 
@@ -612,6 +612,10 @@ class System:
             max_edges=max_edges,
         )
 
+    def _self_predictor(self, state):
+        from ..self_interface.adapters import unified_forecast
+        return unified_forecast(self.unified_self, state)
+
     def execute_self_capability(
         self,
         state,
@@ -647,7 +651,7 @@ class System:
             inputs,
             version=version,
             snapshot=snapshot,
-            predictor=predictor,
+            predictor=predictor if predictor is not None else self._self_predictor(state),
             residuals=residuals,
         )
 
@@ -911,7 +915,9 @@ class System:
                             },
                         )
                         if getattr(interface, "has_lifecycle", False):
-                            self_step_report = interface.begin_step(self_snapshot)
+                            self_step_report = interface.begin_step(
+                                self_snapshot, predictor=self._self_predictor(state),
+                            )
                     if hasattr(self.policy, "last_plan"):
                         self.policy.last_plan = None
                     self._preview_stages(state, observed)
@@ -1138,6 +1144,7 @@ class System:
                             "settled": len(self_step_report.residuals),
                             "issued_predictions": self_step_report.issued_predictions,
                             "committed_attributes": self_step_report.committed_attributes,
+                            "operations": tuple(map(asdict, self_step_report.operations)),
                         }
                         if self_step_report.control_report is not None:
                             info["self_interface"]["control_mode"] = (
@@ -1309,6 +1316,7 @@ class System:
                                  if decision_record is not None else "none"),
                                 next_unified, signal=signal,
                                 episode=episode, step=step,
+                                operations=self_step_report.operations if self_step_report else (),
                             )
                         if fast is not None:
                             arrival = self._compose(observed_next)
@@ -1364,9 +1372,18 @@ class System:
                                 "step": step + 1,
                             },
                         )
-                        settled = interface.finish_step(next_snapshot)
+                        settled = interface.finish_step(
+                            next_snapshot, executed_action=int(action),
+                        )
                         if self_step_report is not None and settled:
                             info["self_interface_settled"] = tuple({
+                                "id": report.prediction_id,
+                                "capability_id": report.capability_id,
+                                "capability_version": report.capability_version,
+                                "issued_clock": report.issued_clock,
+                                "due_clock": report.due_clock,
+                                "action_id": report.action_id,
+                                "reason": report.reason,
                                 "target": report.target,
                                 "status": report.status,
                                 "error": report.error,
@@ -1381,6 +1398,7 @@ class System:
                                 signal=signal,
                                 before=self_snapshot,
                                 after=next_snapshot,
+                                operations=self_step_report.operations if self_step_report else (),
                                 seed=seed,
                                 observation=obs,
                                 next_observation=next_obs,
@@ -2238,7 +2256,7 @@ class System:
                 if shadow_interface is not None:
                     shadow_interface.reset_runtime_state()
                 env = self.env_factory(seed_base + world)
-                obs = np.asarray(env.reset(), dtype=float)
+                obs = np.array(env.reset(), dtype=float, copy=True)
                 history = np.zeros(0, dtype=float)
                 observed = self._start_episode(obs, history)
                 if bias is not None:
@@ -2299,7 +2317,7 @@ class System:
                             interface=shadow_interface,
                         )
                         shadow_step_report = shadow_interface.begin_step(
-                            eval_snapshot,
+                            eval_snapshot, predictor=self._self_predictor(state),
                         )
                         diagnostic["steps"] += 1
                         diagnostic["triggered"] += len(
@@ -2398,7 +2416,7 @@ class System:
                     next_obs, signal, done = env.step(action)
                     signal, done = _with_terminal_signal(signal, done)
                     last_signal = signal
-                    next_obs = np.asarray(next_obs, dtype=float)
+                    next_obs = np.array(next_obs, dtype=float, copy=True)
                     next_history = advance_action_history(history, action, self.config.max_history)
                     observed_next = self._observed(next_obs, next_history)
                     if reasoning is not None and baseline is not None:
@@ -2486,7 +2504,7 @@ class System:
                         record_shadow_reports(
                             diagnostic,
                             shadow_interface.finish_step(
-                                next_eval_snapshot,
+                                next_eval_snapshot, executed_action=int(action),
                             ),
                         )
                     if predicted is not None:

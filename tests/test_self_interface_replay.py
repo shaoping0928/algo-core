@@ -39,7 +39,7 @@ from core.self_interface.replay import (
     encode_snapshot,
 )
 from core.self_interface.residual import ResidualTracker
-from core.self_interface.session import ProgramTrigger
+from core.self_interface.session import InternalOperation, ProgramTrigger
 from tests.test_stage_recall import Stream
 
 
@@ -135,6 +135,60 @@ def _propose_program():
 
 
 class ReplayValueTests(unittest.TestCase):
+    def test_internal_operations_are_preserved_in_order_across_checkpoint(self):
+        source = SelfInterface(replay=ReplayLog(capacity=2))
+        operations = [
+            InternalOperation("world.reset_bias", "unselected", "a", "1", score=.2),
+            InternalOperation("world.reset_bias", "unchanged", "b", "2", score=.8),
+            InternalOperation(
+                "graph.bind", "changed", src="bad", dst="1", kind="association",
+                weight=.75, host_status="skipped", host_reason="unsupported_node",
+            ),
+        ]
+        recorded = source.replay.record(
+            episode=0, step=0, action=1, signal=ReplaySignal(),
+            before=_snapshot(0), after=_snapshot(1), operations=operations,
+        )
+        expected = tuple(operations)
+        operations.clear()
+        self.assertEqual(recorded.operations, expected)
+        data = json.loads(json.dumps(source.checkpoint(), allow_nan=False))
+        restored = SelfInterface(replay=ReplayLog(capacity=2))
+        restored.load_checkpoint(data)
+        self.assertEqual(restored.replay.latest.operations, expected)
+        self.assertEqual(restored.replay.latest.action, 1)
+
+        raw = data["replay"]["entries"][0]
+        for invalid in (None, {}, [None], [{}]):
+            raw["operations"] = invalid
+            with self.assertRaises((ValueError, TypeError)):
+                restored.load_checkpoint(data)
+            self.assertEqual(restored.replay.latest.operations, expected)
+        del raw["operations"]
+        restored.load_checkpoint(data)
+        self.assertEqual(restored.replay.latest.operations, ())
+
+    def test_environment_replay_keeps_before_when_buffer_is_reused(self):
+        class ReusingEnv:
+            def __init__(self, seed):
+                self.obs = np.zeros(1)
+
+            def reset(self):
+                return self.obs
+
+            def step(self, action):
+                self.obs += 1.
+                return self.obs, ReplaySignal(), False
+
+        log = ReplayLog(capacity=2)
+        for index in range(2):
+            log.record(
+                episode=0, step=index, seed=1, action=0, signal=ReplaySignal(),
+                before=_snapshot(index), after=_snapshot(index + 1),
+                observation=[index], next_observation=[index + 1],
+            )
+        self.assertTrue(log.replay_environment(ReusingEnv).ok)
+
     def test_signal_step_and_codec_roundtrip(self):
         signal = ReplaySignal(1.5, -0.25, True)
         for kwargs in (

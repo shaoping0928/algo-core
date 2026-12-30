@@ -174,6 +174,12 @@ class CapabilityLibrary:
     ) -> ProgramSpec:
         return self.get(capability_id, version).program
 
+    def _resolve_versioned(
+        self, capability_id: str, version: str | None,
+    ) -> tuple[ProgramSpec, str]:
+        capability = self.get(capability_id, version)
+        return capability.program, capability.version
+
     def versions(self, capability_id: str) -> tuple[str, ...]:
         if capability_id not in self._entries:
             raise KeyError(f"unknown capability: {capability_id}")
@@ -218,7 +224,8 @@ class CapabilityLibrary:
             snapshot=snapshot,
             predictor=predictor,
             residuals=residuals,
-            call_resolver=self.resolve,
+            call_resolver=self._resolve_versioned,
+            capability_origin=(capability.capability_id, capability.version),
         )
 
 

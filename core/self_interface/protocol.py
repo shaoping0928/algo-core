@@ -267,9 +267,21 @@ class WorldModelComponent(ComponentAdapter):
         if action != "reset_bias":
             raise ValueError(f"unknown world action: {action}")
         bias = getattr(self.world, "residual_bias", None)
-        if bias is not None and callable(getattr(bias, "reset", None)):
-            bias.reset()
-        return {"action": action, "done": True}
+        reset = getattr(bias, "reset", None)
+        if not callable(reset):
+            return {"action": action, "done": False, "changed": False}
+        # ResidualBias resets both the correction and its innovation history.
+        # A successful reset of an already empty bias has no learning effect.
+        before = {
+            key: np.copy(getattr(bias, key))
+            for key in ("offset", "previous") if hasattr(bias, key)
+        }
+        result = reset()
+        changed = any(
+            not np.array_equal(value, getattr(bias, key, None))
+            for key, value in before.items()
+        ) if before else result is True
+        return {"action": action, "done": True, "changed": changed}
 
     def _settle_impl(self, feedback):
         self.last_feedback = dict(feedback)

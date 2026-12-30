@@ -16,7 +16,7 @@ from .passive import PassiveAttributeConfig, PassiveAttributeField
 from .protocol import ComponentRegistry
 from .replay import ReplayLog
 from .residual import ResidualReport, ResidualTracker
-from .session import ProgramTrigger, StepReport
+from .session import ProgramTrigger, StepReport, operation_records
 from .unified import UnifiedSelfConfig, UnifiedSelfModel
 
 
@@ -298,8 +298,16 @@ class SelfInterface:
                 raise ValueError(
                     "staged attribute clock/version does not match snapshot"
                 )
-        committed = self.attributes.commit(staged_attributes)
-        issued = self.residuals.issue(staged_predictions, snapshot)
+        # Validate the entire trigger batch before invoking any live component.
+        # The program outputs are still private until the action batch passes.
+        issued = self.residuals.validate_issue(staged_predictions, snapshot)
+        if staged_proposals and self.control.mode == "live":
+            self.attributes.validate_commit(staged_attributes)
+            if staged_edge_updates or staged_graph_edits:
+                self.edges.commit(
+                    staged_edge_updates, staged_graph_edits, snapshot=snapshot,
+                    mode=self.control.mode, validate_only=True,
+                )
         control_report = None
         if staged_proposals and self.control.mode != "off":
             if self.components is None:
@@ -337,13 +345,11 @@ class SelfInterface:
                 raise ValueError(
                     "action staged attribute clock/version does not match snapshot"
                 )
-        action_committed = (
-            self.attributes.commit(action_attributes)
-            if action_attributes else ()
-        )
-        action_issued = self.residuals.issue(
-            action_predictions, snapshot,
-        )
+        staged_attributes.extend(action_attributes)
+        if action_predictions:
+            issued = self.residuals.validate_issue(
+                staged_predictions + action_predictions, snapshot,
+            )
         staged_proposals.extend(action_proposals)
         staged_edge_updates.extend(action_edge_updates)
         staged_graph_edits.extend(action_graph_edits)
@@ -352,6 +358,7 @@ class SelfInterface:
             (staged_edge_updates or staged_graph_edits)
             and self.control.mode != "off"
         ):
+            self.attributes.validate_commit(staged_attributes)
             graph_report = self.edges.commit(
                 staged_edge_updates,
                 staged_graph_edits,
@@ -359,14 +366,16 @@ class SelfInterface:
                 mode=self.control.mode,
                 max_edits=self.max_graph_edits_per_step,
             )
+        committed = self.attributes.commit(staged_attributes)
+        self.residuals._publish(issued, snapshot.clock)
         return StepReport(
             clock=snapshot.clock,
             state_version=snapshot.version,
             results=tuple(results),
             failures=tuple(failures),
             residuals=tuple(settled),
-            issued_predictions=len(issued) + len(action_issued),
-            committed_attributes=len(committed) + len(action_committed),
+            issued_predictions=len(issued),
+            committed_attributes=len(committed),
             staged_proposals=tuple(_copy_value(item) for item in staged_proposals),
             staged_edge_updates=tuple(
                 _copy_value(item) for item in staged_edge_updates
@@ -377,9 +386,15 @@ class SelfInterface:
             settled_attributes=settled_attributes,
             control_report=control_report,
             graph_report=graph_report,
+            operations=tuple(operation_records(
+                staged_proposals, staged_edge_updates, staged_graph_edits,
+                control_report, graph_report,
+            )),
         )
 
-    def finish_step(self, snapshot: SnapshotView) -> tuple[ResidualReport, ...]:
+    def finish_step(
+        self, snapshot: SnapshotView, *, executed_action: int | str | None = None,
+    ) -> tuple[ResidualReport, ...]:
         """Settle predictions due at the post-transition real snapshot."""
         if not isinstance(snapshot, SnapshotView):
             raise TypeError("snapshot must be a SnapshotView")
@@ -389,7 +404,7 @@ class SelfInterface:
             raise ValueError("snapshot clock moved backwards")
         self.clock = snapshot.clock
         self.attributes.settle_before(snapshot.clock)
-        return self.residuals.settle(snapshot)
+        return self.residuals.settle(snapshot, executed_action=executed_action)
 
     def end_episode(self, reason: str = "episode_end") -> tuple[ResidualReport, ...]:
         """Cancel predictions that can no longer be settled this episode."""

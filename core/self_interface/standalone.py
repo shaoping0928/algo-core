@@ -12,13 +12,14 @@ by the probe; all learning and self-interface bookkeeping lives here.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from .adapters import one_step_actions
 from .attributes import ProgramAttributeStore
 from .audit import ProgramAuditLog
 from .capabilities import CapabilityLibrary
@@ -26,8 +27,9 @@ from .control import InternalControlConfig, InternalController
 from .graph import ProgramGraphStore
 from .interface import SelfInterface
 from .isa import Effect, Instruction, OperandRef, ProgramSpec, ValueType
-from .intrinsics import EdgeView, SnapshotView
+from .intrinsics import SnapshotView
 from .machine import ProgramRuntime
+from .programs import passive_prediction_program
 from .protocol import (
     ActionSpec,
     ChannelSpec,
@@ -37,7 +39,7 @@ from .protocol import (
 )
 from .replay import ReplayLog, ReplaySignal
 from .residual import ResidualTracker
-from .session import ProgramTrigger
+from .session import InternalOperation, ProgramTrigger
 from .unified import LayeredTransitionPredictor
 
 
@@ -396,7 +398,7 @@ def _reset_env(env) -> np.ndarray:
     obs = env.reset()
     if obs is None:
         obs = env.obs()
-    return np.asarray(obs, dtype=float).reshape(-1)
+    return np.asarray(obs, dtype=float).reshape(-1).copy()
 
 
 @dataclass
@@ -409,23 +411,32 @@ class TrainingFrame:
     hazard: float = 0.0
     episode: int = 0
     step: int = 0
+    operations: tuple[InternalOperation, ...] = ()
 
 
 class PolicyRuntimeComponent(ComponentAdapter):
-    """Expose standalone policy state and one bounded internal tick action."""
+    """Expose measured forecast reliability and a bounded planner readout."""
 
     def __init__(self, name: str = "policy") -> None:
         self.prediction_ready = 0.0
         self.model_updates = 0.0
         self.ticks = 0
+        self.linear_dynamics = False
+        self.linear_gain = 0.0
         spec = ComponentSpec(
             name,
             channels=(
                 ChannelSpec("prediction_ready", 1, "self"),
                 ChannelSpec("model_updates", 1, "self"),
                 ChannelSpec("ticks", 1, "self"),
+                ChannelSpec("linear_gain", 1, "self"),
+                ChannelSpec("linear_dynamics", 1, "self"),
             ),
-            actions=(ActionSpec("tick", 0.0, "bounded internal monitor tick"),),
+            actions=(
+                ActionSpec("tick", 0.0, "bounded internal monitor tick"),
+                ActionSpec("use_full", 0.0, "plan with the full dynamics"),
+                ActionSpec("use_linear", 0.0, "plan with the linear dynamics"),
+            ),
             description="standalone policy bridge",
         )
         super().__init__(spec, self._read, self._invoke)
@@ -435,13 +446,19 @@ class PolicyRuntimeComponent(ComponentAdapter):
             "prediction_ready": float(self.prediction_ready),
             "model_updates": float(self.model_updates),
             "ticks": float(self.ticks),
+            "linear_gain": self.linear_gain,
+            "linear_dynamics": float(self.linear_dynamics),
         }
 
     def _invoke(self, action, context=None):
+        if action in ("use_full", "use_linear"):
+            old = self.linear_dynamics
+            self.linear_dynamics = action == "use_linear"
+            return {"action": action, "changed": old != self.linear_dynamics}
         if action != "tick":
             raise ValueError(f"unknown policy action: {action}")
         self.ticks += 1
-        return {"action": action, "ticks": self.ticks}
+        return {"action": action, "ticks": self.ticks, "changed": True}
 
     def sync(self, *, ready: bool, updates: int) -> None:
         self.prediction_ready = 1.0 if ready else 0.0
@@ -469,9 +486,9 @@ def _persistence_prediction_program():
     )
 
 
-def _proposal_program():
+def _proposal_program(operation="tick"):
     return ProgramSpec(
-        "propose_policy_tick",
+        f"propose_policy_{operation}",
         inputs=(("score", ValueType("scalar")),),
         outputs=(("ok", ValueType("scalar")),),
         instructions=(
@@ -479,7 +496,7 @@ def _proposal_program():
                 "propose_operation",
                 (OperandRef.input("score"),),
                 ("ok",),
-                {"component": "policy", "operation": "tick", "params": {}},
+                {"component": "policy", "operation": operation, "params": {}},
             ),
         ),
         output_map={"ok": OperandRef.temp("ok")},
@@ -524,6 +541,7 @@ class SelfInterfaceRuntime:
         max_pending_predictions: int = 64,
         replay_capacity: int = 512,
         control_mode: str = "live",
+        forecast_choice: bool = False,
     ) -> None:
         self.components = ComponentRegistry()
         self.policy_component = PolicyRuntimeComponent("policy")
@@ -572,13 +590,55 @@ class SelfInterfaceRuntime:
             _bind_program(), capability_id="binder",
             authority="propose_only",
         )
+        self._forecast_heads = {}
+        if forecast_choice:
+            # The old tick and fixed example edge are diagnostics only. This
+            # arm competes on the entire observation without privileged axes.
+            self.interface.clear_triggers()
+            self.interface.register_trigger(ProgramTrigger("monitor"))
+            for head in ("full", "linear"):
+                name = f"forecast_{head}"
+                spec = capabilities.register_program(
+                    passive_prediction_program(
+                        "core:observation", name=name, head=head, source="candidate",
+                    ), capability_id=name, authority="none",
+                )
+                self._forecast_heads[(spec.capability_id, spec.version)] = head
+                self.interface.register_trigger(ProgramTrigger(
+                    name, version=spec.version, input_refs={"action": "self:policy.planned_action"},
+                ))
+                operation = f"use_{head}"
+                capabilities.register_program(
+                    _proposal_program(operation), capability_id=operation,
+                    authority="propose_only",
+                )
+            self.interface.register_trigger(ProgramTrigger("use_full", inputs={"score": 0.0}))
+            self.interface.register_trigger(ProgramTrigger(
+                "use_linear", input_refs={"score": "self:policy.linear_gain"},
+            ))
         self.clock = 0
         self.triggered = 0
         self.failures = 0
+        self.operations: tuple[InternalOperation, ...] = ()
+        self.operation_counts = Counter()
+        self.paired_forecasts = 0
+        self.paired_gain_sum = 0.0
 
-    def snapshot(self, obs: np.ndarray) -> SnapshotView:
+    @property
+    def linear_dynamics(self) -> bool:
+        """A proposal without execution cannot grant authority or renew it."""
+        return (
+            self.interface.control.mode == "live"
+            and self.policy_component.linear_dynamics
+            and any(op.executed and op.action == "policy.use_linear" for op in self.operations)
+        )
+
+    def snapshot(self, obs: np.ndarray, *, planned_action=None) -> SnapshotView:
         channels = self.components.read()
+        if planned_action is not None:
+            channels["policy.planned_action"] = int(planned_action)
         core = {str(i): float(value) for i, value in enumerate(obs)}
+        core["observation"] = np.array(obs, dtype=float, copy=True)
         return SnapshotView(
             clock=self.clock,
             version=self.clock,
@@ -586,20 +646,36 @@ class SelfInterfaceRuntime:
             channels=channels,
             attributes=dict(self.interface.attributes.as_mapping()),
             residuals=self.interface.residuals.snapshot(),
-            edges=(),
+            edges=self.interface.edges.snapshot_edges(),
         )
 
-    def begin(self, obs: np.ndarray) -> SnapshotView:
-        snapshot = self.snapshot(obs)
-        report = self.interface.begin_step(snapshot)
+    def begin(self, obs: np.ndarray, *, planned_action=None, predictor=None) -> SnapshotView:
+        snapshot = self.snapshot(obs, planned_action=planned_action)
+        report = self.interface.begin_step(snapshot, predictor=predictor)
+        self.operations = report.operations
+        self.operation_counts.update(f"{o.action}/{o.status}" for o in report.operations)
         self.triggered += len(report.results)
         self.failures += len(report.failures)
         return snapshot
 
-    def finish(self, next_obs: np.ndarray) -> SnapshotView:
+    def finish(self, next_obs: np.ndarray, *, executed_action: int | None = None) -> SnapshotView:
         self.clock += 1
         snapshot = self.snapshot(next_obs)
-        self.interface.finish_step(snapshot)
+        facts = self.interface.finish_step(snapshot, executed_action=executed_action)
+        # A missed arm, different action, or different horizon is not a pair.
+        errors = {}
+        for report in facts:
+            head = self._forecast_heads.get((report.capability_id, report.capability_version))
+            if (head and report.status == "settled" and report.target == "core:observation"
+                    and report.action_id == executed_action and executed_action is not None
+                    and report.horizon == 1):
+                errors[head] = report.error
+        if "full" in errors and "linear" in errors:
+            gain = errors["full"] - errors["linear"]
+            self.paired_gain_sum += gain
+            rate = self.interface.residuals.ema_rate if self.paired_forecasts else 1.0
+            self.policy_component.linear_gain += rate * (gain - self.policy_component.linear_gain)
+            self.paired_forecasts += 1
         return snapshot
 
     def end_episode(self, reason: str = "episode_end") -> None:
@@ -632,11 +708,10 @@ class SelfInterfaceRuntime:
             seed=int(seed),
             observation=obs,
             next_observation=next_obs,
+            operations=self.operations,
         )
 
     def summary(self) -> dict[str, Any]:
-        from collections import Counter
-
         reports = self.interface.residuals.reports
         statuses = Counter(r.status for r in reports)
         errors = [float(r.error) for r in reports
@@ -666,6 +741,9 @@ class SelfInterfaceRuntime:
             "replay_capacity": self.interface.replay.capacity,
             "clock": self.interface.clock,
             "policy_ticks": self.policy_component.ticks,
+            "operation_counts": dict(self.operation_counts),
+            "paired_forecasts": self.paired_forecasts,
+            "mean_linear_gain": self.paired_gain_sum / max(self.paired_forecasts, 1),
         }
 
 
@@ -734,6 +812,7 @@ class OnlineSelfController:
         self.learn_updates = 0
         self.online_updates = 0
         self.episodes = 0
+        self.linear_dynamics = False
         n_actions = max(len(self.action_space), 1)
         horizon = 1
         while (
@@ -754,6 +833,19 @@ class OnlineSelfController:
         delta = pred[:self.obs_dim]
         hazard = float(pred[self.obs_dim])
         return delta, hazard
+
+    def forecast(self, snapshot, action, *, targets=None, horizon=1, head="full"):
+        """Read a one-step observation forecast without consuming RNG or training."""
+        actions = one_step_actions(self.action_space, action, horizon)
+        if head not in ("full", "linear"):
+            raise ValueError(f"unknown dynamics head: {head!r}")
+        obs = np.asarray([snapshot.core[str(i)] for i in range(self.obs_dim)])
+        features = np.stack([self.features(obs, a) for a in actions])
+        prediction = self.model.predict if head == "full" else self.model._linear
+        future = obs + prediction(features)[:, :self.obs_dim].mean(axis=0)
+        values = {f"core:{i}": float(value) for i, value in enumerate(future)}
+        values["core:observation"] = future
+        return values if targets is None else {target: values[target] for target in targets}
 
     def choose_action(self, obs: np.ndarray, *, explore: bool = True,
                       epsilon: float = 0.0, horizon: int | None = None) -> int:
@@ -781,7 +873,10 @@ class OnlineSelfController:
             for index, action in enumerate(actions):
                 feats[index] = self.features(cur_all[index], int(action))
             pred = self.model.predict(feats)
-            delta = pred[:, :self.obs_dim]
+            # Only the predicted state changes. The task objective, learned
+            # hazard and branch budget stay identical across both readouts.
+            dynamics = self.model._linear(feats) if self.linear_dynamics else pred
+            delta = dynamics[:, :self.obs_dim]
             hazard = np.clip(pred[:, self.obs_dim], 0.0, 2.0)
             risk += (0.6 ** depth) * hazard
             cur_all = np.clip(cur_all + delta, -10.0, 10.0)
@@ -806,6 +901,7 @@ class OnlineSelfController:
         pain: float,
         dopamine: float,
         step: int,
+        operations: tuple[InternalOperation, ...] = (),
     ) -> None:
         self.pending_episode.append(TrainingFrame(
             obs=np.asarray(obs, dtype=float).copy(),
@@ -815,6 +911,7 @@ class OnlineSelfController:
             dopamine=float(dopamine),
             episode=self.episodes,
             step=int(step),
+            operations=operations,
         ))
 
     def end_episode(self, *, gamma: float = 0.85) -> None:
@@ -888,6 +985,7 @@ class OnlineSelfController:
         max_episode_steps: int = 500,
     ) -> dict[str, Any]:
         runtime = runtime or SelfInterfaceRuntime()
+        self.linear_dynamics = False
         obs = _reset_env(env)
         if obs.size != self.obs_dim:
             raise ValueError("observation dimension mismatch")
@@ -905,9 +1003,14 @@ class OnlineSelfController:
                 ready=self.model.ready,
                 updates=int(getattr(self.model, "updates", self.learn_updates)),
             )
-            before = runtime.begin(obs)
+            before = runtime.begin(
+                obs, planned_action=action, predictor=self.forecast,
+            )
+            # The current external action is already fixed. Only a live
+            # operation may select the dynamics for the next planning call.
+            self.linear_dynamics = runtime.linear_dynamics
             next_obs, reward, done = env.step(action)
-            next_obs = np.asarray(next_obs, dtype=float).reshape(-1)
+            next_obs = np.asarray(next_obs, dtype=float).reshape(-1).copy()
             feedback = env.feedback() if hasattr(env, "feedback") else {}
             pain = float(feedback.get("pain", 0.0))
             dopamine = float(feedback.get("dopamine", 0.0))
@@ -915,10 +1018,10 @@ class OnlineSelfController:
                 obs, action, next_obs,
                 pain=pain, done=bool(done), gamma=gamma,
             )
-            after = runtime.finish(next_obs)
+            after = runtime.finish(next_obs, executed_action=action)
             self.observe_step(
                 obs, action, next_obs, pain=pain, dopamine=dopamine,
-                step=step_in_episode,
+                step=step_in_episode, operations=runtime.operations,
             )
             if frame_count < int(total_frames):
                 runtime.record_step(

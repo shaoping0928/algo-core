@@ -1,13 +1,13 @@
 """Bounded transition replay log for real V2 steps.
 
-Each recorded step stores cloned before/after snapshots plus the real action
-and signal.  Replaying into a fresh/isolated ``SelfInterface`` reproduces the
+Each recorded step stores cloned before/after snapshots, the external action,
+the signal and internal operation receipts. Replaying in isolation reproduces the
 trigger lifecycle without touching the original interface or environment.
 """
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import isfinite
 from typing import Any, Mapping
 
@@ -16,7 +16,7 @@ import numpy as np
 from .intrinsics import EdgeView, SnapshotView
 from .isa import _copy_value
 from .residual import ResidualReport
-from .session import StepReport
+from .session import InternalOperation, StepReport
 
 
 def _copy_observation(value, name: str):
@@ -83,6 +83,7 @@ class ReplayStep:
     seed: int | None = None
     observation: Any = None
     next_observation: Any = None
+    operations: tuple[InternalOperation, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("episode", "step"):
@@ -91,6 +92,11 @@ class ReplayStep:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if type(self.action) is not int:
             raise ValueError("action must be an integer")
+        if not isinstance(self.operations, (tuple, list)) or any(
+            not isinstance(item, InternalOperation) for item in self.operations
+        ):
+            raise TypeError("operations must be a sequence of InternalOperation entries")
+        object.__setattr__(self, "operations", tuple(self.operations))
         if not isinstance(self.signal, ReplaySignal):
             raise TypeError("signal must be a ReplaySignal")
         if not isinstance(self.before, SnapshotView):
@@ -250,6 +256,7 @@ def encode_replay_step(step: ReplayStep) -> dict:
         "episode": step.episode,
         "step": step.step,
         "action": step.action,
+        "operations": [asdict(item) for item in step.operations],
         "signal": {
             "dopamine": step.signal.dopamine,
             "pain": step.signal.pain,
@@ -282,6 +289,11 @@ def decode_replay_step(obj) -> ReplayStep:
             raise ValueError(f"replay step {name} must be nonnegative int")
     if type(action) is not int:
         raise ValueError("replay step action must be an integer")
+    raw_operations = obj.get("operations", [])
+    if not isinstance(raw_operations, list) or any(
+        not isinstance(item, Mapping) for item in raw_operations
+    ):
+        raise ValueError("replay step operations must be a list of mappings")
     from .checkpoint import decode_checkpoint_value
     raw_observation = obj.get("observation")
     raw_next_observation = obj.get("next_observation")
@@ -289,6 +301,7 @@ def decode_replay_step(obj) -> ReplayStep:
         episode=episode,
         step=step,
         action=action,
+        operations=tuple(InternalOperation(**item) for item in raw_operations),
         signal=signal,
         before=decode_snapshot(obj.get("before")),
         after=decode_snapshot(obj.get("after")),
@@ -334,6 +347,7 @@ class ReplayLog:
             episode=step.episode,
             step=step.step,
             action=step.action,
+            operations=step.operations,
             signal=step.signal,
             before=_copy_snapshot(step.before),
             after=_copy_snapshot(step.after),
@@ -356,6 +370,7 @@ class ReplayLog:
         seed: int | None = None,
         observation=None,
         next_observation=None,
+        operations: tuple[InternalOperation, ...] = (),
     ) -> ReplayStep | None:
         if not self.enabled:
             return None
@@ -387,6 +402,7 @@ class ReplayLog:
             episode=integer(episode, "episode"),
             step=integer(step, "step"),
             action=integer(action, "action"),
+            operations=operations,
             signal=replay_signal,
             before=before,
             after=after,
@@ -429,7 +445,7 @@ class ReplayLog:
             begin_report = target_interface.begin_step(
                 before, predictor=predictor,
             )
-            settled = target_interface.finish_step(after)
+            settled = target_interface.finish_step(after, executed_action=step.action)
             begin_reports.append(begin_report)
             settle_reports.append(tuple(settled))
             previous_episode = step.episode
@@ -516,11 +532,13 @@ class ReplayLog:
             episodes += 1
             env = env_factory(seed)
             try:
-                obs = np.asarray(env.reset(), dtype=float).reshape(-1)
+                # A host may reuse and overwrite one observation buffer on
+                # every step. Keep the previous value until it is verified.
+                obs = np.array(env.reset(), dtype=float, copy=True).reshape(-1)
                 for step in group:
                     next_obs_raw, signal, done = env.step(step.action)
-                    next_obs = np.asarray(
-                        next_obs_raw, dtype=float,
+                    next_obs = np.array(
+                        next_obs_raw, dtype=float, copy=True,
                     ).reshape(-1)
                     expected_done = bool(done or getattr(signal, "done", False))
                     expected_dopamine = float(getattr(signal, "dopamine", 0.0))

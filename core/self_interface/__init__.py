@@ -109,8 +109,8 @@ from .replay import (
     ReplayStep,
 )
 from .retention import RetentionComponent, RetentionControlPolicy
-from .residual import PendingPrediction, ResidualReport, ResidualTracker
-from .session import ProgramTrigger, StepReport
+from .residual import PendingPrediction, ResidualReport, ResidualStats, ResidualTracker
+from .session import InternalOperation, ProgramTrigger, StepReport
 from .unified import (
     LayeredTransitionPredictor,
     UnifiedNodeGraph,
@@ -156,6 +156,7 @@ __all__ = [
     "NodeAttributeGraph",
     "OperandRef",
     "OperationReceipt",
+    "InternalOperation",
     "PREDICTION_SOURCES",
     "PassiveAttribute",
     "PassiveAttributeComponent",
@@ -179,6 +180,7 @@ __all__ = [
     "ReplayStep",
     "ReviewShadowCollector",
     "ResidualReport",
+    "ResidualStats",
     "ResidualTracker",
     "RetentionComponent",
     "RetentionControlPolicy",

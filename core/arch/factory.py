@@ -941,6 +941,12 @@ def build_search_system(
         internal_actions = (tuple(dict.fromkeys(
             (*internal_transitions.actions, "skip")),
         ) if internal_transitions is not None else ())
+        if component_registry is not None or program_triggers or internal_control.mode != "off":
+            # Fix the vocabulary before fitting, including the shadow/off arms.
+            component_actions = component_registry.actions if component_registry else ()
+            internal_actions = tuple(dict.fromkeys((
+                *internal_actions, *component_actions, "graph.bind", "graph.unbind", "graph.update",
+            )))
         unified_model = UnifiedSelfModel(
             node_bank, edge_bank, env.action_space, internal_actions, unified_self,
         )

@@ -21,7 +21,7 @@ from .control import OperationReceipt
 from .graph import GraphEditReceipt
 from .isa import MISSING
 from .replay import decode_replay_step, encode_replay_step
-from .residual import PendingPrediction, ResidualReport
+from .residual import PendingPrediction, ResidualReport, ResidualStats, _validate_origin
 from .session import ProgramTrigger
 
 
@@ -248,7 +248,7 @@ def _attribute_from_obj(obj) -> AttributeEntry:
 
 
 def _pending_to_obj(record: PendingPrediction) -> dict:
-    return {
+    data = {
         "prediction_id": record.prediction_id,
         "issued_clock": record.issued_clock,
         "due_clock": record.due_clock,
@@ -258,7 +258,14 @@ def _pending_to_obj(record: PendingPrediction) -> dict:
         "predicted": encode_checkpoint_value(record.predicted),
         "baseline": encode_checkpoint_value(record.baseline),
         "horizon": record.horizon,
+        "action_verified": record.action_verified,
+        "capability_id": record.capability_id,
+        "capability_version": record.capability_version,
     }
+    # Preserve the distinction between missing legacy metadata and JSON null.
+    if record.action_recorded:
+        data["action_id"] = record.action_id
+    return data
 
 
 def _pending_from_obj(obj) -> PendingPrediction:
@@ -273,6 +280,11 @@ def _pending_from_obj(obj) -> PendingPrediction:
         predicted=decode_checkpoint_value(data.get("predicted")),
         baseline=decode_checkpoint_value(data.get("baseline")),
         horizon=_int(data.get("horizon"), "pending.horizon", minimum=1),
+        action_id=data.get("action_id"),
+        action_recorded="action_id" in data,
+        action_verified=data.get("action_verified", False),
+        capability_id=data.get("capability_id"),
+        capability_version=data.get("capability_version"),
     )
 
 
@@ -293,6 +305,9 @@ def _report_to_obj(report: ResidualReport) -> dict:
         "gain": report.gain,
         "improved": report.improved,
         "reason": report.reason,
+        "action_id": report.action_id,
+        "capability_id": report.capability_id,
+        "capability_version": report.capability_version,
     }
 
 
@@ -314,6 +329,32 @@ def _report_from_obj(obj) -> ResidualReport:
         gain=data.get("gain"),
         improved=data.get("improved"),
         reason=data.get("reason"),
+        action_id=data.get("action_id"),
+        capability_id=data.get("capability_id"),
+        capability_version=data.get("capability_version"),
+    )
+
+
+def _attribution_from_obj(obj):
+    entry = _mapping(obj, "residual attribution")
+    capability = entry.get("capability_id")
+    version = entry.get("capability_version")
+    action = entry.get("action_id")
+    _validate_origin(capability, version, action)
+    key = (
+        capability, version,
+        _nonempty_str(entry.get("target"), "attribution.target"),
+        _int(entry.get("horizon"), "attribution.horizon", minimum=1), action,
+    )
+    baseline = entry.get("baseline_ema")
+    return key, ResidualStats(
+        count=_int(entry.get("count"), "attribution.count", minimum=1),
+        error_ema=_finite_number(
+            entry.get("error_ema"), "attribution.error_ema", nonnegative=True,
+        ),
+        baseline_ema=None if baseline is None else _finite_number(
+            baseline, "attribution.baseline_ema", nonnegative=True,
+        ),
     )
 
 
@@ -329,6 +370,9 @@ def _graph_receipt_to_obj(receipt: GraphEditReceipt) -> dict:
         "status": receipt.status,
         "weight": receipt.weight,
         "reason": receipt.reason,
+        "changed": receipt.changed,
+        "host_status": receipt.host_status,
+        "host_reason": receipt.host_reason,
     }
 
 
@@ -345,6 +389,9 @@ def _graph_receipt_from_obj(obj) -> GraphEditReceipt:
         status=_nonempty_str(data.get("status"), "graph.status"),
         weight=data.get("weight"),
         reason=data.get("reason"),
+        changed=data.get("changed"),
+        host_status=data.get("host_status"),
+        host_reason=data.get("host_reason"),
     )
 
 
@@ -353,6 +400,7 @@ def _control_receipt_to_obj(receipt: OperationReceipt) -> dict:
         "clock": receipt.clock,
         "state_version": receipt.state_version,
         "qualified_action": receipt.qualified_action,
+        "proposal_index": receipt.proposal_index,
         "mode": receipt.mode,
         "status": receipt.status,
         "score": receipt.score,
@@ -376,6 +424,7 @@ def _control_receipt_from_obj(obj) -> OperationReceipt:
         qualified_action=_nonempty_str(
             data.get("qualified_action"), "control.qualified_action",
         ),
+        proposal_index=data.get("proposal_index"),
         mode=_nonempty_str(data.get("mode"), "control.mode"),
         status=_nonempty_str(data.get("status"), "control.status"),
         score=_finite_number(data.get("score"), "control.score"),
@@ -462,6 +511,20 @@ def checkpoint_self_interface(interface) -> dict:
             "error_ema": dict(sorted(residuals._error_ema.items())),
             "baseline_ema": dict(sorted(residuals._baseline_ema.items())),
             "counts": dict(sorted(residuals._counts.items())),
+            "attribution": [
+                {
+                    "capability_id": capability,
+                    "capability_version": version,
+                    "target": target,
+                    "horizon": horizon,
+                    "action_id": action,
+                    "count": stats.count,
+                    "error_ema": stats.error_ema,
+                    "baseline_ema": stats.baseline_ema,
+                }
+                for (capability, version, target, horizon, action), stats
+                in residuals.attribution_snapshot().items()
+            ],
         },
         "edges": {
             "capacity": graph.capacity,
@@ -599,6 +662,8 @@ def restore_self_interface(interface, checkpoint_data) -> None:
         raise ValueError("checkpoint residual reports exceed capacity")
     if any(item.prediction_id >= next_id for item in pending + reports):
         raise ValueError("checkpoint residual prediction_id out of range")
+    if len({item.prediction_id for item in pending + reports}) != len(pending) + len(reports):
+        raise ValueError("checkpoint contains duplicate prediction IDs")
 
     def float_map(raw, name):
         mapping = _mapping(raw, name)
@@ -621,6 +686,19 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     for target, value in counts_raw.items():
         target = _nonempty_str(target, "residuals.counts target")
         counts[target] = _int(value, f"residuals.counts[{target}]")
+    if error_ema.keys() != counts.keys():
+        raise ValueError("checkpoint residual count targets do not match error targets")
+    attribution = {}
+    origins = _seq(residuals_data.get("attribution", []), "residuals.attribution")
+    if len(origins) > residuals.capacity:
+        raise ValueError("checkpoint residual attribution exceeds capacity")
+    for item in origins:
+        key, stats = _attribution_from_obj(item)
+        if key in attribution:
+            raise ValueError("duplicate residual attribution key")
+        if stats.count > counts.get(key[2], 0):
+            raise ValueError("residual attribution exceeds target count")
+        attribution[key] = stats
 
     edges_data = _mapping(data.get("edges"), "edges")
     graph = interface.edges
@@ -709,6 +787,7 @@ def restore_self_interface(interface, checkpoint_data) -> None:
     residuals._error_ema = error_ema
     residuals._baseline_ema = baseline_ema
     residuals._counts = counts
+    residuals._attribution = attribution
     old_host_applied = tuple(getattr(graph, "_host_applied", ()))
     graph._weights = weights
     graph._blocked = blocked

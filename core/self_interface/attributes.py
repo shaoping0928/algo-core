@@ -86,23 +86,27 @@ class ProgramAttributeStore:
         self.capacity = capacity
         self._entries: dict[tuple[str, str], AttributeEntry] = {}
 
-    def _evict_one(self) -> AttributeEntry:
+    @staticmethod
+    def _evict_one(entries: dict[tuple[str, str], AttributeEntry]) -> None:
         key = min(
-            self._entries,
+            entries,
             key=lambda item: (
-                0 if self._entries[item].status == "settled" else 1,
-                self._entries[item].clock,
+                0 if entries[item].status == "settled" else 1,
+                entries[item].clock,
                 item[0],
                 item[1],
             ),
         )
-        return self._entries.pop(key)
+        del entries[key]
 
-    def commit(
+    def _prepare_commit(
         self, staged_attributes: Sequence[Mapping[str, Any]],
-    ) -> tuple[AttributeEntry, ...]:
+    ) -> tuple[dict[tuple[str, str], AttributeEntry], tuple[AttributeEntry, ...]]:
         if isinstance(staged_attributes, (str, bytes, Mapping)):
             raise TypeError("staged attributes must be a sequence")
+        # Entries are immutable here. Simulate intra-batch overwrites and
+        # evictions on a private index until every value has been checked.
+        entries = self._entries.copy()
         committed: list[AttributeEntry] = []
         for index, staged in enumerate(staged_attributes):
             if not isinstance(staged, Mapping):
@@ -123,7 +127,7 @@ class ProgramAttributeStore:
                 raise ValueError(f"unsupported attribute layer: {layer!r}")
             if not isinstance(key, str) or not key:
                 raise ValueError("attribute key must be a nonempty string")
-            previous = self._entries.get((layer, key))
+            previous = entries.get((layer, key))
             entry = AttributeEntry(
                 layer=layer,
                 key=key,
@@ -134,11 +138,24 @@ class ProgramAttributeStore:
                 source=str(staged.get("source", "program")),
                 count=(previous.count + 1 if previous is not None else 1),
             )
-            if previous is None and len(self._entries) >= self.capacity:
-                self._evict_one()
-            self._entries[(layer, key)] = entry
+            if previous is None and len(entries) >= self.capacity:
+                self._evict_one(entries)
+            entries[(layer, key)] = entry
             committed.append(entry)
-        return tuple(committed)
+        return entries, tuple(committed)
+
+    def validate_commit(
+        self, staged_attributes: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Validate a batch without publishing values or evicting old entries."""
+        self._prepare_commit(staged_attributes)
+
+    def commit(
+        self, staged_attributes: Sequence[Mapping[str, Any]],
+    ) -> tuple[AttributeEntry, ...]:
+        entries, committed = self._prepare_commit(staged_attributes)
+        self._entries = entries
+        return committed
 
     def settle_before(self, clock: int) -> int:
         if type(clock) is not int or clock < 0:

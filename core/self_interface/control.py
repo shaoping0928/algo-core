@@ -64,7 +64,7 @@ class InternalControlConfig:
 
 @dataclass(frozen=True)
 class OperationReceipt:
-    """Bounded record of one internal-control decision or execution."""
+    """Decision or execution indexed into the original unsorted proposals."""
 
     clock: int
     state_version: int
@@ -77,12 +77,17 @@ class OperationReceipt:
     result: Mapping[str, Any] | None = None
     error: str | None = None
     reason: str | None = None
+    proposal_index: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("clock", "state_version"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
+        if self.proposal_index is not None and (
+            type(self.proposal_index) is not int or self.proposal_index < 0
+        ):
+            raise ValueError("proposal_index must be a nonnegative integer or None")
         if not isinstance(self.qualified_action, str) or not self.qualified_action:
             raise ValueError("qualified_action must be a nonempty string")
         if self.mode not in ("shadow", "live"):
@@ -286,6 +291,7 @@ class InternalController:
         mode: str,
         qualified_action: str,
         *,
+        proposal_index: int,
         score: float = 0.0,
         action_cost: float = 0.0,
         params: Mapping[str, Any] | None = None,
@@ -295,6 +301,7 @@ class InternalController:
             clock=snapshot.clock,
             state_version=snapshot.version,
             qualified_action=qualified_action,
+            proposal_index=proposal_index,
             mode=mode,
             status="rejected",
             score=score,
@@ -367,6 +374,7 @@ class InternalController:
             ):
                 step_receipts.append(self._rejected(
                     snapshot, mode, qualified,
+                    proposal_index=index,
                     score=score, params=params, reason="stale_snapshot",
                 ))
                 continue
@@ -374,6 +382,7 @@ class InternalController:
             if qualified not in actions:
                 step_receipts.append(self._rejected(
                     snapshot, mode, qualified,
+                    proposal_index=index,
                     score=score, params=params, reason="unknown_action",
                 ))
                 continue
@@ -382,6 +391,7 @@ class InternalController:
             if score < self.config.min_score:
                 step_receipts.append(self._rejected(
                     snapshot, mode, qualified,
+                    proposal_index=index,
                     score=score, action_cost=cost, params=params,
                     reason="low_score",
                 ))
@@ -405,6 +415,7 @@ class InternalController:
         for extra in ranked[self.config.max_candidates:]:
             step_receipts.append(self._rejected(
                 snapshot, mode, extra.qualified_action,
+                proposal_index=extra.index,
                 score=extra.score, action_cost=extra.cost, params=extra.params,
                 reason="candidate_capacity",
             ))
@@ -420,6 +431,7 @@ class InternalController:
             if spent + candidate.cost > self.config.max_step_cost + 1e-12:
                 step_receipts.append(self._rejected(
                     snapshot, mode, candidate.qualified_action,
+                    proposal_index=candidate.index,
                     score=candidate.score, action_cost=candidate.cost,
                     params=candidate.params, reason="cost_budget",
                 ))
@@ -432,6 +444,7 @@ class InternalController:
                     clock=snapshot.clock,
                     state_version=snapshot.version,
                     qualified_action=candidate.qualified_action,
+                    proposal_index=candidate.index,
                     mode=mode,
                     status="shadow",
                     score=candidate.score,
@@ -481,6 +494,7 @@ class InternalController:
                     clock=snapshot.clock,
                     state_version=snapshot.version,
                     qualified_action=candidate.qualified_action,
+                    proposal_index=candidate.index,
                     mode=mode,
                     status="failed",
                     score=candidate.score,
@@ -495,6 +509,7 @@ class InternalController:
                     clock=snapshot.clock,
                     state_version=snapshot.version,
                     qualified_action=candidate.qualified_action,
+                    proposal_index=candidate.index,
                     mode=mode,
                     status="executed",
                     score=candidate.score,

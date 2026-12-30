@@ -19,12 +19,12 @@ from .isa import MISSING, InstructionSpec, default_instruction_specs
 
 def _copy(value):
     if isinstance(value, np.ndarray):
-        return value.astype(float, copy=True)
+        return value.copy()
     if isinstance(value, list):
         return [_copy(item) for item in value]
     if isinstance(value, tuple):
         return tuple(_copy(item) for item in value)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {key: _copy(item) for key, item in value.items()}
     return value
 
@@ -36,7 +36,7 @@ def _finite_value(value, name="value") -> None:
         return
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be numeric, not bool")
-    if type(value) in (int, float, np.integer, np.floating):
+    if isinstance(value, (int, float, np.integer, np.floating)):
         try:
             finite = isfinite(float(value))
         except (OverflowError, ValueError):
@@ -112,16 +112,20 @@ def _snapshot_lookup(snapshot: SnapshotView, kind: str, ref: str):
     return MISSING
 
 
-def resolve_snapshot_ref(snapshot: SnapshotView, ref: str):
+def validate_snapshot_ref(ref: str) -> tuple[str, str]:
+    """Check reference syntax without requiring a value at the current clock."""
     if not isinstance(ref, str) or ":" not in ref:
         raise ValueError("snapshot reference must be 'kind:name'")
     kind, key = ref.split(":", 1)
-    if kind == "residual":
-        if key in snapshot.residuals:
-            return _copy(snapshot.residuals[key])
-        return MISSING
-    if kind not in ("core", "self", "attr"):
+    if kind not in ("core", "self", "attr", "residual"):
         raise ValueError(f"unknown snapshot reference kind: {kind!r}")
+    if not key or any(char.isspace() for char in key):
+        raise ValueError("snapshot reference requires a name without whitespace")
+    return kind, key
+
+
+def resolve_snapshot_ref(snapshot: SnapshotView, ref: str):
+    kind, key = validate_snapshot_ref(ref)
     value = _snapshot_lookup(snapshot, kind, key)
     return _copy(value) if value is not MISSING else MISSING
 
@@ -174,6 +178,11 @@ class EdgeView:
             object.__setattr__(self, "value", float(self.value))
 
 
+def validate_prediction_head(head: str | None) -> None:
+    if head is not None and (not isinstance(head, str) or not head.strip()):
+        raise ValueError("predict head must be a nonempty string or None")
+
+
 def _predictor_call(context: IntrinsicContext, action, params: Mapping[str, Any]):
     predictor = context.predictor
     if predictor is None:
@@ -204,19 +213,25 @@ def _predictor_call(context: IntrinsicContext, action, params: Mapping[str, Any]
     horizon = params.get("horizon", 1)
     if type(horizon) is not int or horizon < 1:
         raise ValueError("predict horizon must be a positive integer")
-    if action is MISSING:
-        action = None
+    head = params.get("head")
+    validate_prediction_head(head)
+    # The service may reuse result buffers or mutate its arguments. Keep both
+    # the snapshot and every earlier prediction independent of the next call.
+    source = context.snapshot
+    snapshot = SnapshotView(
+        clock=source.clock, version=source.version,
+        core=_copy(source.core), channels=_copy(source.channels),
+        attributes=_copy(source.attributes), residuals=_copy(source.residuals),
+        edges=tuple(source.edges),
+    )
+    action = None if action is MISSING else _copy(action)
     method = getattr(predictor, "predict", None)
-    if callable(method):
-        result = method(
-            context.snapshot, action, targets=targets, horizon=horizon,
-        )
-    elif callable(predictor):
-        result = predictor(
-            context.snapshot, action, targets=targets, horizon=horizon,
-        )
-    else:
+    if not callable(method):
+        method = predictor
+    if not callable(method):
         raise TypeError("predictor must be callable or expose predict()")
+    options = {} if head is None else {"head": head}
+    result = method(snapshot, action, targets=targets, horizon=horizon, **options)
     if isinstance(result, Mapping):
         values = dict(result)
     elif hasattr(result, "values") and isinstance(result.values, Mapping):
@@ -228,8 +243,8 @@ def _predictor_call(context: IntrinsicContext, action, params: Mapping[str, Any]
     if single_target:
         if target not in values:
             raise ValueError(f"predictor did not return requested target {target!r}")
-        return values[target]
-    return values
+        return _copy(values[target])
+    return _copy(values)
 
 
 def _snapshot_read(inputs, params, context):
@@ -243,12 +258,15 @@ def _predict(inputs, params, context):
 
 
 def _staged_prediction(target, value, source, horizon, context):
-    if not isinstance(target, str) or not target:
-        raise ValueError("emit_prediction requires a nonempty target")
+    validate_snapshot_ref(target)
     if source not in PREDICTION_SOURCES:
         raise ValueError(f"unsupported prediction source: {source!r}")
     if type(horizon) is not int or horizon < 1:
         raise ValueError("emit_prediction horizon must be positive integer")
+    if isinstance(value, Mapping) or (
+        isinstance(value, (list, tuple, np.ndarray)) and not np.size(value)
+    ):
+        raise ValueError("emit_prediction requires a scalar or nonempty vector per target")
     _finite_value(value, f"prediction[{target}]")
     context.staged_predictions.append({
         "clock": int(context.snapshot.clock),
@@ -596,4 +614,6 @@ __all__ = [
     "default_intrinsics",
     "intrinsic_specs",
     "resolve_snapshot_ref",
+    "validate_prediction_head",
+    "validate_snapshot_ref",
 ]

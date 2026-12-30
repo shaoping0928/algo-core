@@ -18,6 +18,8 @@ from .intrinsics import (
     IntrinsicContext,
     SnapshotView,
     default_intrinsics,
+    validate_prediction_head,
+    validate_snapshot_ref,
 )
 from .isa import (
     EFFECT_RANK,
@@ -36,6 +38,88 @@ class ProgramError(RuntimeError):
 
 class ProgramValidationError(ProgramError):
     """Static program contract failure."""
+
+
+# A library version may differ from the underlying program's own version.
+# Legacy resolvers returning just a program remain valid.
+_CallResolver = Callable[[str, str | None], ProgramSpec | tuple[ProgramSpec, str]]
+_AMBIGUOUS = object()
+
+
+def _prediction_action(action):
+    if action is MISSING or action is None:
+        return None
+    if isinstance(action, (int, np.integer)) and not isinstance(action, bool):
+        return int(action)
+    if isinstance(action, str) and action:
+        return str(action)
+    # Predictors may consume arbitrary input. Only settlement needs a stable ID.
+    return _AMBIGUOUS
+
+
+def _merge_actions(actions):
+    """A derived value can depend on at most one distinct action to settle."""
+    origin = None
+    for action in actions:
+        if action is None:
+            continue
+        if origin is not None and action != origin:
+            return _AMBIGUOUS
+        origin = action
+    return origin
+
+
+def _control_flow(instructions, labels):
+    """Find the first unavoidable join of each branch (immediate postdominator).
+
+    Build lazily for frames that actually branch on a conditional prediction.
+    A synthetic exit unifies stops and fallthrough. Work backwards from it,
+    intersecting the already-known chains of both successors until stable.
+    """
+    exit_pc = len(instructions)
+    successors = []
+    incoming = [[] for _ in range(exit_pc + 1)]
+    for pc, instruction in enumerate(instructions):
+        if instruction.opcode == "stop":
+            edges = (exit_pc,)
+        elif instruction.opcode == "jump":
+            edges = (labels[instruction.target],)
+        elif instruction.opcode in ("branch_if", "loop_bounded"):
+            edges = (pc + 1, labels[instruction.target])
+        else:
+            edges = (pc + 1,)
+        successors.append(edges)
+        for target in edges:
+            incoming[target].append(pc)
+
+    order = [exit_pc]
+    rank = {exit_pc: 0}
+    for pc in order:
+        for parent in incoming[pc]:
+            if parent not in rank:
+                rank[parent] = len(order)
+                order.append(parent)
+    joins = {exit_pc: exit_pc}
+    changed = True
+    while changed:
+        changed = False
+        for pc in order[1:]:
+            # A path with no exit cannot establish a safe earlier join. Treat
+            # it as a possible fuel failure for the purpose of provenance.
+            paths = [
+                node if node in rank else exit_pc
+                for node in successors[pc] if node in joins or node not in rank
+            ]
+            left, right = paths[0], paths[-1]
+            while left != right:
+                if rank[left] > rank[right]:
+                    left = joins[left]
+                else:
+                    right = joins[right]
+            if joins.get(pc) != left:
+                joins[pc] = left
+                changed = True
+    return successors, joins
 
 
 @dataclass(frozen=True)
@@ -62,6 +146,7 @@ class _CallBudget:
 @dataclass
 class _FrameOutcome:
     outputs: dict[str, Any]
+    output_actions: dict[str, Any]
     staged_predictions: tuple[dict, ...]
     staged_attributes: tuple[dict, ...]
     staged_proposals: tuple[dict, ...]
@@ -195,7 +280,7 @@ class ProgramRuntime:
         self,
         program: ProgramSpec,
         *,
-        call_resolver: Callable[[str, str | None], ProgramSpec] | None = None,
+        call_resolver: _CallResolver | None = None,
     ) -> ProgramSpec:
         return self._validate(program, call_resolver=call_resolver, stack=set())
 
@@ -203,8 +288,8 @@ class ProgramRuntime:
     def _resolve_call(
         index: int,
         instruction,
-        call_resolver: Callable[[str, str | None], ProgramSpec] | None,
-    ) -> ProgramSpec:
+        call_resolver: _CallResolver | None,
+    ) -> tuple[ProgramSpec, tuple[str, str]]:
         params = instruction.params
         extra = set(params) - {"capability_id", "version"}
         if extra:
@@ -239,12 +324,18 @@ class ProgramRuntime:
                 f"instruction {index} (call) cannot resolve "
                 f"{capability_id!r}@{version!r}: {exc}"
             ) from exc
+        if isinstance(callee, tuple) and len(callee) == 2:
+            callee, version = callee
+            if not isinstance(version, str) or not version:
+                raise ProgramValidationError(
+                    f"instruction {index} (call) resolver returned invalid version"
+                )
         if not isinstance(callee, ProgramSpec):
             raise ProgramValidationError(
                 f"instruction {index} (call) resolver returned "
                 f"{type(callee).__name__}, expected ProgramSpec"
             )
-        return callee
+        return callee, (capability_id, version or callee.version)
 
     def _validate(
         self,
@@ -274,7 +365,7 @@ class ProgramRuntime:
                         f"unknown instruction at {index}: {instruction.opcode}"
                     )
                 if instruction.opcode == "call":
-                    callee = self._resolve_call(index, instruction, call_resolver)
+                    callee, _ = self._resolve_call(index, instruction, call_resolver)
                     if len(instruction.inputs) != len(callee.inputs):
                         raise ProgramValidationError(
                             f"instruction {index} (call) expects "
@@ -357,6 +448,14 @@ class ProgramRuntime:
                             )
                 if instruction.opcode in ("emit_prediction", "emit_attribute"):
                     self._validate_emit_params(index, instruction.params)
+                    if (instruction.opcode == "emit_prediction"
+                            and instruction.params.get("target") is not None):
+                        try:
+                            validate_snapshot_ref(instruction.params["target"])
+                        except ValueError as exc:
+                            raise ProgramValidationError(
+                                f"instruction {index} (emit_prediction) target: {exc}"
+                            ) from exc
                 elif instruction.opcode == "predict":
                     self._validate_predict_params(index, instruction.params)
                 elif instruction.opcode == "neighbor_reduce":
@@ -377,14 +476,13 @@ class ProgramRuntime:
                         )
                 elif instruction.opcode == "snapshot_read":
                     ref = instruction.params.get("ref")
-                    if (not isinstance(ref, str) or ":" not in ref
-                            or ref.split(":", 1)[0] not in (
-                                "core", "self", "attr", "residual",
-                            )):
+                    try:
+                        validate_snapshot_ref(ref)
+                    except ValueError as exc:
                         raise ProgramValidationError(
                             f"instruction {index} (snapshot_read) requires a valid "
                             "snapshot reference"
-                        )
+                        ) from exc
                 elif instruction.opcode == "query_residual":
                     target = instruction.params.get("target")
                     if not isinstance(target, str) or not target:
@@ -523,6 +621,10 @@ class ProgramRuntime:
 
     @staticmethod
     def _validate_predict_params(index: int, params: Mapping[str, Any]) -> None:
+        try:
+            validate_prediction_head(params.get("head"))
+        except ValueError as exc:
+            raise ProgramValidationError(f"instruction {index}: {exc}") from exc
         target = params.get("target")
         if target is not None and (not isinstance(target, str) or not target):
             raise ProgramValidationError(
@@ -756,6 +858,9 @@ class ProgramRuntime:
         call_resolver,
         shared: _CallBudget,
         depth: int,
+        input_actions: Mapping[str, Any],
+        capability_origin: tuple[str, str] | None,
+        caller_action=None,
     ) -> _FrameOutcome:
         input_values = self._coerce_inputs(program, inputs)
         labels = {
@@ -769,14 +874,36 @@ class ProgramRuntime:
             residuals={} if residuals is None else dict(residuals),
             max_fuel=program.max_fuel,
         )
+        tracked_effects = (
+            context.staged_predictions, context.staged_proposals,
+            context.staged_edge_updates, context.staged_graph_edits,
+        )
         temps: dict[str, Any] = {}
+        # Track provenance by data flow, never by the most recent predictor
+        # call or the numeric equality of two predictions.
+        temp_actions: dict[str, Any] = {}
+
+        def action_of(operand):
+            if operand.kind == "temp":
+                return temp_actions.get(operand.ref)
+            if operand.kind == "input":
+                return input_actions.get(operand.ref)
+            return None
+
         loop_counts: dict[int, int] = {}
+        flow = None
+        controls = {}
+        control = caller_action
+        timing_action = None
         pc = 0
         local_steps = 0
         local_cost = 0.0
         while pc < len(program.instructions):
             if local_steps >= program.max_fuel or shared.steps >= shared.max_fuel:
                 raise ProgramError("program fuel exhausted")
+            if pc in controls:
+                del controls[pc]
+                control = _merge_actions((caller_action, *controls.values()))
             instruction = program.instructions[pc]
             spec = self.specs[instruction.opcode]
             local_steps += 1
@@ -792,16 +919,18 @@ class ProgramRuntime:
             context.steps = local_steps
             context.cost = local_cost
             if instruction.opcode == "call":
-                callee = self._resolve_call(pc, instruction, call_resolver)
+                callee, origin = self._resolve_call(pc, instruction, call_resolver)
                 if depth + 1 > shared.max_depth:
                     raise ProgramError("call depth exceeded")
                 callee_inputs = {}
+                callee_actions = {}
                 for (name, value_type), operand in zip(
                     callee.inputs, instruction.inputs,
                 ):
                     value = self._resolve(
                         operand, input_values, temps, snapshot,
                     )
+                    callee_actions[name] = action_of(operand)
                     try:
                         callee_inputs[name] = value_type.coerce(value)
                     except ValueError as exc:
@@ -817,12 +946,13 @@ class ProgramRuntime:
                     call_resolver=call_resolver,
                     shared=shared,
                     depth=depth + 1,
+                    input_actions=callee_actions,
+                    capability_origin=origin,
+                    caller_action=control,
                 )
-                for name, value in zip(
-                    instruction.outputs,
-                    (outcome.outputs[out] for out, _ in callee.outputs),
-                ):
-                    temps[name] = _copy(value)
+                for name, (out, _) in zip(instruction.outputs, callee.outputs):
+                    temps[name] = _copy(outcome.outputs[out])
+                    temp_actions[name] = outcome.output_actions[out]
                 context.staged_predictions.extend(outcome.staged_predictions)
                 context.staged_attributes.extend(outcome.staged_attributes)
                 context.staged_proposals.extend(outcome.staged_proposals)
@@ -844,32 +974,81 @@ class ProgramRuntime:
             if instruction.opcode == "jump":
                 pc = labels[instruction.target]
                 continue
-            if instruction.opcode == "branch_if":
-                pc = (
-                    labels[instruction.target]
-                    if resolved[0] else pc + 1
-                )
-                continue
-            if instruction.opcode == "loop_bounded":
-                if resolved[0]:
+            if instruction.opcode in ("branch_if", "loop_bounded"):
+                if instruction.opcode == "loop_bounded" and resolved[0]:
                     count = loop_counts.get(pc, 0) + 1
                     if count > int(instruction.params["max_iterations"]):
                         raise ProgramError(
                             f"instruction {pc} (loop_bounded) iteration cap"
                         )
                     loop_counts[pc] = count
-                    pc = labels[instruction.target]
-                else:
+                elif instruction.opcode == "loop_bounded":
                     loop_counts[pc] = 0
-                    pc += 1
+                target = labels[instruction.target]
+                condition = action_of(instruction.inputs[0])
+                if condition is not None and target != pc + 1:
+                    if flow is None:
+                        flow = _control_flow(program.instructions, labels)
+                    successors, joins = flow
+                    join = joins.get(pc, len(program.instructions))
+                    controls[join] = _merge_actions((controls.get(join), condition))
+                    control = _merge_actions((control, condition))
+                    timing_action = _merge_actions((timing_action, condition))
+                    # Keeping an old value by skipping an assignment also
+                    # depends on the condition, even after control rejoins.
+                    skipped = [pc + 1 if resolved[0] else target]
+                    seen = {join, len(program.instructions)}
+                    while skipped:
+                        node = skipped.pop()
+                        if node in seen:
+                            continue
+                        seen.add(node)
+                        for name in program.instructions[node].outputs:
+                            if name in temps:
+                                temp_actions[name] = _merge_actions(
+                                    (temp_actions[name], condition)
+                                )
+                        skipped.extend(successors[node])
+                pc = target if resolved[0] else pc + 1
                 continue
             if instruction.opcode == "stop":
                 break
+            if instruction.opcode == "predict":
+                action = _merge_actions((
+                    action_of(instruction.inputs[0]), _prediction_action(resolved[0]),
+                ))
+            elif instruction.opcode == "select":
+                action = _merge_actions((
+                    action_of(instruction.inputs[0]),
+                    action_of(instruction.inputs[1 if resolved[0] else 2]),
+                ))
+            elif instruction.opcode in ("current_cost", "remaining_fuel"):
+                action = timing_action
+            else:
+                action = _merge_actions(action_of(ref) for ref in instruction.inputs)
+            if control is not None:
+                action = _merge_actions((control, action))
             try:
                 if instruction.opcode in self.intrinsics:
+                    starts = tuple(map(len, tracked_effects))
                     result = self.intrinsics[instruction.opcode](
                         tuple(resolved), instruction.params, context,
                     )
+                    # Only stamp effects of this instruction. Nested calls have
+                    # already attached the version that actually emitted them.
+                    if capability_origin is not None:
+                        cid, version = capability_origin
+                        for records, start in zip(tracked_effects, starts):
+                            for staged in records[start:]:
+                                staged["capability_id"] = cid
+                                staged["capability_version"] = version
+                    for staged in context.staged_predictions[starts[0]:]:
+                        if action is _AMBIGUOUS:
+                            raise ProgramError(
+                                f"instruction {pc} cannot emit a prediction with "
+                                "mixed or unsupported action IDs"
+                            )
+                        staged["action_id"] = action
                 else:
                     result = self._builtin(
                         instruction.opcode, tuple(resolved), instruction.params,
@@ -902,6 +1081,7 @@ class ProgramRuntime:
                 if instruction.outputs:
                     for name, value in zip(instruction.outputs, coerced):
                         temps[name] = value
+                        temp_actions[name] = action
             elif instruction.outputs:
                 raise ProgramError(
                     f"instruction {pc} ({instruction.opcode}) has no outputs"
@@ -919,6 +1099,10 @@ class ProgramRuntime:
                 raise ProgramError(f"output {name}: {exc}") from exc
         return _FrameOutcome(
             outputs=outputs,
+            output_actions={
+                name: _merge_actions((caller_action, action_of(program.output_map[name])))
+                for name in outputs
+            },
             staged_predictions=tuple(context.staged_predictions),
             staged_attributes=tuple(context.staged_attributes),
             staged_proposals=tuple(context.staged_proposals),
@@ -934,7 +1118,8 @@ class ProgramRuntime:
         snapshot: SnapshotView | None = None,
         predictor=None,
         residuals: Mapping[str, Any] | None = None,
-        call_resolver: Callable[[str, str | None], ProgramSpec] | None = None,
+        call_resolver: _CallResolver | None = None,
+        capability_origin: tuple[str, str] | None = None,
     ) -> ProgramResult:
         self.validate(program, call_resolver=call_resolver)
         if not isinstance(program, ProgramSpec):
@@ -957,6 +1142,8 @@ class ProgramRuntime:
             call_resolver=call_resolver,
             shared=shared,
             depth=0,
+            input_actions={},
+            capability_origin=capability_origin,
         )
         return ProgramResult(
             outputs=outcome.outputs,

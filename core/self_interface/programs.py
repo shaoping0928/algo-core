@@ -10,7 +10,10 @@ from __future__ import annotations
 from math import isfinite
 from typing import Any
 
-from .intrinsics import ATTRIBUTE_LAYERS, PREDICTION_SOURCES
+from .intrinsics import (
+    ATTRIBUTE_LAYERS, PREDICTION_SOURCES, validate_prediction_head,
+    validate_snapshot_ref,
+)
 from .isa import Effect, Instruction, OperandRef, ProgramSpec, ValueType
 
 
@@ -118,36 +121,41 @@ def passive_prediction_program(
     attribute_layer: str = "passive",
     attribute_key: str | None = None,
     confidence: float | None = None,
+    head: str | None = None,
 ) -> ProgramSpec:
     """Predict one target from an action/state input and stage pending output.
 
     ``action`` may be ``MISSING`` (state-only prediction) or an action key.
+    A named ``head`` selects a predictor and separates default program and
+    attribute names when several heads predict the same target.
     The program stages one ``PredictionRecord`` candidate plus one passive
     attribute; it cannot write core state or invoke an operation.
     """
 
-    if not isinstance(target, str) or not target or any(
-        ch.isspace() for ch in target
-    ):
-        raise ValueError("target must be a nonempty string without whitespace")
+    validate_snapshot_ref(target)
+    validate_prediction_head(head)
     if type(horizon) is not int or horizon < 1:
         raise ValueError("horizon must be a positive integer")
     _prediction_source(source)
     _attribute_layer(attribute_layer)
+    # Slugs fold distinct head names (e.g. slow-v1 and slow_v1) together.
+    label = target if head is None else f"{target}:head_{head.encode('utf-8').hex()}"
     key = (
-        _key(f"prediction:{target}")
+        _key(f"prediction:{label}")
         if attribute_key is None
         else _key(attribute_key)
     )
     confidence = _confidence(confidence)
     params = {"target": target, "horizon": horizon}
+    if head is not None:
+        params["head"] = head
     attribute_params: dict[str, Any] = {
         "layer": attribute_layer, "key": key,
     }
     if confidence is not None:
         attribute_params["confidence"] = confidence
     program_name = (
-        f"passive_prediction_{_identifier(target)}" if name is None else name
+        f"passive_prediction_{_identifier(label)}" if name is None else name
     )
     return ProgramSpec(
         program_name,
