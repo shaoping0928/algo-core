@@ -1,0 +1,683 @@
+"""Standalone self-interface runtime and control loop.
+
+This module is the new-package implementation path: it does not import the
+legacy ``core.arch.System``, does not use ``System.fit``/``collect_round`` and
+does not require the V2 host loop.  It owns the environment interaction loop,
+a task-agnostic learned transition/risk model built on the package's
+``LayeredTransitionPredictor``, and the package's ISA/component/attribute/
+residual/control/graph/replay runtime.
+
+Only the environment adapter and the legacy ``Flappy`` environment are imported
+by the probe; all learning and self-interface bookkeeping lives here.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
+
+from .attributes import ProgramAttributeStore
+from .audit import ProgramAuditLog
+from .capabilities import CapabilityLibrary
+from .control import InternalControlConfig, InternalController
+from .graph import ProgramGraphStore
+from .interface import SelfInterface
+from .isa import Effect, Instruction, OperandRef, ProgramSpec, ValueType
+from .intrinsics import EdgeView, SnapshotView
+from .machine import ProgramRuntime
+from .protocol import (
+    ActionSpec,
+    ChannelSpec,
+    ComponentAdapter,
+    ComponentRegistry,
+    ComponentSpec,
+)
+from .replay import ReplayLog, ReplaySignal
+from .residual import ResidualTracker
+from .session import ProgramTrigger
+from .unified import LayeredTransitionPredictor
+
+
+class OnlineTransitionModel:
+    """Small linear + neural transition/risk model inside the new package."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        *,
+        hidden_dims: Sequence[int] = (32, 16),
+        epochs: int = 16,
+        batch_size: int = 64,
+        learning_rate: float = 0.01,
+        weight_decay: float = 1e-4,
+        linear_ridge: float = 0.5,
+        seed: int = 0,
+    ) -> None:
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.hidden_dims = tuple(hidden_dims)
+        self.epochs = int(epochs)
+        self.batch_size = int(batch_size)
+        self.learning_rate = float(learning_rate)
+        self.weight_decay = float(weight_decay)
+        self.linear_ridge = float(linear_ridge)
+        self.seed = int(seed)
+        self.updates = 0
+        self.predictor: LayeredTransitionPredictor | None = None
+        self.linear_mean_x: np.ndarray | None = None
+        self.linear_scale_x: np.ndarray | None = None
+        self.linear_mean_y: np.ndarray | None = None
+        self.linear_weights: np.ndarray | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.predictor is not None and self.predictor.fitted_
+
+    def _linear(self, features: np.ndarray) -> np.ndarray:
+        if self.linear_weights is None:
+            return np.zeros((len(features), self.output_dim), dtype=float)
+        normalized = (
+            features - self.linear_mean_x
+        ) / self.linear_scale_x
+        return normalized @ self.linear_weights + self.linear_mean_y
+
+    def learn(self, features, targets) -> None:
+        x = np.asarray(features, dtype=float)
+        y = np.asarray(targets, dtype=float)
+        if x.ndim != 2 or y.ndim != 2 or len(x) != len(y) or len(x) == 0:
+            raise ValueError("features and targets must be equal-shape nonzero 2-D arrays")
+        if x.shape[1] != self.input_dim or y.shape[1] != self.output_dim:
+            raise ValueError("training shape mismatch")
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise ValueError("training data must be finite")
+        self.linear_mean_x = x.mean(axis=0)
+        std = x.std(axis=0)
+        self.linear_scale_x = np.where(std > 1e-6, std, 1.0)
+        normalized = (x - self.linear_mean_x) / self.linear_scale_x
+        self.linear_mean_y = y.mean(axis=0)
+        centered = y - self.linear_mean_y
+        gram = normalized.T @ normalized
+        gram += max(self.linear_ridge, 1e-8) * np.eye(gram.shape[0])
+        self.linear_weights = np.linalg.solve(
+            gram, normalized.T @ centered,
+        )
+        residual = y - self._linear(x)
+        predictor = LayeredTransitionPredictor(
+            self.input_dim,
+            self.output_dim,
+            self.hidden_dims,
+            learning_rate=self.learning_rate,
+            epochs=self.epochs,
+            batch_size=self.batch_size,
+            weight_decay=self.weight_decay,
+            seed=self.seed + self.updates,
+        )
+        predictor.fit(x, residual)
+        self.predictor = predictor
+        self.updates += 1
+
+    def predict(self, features) -> np.ndarray:
+        x = np.asarray(features, dtype=float)
+        if x.ndim == 1:
+            x = x[None, :]
+        if x.ndim != 2 or x.shape[1] != self.input_dim:
+            raise ValueError("prediction shape mismatch")
+        if not self.ready:
+            return np.zeros((len(x), self.output_dim), dtype=float)
+        return self._linear(x) + self.predictor.predict(x)
+
+
+def _one_hot(action: int, action_space: Sequence[int]) -> np.ndarray:
+    values = np.zeros(len(action_space), dtype=float)
+    values[tuple(action_space).index(int(action))] = 1.0
+    return values
+
+
+def _reset_env(env) -> np.ndarray:
+    obs = env.reset()
+    if obs is None:
+        obs = env.obs()
+    return np.asarray(obs, dtype=float).reshape(-1)
+
+
+@dataclass
+class TrainingFrame:
+    obs: np.ndarray
+    action: int
+    next_obs: np.ndarray
+    pain: float
+    dopamine: float
+    hazard: float = 0.0
+    episode: int = 0
+    step: int = 0
+
+
+class PolicyRuntimeComponent(ComponentAdapter):
+    """Expose standalone policy state and one bounded internal tick action."""
+
+    def __init__(self, name: str = "policy") -> None:
+        self.prediction_ready = 0.0
+        self.model_updates = 0.0
+        self.ticks = 0
+        spec = ComponentSpec(
+            name,
+            channels=(
+                ChannelSpec("prediction_ready", 1, "self"),
+                ChannelSpec("model_updates", 1, "self"),
+                ChannelSpec("ticks", 1, "self"),
+            ),
+            actions=(ActionSpec("tick", 0.0, "bounded internal monitor tick"),),
+            description="standalone policy bridge",
+        )
+        super().__init__(spec, self._read, self._invoke)
+
+    def _read(self, context=None):
+        return {
+            "prediction_ready": float(self.prediction_ready),
+            "model_updates": float(self.model_updates),
+            "ticks": float(self.ticks),
+        }
+
+    def _invoke(self, action, context=None):
+        if action != "tick":
+            raise ValueError(f"unknown policy action: {action}")
+        self.ticks += 1
+        return {"action": action, "ticks": self.ticks}
+
+    def sync(self, *, ready: bool, updates: int) -> None:
+        self.prediction_ready = 1.0 if ready else 0.0
+        self.model_updates = float(updates)
+
+
+def _persistence_prediction_program():
+    return ProgramSpec(
+        "persistence_prediction",
+        inputs=(("value", ValueType("scalar")),),
+        outputs=(("out", ValueType("scalar")),),
+        instructions=(
+            Instruction("copy", (OperandRef.input("value"),), ("forecast",)),
+            Instruction(
+                "emit_prediction",
+                (OperandRef.temp("forecast"),),
+                ("emitted",),
+                {"target": "core:0", "source": "passive", "horizon": 1},
+            ),
+            Instruction("copy", (OperandRef.temp("forecast"),), ("out",)),
+        ),
+        output_map={"out": OperandRef.temp("out")},
+        max_effect=Effect.EMIT,
+        max_fuel=8,
+    )
+
+
+def _proposal_program():
+    return ProgramSpec(
+        "propose_policy_tick",
+        inputs=(("score", ValueType("scalar")),),
+        outputs=(("ok", ValueType("scalar")),),
+        instructions=(
+            Instruction(
+                "propose_operation",
+                (OperandRef.input("score"),),
+                ("ok",),
+                {"component": "policy", "operation": "tick", "params": {}},
+            ),
+        ),
+        output_map={"ok": OperandRef.temp("ok")},
+        max_effect=Effect.PROPOSE,
+        max_fuel=4,
+    )
+
+
+def _bind_program():
+    return ProgramSpec(
+        "bind_standalone_edge",
+        inputs=(("weight", ValueType("scalar")),),
+        outputs=(("ok", ValueType("scalar")),),
+        instructions=(
+            Instruction(
+                "bind_edge",
+                (
+                    OperandRef.key("0"),
+                    OperandRef.key("1"),
+                    OperandRef.key("association"),
+                    OperandRef.input("weight"),
+                ),
+                ("ok",),
+            ),
+        ),
+        output_map={"ok": OperandRef.temp("ok")},
+        max_effect=Effect.PROPOSE,
+        max_fuel=4,
+    )
+
+
+class SelfInterfaceRuntime:
+    """New-package-only runtime: owns triggers, attributes, residuals, control,
+    graph edits and replay over real environment steps."""
+
+    def __init__(
+        self,
+        *,
+        audit_capacity: int = 256,
+        attribute_capacity: int = 128,
+        residual_capacity: int = 128,
+        max_pending_predictions: int = 64,
+        replay_capacity: int = 512,
+        control_mode: str = "live",
+    ) -> None:
+        self.components = ComponentRegistry()
+        self.policy_component = PolicyRuntimeComponent("policy")
+        self.components.register(self.policy_component)
+        runtime = ProgramRuntime()
+        capabilities = CapabilityLibrary(runtime)
+        self.interface = SelfInterface(
+            components=self.components,
+            runtime=runtime,
+            capabilities=capabilities,
+            audit=ProgramAuditLog(audit_capacity),
+            attributes=ProgramAttributeStore(attribute_capacity),
+            residuals=ResidualTracker(
+                capacity=residual_capacity,
+                max_pending=max_pending_predictions,
+            ),
+            control=InternalController(InternalControlConfig(
+                mode=control_mode,
+                max_candidates=4,
+                max_executions_per_step=1,
+                max_step_cost=1.0,
+                history_capacity=128,
+            )),
+            edges=ProgramGraphStore(capacity=64, history_capacity=64),
+            max_graph_edits_per_step=2,
+            replay=ReplayLog(capacity=replay_capacity),
+            triggers=(
+                ProgramTrigger("monitor"),
+                ProgramTrigger("predict", input_refs={"value": "core:0"}),
+                ProgramTrigger("propose", inputs={"score": 1.0}),
+                ProgramTrigger("binder", inputs={"weight": 0.25}),
+            ),
+        )
+        capabilities.register_program(
+            _self_monitor_program(), capability_id="monitor", authority="none",
+        )
+        capabilities.register_program(
+            _persistence_prediction_program(), capability_id="predict",
+            authority="none",
+        )
+        capabilities.register_program(
+            _proposal_program(), capability_id="propose",
+            authority="propose_only",
+        )
+        capabilities.register_program(
+            _bind_program(), capability_id="binder",
+            authority="propose_only",
+        )
+        self.clock = 0
+        self.triggered = 0
+        self.failures = 0
+
+    def snapshot(self, obs: np.ndarray) -> SnapshotView:
+        channels = self.components.read()
+        core = {str(i): float(value) for i, value in enumerate(obs)}
+        return SnapshotView(
+            clock=self.clock,
+            version=self.clock,
+            core=core,
+            channels=channels,
+            attributes=dict(self.interface.attributes.as_mapping()),
+            residuals=self.interface.residuals.snapshot(),
+            edges=(),
+        )
+
+    def begin(self, obs: np.ndarray) -> SnapshotView:
+        snapshot = self.snapshot(obs)
+        report = self.interface.begin_step(snapshot)
+        self.triggered += len(report.results)
+        self.failures += len(report.failures)
+        return snapshot
+
+    def finish(self, next_obs: np.ndarray) -> SnapshotView:
+        self.clock += 1
+        snapshot = self.snapshot(next_obs)
+        self.interface.finish_step(snapshot)
+        return snapshot
+
+    def end_episode(self, reason: str = "episode_end") -> None:
+        self.interface.end_episode(reason)
+
+    def record_step(
+        self,
+        *,
+        episode: int,
+        step: int,
+        action: int,
+        before: SnapshotView,
+        after: SnapshotView,
+        obs: np.ndarray,
+        next_obs: np.ndarray,
+        pain: float,
+        dopamine: float,
+        done: bool,
+        seed: int,
+    ) -> None:
+        self.interface.replay.record(
+            episode=int(episode),
+            step=int(step),
+            action=int(action),
+            signal=ReplaySignal(
+                dopamine=float(dopamine), pain=float(pain), done=bool(done),
+            ),
+            before=before,
+            after=after,
+            seed=int(seed),
+            observation=obs,
+            next_observation=next_obs,
+        )
+
+    def summary(self) -> dict[str, Any]:
+        from collections import Counter
+
+        reports = self.interface.residuals.reports
+        statuses = Counter(r.status for r in reports)
+        errors = [float(r.error) for r in reports
+                  if r.status == "settled" and r.error is not None]
+        return {
+            "triggers": len(self.interface.triggers),
+            "triggered": int(self.triggered),
+            "failures": int(self.failures),
+            "audit_entries": len(self.interface.audit),
+            "attributes": len(self.interface.attributes),
+            "residual_reports": len(reports),
+            "residual_statuses": dict(statuses),
+            "valid_predictions": len(errors),
+            "mean_residual_error": (
+                float(np.mean(errors)) if errors else 0.0
+            ),
+            "control_receipts": len(self.interface.control.receipts),
+            "control_statuses": dict(Counter(
+                r.status for r in self.interface.control.receipts
+            )),
+            "graph_receipts": len(self.interface.edges.receipts),
+            "graph_statuses": dict(Counter(
+                r.status for r in self.interface.edges.receipts
+            )),
+            "graph_overlay_edges": len(self.interface.edges),
+            "replay_entries": len(self.interface.replay),
+            "replay_capacity": self.interface.replay.capacity,
+            "clock": self.interface.clock,
+            "policy_ticks": self.policy_component.ticks,
+        }
+
+
+def _self_monitor_program():
+    from .programs import self_monitor_program
+
+    return self_monitor_program(
+        "self:policy.prediction_ready",
+        name="monitor",
+        attribute_key="prediction_ready",
+        confidence=0.8,
+    )
+
+
+class OnlineFlappyController:
+    """Task-agnostic online transition/risk learner + planner in new package."""
+
+    def __init__(
+        self,
+        *,
+        action_space: Sequence[int] = (0, 1),
+        obs_dim: int = 6,
+        hidden_dims: Sequence[int] = (32, 16),
+        epochs: int = 16,
+        seed: int = 0,
+    ) -> None:
+        self.action_space = tuple(int(a) for a in action_space)
+        self.obs_dim = int(obs_dim)
+        self.input_dim = self.obs_dim + len(self.action_space)
+        self.output_dim = self.obs_dim + 1
+        self.model = OnlineTransitionModel(
+            self.input_dim,
+            self.output_dim,
+            hidden_dims=hidden_dims,
+            epochs=epochs,
+            seed=seed,
+        )
+        self.replay: deque[TrainingFrame] = deque(maxlen=5000)
+        self.pending_episode: list[TrainingFrame] = []
+        self.rng = np.random.RandomState(int(seed))
+        self.learn_updates = 0
+        self.episodes = 0
+
+    def features(self, obs: np.ndarray, action: int) -> np.ndarray:
+        return np.concatenate((
+            np.asarray(obs, dtype=float).reshape(-1),
+            _one_hot(action, self.action_space),
+        ))
+
+    def _predict_batch(self, obs: np.ndarray, action: int) -> tuple[np.ndarray, float]:
+        pred = self.model.predict(self.features(obs, action)[None, :])[0]
+        delta = pred[:self.obs_dim]
+        hazard = float(pred[self.obs_dim])
+        return delta, hazard
+
+    def choose_action(self, obs: np.ndarray, *, explore: bool = True,
+                      epsilon: float = 0.0, horizon: int = 5) -> int:
+        if explore and (not self.model.ready or self.rng.rand() < epsilon):
+            return int(self.action_space[self.rng.randint(len(self.action_space))])
+        if not self.model.ready:
+            return int(self.action_space[self.rng.randint(len(self.action_space))])
+        horizon = max(int(horizon), 1)
+        sequences = [(int(a),) for a in self.action_space]
+        for _ in range(1, horizon):
+            sequences = [seq + (int(a),) for seq in sequences
+                         for a in self.action_space]
+        actions0 = sorted({seq[0] for seq in sequences})
+        # Evaluate first-action branches by rolling each sequence with the
+        # learned dynamics and minimizing predicted discounted hazard.
+        best_action = actions0[0]
+        best_score = float("inf")
+        cur_all = np.repeat(np.asarray(obs, dtype=float)[None, :], len(sequences), axis=0)
+        risk = np.zeros(len(sequences), dtype=float)
+        for depth in range(horizon):
+            actions = np.asarray([seq[depth] for seq in sequences], dtype=int)
+            feats = np.empty((len(sequences), self.input_dim), dtype=float)
+            for index, action in enumerate(actions):
+                feats[index] = self.features(cur_all[index], int(action))
+            pred = self.model.predict(feats)
+            delta = pred[:, :self.obs_dim]
+            hazard = np.clip(pred[:, self.obs_dim], 0.0, 2.0)
+            risk += (0.6 ** depth) * hazard
+            cur_all = np.clip(cur_all + delta, -10.0, 10.0)
+        first = np.asarray([seq[0] for seq in sequences], dtype=int)
+        for action in actions0:
+            mask = first == action
+            score = float(np.min(risk[mask])) if np.any(mask) else float("inf")
+            if score < best_score:
+                best_score = score
+                best_action = action
+        return int(best_action)
+
+    def begin_episode(self) -> None:
+        self.pending_episode = []
+
+    def observe_step(
+        self,
+        obs: np.ndarray,
+        action: int,
+        next_obs: np.ndarray,
+        *,
+        pain: float,
+        dopamine: float,
+        step: int,
+    ) -> None:
+        self.pending_episode.append(TrainingFrame(
+            obs=np.asarray(obs, dtype=float).copy(),
+            action=int(action),
+            next_obs=np.asarray(next_obs, dtype=float).copy(),
+            pain=float(pain),
+            dopamine=float(dopamine),
+            episode=self.episodes,
+            step=int(step),
+        ))
+
+    def end_episode(self, *, gamma: float = 0.85) -> None:
+        if not self.pending_episode:
+            return
+        running = 0.0
+        for frame in reversed(self.pending_episode):
+            running = max(frame.pain, gamma * running)
+            frame.hazard = float(running)
+        self.replay.extend(self.pending_episode)
+        self.pending_episode = []
+        self.episodes += 1
+
+    def learn_if_ready(self, min_frames: int = 32) -> bool:
+        if len(self.replay) < min_frames:
+            return False
+        frames = list(self.replay)
+        features = np.stack([
+            self.features(frame.obs, frame.action) for frame in frames
+        ])
+        targets = np.stack([
+            np.concatenate((
+                frame.next_obs - frame.obs,
+                np.asarray([frame.hazard]),
+            ))
+            for frame in frames
+        ])
+        self.model.learn(features, targets)
+        self.learn_updates += 1
+        return True
+
+    def train(
+        self,
+        env,
+        *,
+        total_frames: int = 5000,
+        runtime: SelfInterfaceRuntime | None = None,
+        fit_every: int = 500,
+        gamma: float = 0.85,
+        seed: int = 0,
+        max_episode_steps: int = 500,
+    ) -> dict[str, Any]:
+        runtime = runtime or SelfInterfaceRuntime()
+        obs = _reset_env(env)
+        if obs.size != self.obs_dim:
+            raise ValueError("observation dimension mismatch")
+        frame_count = 0
+        episode = 0
+        step_in_episode = 0
+        next_update_at = int(fit_every)
+        episode_rows: list[dict[str, float]] = []
+        while frame_count < int(total_frames):
+            eps = max(0.05, 0.25 * (0.65 ** (frame_count // 500)))
+            action = self.choose_action(
+                obs, explore=True, epsilon=eps,
+            )
+            runtime.policy_component.sync(
+                ready=self.model.ready, updates=self.learn_updates,
+            )
+            before = runtime.begin(obs)
+            next_obs, reward, done = env.step(action)
+            next_obs = np.asarray(next_obs, dtype=float).reshape(-1)
+            feedback = env.feedback() if hasattr(env, "feedback") else {}
+            pain = float(feedback.get("pain", 0.0))
+            dopamine = float(feedback.get("dopamine", 0.0))
+            after = runtime.finish(next_obs)
+            self.observe_step(
+                obs, action, next_obs, pain=pain, dopamine=dopamine,
+                step=step_in_episode,
+            )
+            if frame_count < int(total_frames):
+                runtime.record_step(
+                    episode=episode,
+                    step=step_in_episode,
+                    action=action,
+                    before=before,
+                    after=after,
+                    obs=obs,
+                    next_obs=next_obs,
+                    pain=pain,
+                    dopamine=dopamine,
+                    done=bool(done),
+                    seed=int(seed),
+                )
+            frame_count += 1
+            step_in_episode += 1
+            episode_rows.append({
+                "reward": float(reward),
+                "pain": pain,
+                "dopamine": dopamine,
+            })
+            if done or step_in_episode >= int(max_episode_steps):
+                runtime.end_episode("episode_end")
+                self.end_episode(gamma=gamma)
+                if frame_count >= next_update_at:
+                    self.learn_if_ready()
+                    while next_update_at <= frame_count:
+                        next_update_at += int(fit_every)
+                episode += 1
+                step_in_episode = 0
+                obs = _reset_env(env)
+            else:
+                obs = next_obs
+        # Ensure the final collected data is learned if it was not already.
+        if self.pending_episode:
+            runtime.end_episode("training_end")
+            self.end_episode(gamma=gamma)
+        self.learn_if_ready()
+        return {
+            "frames": int(frame_count),
+            "episodes": int(episode),
+            "episode_rows": episode_rows,
+            "runtime": runtime.summary(),
+        }
+
+    def evaluate(
+        self,
+        env_factory: Callable[[int], Any],
+        *,
+        seeds: Sequence[int],
+        max_steps: int = 500,
+    ) -> dict[str, Any]:
+        rows = []
+        for env_seed in seeds:
+            env = env_factory(int(env_seed))
+            obs = _reset_env(env)
+            steps = 0
+            total_pain = 0.0
+            total_dopamine = 0.0
+            while steps < int(max_steps):
+                action = self.choose_action(obs, explore=False)
+                obs, _reward, done = env.step(action)
+                obs = np.asarray(obs, dtype=float).reshape(-1)
+                feedback = env.feedback() if hasattr(env, "feedback") else {}
+                total_pain += float(feedback.get("pain", 0.0))
+                total_dopamine += float(feedback.get("dopamine", 0.0))
+                steps += 1
+                if done:
+                    break
+            rows.append({
+                "seed": int(env_seed),
+                "steps": int(steps),
+                "pipes": int(getattr(env, "passed", 0)),
+                "pain": float(total_pain),
+                "dopamine": float(total_dopamine),
+            })
+        steps = [row["steps"] for row in rows]
+        pipes = [row["pipes"] for row in rows]
+        return {
+            "worlds": len(rows),
+            "mean_steps": float(np.mean(steps)) if steps else 0.0,
+            "median_steps": float(np.median(steps)) if steps else 0.0,
+            "max_steps": int(max(steps)) if steps else 0,
+            "mean_pipes": float(np.mean(pipes)) if pipes else 0.0,
+            "max_pipes": int(max(pipes)) if pipes else 0,
+            "rows": rows,
+        }

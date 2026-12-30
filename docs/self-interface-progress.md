@@ -380,6 +380,18 @@
 - 最终 `evaluate(details=True)` 隔离 shadow：3 worlds / 2696 steps / 10784 triggers /
   0 failures / 2696 valid predictions。
 
+最新独立运行入口（不经过 `core.arch.System` / `System.fit`）：
+- 新增 `core/self_interface/standalone.py`：自有 `SelfInterfaceRuntime` 和
+  `OnlineFlappyController`，预测器使用新包内的 `LayeredTransitionPredictor`（带线性
+  skip 残差）；运行时直接调用新包的 ProgramRuntime / CapabilityLibrary / 属性 /
+  残差 / InternalController / ProgramGraphStore / ReplayLog；
+- `probes/flappy_5000_standalone_self_interface.py` 在真实 Flappy 上完成 5000 帧
+  自操控真实反馈训练（94 局、10 次模型更新、4 个 ISA trigger 共 20000 次 0 失败、
+  5000 次 control 执行、graph 写回 64 次 applied、replay 512/512、512 步回放校验通过）；
+- 8 个独立 held-out 世界（seeds `9100..9107`, cap=500）：平均 `500.0` 步、全部到达
+  cap、平均 `5.0` 个管道；额外 20 世界（seeds `100..119`）平均 `459.8` 步、17/20
+  到达 cap；随机策略基线平均 `11.45` 步；耗时 `7.94s`。
+
 ---
 
 ## 5. 已知边界与待完成项
