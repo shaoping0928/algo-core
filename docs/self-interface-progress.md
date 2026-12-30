@@ -236,6 +236,7 @@
 | `7e3d5ce` | isolated shadow diagnostics for detailed evaluation |
 | `ecbde04` | bounded real-step replay log and lifecycle replay |
 | `f3e36ef` | shadow diagnostics for review and paired evaluations |
+| `15a0095` | componentized retention policy and exposed retention state/actions |
 
 更早的原型检查点：`d4a5008`。
 
