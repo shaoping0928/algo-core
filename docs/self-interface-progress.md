@@ -328,6 +328,26 @@
 | 默认隔离 | 未启用 self interface 时不运行 triggers/不改变行为 | 既有工厂与自身接口测试 |
 | 可恢复/可回放 | checkpoint 原子恢复；ReplayLog 在 shadow 重放 | checkpoint/replay 测试 |
 
+### 实际任务训练测试（2026-12-30）
+
+新增 `probes/self_interface_task_training_probe.py`，在真实 `DelayedCartPole` 闭环任务上对比
+`baseline` 与 `self_interface` 两臂（相同种子、相同 held-out 评测世界）：
+
+- 命令：`python -B -m probes.self_interface_task_training_probe --tasks cartpole --seeds 0 --arms baseline,self_interface --rounds 4 --frames-per-round 500 --worlds 3 --unified-epochs 8 --out results/self_interface/task_training.json`
+- 训练：`seed=0`，4 轮 × 500 帧，评测 `seed_base=2_000_000`、3 个世界、cap=500。
+- 两臂 held-out `mean_steps` 同步变化：
+  - 初始 `9.67` → round1 `149.0` → round2 `112.3` → round3 `132.3` → round4 `185.3`；
+  - 最终 `mean_net_return = 183.3`，`pain_rate = 1.0`（尚未达到 cap，但较初始显著提升）。
+- `self_interface` 臂（`components + passive + unified`、4 个 trigger、shadow control、graph edits、replay）：
+  - 2000 帧共执行 8000 次 trigger，`failed = 0`；
+  - 2000 次 attribute 提交、2000 次 prediction 签发；residual 最近 64 条报告全部 `settled`，平均误差 `0.00804`；
+  - 2000 次 shadow control receipt 与 2000 次 graph shadow receipt；graph overlay 未被 live 写入（`graph_applied = 0`）；
+  - replay 记录填满容量 `1024/1024`；
+  - `UnifiedSelfModel` 在 2000 个样本上完成拟合，`state_mae = 0.01330`，对照 baseline `state_baseline_mae = 0.29528`；
+  - 最终 `evaluate(details=True)` 隔离 shadow 诊断：3 worlds / 556 steps / 2224 triggers / 556 valid predictions / 0 failures；
+  - 耗时 `203.86s`，baseline `199.44s`（约 +2%）。
+- 两臂逐轮训练/评测指标完全一致，说明在控制关闭、被动属性隔离的条件下，启用自身层没有改变真实任务上的默认决策行为。
+
 ---
 
 ## 5. 已知边界与待完成项
