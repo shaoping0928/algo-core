@@ -458,6 +458,7 @@ core/self_interface/
   - 按 `(-score, cost, action, index)` 确定性排序，受 `max_candidates / max_executions_per_step / max_step_cost` 限制；
   - shadow 只生成选择/预算 receipt，不执行；
   - live 对绑定 capability 的 action 通过 `SelfInterface.execute_capability` 执行并审计，对无绑定 action 走组件 `invoke` 边界；
+  - `ControlReport.action_results` 保留成功执行的 `ProgramResult`；`SelfInterface.begin_step` 在同一 snapshot 边界继续提交这些动作的 staged attributes、pending predictions 和 graph edits（遵守同一 clock/version、容量和 `max_graph_edits_per_step` 预算）；动作产生的 staged proposals 只进入 `StepReport`，不在同一步递归再次控制；
   - 未知 action、过期快照、低分、预算不足、候选溢出、执行失败均产生明确 receipt 和错误，不静默成功；
   - receipts 有界（`history_capacity`）。
 - `select_scored` 共享打分选择策略：
@@ -499,7 +500,7 @@ core/self_interface/
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（4 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_replay.py`（4 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、共享选择策略、图编辑提交、检查点恢复、真实 step 回放、evaluate shadow 诊断、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_replay.py`（4 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、检查点恢复、真实 step 回放、evaluate shadow 诊断、loop 集成和 authority。
 
 尚未实现（后续切片）：
 

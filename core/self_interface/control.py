@@ -131,6 +131,7 @@ class ControlReport:
     selected: tuple[str, ...] = ()
     receipts: tuple[OperationReceipt, ...] = ()
     reason: str | None = None
+    action_results: tuple[ProgramResult, ...] = ()
 
     def __post_init__(self) -> None:
         if self.mode not in CONTROL_MODES:
@@ -143,6 +144,10 @@ class ControlReport:
             raise TypeError("receipts must contain OperationReceipt entries")
         if self.reason is not None and not isinstance(self.reason, str):
             raise TypeError("reason must be a string or None")
+        if any(not isinstance(item, ProgramResult) for item in self.action_results):
+            raise TypeError(
+                "action_results must contain ProgramResult entries"
+            )
 
 
 @dataclass(frozen=True)
@@ -406,6 +411,7 @@ class InternalController:
         ranked = ranked[:self.config.max_candidates]
 
         selected: list[str] = []
+        action_results: list[ProgramResult] = []
         spent = 0.0
         attempts = 0
         for candidate in ranked:
@@ -433,6 +439,8 @@ class InternalController:
                     params=candidate.params,
                 ))
                 continue
+            binding = None
+            result = None
             try:
                 action_program = getattr(registry, "action_program", None)
                 binding = (
@@ -481,6 +489,8 @@ class InternalController:
                     error=f"{type(exc).__name__}: {exc}",
                 ))
             else:
+                if binding is not None:
+                    action_results.append(result)
                 step_receipts.append(OperationReceipt(
                     clock=snapshot.clock,
                     state_version=snapshot.version,
@@ -500,6 +510,7 @@ class InternalController:
             considered=len(proposal_items),
             selected=tuple(selected),
             receipts=tuple(step_receipts),
+            action_results=tuple(action_results),
         )
 
 

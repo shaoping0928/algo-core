@@ -317,6 +317,36 @@ class SelfInterface:
                     residuals=self.residuals.snapshot(),
                     execute_capability=self.execute_capability,
                 )
+        action_attributes: list[dict] = []
+        action_predictions: list[dict] = []
+        action_proposals: list[dict] = []
+        action_edge_updates: list[dict] = []
+        action_graph_edits: list[dict] = []
+        if control_report is not None:
+            for result in control_report.action_results:
+                action_attributes.extend(result.staged_attributes)
+                action_predictions.extend(result.staged_predictions)
+                action_proposals.extend(result.staged_proposals)
+                action_edge_updates.extend(result.staged_edge_updates)
+                action_graph_edits.extend(result.staged_graph_edits)
+        for staged in action_attributes:
+            if (
+                staged.get("clock") != snapshot.clock
+                or staged.get("state_version") != snapshot.version
+            ):
+                raise ValueError(
+                    "action staged attribute clock/version does not match snapshot"
+                )
+        action_committed = (
+            self.attributes.commit(action_attributes)
+            if action_attributes else ()
+        )
+        action_issued = self.residuals.issue(
+            action_predictions, snapshot,
+        )
+        staged_proposals.extend(action_proposals)
+        staged_edge_updates.extend(action_edge_updates)
+        staged_graph_edits.extend(action_graph_edits)
         graph_report = None
         if (
             (staged_edge_updates or staged_graph_edits)
@@ -335,8 +365,8 @@ class SelfInterface:
             results=tuple(results),
             failures=tuple(failures),
             residuals=tuple(settled),
-            issued_predictions=len(issued),
-            committed_attributes=len(committed),
+            issued_predictions=len(issued) + len(action_issued),
+            committed_attributes=len(committed) + len(action_committed),
             staged_proposals=tuple(_copy_value(item) for item in staged_proposals),
             staged_edge_updates=tuple(
                 _copy_value(item) for item in staged_edge_updates

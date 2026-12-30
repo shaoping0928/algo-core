@@ -9,7 +9,7 @@ from core.self_interface.control import (
     OperationReceipt,
     select_scored,
 )
-from core.self_interface.intrinsics import SnapshotView
+from core.self_interface.intrinsics import EdgeView, SnapshotView
 from core.self_interface.interface import SelfInterface, SelfInterfaceConfig
 from core.self_interface.isa import (
     Effect,
@@ -390,6 +390,178 @@ class InternalControlTests(unittest.TestCase):
                     "score": float("nan"), "params": {},
                 },
             ), snapshot=snapshot, registry=registry)
+
+    def test_live_action_staged_outputs_commit_without_recursive_control(self):
+        def action_program():
+            return ProgramSpec(
+                "act_prog",
+                inputs=(("value", ValueType("scalar")),),
+                outputs=(("out", ValueType("scalar")),),
+                instructions=(
+                    Instruction(
+                        "emit_attribute",
+                        (OperandRef.input("value"),),
+                        ("attr_done",),
+                        {
+                            "layer": "passive",
+                            "key": "action_attr",
+                            "confidence": 0.9,
+                        },
+                    ),
+                    Instruction(
+                        "emit_prediction",
+                        (OperandRef.input("value"),),
+                        ("pred_done",),
+                        {
+                            "target": "core:0",
+                            "source": "component",
+                            "horizon": 1,
+                        },
+                    ),
+                    Instruction(
+                        "bind_edge",
+                        (
+                            OperandRef.key("0"),
+                            OperandRef.key("1"),
+                            OperandRef.key("association"),
+                            OperandRef.input("value"),
+                        ),
+                        ("edge_done",),
+                    ),
+                    Instruction(
+                        "propose_operation",
+                        (OperandRef.const(1.0),),
+                        ("prop_done",),
+                        {
+                            "component": "probe",
+                            "operation": "other",
+                            "params": {},
+                        },
+                    ),
+                    Instruction(
+                        "copy",
+                        (OperandRef.input("value"),),
+                        ("out",),
+                    ),
+                ),
+                output_map={"out": OperandRef.temp("out")},
+                max_effect=Effect.PROPOSE,
+                max_fuel=12,
+            )
+
+        library = CapabilityLibrary()
+        spec = ComponentSpec(
+            "probe",
+            channels=(ChannelSpec("value"),),
+            actions=(
+                ActionSpec("act", cost=0.25, program="act_prog"),
+                ActionSpec("other", cost=0.1),
+            ),
+            programs=(
+                CapabilitySpec(
+                    "act_prog", action_program(), authority="propose_only",
+                ),
+            ),
+        )
+        component = _FakeComponent(spec)
+        registry = ComponentRegistry(capabilities=library)
+        registry.register(component)
+        proposer = ProgramSpec(
+            "proposer",
+            inputs=(("score", ValueType("scalar")),),
+            outputs=(("ok", ValueType("scalar")),),
+            instructions=(
+                Instruction(
+                    "propose_operation",
+                    (OperandRef.input("score"),),
+                    ("ok",),
+                    {
+                        "component": "probe",
+                        "operation": "act",
+                        "params": {"value": 3.0},
+                    },
+                ),
+            ),
+            output_map={"ok": OperandRef.temp("ok")},
+            max_effect=Effect.PROPOSE,
+            max_fuel=4,
+        )
+        interface = SelfInterface(
+            components=registry,
+            runtime=library.runtime,
+            capabilities=library,
+            control=InternalController(InternalControlConfig(
+                mode="live",
+                max_executions_per_step=1,
+                max_step_cost=1.0,
+            )),
+            triggers=(ProgramTrigger("proposer", inputs={"score": 2.0}),),
+        )
+        interface.capabilities.register_program(
+            proposer, capability_id="proposer", authority="propose_only",
+        )
+        report = interface.begin_step(
+            SnapshotView(clock=2, version=1, core={"0": 1.0}),
+        )
+        self.assertIsNotNone(report.control_report)
+        self.assertEqual(len(report.control_report.action_results), 1)
+        receipt = report.control_report.receipts[0]
+        self.assertEqual(receipt.status, "executed")
+        self.assertEqual(receipt.result["staged_attributes"], 1)
+        self.assertEqual(receipt.result["staged_predictions"], 1)
+        self.assertEqual(receipt.result["staged_proposals"], 1)
+        self.assertEqual(receipt.result["staged_graph_edits"], 1)
+        self.assertEqual(report.committed_attributes, 1)
+        self.assertEqual(report.issued_predictions, 1)
+        self.assertEqual(len(report.control_report.receipts), 1)
+        self.assertEqual(component.invoked, [])
+        self.assertEqual(
+            sorted(item["operation"] for item in report.staged_proposals),
+            ["act", "other"],
+        )
+        attribute = interface.attributes.get("passive", "action_attr")
+        self.assertIsNotNone(attribute)
+        self.assertEqual(attribute.value, 3.0)
+        self.assertEqual(attribute.confidence, 0.9)
+        self.assertEqual(len(interface.residuals.pending), 1)
+        pending = interface.residuals.pending[0]
+        self.assertEqual(pending.target, "core:0")
+        self.assertEqual(pending.due_clock, 3)
+        self.assertEqual(pending.source, "component")
+        self.assertEqual(pending.predicted, 3.0)
+        self.assertEqual(pending.baseline, 1.0)
+        self.assertEqual(
+            interface.edges.snapshot_edges(),
+            (EdgeView("0", "1", "association", 3.0),),
+        )
+        self.assertIsNotNone(report.graph_report)
+        self.assertEqual(
+            [item.status for item in report.graph_report.receipts],
+            ["applied"],
+        )
+        self.assertEqual(
+            [entry.capability_id for entry in interface.audit.entries],
+            ["proposer", "probe.act_prog"],
+        )
+        settled = interface.finish_step(
+            SnapshotView(clock=3, version=2, core={"0": 4.0}),
+        )
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(settled[0].status, "settled")
+        self.assertAlmostEqual(settled[0].error, 1.0)
+        self.assertAlmostEqual(settled[0].baseline_error, 3.0)
+        self.assertAlmostEqual(settled[0].gain, 2.0)
+        self.assertTrue(settled[0].improved)
+        self.assertEqual(
+            interface.attributes.get("passive", "action_attr").status,
+            "settled",
+        )
+        interface.reset_runtime_state()
+        self.assertEqual(len(interface.attributes), 0)
+        self.assertEqual(interface.residuals.pending, ())
+        self.assertEqual(len(interface.edges), 0)
+        self.assertEqual(interface.audit.entries, ())
+        self.assertEqual(interface.control.receipts, ())
 
     def test_self_interface_begin_step_control_modes_and_loop_shadow(self):
         def make_interface(mode):

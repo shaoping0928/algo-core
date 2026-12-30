@@ -2,7 +2,7 @@
 
 更新时间：2026-12-29
 
-当前实现基线提交：`ecbde04`
+上一轮归档基线提交：`ecbde04`（后续阶段以 `git log` 最新 self-interface 提交为准）
 
 实现目录：`core/self_interface/`
 
@@ -220,7 +220,7 @@
 
 ## 4. 测试与验证矩阵
 
-当前相关回归命令共 **137 项测试通过**。其中本轮 self-interface 专项测试 70 项：
+当前相关回归命令共 **138 项测试通过**。其中本轮 self-interface 专项测试 71 项：
 
 | 测试文件 | 项数 | 覆盖重点 |
 | --- | ---: | --- |
@@ -229,7 +229,7 @@
 | `tests/test_self_interface_composition.py` | 7 | 静态组合、标签重命名、effect ceiling、组件程序注册/注销/原子性 |
 | `tests/test_self_interface_runtime.py` | 5 | 审计、V2 snapshot 构建、System facade、action 程序绑定与版本固定 |
 | `tests/test_self_interface_lifecycle.py` | 8 | 属性提交、残差结算、begin/finish 生命周期、冻结快照隔离、loop trigger 集成 |
-| `tests/test_self_interface_control.py` | 4 | off/shadow/live、预算、receipt、失败隔离、共享打分选择策略 |
+| `tests/test_self_interface_control.py` | 5 | off/shadow/live、预算、receipt、失败隔离、共享打分选择策略、live action staged 输出提交 |
 | `tests/test_self_interface_graph_control.py` | 4 | 图 overlay 提交、shadow/live、tombstone、容量、快照合并、loop 集成 |
 | `tests/test_self_interface_dynamic_call.py` | 3 | 动态调用预算/深度/递归/类型/effect、能力库解析、staging 透传 |
 | `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
@@ -274,7 +274,7 @@
   tests.test_operation_system -q
 ```
 
-结果：`Ran 137 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+结果：`Ran 138 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
 
 ### 契约不变量对应关系
 
@@ -313,17 +313,19 @@
    - 当前仅普通 `evaluate(details=True)` 启用；
    - review / paired 评测路径暂未运行 shadow 诊断。
 
-5. **控制 live 动作的 staged 输出**
-   - 控制层执行绑定 capability 动作时，程序自身的 staged predictions/attributes 目前计入 receipt/审计，但未自动提交到属性/残差层；
-   - 后续需明确 live action 输出的提交边界。
-
-6. **层存储统一**
+5. **层存储统一**
    - 被动层 `PassiveAttributeField` 与程序 `ProgramAttributeStore` 在快照层合并，但底层仍是两个存储；
    - 后续可统一属性后端或明确持久化/衰减策略。
 
-7. **检查点版本迁移**
+6. **检查点版本迁移**
    - 当前 `CHECKPOINT_VERSION = 1`，恢复要求 capability 签名和容量配置一致；
    - 尚无版本迁移/downgrade 逻辑。
+
+已在本阶段补齐：
+
+- 控制层 live 绑定 capability 动作的 staged attributes / predictions / graph edits 会在同一 snapshot 边界提交；
+- 动作自身的 staged proposals 只进入 `StepReport.staged_proposals`，不在同一步递归再次控制；
+- 该路径已由 `tests/test_self_interface_control.py::test_live_action_staged_outputs_commit_without_recursive_control` 覆盖。
 
 ---
 
