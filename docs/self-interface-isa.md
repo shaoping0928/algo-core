@@ -467,11 +467,17 @@ core/self_interface/
   - `PointerRetention` 仍负责候选生成、候选状态预测、配对 trial 与规则池应用，但不再私有一份选择和权限判定逻辑。
 - `SelfInterface.begin_step` 集成：有 staged proposals 且 control 非 `off` 时运行控制策略，`StepReport.control_report` 返回选择/receipts；`reset_runtime_state` 清空 receipts；`control.set_mode` 支持显式切换 shadow/live/off。
 - `SelfInterface.evaluation_shadow()`：创建隔离只读诊断副本，复用 runtime/capabilities/components/passive 的只读引用，使用全新 audit/attributes/residuals/edges 和强制 `control.mode="shadow"`，因此评测不会执行内部操作或授予权限。
-- `_evaluate(details=True)` 的 shadow 诊断（仅当存在 triggers，且非 review 路径）：
+- `_evaluate(details=True)` 的 shadow 诊断（存在 triggers 时）：
   - 每个 evaluation world 独立重置 shadow，pre-action 构建快照并调用 `begin_step`，真实下一步调用 `finish_step`，world 结束调用 `end_episode`；
   - 不修改真实 `SelfInterface` 的任何动态状态（clock/audit/attributes/residuals/edges/control receipts 保持逐位不变）；
   - 聚合输出 `result["self_interface"]`：`steps/triggered/failures/failure_samples`、预测 issue/settled/valid/invalid/cancelled/improved、mean error/baseline_error/gain、control/graph receipts、audit events；failure samples 最多 4 条；
   - `details=False` 不运行 shadow 诊断，保持原有评测摘要。
+- `evaluation.py` + review/paired 路径 shadow 诊断：
+  - `new_shadow_diagnostic / record_shadow_reports / merge_shadow_diagnostic / shadow_diagnostic_summary` 统一诊断聚合与汇总 schema；
+  - `ReviewShadowCollector` 线程安全聚合器，挂在 `_stage_review_view()` 上并在嵌套 view 间共享；
+  - `_evaluate(review=True)` 仅当 review view 有 collector 且存在 triggers 时运行隔离 shadow，每个 review rollout 结束后把统计 merge 进 collector；
+  - review 方法在 `collector.has_activity` 时把 `collector.summary()` 附到返回报告 `report["self_interface"]`：`review_world_rule_control / review_search_control / review_stage_progress_control / review_fast_risk / review_event_rule_control`；
+  - 没有 triggers 的 review 流程不运行 shadow、不新增报告字段，保持既有行为。
 - 动态 `call` 指令：
   - 语法：`Instruction("call", inputs=..., outputs=..., params={"capability_id": ..., "version": optional})`，输入/输出按被调程序声明顺序绑定；
   - `ProgramRuntime.validate/execute` 支持 `call_resolver`，`CapabilityLibrary` 自动注入自身解析器；
@@ -502,11 +508,10 @@ core/self_interface/
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_graph_convergence.py`（3 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_replay.py`（6 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、EdgeBank 写回/恢复、检查点恢复、真实 step 回放、环境 seed/action 回放、evaluate shadow 诊断、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_graph_convergence.py`（3 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_review_diagnostics.py`（3 项）、`tests/test_self_interface_replay.py`（6 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、EdgeBank 写回/恢复、检查点恢复、真实 step 回放、环境 seed/action 回放、常规与 review/paired shadow 诊断、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
 - `PointerRetention` 的候选生成、配对 trial 与规则池应用仍作为规则池适配器保留；选择策略已共享 `select_scored`，后续可继续组件化。
 - `ProgramGraphStore` 写回仅覆盖整数节点 key（或自定义 `node_resolver`）与 `EDGE_KINDS`；其他 key/kind 仍为 overlay-only；`EdgeBank` 容量淘汰暂不回告 overlay。
-- `_evaluate` 的 review/paired 路径暂不运行 shadow 诊断（只覆盖常规 `details=True` 评测）。
 - 环境级回放要求 `env_factory` 对相同 seed/action 序列保持确定性；只校验记录字段，不保存/恢复任意环境的内部可变状态。

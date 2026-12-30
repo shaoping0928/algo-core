@@ -38,6 +38,13 @@ from .graph import (
     GraphWritebackReport,
     ProgramGraphStore,
 )
+from .evaluation import (
+    ReviewShadowCollector,
+    merge_shadow_diagnostic,
+    new_shadow_diagnostic,
+    record_shadow_reports,
+    shadow_diagnostic_summary,
+)
 from .interface import SelfInterface, SelfInterfaceConfig
 from .intrinsics import (
     ATTRIBUTE_LAYERS,
@@ -169,6 +176,7 @@ __all__ = [
     "ReplayResult",
     "ReplaySignal",
     "ReplayStep",
+    "ReviewShadowCollector",
     "ResidualReport",
     "ResidualTracker",
     "SelfInterface",
@@ -190,7 +198,11 @@ __all__ = [
     "default_intrinsics",
     "encode_checkpoint_value",
     "intrinsic_specs",
+    "merge_shadow_diagnostic",
+    "new_shadow_diagnostic",
+    "record_shadow_reports",
     "restore_self_interface",
+    "shadow_diagnostic_summary",
     "passive_prediction_program",
     "required_authority",
     "residual_gate_program",

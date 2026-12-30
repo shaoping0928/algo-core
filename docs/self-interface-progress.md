@@ -189,19 +189,19 @@
 - `ReplayLog.replay_environment(env_factory, verify=True, stop_on_mismatch=False, max_episodes=None)` 用记录 seed 重新构造环境并按记录 action 重放，比较 observation/next_observation/dopamine/pain/done，输出 `EnvironmentReplayResult`（支持 `ok`、mismatch 明细、verified=False 仅重放）；
 - 快照/step 支持 JSON-safe 编解码并纳入 checkpoint；`collect_round(replay_capacity>0)` 记录 seed 与 raw observations。
 
-`evaluate(details=True)`：
+`evaluation.py` 与 `evaluate`：
 
-- 存在 triggers 且非 review 路径时，创建 `evaluation_shadow()`；
-- 每个 world 独立 reset shadow；pre-action 运行 `begin_step`，真实下一状态运行 `finish_step`，world 结束 `end_episode`；
-- 聚合输出 `result["self_interface"]`：
-  - `mode = "shadow"`
-  - `worlds / steps / triggered / failures / failure_samples`
-  - `issued_predictions / committed_attributes`
-  - `reports / settled_predictions / valid_predictions / improved_predictions / improved_rate`
-  - `invalid_predictions / cancelled_predictions`
-  - `mean_error / mean_baseline_error / mean_gain`
-  - `control_selected / control_receipts / graph_receipts / audit_events`
-- 不修改真实 `SelfInterface` 的任何动态状态；`details=False` 不运行诊断。
+- `new_shadow_diagnostic / record_shadow_reports / merge_shadow_diagnostic / shadow_diagnostic_summary` 统一诊断 schema 与汇总；
+- `ReviewShadowCollector` 提供线程安全聚合，挂载到 `_stage_review_view()` 并在嵌套 view 间共享；
+- 常规 `evaluate(details=True)`：
+  - 存在 triggers 时创建 `evaluation_shadow()`；
+  - 每个 world 独立 reset shadow；pre-action 运行 `begin_step`，真实下一状态运行 `finish_step`，world 结束 `end_episode`；
+  - 聚合输出 `result["self_interface"]`，字段包含 `mode/worlds/steps/triggered/failures/failure_samples`、预测 issue/settled/valid/improved/invalid/cancelled、mean error/baseline_error/gain、control/graph receipts、audit events；
+- review / paired 路径：
+  - `_evaluate(review=True)` 在存在 triggers 且 review view 有 collector 时运行同样的隔离 shadow，每个 rollout 结束后 merge 到 collector；
+  - `review_world_rule_control / review_search_control / review_stage_progress_control / review_fast_risk / review_event_rule_control` 在 collector 有活动时附加 `report["self_interface"]`；
+  - 没有 triggers 的 review 流程不运行 shadow、不新增报告字段；
+- 均不修改真实 `SelfInterface` 的任何动态状态；`details=False` 的普通 evaluate 不运行诊断。
 
 ---
 
@@ -229,7 +229,7 @@
 
 ## 4. 测试与验证矩阵
 
-当前相关回归命令共 **151 项测试通过**。其中本轮 self-interface 专项测试 76 项：
+当前相关回归命令共 **154 项测试通过**。其中本轮 self-interface 专项测试 79 项：
 
 | 测试文件 | 项数 | 覆盖重点 |
 | --- | ---: | --- |
@@ -244,6 +244,7 @@
 | `tests/test_self_interface_dynamic_call.py` | 3 | 动态调用预算/深度/递归/类型/effect、能力库解析、staging 透传 |
 | `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
 | `tests/test_self_interface_evaluation.py` | 3 | evaluation_shadow 隔离、details shadow 诊断、无副作用验证 |
+| `tests/test_self_interface_review_diagnostics.py` | 3 | review collector 隔离/聚合、review 方法附加报告、诊断 merge/summary |
 | `tests/test_self_interface_replay.py` | 6 | replay step/codec、容量/克隆、collect_round 回放一致性、环境 seed/action 回放与 mismatch、checkpoint 集成 |
 | `tests/test_self_interface_package.py` | 3 | 新包导出、旧 wrapper 兼容、单入口配置、共享能力库 |
 
@@ -276,6 +277,7 @@
   tests.test_self_interface_dynamic_call `
   tests.test_self_interface_checkpoint `
   tests.test_self_interface_evaluation `
+  tests.test_self_interface_review_diagnostics `
   tests.test_self_interface_replay `
   tests.test_self_interface_package `
   tests.test_arch_component_protocol `
@@ -289,9 +291,9 @@
   tests.test_operation_system -q
 ```
 
-结果：`Ran 151 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+结果：`Ran 154 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
 
-补充：`tests.test_architecture`（100 项）同样通过。
+补充：扩展 review / 控制回归与核心架构回归共 142 项通过（含 `tests.test_arch_stage_control_review`、`tests.test_arch_control_attribution`、`tests.test_reflection_system`、`tests.test_arch_risk_control`、`tests.test_arch_event_control_stage2`、`tests.test_world_rule_review`、`tests.test_architecture`）。
 
 ### 契约不变量对应关系
 
@@ -329,8 +331,8 @@
    - 仍要求环境按 seed/action 确定性可复现，不保存/恢复任意环境内部可变状态。
 
 4. **评测 shadow 诊断范围**
-   - 当前仅普通 `evaluate(details=True)` 启用；
-   - review / paired 评测路径暂未运行 shadow 诊断。
+   - 普通 `evaluate(details=True)` 已覆盖；
+   - review / paired 路径通过 `ReviewShadowCollector` 聚合诊断并附加到 review 报告，未配置 triggers 时不运行且不增加字段。
 
 5. **层存储统一**
    - 被动层 `PassiveAttributeField` 与程序 `ProgramAttributeStore` 在快照层合并，但底层仍是两个存储；
@@ -349,14 +351,14 @@
   - `tests/test_self_interface_control.py::test_live_action_staged_outputs_commit_without_recursive_control`
   - `tests/test_self_interface_graph_convergence.py`（3 项）
 - 环境级回放：`ReplayLog` 记录 seed 与 raw observations；`replay_environment` 可重新驱动环境并报告 mismatch；对应 `tests/test_self_interface_replay.py` 新增 2 项。
+- review / paired shadow 诊断：新增 `evaluation.py` 统一诊断聚合/汇总，`ReviewShadowCollector` 挂载 review view，review 报告在存在 triggers 时附加 `self_interface` shadow 摘要；对应 `tests/test_self_interface_review_diagnostics.py`（3 项）。
 
 ---
 
 ## 6. 建议的后续实施顺序
 
 1. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
-2. **P2：review/paired shadow 诊断**：在隔离副本中运行 paired 评测的只读诊断。
-3. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
+2. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
 
 ---
 

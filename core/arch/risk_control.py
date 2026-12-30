@@ -53,6 +53,9 @@ def review_fast_risk(system, seed_base, pairs_per_window, confidence, calibratio
         report = review_control(rollout, seed_base=control_start, pairs_per_window=pairs_per_window,
                                 confidence=confidence, reserve=system._review_worlds.reserve)
     report.update(version=version, calibration=calibration)
+    collector = getattr(frozen, "_review_shadow_collector", None)
+    if collector is not None and collector.has_activity:
+        report["self_interface"] = collector.summary()
     bank.adopt_fast_risk_evidence(candidate)
     if report["approved"]:
         bank.fast_risk_approved_version = version

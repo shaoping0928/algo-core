@@ -580,6 +580,9 @@ def review_event_rule_control(system, seed_base: int, pairs_per_window: int = 8,
     report = review_control(rollout, seed_base=seed_base, pairs_per_window=pairs_per_window,
                             confidence=confidence, max_workers=max_workers)
     report.update(version=version)
+    collector = getattr(frozen, "_review_shadow_collector", None)
+    if collector is not None and collector.has_activity:
+        report["self_interface"] = collector.summary()
     if report["approved"]:
         guard.approved_version = version
     system.event_rule_review = deepcopy(report)
