@@ -349,6 +349,23 @@
   - 耗时 `203.86s`，baseline `199.44s`（约 +2%）。
 - 两臂逐轮训练/评测指标完全一致，说明在控制关闭、被动属性隔离的条件下，启用自身层没有改变真实任务上的默认决策行为。
 
+多任务扩展（`seed=0`，2 轮 × 500 帧，held-out 2 世界，结果分别在
+`results/self_interface/multitask_cartpole.json`、`multitask_pendulum.json`、
+`multitask_flappy.json`）：
+
+| 任务 | 初始 mean_steps | round 1 | round 2 | 提升 | 最终 mean_net_return |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DelayedCartPole | 10.0 | 98.5 | 111.0 | +101.0 | 109.0 |
+| DelayedPendulum | 26.5 | 385.0 | 400.0 | +373.5 | 400.0 |
+| Flappy（lag=3） | 25.0 | 72.0 | 112.0 | +87.0 | 110.0 |
+
+三个任务的 `baseline` 与 `self_interface` 指标逐轮一致；自身层每任务 1000 训练帧上
+执行 4000 次 trigger、0 失败，签发 1000 次 prediction、提交 1000 次 attribute，
+最近 64 条 residual 报告全部 `settled`，shadow control / graph receipt 各 1000 次且
+未写入 host（`graph_applied=0`），replay 1000/1024；`UnifiedSelfModel` 全部完成拟合，
+`state_mae` 分别为 0.01913 / 0.01080 / 0.01298（对照 baseline 0.29311 / 0.34706 / 0.02299）；
+最终 `evaluate(details=True)` 隔离 shadow 在三个任务上均 0 failure。
+
 ---
 
 ## 5. 已知边界与待完成项
