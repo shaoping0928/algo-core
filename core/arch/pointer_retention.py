@@ -296,6 +296,11 @@ class PointerRetention:
     evaluator: FeedbackTiming | None = None
     last_evaluation: dict | None = None
     following: RetentionTrial | None = None
+    control_policy: object = None
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("control_policy", None)
 
     @classmethod
     def create(cls, config):
@@ -371,36 +376,21 @@ class PointerRetention:
             utility=lambda predicted: _unified_pool_utility(frame.owner.bank, predicted),
             candidate_states=candidate_states,
         )
-        from ..self_interface.control import select_scored
-        decision = select_scored(
-            result["scores"],
-            baseline="keep",
-            margin=float(model.config.control_margin),
-            mode=model.config.control_mode,
-        )
-        selected = decision["selected"]
-        frame.control = dict(
-            mode=decision["mode"],
+        from ..self_interface.retention import RetentionControlPolicy
+        control = self.control_policy
+        if control is None:
+            control = RetentionControlPolicy(
+                mode=model.config.control_mode,
+                margin=float(model.config.control_margin),
+                baseline="keep",
+            )
+        decision = control.decide(result["scores"])
+        frame.control = control.frame_control(
+            decision,
             baseline_kind=choice.action.kind,
             baseline_preferred=bool(choice.preferred),
-            selected=selected,
-            scores={
-                name: float(value)
-                for name, value in decision["scores"].items()
-            },
         )
-        if not decision["applied"]:
-            return choice
-        if selected == "keep":
-            action = choice.action
-            if action.kind != "swap":
-                action = replace(action, kind="swap")
-            return replace(choice, action=action, preferred=False)
-        return replace(
-            choice,
-            action=replace(choice.action, kind=selected),
-            preferred=True,
-        )
+        return control.apply(choice, decision)
 
     def _authorized(self, choice):
         return (self.config.mode == "live" and self.policy.count >= self.config.min_pairs

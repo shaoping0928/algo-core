@@ -496,6 +496,7 @@ def build_search_system(
         ProgramRuntime,
         ReplayLog,
         ResidualTracker,
+        RetentionComponent,
         SelfInterface,
         SelfInterfaceConfig,
         UnifiedSelfConfig,
@@ -662,8 +663,10 @@ def build_search_system(
     # Reserve shared internal node IDs before fitting feature maps/readouts so
     # an opted-in unified graph keeps one consistent width.
     internal_transitions = None
+    retention_policy = None
     if stage_recall is not None and stage_recall.search.discovery is not None:
         retention = stage_recall.search.discovery.retention
+        retention_policy = retention
         if retention is not None:
             from .pointer_retention import pool_transitions
             internal_transitions = pool_transitions(
@@ -730,6 +733,14 @@ def build_search_system(
         component_registry.register(WorldModelComponent(world))
         if passive_field is not None:
             component_registry.register(PassiveAttributeComponent(passive_field))
+        if retention_policy is not None:
+            retention_kinds = (
+                ("swap", "defer") if retention_policy.defer else ("swap",)
+            )
+            component_registry.register(RetentionComponent(
+                lambda: planner.stage_recall.rules.retention,
+                kinds=retention_kinds,
+            ))
         # Keep protocol channels in the unified input space without expanding
         # the existing host feature maps unless callers bind them shared.
         component_registry.bind_node_bank(node_bank, shared=False)

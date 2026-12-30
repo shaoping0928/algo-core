@@ -108,6 +108,7 @@ from .replay import (
     ReplaySignal,
     ReplayStep,
 )
+from .retention import RetentionComponent, RetentionControlPolicy
 from .residual import PendingPrediction, ResidualReport, ResidualTracker
 from .session import ProgramTrigger, StepReport
 from .unified import (
@@ -179,6 +180,8 @@ __all__ = [
     "ReviewShadowCollector",
     "ResidualReport",
     "ResidualTracker",
+    "RetentionComponent",
+    "RetentionControlPolicy",
     "SelfInterface",
     "SelfInterfaceConfig",
     "SnapshotView",

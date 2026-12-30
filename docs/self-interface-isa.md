@@ -463,8 +463,13 @@ core/self_interface/
   - receipts 有界（`history_capacity`）。
 - `select_scored` 共享打分选择策略：
   - 统一处理 `off / shadow / live` 权限、确定性 argmax、baseline 与 `margin` 回退；
-  - `InternalController.select_scored(...)` 与 `PointerRetention._unified_choice` 共用同一选择函数；
+  - `InternalController.select_scored(...)`、`RetentionControlPolicy` 与 `PointerRetention._unified_choice` 共用同一选择函数；
   - `PointerRetention` 仍负责候选生成、候选状态预测、配对 trial 与规则池应用，但不再私有一份选择和权限判定逻辑。
+- `retention.py`：规则池 retention 的控制策略与组件适配：
+  - `RetentionControlPolicy` 封装 mode/margin/baseline 选择、`frame.control` 元数据构造与 choice 变换（`apply`），shadow/off 决策返回原 choice，live 才执行 baseline 或选中动作变换；
+  - `PointerRetention` 支持注入 `control_policy`，默认按 unified model 的 `control_mode / control_margin` 构造 `RetentionControlPolicy`，保持原有默认行为；
+  - `RetentionComponent` 通过组件协议暴露有界状态通道（`mode_live / policy_count / min_pairs / applied / evaluated / active / active_applied / active_waiting / following / last_gain / last_review_gain`）与声明的内部选择动作（`keep` + policy kinds），支持传入对象或惰性 resolver，并可选绑定显式 `execute(action, context)` 处理函数（未提供时调用报错，不默认修改状态）；
+  - `factory.py` 在启用 `component_protocol` 且配置了 retention 时自动注册 `retention` 组件；使用惰性 resolver 读取运行中的 `planner.stage_recall.rules.retention`，动作 kinds 与 `RetentionConfig.defer` 一致。
 - `SelfInterface.begin_step` 集成：有 staged proposals 且 control 非 `off` 时运行控制策略，`StepReport.control_report` 返回选择/receipts；`reset_runtime_state` 清空 receipts；`control.set_mode` 支持显式切换 shadow/live/off。
 - `SelfInterface.evaluation_shadow()`：创建隔离只读诊断副本，复用 runtime/capabilities/components/passive 的只读引用，使用全新 audit/attributes/residuals/edges 和强制 `control.mode="shadow"`，因此评测不会执行内部操作或授予权限。
 - `_evaluate(details=True)` 的 shadow 诊断（存在 triggers 时）：
@@ -508,10 +513,10 @@ core/self_interface/
 - `SelfInterfaceConfig` 增加 `attribute_capacity / residual_capacity / max_pending_predictions / program_triggers / internal_control / edge_capacity / edge_receipt_capacity / max_graph_edits_per_step`，与 `audit_capacity` 一起在 factory 中配置。
 - `loop.py` 的 `transition.info["self_interface"]` 在启用控制/图编辑时附带 `control_mode / control_receipts / control_selected` 以及 `graph_receipts / graph_applied`。
 - `factory.py`：启用任一自身层时创建共享 `ProgramRuntime / CapabilityLibrary`，并传给 `ComponentRegistry` 与 `SelfInterface`；默认关闭时行为不变。
-- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_graph_convergence.py`（3 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_review_diagnostics.py`（3 项）、`tests/test_self_interface_replay.py`（6 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、图编辑提交、EdgeBank 写回/恢复、检查点恢复、真实 step 回放、环境 seed/action 回放、常规与 review/paired shadow 诊断、loop 集成和 authority。
+- 测试：`tests/test_self_interface_isa.py`（19 项）、`tests/test_self_interface_capabilities.py`（7 项）、`tests/test_self_interface_composition.py`（7 项）、`tests/test_self_interface_runtime.py`（5 项）、`tests/test_self_interface_lifecycle.py`（8 项）、`tests/test_self_interface_control.py`（5 项）、`tests/test_self_interface_graph_control.py`（4 项）、`tests/test_self_interface_graph_convergence.py`（3 项）、`tests/test_self_interface_dynamic_call.py`（3 项）、`tests/test_self_interface_checkpoint.py`（3 项）、`tests/test_self_interface_evaluation.py`（3 项）、`tests/test_self_interface_review_diagnostics.py`（3 项）、`tests/test_self_interface_retention.py`（5 项）、`tests/test_self_interface_replay.py`（6 项）以及既有组件协议/自身测试覆盖类型、地址、参数、预算与异常、staged 无副作用、图原语、组合、动态调用、能力版本、组件程序、action 绑定、审计、V2 快照、属性层、残差结算、触发器生命周期、内部控制权限/预算/receipt、live 动作输出提交、共享选择策略、retention 策略注入/组件通道与惰性绑定、图编辑提交、EdgeBank 写回/恢复、检查点恢复、真实 step 回放、环境 seed/action 回放、常规与 review/paired shadow 诊断、loop 集成和 authority。
 
 尚未实现（后续切片）：
 
-- `PointerRetention` 的候选生成、配对 trial 与规则池应用仍作为规则池适配器保留；选择策略已共享 `select_scored`，后续可继续组件化。
+- `PointerRetention` 的候选生成、配对 trial、review 与规则池应用仍留在 `pointer_retention.py`；控制策略和状态/动作组件协议已收敛，组件动作的实际执行需宿主显式提供 `execute` 处理函数。
 - `ProgramGraphStore` 写回仅覆盖整数节点 key（或自定义 `node_resolver`）与 `EDGE_KINDS`；其他 key/kind 仍为 overlay-only；`EdgeBank` 容量淘汰暂不回告 overlay。
 - 环境级回放要求 `env_factory` 对相同 seed/action 序列保持确定性；只校验记录字段，不保存/恢复任意环境的内部可变状态。

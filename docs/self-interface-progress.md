@@ -147,7 +147,20 @@
   - 未知动作、过期、低分、预算不足、执行失败均产生明确 receipt；
 - `select_scored(...)` 共享打分策略：
   - 统一 `off / shadow / live`、确定性 argmax、baseline margin 回退；
-  - `InternalController.select_scored` 与 `PointerRetention._unified_choice` 共用。
+  - `InternalController.select_scored`、`RetentionControlPolicy` 与 `PointerRetention._unified_choice` 共用。
+
+`retention.py`（规则池 retention 组件化）：
+
+- `RetentionControlPolicy`：
+  - 封装 mode/margin/baseline 的 `select_scored` 决策；
+  - `frame_control(...)` 生成 `frame.control` 元数据（mode/baseline_kind/baseline_preferred/selected/scores）；
+  - `apply(choice, decision)` 在 shadow/off 时原样返回 choice，live 时执行 baseline 或选中动作变换。
+- `PointerRetention` 支持注入 `control_policy`；未注入时按 unified model 配置构造默认策略，保持既有默认行为。
+- `RetentionComponent`：
+  - 通过 `ComponentRegistry` 暴露有界状态通道：`mode_live / policy_count / min_pairs / applied / evaluated / active / active_applied / active_waiting / following / last_gain / last_review_gain`；
+  - 暴露声明的内部选择动作：`keep` + policy kinds（`swap`，以及 `defer=True` 时的 `defer`）；
+  - 支持直接传入 retention 对象或惰性 resolver；可选显式 `execute(action, context)` 处理函数，未提供时调用报错，不默认修改状态。
+- `factory.py`：`component_protocol=True` 且配置 retention 时自动注册 `retention` 组件，使用惰性 resolver 绑定运行中的 `planner.stage_recall.rules.retention`，动作 kinds 与 `RetentionConfig.defer` 一致。
 
 `graph.py`：
 
@@ -222,6 +235,7 @@
 | `21b2bcb` | shared scored internal selection policy with retention |
 | `7e3d5ce` | isolated shadow diagnostics for detailed evaluation |
 | `ecbde04` | bounded real-step replay log and lifecycle replay |
+| `f3e36ef` | shadow diagnostics for review and paired evaluations |
 
 更早的原型检查点：`d4a5008`。
 
@@ -229,7 +243,7 @@
 
 ## 4. 测试与验证矩阵
 
-当前相关回归命令共 **154 项测试通过**。其中本轮 self-interface 专项测试 79 项：
+当前相关回归命令共 **159 项测试通过**。其中本轮 self-interface 专项测试 84 项：
 
 | 测试文件 | 项数 | 覆盖重点 |
 | --- | ---: | --- |
@@ -245,6 +259,7 @@
 | `tests/test_self_interface_checkpoint.py` | 3 | codec、完整状态快照往返、恢复后结算、校验与原子性 |
 | `tests/test_self_interface_evaluation.py` | 3 | evaluation_shadow 隔离、details shadow 诊断、无副作用验证 |
 | `tests/test_self_interface_review_diagnostics.py` | 3 | review collector 隔离/聚合、review 方法附加报告、诊断 merge/summary |
+| `tests/test_self_interface_retention.py` | 5 | retention 组件通道/动作/执行路由、控制策略边界与校验、策略注入、factory 自动注册与惰性同步 |
 | `tests/test_self_interface_replay.py` | 6 | replay step/codec、容量/克隆、collect_round 回放一致性、环境 seed/action 回放与 mismatch、checkpoint 集成 |
 | `tests/test_self_interface_package.py` | 3 | 新包导出、旧 wrapper 兼容、单入口配置、共享能力库 |
 
@@ -278,6 +293,7 @@
   tests.test_self_interface_checkpoint `
   tests.test_self_interface_evaluation `
   tests.test_self_interface_review_diagnostics `
+  tests.test_self_interface_retention `
   tests.test_self_interface_replay `
   tests.test_self_interface_package `
   tests.test_arch_component_protocol `
@@ -291,9 +307,9 @@
   tests.test_operation_system -q
 ```
 
-结果：`Ran 154 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
+结果：`Ran 159 tests ... OK`，`py_compile` 与 `git diff --check` 通过。
 
-补充：扩展 review / 控制回归与核心架构回归共 142 项通过（含 `tests.test_arch_stage_control_review`、`tests.test_arch_control_attribution`、`tests.test_reflection_system`、`tests.test_arch_risk_control`、`tests.test_arch_event_control_stage2`、`tests.test_world_rule_review`、`tests.test_architecture`）。
+补充：扩展 review / 控制回归与核心架构回归共 142 项通过（含 `tests.test_arch_stage_control_review`、`tests.test_arch_control_attribution`、`tests.test_reflection_system`、`tests.test_arch_risk_control`、`tests.test_arch_event_control_stage2`、`tests.test_world_rule_review`、`tests.test_architecture`）；加上 `tests.test_stage_recall` 等 retention/factory 相关回归共 54 项通过。
 
 ### 契约不变量对应关系
 
@@ -320,10 +336,11 @@
    - `EdgeBank` 自身容量淘汰可能移除已镜像边，而 overlay 仍保存该编辑；后续可增加 host 淘汰回执/同步；
    - `EdgeBank.fixed_weight` 显式边不参与 support 归一化，清除 override 时恢复原始 host 权重与 sign。
 
-2. **`PointerRetention` 仍未完全组件化**
-   - 选择策略已共享 `select_scored`；
+2. **`PointerRetention` 组件化边界**
+   - 选择策略已抽到 `RetentionControlPolicy` 并支持注入，默认行为不变；
+   - 状态通道与动作声明已通过 `RetentionComponent` 接入组件协议，factory 自动注册并惰性绑定运行时 retention；
    - 候选生成、paired trial、review 与规则池应用逻辑仍留在 `pointer_retention.py`；
-   - 后续可将候选与执行进一步收敛到组件协议。
+   - 组件动作执行需宿主显式提供 `execute` 处理函数，未提供时调用报错，不默认修改状态。
 
 3. **回放范围**
    - `ReplayLog.replay` 重放真实 step 的 `SnapshotView` 与 SelfInterface 生命周期；
@@ -352,13 +369,13 @@
   - `tests/test_self_interface_graph_convergence.py`（3 项）
 - 环境级回放：`ReplayLog` 记录 seed 与 raw observations；`replay_environment` 可重新驱动环境并报告 mismatch；对应 `tests/test_self_interface_replay.py` 新增 2 项。
 - review / paired shadow 诊断：新增 `evaluation.py` 统一诊断聚合/汇总，`ReviewShadowCollector` 挂载 review view，review 报告在存在 triggers 时附加 `self_interface` shadow 摘要；对应 `tests/test_self_interface_review_diagnostics.py`（3 项）。
+- `PointerRetention` 组件化：新增 `retention.py`，`RetentionControlPolicy` 统一选择策略、frame 元数据与 choice 变换并支持注入；`RetentionComponent` 通过组件协议暴露状态通道与动作声明，factory 在启用组件协议时自动注册并惰性绑定运行时 retention；对应 `tests/test_self_interface_retention.py`（5 项）。
 
 ---
 
 ## 6. 建议的后续实施顺序
 
-1. **P1：`PointerRetention` 组件化**：通过组件协议暴露规则池候选与执行，让选择策略与控制层完全解耦。
-2. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
+1. **P3：统一属性后端与检查点迁移**：合并属性存储语义，增加 checkpoint schema 迁移。
 
 ---
 
