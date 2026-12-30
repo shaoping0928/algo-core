@@ -214,9 +214,13 @@ def _register_programs(system):
 
 
 def _build_system(task, seed, *, with_self_interface, rounds, frames,
-                  unified_epochs):
+                  unified_epochs, replay_size=0):
     recipe = RECIPES[task]
     cap = int(recipe["cap"])
+    replay_capacity = (
+        int(replay_size) if int(replay_size) > 0
+        else max(2000, int(rounds) * int(frames))
+    )
     config = SystemConfig(
         rounds=int(rounds),
         steps_per_round=max(1, int(frames) // max(int(rounds), 1)),
@@ -227,7 +231,7 @@ def _build_system(task, seed, *, with_self_interface, rounds, frames,
         epsilon_decay=0.65,
         min_epsilon=0.05,
         max_history=4,
-        replay_size=2000,
+        replay_size=replay_capacity,
         seed=int(seed),
         curiosity_weight=float(recipe["curiosity_weight"]),
         decision_noise=float(recipe["decision_noise"]),
@@ -266,6 +270,18 @@ def _metrics(report):
         "success_rate": float(report["success_rate"]),
         "mean_return": float(report["mean_return"]),
         "mean_net_return": float(report["mean_net_return"]),
+    }
+
+
+def _data_summary(rows):
+    actions = Counter(int(row.action) for row in rows)
+    return {
+        "frames": len(rows),
+        "episodes": len({int(row.episode) for row in rows}),
+        "actions": {str(key): int(value) for key, value in sorted(actions.items())},
+        "dopamine_sum": float(sum(float(row.signal.dopamine) for row in rows)),
+        "pain_frames": int(sum(float(row.signal.pain) > 0.5 for row in rows)),
+        "terminal_frames": int(sum(bool(row.signal.done) for row in rows)),
     }
 
 
@@ -361,6 +377,7 @@ def run_arm(task, seed, *, with_self_interface, args):
         task, seed, with_self_interface=with_self_interface,
         rounds=args.rounds, frames=args.frames_per_round,
         unified_epochs=args.unified_epochs,
+        replay_size=args.replay_size,
     )
     eval_seed_base = 2_000_000 + int(seed) * 1000
     initial = system.evaluate(
@@ -416,6 +433,7 @@ def run_arm(task, seed, *, with_self_interface, args):
         "seed": int(seed),
         "arm": "self_interface" if with_self_interface else "baseline",
         "initial": _metrics(initial),
+        "training_data": _data_summary(all_rows),
         "rounds": history,
         "final": _metrics(final_details),
         "elapsed_seconds": round(time.perf_counter() - started, 2),
@@ -465,6 +483,7 @@ def main(argv=None):
     parser.add_argument("--arms", default="baseline,self_interface")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--frames-per-round", type=int, default=500)
+    parser.add_argument("--replay-size", type=int, default=0)
     parser.add_argument("--worlds", type=int, default=5)
     parser.add_argument("--unified-epochs", type=int, default=8)
     parser.add_argument(
