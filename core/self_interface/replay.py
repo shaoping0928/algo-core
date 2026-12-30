@@ -359,18 +359,34 @@ class ReplayLog:
     ) -> ReplayStep | None:
         if not self.enabled:
             return None
+
+        def integer(value, name):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, np.integer),
+            ):
+                raise ValueError(f"{name} must be an integer")
+            return int(value)
+
         if isinstance(signal, ReplaySignal):
             replay_signal = signal
         else:
+            def number(value, name):
+                if isinstance(value, (bool, np.bool_)):
+                    raise ValueError(f"{name} must be numeric")
+                try:
+                    return float(value)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"{name} must be numeric") from exc
+
             replay_signal = ReplaySignal(
-                dopamine=float(getattr(signal, "dopamine", 0.0)),
-                pain=float(getattr(signal, "pain", 0.0)),
+                dopamine=number(getattr(signal, "dopamine", 0.0), "dopamine"),
+                pain=number(getattr(signal, "pain", 0.0), "pain"),
                 done=bool(getattr(signal, "done", False)),
             )
         return self.append(ReplayStep(
-            episode=int(episode),
-            step=int(step),
-            action=int(action),
+            episode=integer(episode, "episode"),
+            step=integer(step, "step"),
+            action=integer(action, "action"),
             signal=replay_signal,
             before=before,
             after=after,
@@ -499,8 +515,8 @@ class ReplayLog:
                 )
             episodes += 1
             env = env_factory(seed)
-            obs = np.asarray(env.reset(), dtype=float).reshape(-1)
             try:
+                obs = np.asarray(env.reset(), dtype=float).reshape(-1)
                 for step in group:
                     next_obs_raw, signal, done = env.step(step.action)
                     next_obs = np.asarray(

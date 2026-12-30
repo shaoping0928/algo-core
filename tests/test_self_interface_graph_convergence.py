@@ -131,6 +131,22 @@ class EdgeBankExplicitTests(unittest.TestCase):
         self.assertAlmostEqual(restored.weight, 2.0 / 3.0)
         self.assertEqual(bank.summary()["blocked"], 0)
 
+        # Association keys are symmetric: explicit edits must canonicalize so
+        # unsorted endpoints override/block the stored host edge in place.
+        reversed_override = bank.set_explicit_edge(1, 0, "association", -0.4)
+        self.assertIs(reversed_override, original)
+        self.assertEqual((reversed_override.source, reversed_override.target), (0, 1))
+        self.assertEqual(reversed_override.sign, -1)
+        self.assertAlmostEqual(reversed_override.fixed_weight, 0.4)
+        self.assertEqual(len(bank.edges_of("association")), 1)
+        self.assertTrue(bank.clear_explicit_edge(1, 0, "association"))
+        self.assertAlmostEqual(original.weight, 2.0 / 3.0)
+        self.assertEqual(original.sign, 1)
+        self.assertTrue(bank.block_explicit_edge(1, 0, "association"))
+        self.assertEqual(bank.edges_of("association"), [])
+        self.assertTrue(bank.unblock_edge(1, 0, "association"))
+        self.assertEqual(len(bank.edges_of("association")), 1)
+
         with self.assertRaises(ValueError):
             bank.set_explicit_edge(0, 1, "unknown_kind", 0.5)
         with self.assertRaises(ValueError):

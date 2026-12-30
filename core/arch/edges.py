@@ -434,6 +434,8 @@ class EdgeBank:
         target = self._explicit_node(target, "target")
         if kind not in EDGE_KINDS:
             raise ValueError("unknown edge kind: %s" % kind)
+        if kind == "association" and source != target and source > target:
+            source, target = target, source
         action = None if action is None else int(action)
         lag = int(lag)
         region = None if region is None else int(region)

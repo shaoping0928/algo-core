@@ -244,6 +244,19 @@ class ReplayValueTests(unittest.TestCase):
         )
         self.assertEqual(recorded.episode, 10)
         self.assertEqual(log.latest.signal.dopamine, 1.0)
+        for bad_kwargs in (
+            {"episode": True},
+            {"step": 1.5},
+            {"action": False},
+            {"signal": type("S", (), {"dopamine": True})()},
+        ):
+            kwargs = dict(
+                episode=10, step=1, action=2,
+                signal=ReplaySignal(), before=_snapshot(0), after=_snapshot(1),
+            )
+            kwargs.update(bad_kwargs)
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                log.record(**kwargs)
         with self.assertRaises(TypeError):
             log.append(object())
         log.clear()
@@ -458,6 +471,22 @@ class ReplayLifecycleTests(unittest.TestCase):
         missing_log.append(no_seed)
         with self.assertRaises(ValueError):
             missing_log.replay_environment(_SeedEnv)
+
+        closed = []
+
+        class _BrokenResetEnv:
+            def __init__(self, seed):
+                self.seed = seed
+
+            def reset(self):
+                raise RuntimeError("reset failed")
+
+            def close(self):
+                closed.append(self.seed)
+
+        with self.assertRaisesRegex(RuntimeError, "reset failed"):
+            log.replay_environment(_BrokenResetEnv)
+        self.assertEqual(closed, [5])
 
         inconsistent = ReplayLog(capacity=2)
         inconsistent.append(step)

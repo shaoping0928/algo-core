@@ -54,6 +54,7 @@ def _predict_program():
 class _FakeReflection:
     trial_version = None
     approved_version = None
+    last_review = None
 
     def review(self, version, worlds, run_world, *, seed_base,
                pairs_per_window, confidence):
@@ -130,7 +131,8 @@ class ReviewShadowDiagnosticTests(unittest.TestCase):
 
     def test_review_method_attaches_shadow_diagnostics(self):
         system = self._system()
-        system._reflection = lambda: _FakeReflection()
+        reflection = _FakeReflection()
+        system._reflection = lambda: reflection
         system._review_worlds = ReviewWorlds(system.config.seed)
         before = system.self_interface.checkpoint()
         report = system.review_search_control(
@@ -149,7 +151,24 @@ class ReviewShadowDiagnosticTests(unittest.TestCase):
         self.assertEqual(
             summary["mean_error"] >= 0.0, True,
         )
+        # The stored review copy stays consistent with the returned report.
+        self.assertEqual(reflection.last_review, report)
+        self.assertIsNot(reflection.last_review, report)
         self.assertEqual(system.self_interface.checkpoint(), before)
+
+        # Without a self interface / triggers, review behavior is unchanged.
+        plain = build_search_system(
+            Stream,
+            SystemConfig(max_episode_steps=2, steps_per_round=2,
+                         horizon=1, epsilon=0.0),
+            node_circuit_gpu=False, n_trees=2, ensemble_rounds=1,
+        )
+        plain._reflection = lambda: _FakeReflection()
+        plain._review_worlds = ReviewWorlds(plain.config.seed)
+        plain_report = plain.review_search_control(
+            seed_base=7600, pairs_per_window=1,
+        )
+        self.assertNotIn("self_interface", plain_report)
 
     def test_diagnostic_merge_and_summary_helpers(self):
         left = new_shadow_diagnostic()

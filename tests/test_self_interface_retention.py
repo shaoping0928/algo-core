@@ -87,6 +87,10 @@ class RetentionComponentTests(unittest.TestCase):
         ])
         with self.assertRaises(ValueError):
             RetentionComponent(None)
+        with self.assertRaises(ValueError):
+            RetentionComponent(retention, kinds="swap")
+        with self.assertRaises(ValueError):
+            RetentionComponent(retention, kinds=())
         bad = RetentionComponent(
             retention, execute=lambda action, context: "not-a-mapping",
         )

@@ -371,6 +371,11 @@
 - 环境级回放：`ReplayLog` 记录 seed 与 raw observations；`replay_environment` 可重新驱动环境并报告 mismatch；对应 `tests/test_self_interface_replay.py` 新增 2 项。
 - review / paired shadow 诊断：新增 `evaluation.py` 统一诊断聚合/汇总，`ReviewShadowCollector` 挂载 review view，review 报告在存在 triggers 时附加 `self_interface` shadow 摘要；对应 `tests/test_self_interface_review_diagnostics.py`（3 项）。
 - `PointerRetention` 组件化：新增 `retention.py`，`RetentionControlPolicy` 统一选择策略、frame 元数据与 choice 变换并支持注入；`RetentionComponent` 通过组件协议暴露状态通道与动作声明，factory 在启用组件协议时自动注册并惰性绑定运行时 retention；对应 `tests/test_self_interface_retention.py`（5 项）。
+- 近期代码审查修复：
+  - `EdgeBank` explicit-edge API 对 `association` 端点做规范排序，避免非排序 key 在写回时绕过已有对称 host edge 并产生重复边；
+  - `review_world_rule_control` / `review_search_control` 在附加 `self_interface` 诊断后同步更新 `last_review`，保持存储副本与返回报告一致；
+  - `ReplayLog.record` 严格校验整数输入并拒绝 bool/非法 signal 数值；`replay_environment` 在 `env.reset()` 异常时仍保证 `env.close()` 执行；
+  - `RetentionComponent` 拒绝将字符串误当作 `kinds` 序列。
 
 ---
 

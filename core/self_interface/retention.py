@@ -144,6 +144,8 @@ class RetentionComponent(ComponentAdapter):
             policy = getattr(resolved, "policy", None)
             kinds = tuple(getattr(policy, "kinds", ("swap",)) or ("swap",))
         else:
+            if isinstance(kinds, (str, bytes)):
+                raise ValueError("kinds must be a sequence of action names")
             kinds = tuple(kinds)
             if not kinds or any(
                 not isinstance(item, str) or not item for item in kinds

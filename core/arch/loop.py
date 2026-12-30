@@ -2033,7 +2033,10 @@ class System:
 
         report = control.review(self.world.rule_bank.learners, self._review_worlds, run_world,
                                 seed_base=seed_base, pairs_per_window=pairs_per_window, confidence=confidence)
-        return self._attach_review_shadow(frozen, report)
+        self._attach_review_shadow(frozen, report)
+        if isinstance(report, dict) and "self_interface" in report:
+            control.last_review = copy.deepcopy(report)
+        return report
 
     def review_search_control(self, *, seed_base: int, pairs_per_window: int = 8, confidence: float = 2.):
         """Explicit validation on fresh worlds, separate from ordinary evaluation."""
@@ -2047,7 +2050,10 @@ class System:
 
         report = reflection.review(self.world.signal_version, self._review_worlds, run_world,
                                    seed_base=seed_base, pairs_per_window=pairs_per_window, confidence=confidence)
-        return self._attach_review_shadow(frozen, report)
+        self._attach_review_shadow(frozen, report)
+        if isinstance(report, dict) and "self_interface" in report:
+            reflection.last_review = copy.deepcopy(report)
+        return report
 
     def _stage_review_view(self, *, planning_only=False):
         """Separate episode cursors and use counters while sharing fitted weights."""
