@@ -97,7 +97,7 @@ def main():
             key: evaluation[key]
             for key in (
                 "worlds", "mean_steps", "median_steps", "max_steps",
-                "mean_pipes", "max_pipes",
+                "mean_passed", "max_passed",
             )
         },
         "evaluation_rows": evaluation["rows"],

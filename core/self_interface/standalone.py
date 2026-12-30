@@ -425,7 +425,7 @@ def _self_monitor_program():
     )
 
 
-class OnlineFlappyController:
+class OnlineSelfController:
     """Task-agnostic online transition/risk learner + planner in new package."""
 
     def __init__(
@@ -436,6 +436,7 @@ class OnlineFlappyController:
         hidden_dims: Sequence[int] = (32, 16),
         epochs: int = 16,
         seed: int = 0,
+        max_plan_sequences: int = 32,
     ) -> None:
         self.action_space = tuple(int(a) for a in action_space)
         self.obs_dim = int(obs_dim)
@@ -453,6 +454,14 @@ class OnlineFlappyController:
         self.rng = np.random.RandomState(int(seed))
         self.learn_updates = 0
         self.episodes = 0
+        n_actions = max(len(self.action_space), 1)
+        horizon = 1
+        while (
+            horizon < 8
+            and n_actions ** (horizon + 1) <= int(max_plan_sequences)
+        ):
+            horizon += 1
+        self.plan_horizon = horizon
 
     def features(self, obs: np.ndarray, action: int) -> np.ndarray:
         return np.concatenate((
@@ -467,11 +476,13 @@ class OnlineFlappyController:
         return delta, hazard
 
     def choose_action(self, obs: np.ndarray, *, explore: bool = True,
-                      epsilon: float = 0.0, horizon: int = 5) -> int:
+                      epsilon: float = 0.0, horizon: int | None = None) -> int:
         if explore and (not self.model.ready or self.rng.rand() < epsilon):
             return int(self.action_space[self.rng.randint(len(self.action_space))])
         if not self.model.ready:
             return int(self.action_space[self.rng.randint(len(self.action_space))])
+        if horizon is None:
+            horizon = self.plan_horizon
         horizon = max(int(horizon), 1)
         sequences = [(int(a),) for a in self.action_space]
         for _ in range(1, horizon):
@@ -666,18 +677,21 @@ class OnlineFlappyController:
             rows.append({
                 "seed": int(env_seed),
                 "steps": int(steps),
-                "pipes": int(getattr(env, "passed", 0)),
+                "passed": int(getattr(env, "passed", 0)),
                 "pain": float(total_pain),
                 "dopamine": float(total_dopamine),
             })
         steps = [row["steps"] for row in rows]
-        pipes = [row["pipes"] for row in rows]
+        passed = [row["passed"] for row in rows]
         return {
             "worlds": len(rows),
             "mean_steps": float(np.mean(steps)) if steps else 0.0,
             "median_steps": float(np.median(steps)) if steps else 0.0,
             "max_steps": int(max(steps)) if steps else 0,
-            "mean_pipes": float(np.mean(pipes)) if pipes else 0.0,
-            "max_pipes": int(max(pipes)) if pipes else 0,
+            "mean_passed": float(np.mean(passed)) if passed else 0.0,
+            "max_passed": int(max(passed)) if passed else 0,
             "rows": rows,
         }
+
+
+OnlineFlappyController = OnlineSelfController

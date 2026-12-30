@@ -392,6 +392,19 @@
   cap、平均 `5.0` 个管道；额外 20 世界（seeds `100..119`）平均 `459.8` 步、17/20
   到达 cap；随机策略基线平均 `11.45` 步；耗时 `7.94s`。
 
+最新独立入口多任务评测（`probes/multitask_standalone_self_interface.py`，
+每任务 5000 帧真实自操控反馈，3 个训练种子，8 个 held-out 世界，无 V2 `System.fit`）：
+
+| 任务 | 观测/动作/cap | 3 种子 held-out 平均步数 | 随机基线 | 平均通过/结果 |
+| --- | --- | ---: | ---: | --- |
+| DelayedCartPole | 5 / 2 / 500 | `483.7` | 18.6 | 基本到 cap |
+| DelayedPendulum | 3 / 3 / 400 | `62.0` | 69.5 | 尚未稳定超过随机 |
+| Flappy | 6 / 2 / 500 | `318.0` | 11.4 | 平均 2.96 管道，单种子可到 cap |
+| DelayedMountainCar | 3 / 3 / 200 | `200.0` | 200.0 | 未通过任何目标，仍超时 |
+
+所有任务与种子上：新包 standalone runtime 的 ISA trigger、live control、graph edit、
+residual、replay 均 0 失败；`self_interface` 资源容量均有界。
+
 ---
 
 ## 5. 已知边界与待完成项
