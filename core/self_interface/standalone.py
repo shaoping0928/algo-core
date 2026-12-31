@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from ..arch.decision_improvement import Decision, DecisionImprover
 from .adapters import one_step_actions
 from .attributes import ProgramAttributeStore
 from .audit import ProgramAuditLog
@@ -529,9 +530,24 @@ def _bind_program():
     )
 
 
+@dataclass(frozen=True)
+class _ForecastTrial:
+    """One vote bound to two specific forecasts issued for the same action."""
+
+    clock: int
+    action: int
+    full: int
+    linear: int
+    vote: Decision | None
+
+
 class SelfInterfaceRuntime:
     """New-package-only runtime: owns triggers, attributes, residuals, control,
-    graph edits and replay over real environment steps."""
+    graph edits and replay over real environment steps.
+
+    With forecast_choice, matched one-step errors can train a proposal rule.
+    Set forecast_experience=False to use the original moving average alone.
+    """
 
     def __init__(
         self,
@@ -543,7 +559,10 @@ class SelfInterfaceRuntime:
         replay_capacity: int = 512,
         control_mode: str = "live",
         forecast_choice: bool = False,
+        forecast_experience: bool = True,
     ) -> None:
+        if type(forecast_experience) is not bool:
+            raise TypeError("forecast_experience must be a boolean")
         self.components = ComponentRegistry()
         self.policy_component = PolicyRuntimeComponent("policy")
         self.components.register(self.policy_component)
@@ -592,6 +611,11 @@ class SelfInterfaceRuntime:
             authority="propose_only",
         )
         self._forecast_heads = {}
+        self.forecast_gate = None
+        self._forecast_trial: _ForecastTrial | None = None
+        self._previous_errors = (0., 0.)
+        self._changed_suggestions = 0
+        self._suggested_gain_sum = 0.
         if forecast_choice:
             # The old tick and fixed example edge are diagnostics only. This
             # arm competes on the entire observation without privileged axes.
@@ -613,9 +637,15 @@ class SelfInterfaceRuntime:
                     _proposal_program(operation), capability_id=operation,
                     authority="propose_only",
                 )
+            if forecast_experience:
+                self.forecast_gate = DecisionImprover((
+                    "planned_action", "linear_gain", "linear_dynamics", "prediction_ready",
+                    "previous_full_error", "previous_linear_error",
+                ))
+            score = "linear_score" if forecast_experience else "linear_gain"
             self.interface.register_trigger(ProgramTrigger("use_full", inputs={"score": 0.0}))
             self.interface.register_trigger(ProgramTrigger(
-                "use_linear", input_refs={"score": "self:policy.linear_gain"},
+                "use_linear", input_refs={"score": f"self:policy.{score}"},
             ))
         self.triggered = 0
         self.failures = 0
@@ -638,10 +668,27 @@ class SelfInterfaceRuntime:
         )
 
     def snapshot(self, obs: np.ndarray, *, planned_action=None, clock=None) -> SnapshotView:
+        return self._snapshot_and_vote(obs, planned_action=planned_action, clock=clock)[0]
+
+    def _snapshot_and_vote(self, obs, *, planned_action=None, clock=None):
         clock = self.clock if clock is None else clock
         channels = self.components.read()
         if planned_action is not None:
             channels["policy.planned_action"] = int(planned_action)
+        vote = None
+        if self.forecast_gate is not None:
+            gain = channels["policy.linear_gain"]
+            channels["policy.linear_score"] = gain
+            if planned_action is not None and self.interface.control.mode != "off":
+                # Both heads and the external action are still fixed. Only the
+                # proposal score may change, with the normal authority check.
+                vote = self.forecast_gate.decide((
+                    channels["policy.planned_action"], gain, channels["policy.linear_dynamics"],
+                    channels["policy.prediction_ready"], *self._previous_errors,
+                ), gain > 0.)
+                if vote.suggested != vote.initial:
+                    channels["policy.linear_score"] = 1. if vote.suggested else -1.
+                channels["policy.forecast_revision"] = vote.revision
         core = {str(i): float(value) for i, value in enumerate(obs)}
         core["observation"] = np.array(obs, dtype=float, copy=True)
         return SnapshotView(
@@ -652,11 +699,33 @@ class SelfInterfaceRuntime:
             attributes=dict(self.interface.attributes.as_mapping()),
             residuals=self.interface.residuals.snapshot(),
             edges=self.interface.edges.snapshot_edges(),
-        )
+        ), vote
+
+    def _issued_pair(self, snapshot, previous, vote):
+        action = snapshot.channels.get("policy.planned_action")
+        if action is None:
+            return None
+        ids = {}
+        for pending in self.interface.residuals.pending:
+            head = self._forecast_heads.get((pending.capability_id, pending.capability_version))
+            if (not head or pending.prediction_id in previous
+                    or pending.issued_clock != snapshot.clock or pending.state_version != snapshot.version
+                    or pending.source != "candidate" or pending.target != "core:observation"
+                    or pending.horizon != 1 or pending.action_id != action):
+                continue
+            if head in ids:
+                return None
+            ids[head] = pending.prediction_id
+        if "full" in ids and "linear" in ids:
+            return _ForecastTrial(snapshot.clock, action, ids["full"], ids["linear"], vote)
+        return None
 
     def begin(self, obs: np.ndarray, *, planned_action=None, predictor=None) -> SnapshotView:
-        snapshot = self.snapshot(obs, planned_action=planned_action)
+        snapshot, vote = self._snapshot_and_vote(obs, planned_action=planned_action)
+        previous = {p.prediction_id for p in self.interface.residuals.pending} if self._forecast_heads else ()
         report = self.interface.begin_step(snapshot, predictor=predictor)
+        if self._forecast_heads:
+            self._forecast_trial = self._issued_pair(snapshot, previous, vote)
         self.operations = report.operations
         self.operation_counts.update(f"{o.action}/{o.status}" for o in report.operations)
         self.triggered += len(report.results)
@@ -666,16 +735,28 @@ class SelfInterfaceRuntime:
     def finish(self, next_obs: np.ndarray, *, executed_action: int | None = None) -> SnapshotView:
         snapshot = self.snapshot(next_obs, clock=self.clock + 1)
         facts = self.interface.finish_step(snapshot, executed_action=executed_action)
-        # A missed arm, different action, or different horizon is not a pair.
+        trial, self._forecast_trial = self._forecast_trial, None
+        if trial is None or trial.action != executed_action or snapshot.clock != trial.clock + 1:
+            return snapshot
         errors = {}
         for report in facts:
             head = self._forecast_heads.get((report.capability_id, report.capability_version))
             if (head and report.status == "settled" and report.target == "core:observation"
-                    and report.action_id == executed_action and executed_action is not None
-                    and report.horizon == 1):
+                    and report.prediction_id == (trial.full if head == "full" else trial.linear)
+                    and report.action_id == trial.action and report.source == "candidate"
+                    and report.issued_clock == trial.clock and report.due_clock == snapshot.clock
+                    and report.settled_clock == snapshot.clock):
                 errors[head] = report.error
         if "full" in errors and "linear" in errors:
             gain = errors["full"] - errors["linear"]
+            self._previous_errors = errors["full"], errors["linear"]
+            if trial.vote is not None and self.interface.control.mode != "off":
+                self.forecast_gate = self.forecast_gate.updated(trial.vote, gain)
+                # Same-action forecast advantage over the EMA proposal. This
+                # does not measure the outcome of a different external action.
+                change = trial.vote.suggested - trial.vote.initial
+                self._changed_suggestions += abs(change)
+                self._suggested_gain_sum += change * gain
             self.paired_gain_sum += gain
             rate = self.interface.residuals.ema_rate if self.paired_forecasts else 1.0
             self.policy_component.linear_gain += rate * (gain - self.policy_component.linear_gain)
@@ -684,6 +765,7 @@ class SelfInterfaceRuntime:
 
     def end_episode(self, reason: str = "episode_end") -> None:
         self.interface.end_episode(reason)
+        self._forecast_trial = None
 
     def record_step(
         self,
@@ -749,6 +831,13 @@ class SelfInterfaceRuntime:
             "operation_counts": dict(self.operation_counts),
             "paired_forecasts": self.paired_forecasts,
             "mean_linear_gain": self.paired_gain_sum / max(self.paired_forecasts, 1),
+            **({"forecast_experience": {
+                "pairs": self.forecast_gate.count,
+                "changed_suggestions": self._changed_suggestions,
+                "mean_suggested_gain": self._suggested_gain_sum / max(self.forecast_gate.count, 1),
+                "rule": self.forecast_gate.active.expression if self.forecast_gate.active else None,
+                "events": deepcopy(self.forecast_gate.events),
+            }} if self.forecast_gate is not None else {}),
         }
 
 

@@ -78,9 +78,14 @@ class NodeDecisionPolicy:
     sharing its weights across all objects and slots.
     """
 
-    def __init__(self, names, kinds, *, capacity=128, seed=0):
+    # Older checkpoints and existing decision sites allow extrapolation.
+    limit_to_support = False
+    _bounds = None
+
+    def __init__(self, names, kinds, *, capacity=128, seed=0, limit_to_support=False):
         self.names, self.kinds = tuple(names), tuple(kinds)
-        if (not self.names or not self.kinds or type(capacity) is not int or capacity < 1
+        if (not self.names or not self.kinds or type(limit_to_support) is not bool
+                or type(capacity) is not int or capacity < 1
                 or type(seed) is not int or not 0 <= seed < 2**32):
             raise ValueError("invalid internal decision configuration")
         if any(not isinstance(k, str) or not k for k in self.names + self.kinds):
@@ -91,6 +96,7 @@ class NodeDecisionPolicy:
         self.bank = NodeBank([Node(i, name, "observed", i, i + 1, True)
                               for i, name in enumerate(columns)])
         self.capacity, self.seed = capacity, seed
+        self.limit_to_support = limit_to_support
         self.count = 0
         self.history = ()
         self._model = None
@@ -98,7 +104,12 @@ class NodeDecisionPolicy:
     def _state(self, action):
         if action.kind not in self.kinds or len(action.readings) != len(self.names):
             raise ValueError("action does not match internal node layout")
-        values = action.readings + tuple(float(action.kind == k) for k in self.kinds)
+        readings = action.readings
+        if self._bounds is not None:
+            # Evaluate within the fitted sample range. Raw readings remain on
+            # the choice and enter the next fit, expanding the range with evidence.
+            readings = tuple(min(hi, max(lo, x)) for x, (lo, hi) in zip(readings, self._bounds, strict=True))
+        values = readings + tuple(float(action.kind == k) for k in self.kinds)
         return self.bank.annotate(State(values))
 
     def advantage(self, action):
@@ -151,13 +162,16 @@ class NodeDecisionPolicy:
         updated = copy(self)
         updated.count += 1
         updated.history = (*self.history, outcome)[-self.capacity:]
+        if self.limit_to_support:
+            columns = zip(*(s.choice.action.readings for s in updated.history), strict=True)
+            updated._bounds = tuple((min(c), max(c)) for c in columns)
         features = NodeFeatureMap(self.bank, include_edges=False, include_regions=False,
                                   rbf_centers=min(16, len(updated.history)), rbf_seed=self.seed)
         model = FittedQ(self.bank.dim, range(len(self.kinds) + 1), state_map=features, inner_iters=1,
                         gamma=0., ridge=1.)
         rows = []
         for sample in updated.history:
-            state = self._state(sample.choice.action)
+            state = updated._state(sample.choice.action)
             operation = 1 + self.kinds.index(sample.choice.action.kind)
             for action, gain in ((0, 0.), (operation, sample.gain)):
                 rows.append(StateTransition(state, action, state, Signal(dopamine=gain, done=True)))

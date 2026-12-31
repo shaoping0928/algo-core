@@ -11,6 +11,7 @@ from core.arch.types import State
 from .instruction_memory import InstructionMemory
 from .program import RuleProgram
 from .tape import Run, Tape
+from .trace_features import trace_features
 
 if TYPE_CHECKING:
     from .kernel import BoundExpression, FrozenForecast, ImmutableKernel
@@ -135,6 +136,7 @@ class ExecutionBatch:
                 be.image_ref = ref
             if committed and selected:
                 live = tuple(phases)
+                be.trace_features = trace_features(live)
                 live_ref = ref
                 live_cost = self.price * sum(run.cost for run in live)
 

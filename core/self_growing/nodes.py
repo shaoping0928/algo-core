@@ -428,6 +428,7 @@ class UnifiedNodeStore:
                 ex.live_mae_gain_sum = 0.0
                 ex.recent_err_ema = 0.0
                 ex.image = ex.image_ref = None
+                ex.trace_features = ()
                 self.expr_wakeups += 1
             return ex, False
         if be.expr_id in self.bound_exprs:

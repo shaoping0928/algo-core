@@ -85,7 +85,8 @@ class UnifiedKernelConfig:
     enable_paired_readout: bool = False
     # Spend duplicate leaf fits only when a residual split is nominated.
     enable_split_recombination: bool = False
-    # Record realized paths and predict edit effects without steering the actor.
+    # Record paths and predict edit effects. Enabled internal reviews can
+    # also read settled rule facts, without granting any additional authority.
     enable_rule_experience: bool = False
     enable_path_credit: bool = False
     enable_local_evidence: bool = False
@@ -98,8 +99,12 @@ class UnifiedKernelConfig:
     enable_shared_computations: bool = False
     # Opt-in reuse of verified parameterized macro operators lifted from rules.
     enable_lifted_operators: bool = False
+    # Extra guarded-copy compositions per wire_prev edit. No fixed timescales.
+    register_trials: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.register_trials) is not int or self.register_trials < 0:
+            raise ValueError("register_trials must be a nonnegative integer")
         object.__setattr__(self, "probability_ports", tuple(self.probability_ports))
         bounds = tuple((str(p), float(lo), float(hi)) for p, lo, hi in self.output_bounds)
         if any(not (isfinite(lo) and isfinite(hi) and lo < hi) or p in self.probability_ports

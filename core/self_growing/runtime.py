@@ -32,6 +32,7 @@ from .operators import (
     lift_expression,
 )
 from .revision_monitor import RevisionMonitor, _edit_op_name
+from .retention import RetentionPolicy
 from .stateful import diagnose_hidden_state, discover_stateful_program
 from .study_value import MemoryStudyGate
 
@@ -77,10 +78,12 @@ class GrowthConfig:
     stagnation_threshold: int = 4
     min_ctx_trials: int = 4
     enable_internal_operands: bool = True
+    # Paired forecasting assumes that the external observations are passive.
+    retention_mode: str = "off"
 
     @classmethod
     def recommended(cls, **overrides: Any) -> "GrowthConfig":
-        """Verified full v3.14 unified stack preset (bridge + revision + memory gate + gating + stateful + concepts)."""
+        """Full passive forecasting stack, including paired retention and revision decisions."""
         params: Dict[str, Any] = dict(
             enable_bidirectional_bridge=True,
             enable_local_revision=True,
@@ -88,6 +91,7 @@ class GrowthConfig:
             enable_conditional_gating=True,
             enable_stateful_growth=True,
             enable_derived_concepts=True,
+            retention_mode="active",
         )
         params.update(overrides)
         return cls(**params)
@@ -158,6 +162,9 @@ class SelfGrowingRuntime:
     ``UnifiedNodeStore`` (memory/storage) + ``ImmutableKernel`` (bus/MMU) + ``ExperienceProcessor`` (CPU).
     """
 
+    # Earlier checkpoints have no retention learner.
+    retention: RetentionPolicy | None = None
+
     def __init__(
         self,
         obs_names: Sequence[str],
@@ -166,9 +173,13 @@ class SelfGrowingRuntime:
         kernel_config: KernelConfig | None = None,
         growth_config: GrowthConfig | None = None,
         stream: str = "self_growing",
+        retention: RetentionPolicy | None = None,
     ) -> None:
         kcfg = kernel_config if kernel_config is not None else KernelConfig()
         self.gcfg = growth_config if growth_config is not None else GrowthConfig()
+        if retention is None and self.gcfg.retention_mode != "off":
+            retention = RetentionPolicy(mode=self.gcfg.retention_mode)
+        self.retention = retention.fork() if retention is not None else None
         self.store = UnifiedNodeStore(
             obs_names,
             context_names=context_names,
@@ -235,6 +246,8 @@ class SelfGrowingRuntime:
                    *(n for n in self.store.bank.input_ids if n.startswith("vm.")), "feedback.actual"}
         if any(name not in allowed for name, _ in program.inputs):
             raise ValueError("unknown program input")
+        if self.retention is not None:
+            self.retention.cancel(self, "external program proposal")
         cost = self.kernel.config.trial_cost
         origin = self.kernel.ledger.record(
             self.kernel.fact_clock, "study", "propose_program",
@@ -264,7 +277,10 @@ class SelfGrowingRuntime:
             "sm.study_roi": self.kernel.ledger.growth_kind_net_roi("study"),
         }
         state, node_map, _ = self.store.encode_working(obs, sm_overrides=sm_in, context_overrides=context)
-        return self.executor.predict(state, node_map)
+        receipt = self.executor.predict(state, node_map)
+        if self.retention is not None:
+            self.retention.predict_other(receipt)
+        return receipt
 
     def _nominate_operands(self, mat: Dict[str, np.ndarray], y_arr: np.ndarray, base_arr: np.ndarray) -> List[str]:
         """Coverage-aware operand nomination (linear + quadratic + magnitude-modulation + least-tried)."""
@@ -353,33 +369,52 @@ class SelfGrowingRuntime:
         return {"ran": True, "woken": []}, -cost - report["replay_cost"], rec.ref
 
     def _select_revision_anchor(self) -> Optional[BoundExpression]:
-        """Pick an existing verified/active ExprNode anchor for cheap local revision."""
-        active_exprs = [
-            be for be in self.store.active_exprs().values() if isinstance(be.expr, ExprNode)
-        ]
+        """Initial choice before consulting any learned comparison."""
+        active_exprs = list(self.store.active_exprs().values())
         if active_exprs:
             return min(active_exprs, key=lambda b: b.recent_err_ema)
         if self._last_anchor_id is not None:
             prev = self.store.bound_exprs.get(self._last_anchor_id)
-            if prev is not None and isinstance(prev.expr, ExprNode) and prev.shadow_verified:
+            if prev is not None and prev.shadow_verified:
                 return prev
         archived_verified = [
             be for be in self.store.archived_exprs().values()
-            if isinstance(be.expr, ExprNode) and be.shadow_verified
+            if be.shadow_verified
         ]
         if archived_verified:
             return max(archived_verified, key=lambda b: (b.live_uses, b.mean_shadow_gain))
         return None
 
     def _exec_revise(
-        self, fact_index: int, obs_vec: np.ndarray
+        self, fact_index: int, obs_vec: np.ndarray, *, anchor: BoundExpression | None = None
     ) -> Tuple[Dict[str, Any], float, Optional[OperationRef]]:
         """Processor instruction REVISE: self-monitored local revision of an existing rule anchor."""
         if self.revision_monitor is None:
             return {"ran": False, "reason": "disabled"}, 0.0, None
-        anchor = self._select_revision_anchor()
-        if anchor is None or not isinstance(anchor.expr, ExprNode):
+        if anchor is None:
+            anchor = self._select_revision_anchor()
+        if anchor is None:
             return {"ran": False, "reason": "no_anchor"}, 0.0, None
+        budget = min(int(self.gcfg.revision_budget), int(self.kernel.config.max_search_trials))
+        if budget <= 0:
+            return {"ran": False, "reason": "no_budget"}, 0.0, None
+        if isinstance(anchor.expr, RuleProgram):
+            from .program_revision import search_revision
+
+            window = min(self.gcfg.history_window, self.store.current_regime_len())
+            rows = self.store.settled_history(window, stop=fact_index + 1)
+            result = search_revision(anchor.expr, rows, budget=budget, min_gain=self.gcfg.min_holdout_rel_gain)
+            if not result.trials and not result.units:
+                return {"ran": False, "reason": "no_program_trial"}, 0.0, None
+            self.total_revisions += 1
+            self._steps_since_study = 0
+            gain = 0.
+            if result.before is not None and result.after is not None:
+                gain = (result.before - result.after) / max(result.before, 1e-8)
+            return self._commit_revision(
+                fact_index, obs_vec, anchor, result.program, budget=budget, trials_used=result.trials,
+                edit_kind="rebind", edit_op=result.edit, anc_va_mae=result.before,
+                va_mae=result.after, rel_gain=gain, units=result.units)
 
         extra_drive = self.executor.memory.operands() if self.gcfg.enable_internal_operands else ()
         derived_active = self.store.active_derived_names() if self.gcfg.enable_derived_concepts else ()
@@ -437,7 +472,6 @@ class SelfGrowingRuntime:
             if nm not in focus and len(focus) < self.gcfg.top_k_operands:
                 focus.append(nm)
 
-        budget = min(int(self.gcfg.revision_budget), int(self.kernel.config.max_search_trials))
         edits = self.revision_monitor.prioritize_edits(
             anchor.expr, focus, self.atomics, var_scores=var_scores, limit=budget
         )
@@ -547,8 +581,17 @@ class SelfGrowingRuntime:
                     edit_kind = "extend"
                     edit_op = "select"
 
+        return self._commit_revision(
+            fact_index, obs_vec, anchor, accepted_expr, budget=budget, trials_used=trials_used,
+            edit_kind=edit_kind, edit_op=edit_op, anc_va_mae=anc_va_mae, va_mae=va_mae,
+            rel_gain=rel_gain, accepted_scale=accepted_scale, accepted_bias=accepted_bias)
+
+    def _commit_revision(self, fact_index, obs_vec, anchor, accepted_expr, *, budget, trials_used,
+                         edit_kind, edit_op, anc_va_mae, va_mae, rel_gain,
+                         accepted_scale=1., accepted_bias=0., units=0):
+        """Charge trials once. Both syntax trees and Tapes must earn fresh verification."""
         self.total_search_trials += trials_used
-        rev_cost = trials_used * self.kernel.config.trial_cost
+        rev_cost = trials_used * self.kernel.config.trial_cost + units * self.kernel.config.eval_cost / 2
         self.kernel.total_cost_spent += rev_cost
         rev_rec = self.kernel.ledger.record(
             fact_index,
@@ -558,8 +601,14 @@ class SelfGrowingRuntime:
             target=anchor.expr_id,
             cost=rev_cost,
             reason=f"trials={trials_used},kind={edit_kind}",
+            details=dict(trials=trials_used, budget=budget, operator=edit_op, units=units,
+                         anchor_mae=anc_va_mae, proposed_mae=va_mae),
             is_growth_origin=True,
         )
+        history = self.kernel.ledger.growth_stats.get(anchor.origin_ref)
+        if history is not None:
+            history.revision_attempts += 1
+            history.revision_trials += trials_used
 
         accepted = False
         installed_id: Optional[str] = None
@@ -578,6 +627,8 @@ class SelfGrowingRuntime:
                 reg_be, is_new_be = self.store.register_bound_expr(be_new)
                 if is_new_be:
                     self._next_expr_id += 1
+                    if history is not None:
+                        history.children += 1
                 installed_id = reg_be.expr_id
                 accepted = True
                 self._stagnation_steps = 0
@@ -589,23 +640,20 @@ class SelfGrowingRuntime:
             self._stagnation_steps += 1
             self._revise_failures_this_regime += 1
 
-        attn_set = set(self.revision_monitor.recent_attention_names)
-        attn_hit = bool(accepted_expr is not None and (set(accepted_expr.referenced_vars()) & attn_set))
-        st_obj = self.store.bank.annotate(State(obs_vec))
-        self.revision_monitor.record_revision(
-            st_obj,
-            edit_kind=edit_kind,
-            op_name=edit_op,
-            anchor_depth=anchor.expr.depth(),
-            err_before=anc_va_mae,
-            err_after=va_mae,
-            trials_used=trials_used,
-            budget=budget,
-            accepted=accepted,
-            immediate_net=-rev_cost,
-            attn_hit=attn_hit,
-            origin_ref=rev_rec.ref,
-        )
+        if anc_va_mae is not None and va_mae is not None:
+            inputs = ()
+            if isinstance(accepted_expr, ExprNode):
+                inputs = accepted_expr.referenced_vars()
+            elif isinstance(accepted_expr, RuleProgram):
+                inputs = tuple(name for name, _ in accepted_expr.inputs)
+            depth = anchor.expr.depth() if isinstance(anchor.expr, ExprNode) else anchor.expr.tape.size
+            self.revision_monitor.record_revision(
+                self.store.bank.annotate(State(obs_vec)), edit_kind=edit_kind, op_name=edit_op,
+                anchor_depth=depth, err_before=anc_va_mae, err_after=va_mae, trials_used=trials_used,
+                budget=budget, accepted=accepted, immediate_net=-rev_cost,
+                attn_hit=bool(set(inputs).intersection(self.revision_monitor.recent_attention_names)),
+                origin_ref=rev_rec.ref,
+            )
         return (
             {
                 "ran": True,
@@ -1106,7 +1154,18 @@ class SelfGrowingRuntime:
 
     def settle(self, receipt: FrozenForecast, actual_y: float) -> Dict[str, Any]:
         """Settle frozen forecast, route royalties to processor, and dispatch next internal instruction."""
-        report = self.kernel.commit_fact(receipt, actual_y)
+        policy = self.retention
+        report = self.kernel.commit_fact(receipt, actual_y, review_retention=policy is not None)
+        if policy is not None and "initial_keep" in report:
+            policy.decide(self, receipt, report)
+        self._finish_fact(receipt, report)
+        if policy is not None:
+            policy.observe(self, receipt, report)
+        return report
+
+    def _finish_fact(self, receipt: FrozenForecast, report: Dict[str, Any]) -> None:
+        """Apply all consequences of the settled fact, including the retention decision."""
+        actual_y = report["actual_y"]
         cur_err = float(report["formal_err"])
         self._last_surprise = cur_err
         self._steps_since_study += 1
@@ -1126,7 +1185,7 @@ class SelfGrowingRuntime:
             if report["demoted"]:
                 for did in report["demoted"]:
                     be_d = self.store.bound_exprs.get(did)
-                    if be_d is not None and isinstance(be_d.expr, ExprNode) and be_d.shadow_verified:
+                    if be_d is not None and be_d.shadow_verified:
                         self._last_anchor_id = did
             boundary = receipt.fact_index if surprise_spike else max(0, receipt.fact_index - 2)
             self.store.mark_regime_boundary(boundary)
@@ -1304,9 +1363,10 @@ class SelfGrowingRuntime:
             self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
             instr_out.update(detail)
         elif chosen_instr == INSTR_REVISE:
-            detail, imm_net, oref = self._exec_revise(receipt.fact_index, receipt.obs_vec)
-            if detail.get("ran"):
-                self.processor.record_execution(ctx_key, chosen_instr, imm_net, origin_ref=oref)
+            anchor = self._select_revision_anchor()
+            if self.retention is not None and anchor is not None:
+                anchor = self.retention.choose_anchor(self, receipt, report, ctx_key, anchor)
+            detail = self._run_revision(receipt, ctx_key, anchor)
             instr_out.update(detail)
         elif chosen_instr == INSTR_STUDY:
             detail, imm_net, oref = self._exec_study(receipt.fact_index)
@@ -1325,4 +1385,10 @@ class SelfGrowingRuntime:
 
         report["royalties"] = [(str(r), round(v, 4)) for r, v in royalties]
         report["processor"] = instr_out
-        return report
+
+    def _run_revision(self, receipt, ctx_key, anchor):
+        """Execute the same processor instruction in either continuation."""
+        detail, imm_net, oref = self._exec_revise(receipt.fact_index, receipt.obs_vec, anchor=anchor)
+        if detail.get("ran"):
+            self.processor.record_execution(ctx_key, INSTR_REVISE, imm_net, origin_ref=oref)
+        return detail

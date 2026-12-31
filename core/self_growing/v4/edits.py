@@ -11,9 +11,8 @@ gating engine, and manual study-cooldown gates with:
        atomic ops + affine calibration.
      - ``branch``: wrap a conditional ``select(lt(g, c), L, R)`` branch over
        any graph node ``g`` with 1D threshold calibration.
-     - ``wire_prev``: wire a private state cell ``S`` (and optional first-order
-       delta ``V = S - S_prev``) to ANY graph node ``u`` via universal algebraic
-       wiring laws (``add`` / ``mul`` + their exact inverses ``sub`` / guarded ``div``).
+     - ``wire_prev``: wire private Tape cells via algebraic feedback or
+       compositions of observation-driven, conditionally enabled copies.
      - ``tune``: recalibrate or add a 1-node residual term to an active node.
      - ``shortcut``: distill an expensive multi-step rollout port into a direct
        cheap ``RuleProgram`` competing under the exact same F4 utility law.
@@ -38,6 +37,7 @@ from .graph import GraphNode, HistoryFrame, UnifiedGraph
 from .lifted import LiftedOperatorBank
 from .kernel import UnifiedKernel, _lcb_and_winrate
 from .memory import EpisodicMemoryBank, ReplayKeys, WritePolicy
+from .register_wiring import compile_registers, register_traces
 from .split_evidence import SplitEvidence, propose_split
 from .wire_batch import wire_losses
 
@@ -2708,11 +2708,7 @@ class AtomicGraphEditor:
         return node
 
     def _edit_wire_prev(self, port: str) -> Optional[GraphNode]:
-        """Atomic Edit 3: Wire a private state cell ``S`` (and optional delta ``dS``) onto Tape.
-
-        Zero hand-written task templates — purely the 4 universal algebraic state-wiring laws
-        (``add_accum``, ``add_track``, ``mul_track``, ``add_delta``) over ANY node in the unified graph!
-        """
+        """Fit a stateful program, then continue its exact image into validation."""
         # Allow wiring state on top of external inputs, other ports' active nodes, AND
         # already-active stateless nodes on THIS port (enabling natural multi-layer composition
         # like compose -> n0 = x0*x1, then wire_prev -> prev(S) + n0 for nonlinear bias drift!).
@@ -2830,12 +2826,29 @@ class AtomicGraphEditor:
                     losses[i] = np.inf if img is None else np.mean(errs[2:])
         scores = losses + np.asarray([1e-4 * p.tape.size for p, *_ in programs])
         winner = int(np.argmin(scores))
-        if not isfinite(scores[winner]):
-            return None
         prog, deps, label, d_expr = programs[winner]
         law = wirings[winner][0]
         canon = f"wire_prev|{law}|{d_expr.canonical_key() if d_expr is not None else 'none'}"
-        if self.graph.has_canonical(port, canon):
+        # A register is not forced to store the last target. Its writer and
+        # enable signals compete on the same fit prefix as the original wirings.
+        best = float(scores[winner])
+        count = 0
+        for name, gates, values in register_traces(mat_tr, self.kernel.config.register_trials):
+            count += 1
+            scale, bias, loss = _fit_affine_1d(values[2:], y_tr[2:], probabilistic=is_prob)
+            score = loss + 1e-4 * (len(gates) + 2)
+            if not scale or not score < best:
+                continue
+            prog = compile_registers(name, gates, scale, bias)
+            deps = tuple(key for key, _ in prog.inputs)
+            canon = f"wire_prev|register|{(name, gates)!r}"
+            label = f"{scale:.4g} * register({name}, writes={gates!r}) {bias:+.4g}"
+            best = score
+        if count:
+            self.kernel.charge_cost(count * self.kernel.config.trial_cost,
+                                    phase="edit", kind="register_trials", target=port,
+                                    details={"trials": count})
+        if not isfinite(best) or self.graph.has_canonical(port, canon):
             return None
         img_tr, _, _ = _roll_program_causally(prog, tr_frames, port, probabilistic=is_prob)
         if img_tr is None:

@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .rule_experience import RULE_OBSERVATIONS, rule_observations
+
 if TYPE_CHECKING:
     from .agent import UnifiedSelfGrowingAgent
     from .kernel import FrozenStep
@@ -50,11 +52,18 @@ class InternalPolicy:
         from .kernel import UnifiedKernelConfig
 
         self.owner = owner
+        sources = _SOURCES
+        if owner.kernel.config.enable_rule_experience:
+            sources += RULE_OBSERVATIONS
         self.model = model or UnifiedSelfGrowingAgent(
-            _SOURCES, ("reuse", "study"), memory_max_slots=0, seed=seed,
+            sources, ("reuse", "study"), memory_max_slots=0, seed=seed,
             stream="internal", kernel_config=UnifiedKernelConfig(max_shadow_per_port=1),
             sparse_inputs=True,
         )
+        # Restored programs refer to the original operand layout. Preserve it
+        # even on older streams that already collected rule facts.
+        self.observe_rules = (owner.kernel.config.enable_rule_experience
+                              and set(RULE_OBSERVATIONS).issubset(self.model.graph.input_names))
         self.model.sparse_inputs = True
         self.model.editor.non_temporal_ports.update(self.model.graph.target_names)
         self.model.editor.isolate_target_ports = True
@@ -136,6 +145,8 @@ class InternalPolicy:
                        inactive=float(op == "recall"), support=len(nd.selection_losses),
                        gain=sum(b - e for e, b in nd.selection_losses) / max(1, len(nd.selection_losses)),
                        dependents=sum(n.is_active and nid in n.deps for n in graph.nodes.values()))
+            if self.observe_rules:
+                row.update(rule_observations(nd, graph.history))
         row.update(prediction=pred, reference=ref, cost=cost)
         fr = self.model.preview(row) if read_only else self.model.predict(row)
         sign = fr.formal_preds["reuse"] > 0.

@@ -23,6 +23,14 @@ class GrowthCreditStats:
     royalty_earned: float = 0.0
     credit_events: int = 0
     unique_facts_credited: int = 0
+    revision_attempts: int = 0
+    revision_trials: int = 0
+    children: int = 0
+    child_promotions: int = 0
+    child_uses: int = 0
+    child_gain: float = 0.
+    reuse_uses: int = 0
+    reuse_gain: float = 0.
 
     @property
     def net_value(self) -> float:
@@ -145,6 +153,33 @@ class ProvenanceLedger:
             self.kind_royalty[st.growth_kind] += share
             credited.append((ref, share))
         return credited
+
+    def revision_parent(self, ref: OperationRef) -> GrowthCreditStats | None:
+        """Only a genuinely new binding has the revision as its origin."""
+        record = self.records.get(ref)
+        if record and ref.lane == "revise" and record.parents:
+            return self.growth_stats.get(record.parents[0])
+        return None
+
+    def record_use(self, ref: OperationRef, lifted: Sequence[OperationRef], net: float) -> None:
+        """One formal use per settled fact. Keep losses as well as wins.
+
+        A direct revision and reuse via lifted code can overlap. Each source
+        gets at most one reuse observation, even in a diamond. These counters
+        are readings, never additional payments to the decision maker.
+        """
+        parent = self.revision_parent(ref)
+        if parent is not None:
+            parent.child_uses += 1
+            parent.child_gain += net
+        sources = set()
+        for op in lifted:
+            sources.update(p for p, _ in self.ancestors(op))
+        for source in sources - {ref}:
+            stats = self.growth_stats.get(source)
+            if stats is not None:
+                stats.reuse_uses += 1
+                stats.reuse_gain += net
 
     def growth_kind_net_roi(self, growth_kind: str) -> float:
         """Empirical average net return per growth event of ``growth_kind``."""

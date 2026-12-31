@@ -5,6 +5,22 @@ from core.arch import InternalAction, NodeDecisionPolicy, PairedOutcome
 
 
 class NodeDecisionTests(unittest.TestCase):
+    def test_empirical_bounds_only_apply_at_prediction_and_follow_the_window(self):
+        policy = NodeDecisionPolicy(("cost",), ("revise",), capacity=2, limit_to_support=True)
+
+        def query(x):
+            return policy.choose([InternalAction("revise", (), (x,))])
+
+        for x, gain in ((1., -1.), (1.001, 1.)):
+            policy = policy.updated(PairedOutcome(query(x), 0., gain))
+        far = query(20.)
+        self.assertEqual(far.expected, query(1.001).expected)
+        self.assertEqual(far.action.readings, (20.,))
+        policy = policy.updated(PairedOutcome(far, 0., -1.))
+        self.assertEqual(query(-5.).expected, query(1.001).expected)
+        self.assertLess(query(20.).expected, 0.)
+        self.assertGreater(query(1.001).expected, 0.)
+
     def test_an_untried_operation_cannot_take_credit_from_another_operation(self):
         policy = NodeDecisionPolicy(("load",), ("write", "wait"))
         write = InternalAction("write", (1,), (.5,))

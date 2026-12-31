@@ -1,7 +1,8 @@
 """One immutable forecast, its real outcome, and sparse aggregates of reached paths.
 
-Independent of promotion, control and royalties. No graph reference survives a
-step. A recorded parent/child edge describes data flow, not causal improvement.
+An internal review may read settled facts without changing promotion or credit.
+No graph reference survives a step. A parent/child edge describes data flow,
+not causal improvement.
 """
 from __future__ import annotations
 
@@ -51,6 +52,60 @@ class RuleFact:
     def decode(cls, fields):
         return cls(**{**fields, "run": RuleRun.decode(fields["run"]),
                       "consumers": tuple(fields["consumers"])})
+
+
+# Keep the existing internal input layout when this observation stream is off.
+RULE_OBSERVATIONS = (
+    "rule_steps", "rule_deps", "rule_stateful", "shadow_runs", "shadow_gain",
+    "active_runs", "active_gain", "output_runs", "path_runs", "distinct_paths",
+    "reached_deps", "consumer_uses", "consumer_gain",
+)
+
+
+def rule_observations(node, history):
+    """Read one version from the bounded, already settled frame history.
+
+    A consumer comparison describes the loss change across a realized edge,
+    not causal credit. Never compare two output units or count the mere
+    presence of a dependency in an unexecuted branch as a use.
+    """
+    from .origin_credit import _version
+
+    version = tuple(_version(node))
+    shadow = active = outputs = known = reached = uses = 0
+    shadow_delta = active_delta = consumer_delta = 0.
+    paths = set()
+    for frame in history:
+        if node.target_port not in frame.targets:
+            continue
+        fact = next((f for f in frame.rules if f.run.node == node.node_id
+                     and f.run.version == version and not f.historical_only), None)
+        if fact is None:
+            continue
+        if fact.run.shadow:
+            shadow += 1
+            shadow_delta += fact.formal_loss - fact.loss
+            continue
+        active += 1
+        active_delta += fact.baseline_loss - fact.loss
+        outputs += fact.role in ("direct", "assisted")
+        if fact.run.path is not None:
+            known += 1
+            paths.add(fact.run.path)
+            reached += len(fact.run.deps)
+        if fact.consumers:
+            for child in frame.rules:
+                if (child.run.node in fact.consumers and child.run.port == node.target_port
+                        and not child.run.shadow and not child.historical_only):
+                    uses += 1
+                    consumer_delta += fact.loss - child.loss
+    return dict(
+        rule_steps=node.program.split, rule_deps=len(node.deps), rule_stateful=int(node.stateful),
+        shadow_runs=shadow, shadow_gain=shadow_delta / max(1, shadow),
+        active_runs=active, active_gain=active_delta / max(1, active), output_runs=outputs,
+        path_runs=known, distinct_paths=len(paths), reached_deps=reached / max(1, known),
+        consumer_uses=uses, consumer_gain=consumer_delta / max(1, uses),
+    )
 
 
 def resolve_runs(frozen, targets, loss, *, compare_abstention=False):

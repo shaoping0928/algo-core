@@ -45,6 +45,7 @@ from .operators import (
 )
 from .program import RuleProgram
 from .recursive import RecursiveConfig, RecursiveRuntime
+from .retention import RetentionPolicy
 from .revision_monitor import EDIT_KINDS, RevisionMonitor
 from .stateful import (
     HiddenStateReading,
@@ -124,6 +125,7 @@ __all__ = [
     "MetaStrategyRuntime",
     "ProvenanceLedger",
     "RecursiveConfig",
+    "RetentionPolicy",
     "RecursiveRuntime",
     "RevisionMonitor",
     "RuleProgram",

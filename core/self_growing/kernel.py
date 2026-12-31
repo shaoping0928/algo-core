@@ -77,6 +77,7 @@ class BoundExpression:
         default=None, init=False, repr=False, compare=False)
     image: Tape | None = None
     image_ref: OperationRef | None = None
+    trace_features: tuple[float, ...] = ()
 
     @property
     def mean_shadow_gain(self) -> float:
@@ -216,7 +217,8 @@ class ImmutableKernel:
         self.total_cost_spent += receipt.eval_cost_spent
         return receipt
 
-    def commit_fact(self, receipt: FrozenForecast, actual_y: float) -> Dict[str, Any]:
+    def commit_fact(self, receipt: FrozenForecast, actual_y: float, *,
+                    review_retention: bool = False) -> Dict[str, Any]:
         """Settle one frozen forecast against real ``actual_y``, update v2 predictor, store & shadow gates."""
         # Fact coordinates may coincide across independent runtimes.
         if self._pending is None or receipt is not self._pending:
@@ -307,6 +309,9 @@ class ImmutableKernel:
             promoted = [eid for eid in promoted if bound_exprs[eid].status == "active"]
             for eid in promoted:
                 be = bound_exprs[eid]
+                parent = self.ledger.revision_parent(be.origin_ref)
+                if parent is not None:
+                    parent.child_promotions += 1
                 self.ledger.record(
                     receipt.fact_index, "gate", "promote_expr",
                     parents=(be.origin_ref,), target=eid,
@@ -315,6 +320,7 @@ class ImmutableKernel:
 
         # 3. Credit live execution & back-propagate deduplicated Royalty Credit along provenance!
         royalties: List[Tuple[OperationRef, float]] = []
+        retention = {}
         if receipt.chosen_expr_id in bound_exprs and receipt.chosen_expr_id not in failed:
             be = bound_exprs[receipt.chosen_expr_id]
             be.live_uses += 1
@@ -322,10 +328,12 @@ class ImmutableKernel:
             # Count each dependency once per fact. Only direct calls are ledger
             # parents so that nested credit still decays along the original edges.
             direct = be.lifted_parents
-            parent_refs = [be.origin_ref, *(self.pool.operators[name].origin_ref for name in direct)]
+            lifted_refs = tuple(self.pool.operators[name].origin_ref for name in direct)
+            parent_refs = [be.origin_ref, *lifted_refs]
             if execution and execution["live_ref"] is not None:
                 parent_refs.append(execution["live_ref"])
             live_cost = execution["live_cost"] if execution else receipt.eval_cost_spent
+            self.ledger.record_use(be.origin_ref, lifted_refs, net_mae_gain - live_cost)
             for lop_id in self.pool.dependency_ids(direct):
                 lop = self.pool.operators[lop_id]
                 lop.live_uses += 1
@@ -352,10 +360,15 @@ class ImmutableKernel:
                 )
             # A win on this fact cannot be evidence of degradation just because
             # the baseline happened to be more accurate than on earlier facts.
-            if (be.status == "active" and be.live_uses >= 3 and net_mae_gain < 0.
-                    and be.recent_err_ema > base_err * 1.15 + 0.15):
-                be.status = "archived"
-                demoted_exprs.append(be.expr_id)
+            if be.status == "active" and be.live_uses >= 3 and net_mae_gain < 0.:
+                degrade = be.recent_err_ema > base_err * 1.15 + 0.15
+                if review_retention and be.shadow_verified:
+                    # The runtime resolves this before any response to the loss.
+                    # Failed executions and capacity evictions have already left.
+                    retention["initial_keep"] = not degrade
+                elif degrade:
+                    be.status = "archived"
+                    demoted_exprs.append(be.expr_id)
 
         self._pending = None
         self._execution = None
@@ -371,5 +384,6 @@ class ImmutableKernel:
             "demoted": demoted_exprs,
             "capacity_demoted": capacity_demoted,
             "royalties": royalties,
+            **retention,
             **({"execution": execution} if execution else {}),
         }
